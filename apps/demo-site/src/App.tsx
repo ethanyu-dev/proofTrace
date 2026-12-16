@@ -6,10 +6,25 @@ import {
   type TrackerStateSnapshot,
 } from '@prooftrace/sdk-web';
 
+const RUNTIME_CFG = (
+  window as {
+    __PROOFTRACE_CONFIG__?: {
+      ingestEndpoint?: string;
+      consoleUrl?: string;
+      apiKey?: string;
+    };
+  }
+).__PROOFTRACE_CONFIG__;
+
 const INGEST_ENDPOINT =
-  (import.meta.env.VITE_INGEST_ENDPOINT as string | undefined) || 'http://localhost:4000';
+  RUNTIME_CFG?.ingestEndpoint !== undefined
+    ? RUNTIME_CFG.ingestEndpoint || window.location.origin
+    : (import.meta.env.VITE_INGEST_ENDPOINT as string | undefined) || 'http://localhost:4000';
+const CONSOLE_URL = RUNTIME_CFG?.consoleUrl || 'http://localhost:5173';
 const API_KEY =
-  (import.meta.env.VITE_TRACKER_API_KEY as string | undefined) || 'pk_demo_prooftrace_2026';
+  RUNTIME_CFG?.apiKey ||
+  (import.meta.env.VITE_TRACKER_API_KEY as string | undefined) ||
+  'pk_demo_prooftrace_2026';
 
 type RoutePath = '/' | '/pricing' | '/checkout' | '/profile';
 
@@ -229,7 +244,7 @@ export const App: React.FC = () => {
             </nav>
           </div>
           <a
-            href="http://localhost:5173"
+            href={CONSOLE_URL}
             target="_blank"
             rel="noreferrer"
             className="g-btn g-btn-primary"

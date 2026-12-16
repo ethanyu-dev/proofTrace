@@ -41,14 +41,21 @@ export class NetworkPlugin implements TrackerPlugin {
   private shouldIgnore(rawUrl: string): boolean {
     if (!rawUrl) return true;
     const ingestBase = this.kernel.config.endpoint.replace(/\/+$/, '');
-    if (ingestBase && rawUrl.startsWith(ingestBase)) return true;
-    if (rawUrl.includes('/v1/e') || rawUrl.includes('/v1/r')) {
-      try {
-        const ingestOrigin = new URL(ingestBase).origin;
-        const reqOrigin = new URL(rawUrl, window.location.origin).origin;
-        if (ingestOrigin === reqOrigin) return true;
-      } catch {
-        // continue
+    try {
+      const resolved = new URL(rawUrl, window.location.origin);
+      const ingestUrl = new URL(ingestBase, window.location.origin);
+      if (resolved.origin === ingestUrl.origin) {
+        const ingestPrefix = ingestUrl.pathname.replace(/\/+$/, '');
+        const isTelemetryPath =
+          resolved.pathname === `${ingestPrefix}/v1/e` ||
+          resolved.pathname === `${ingestPrefix}/v1/r`;
+        if (isTelemetryPath) return true;
+        // If ingest is hosted on a dedicated separate origin, ignore all requests to it
+        if (ingestUrl.origin !== window.location.origin) return true;
+      }
+    } catch {
+      if (ingestBase && (rawUrl.startsWith(`${ingestBase}/v1/e`) || rawUrl.startsWith(`${ingestBase}/v1/r`))) {
+        return true;
       }
     }
     for (const pattern of this.ignoreUrls) {

@@ -1,21 +1,19 @@
 -- PostgreSQL Control Plane Schema
 
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
-
 CREATE TABLE IF NOT EXISTS projects (
-    id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id                 VARCHAR(64) PRIMARY KEY,
     name               VARCHAR(128) NOT NULL,
     public_api_key     VARCHAR(64) UNIQUE NOT NULL,
     allowed_origins    TEXT[] NOT NULL DEFAULT ARRAY['*'],
-    replay_mode        VARCHAR(32) NOT NULL DEFAULT 'on_error',
-    replay_sample_rate NUMERIC(4,3) NOT NULL DEFAULT 0.200,
-    rate_limit_qps     INT NOT NULL DEFAULT 1000,
+    replay_mode        VARCHAR(32) NOT NULL DEFAULT 'always',
+    replay_sample_rate NUMERIC(4,3) NOT NULL DEFAULT 1.000,
+    rate_limit_qps     INT NOT NULL DEFAULT 2000,
     retention_days     INT NOT NULL DEFAULT 180,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS event_schema_registry (
-    project_id         UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    project_id         VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     event_name         VARCHAR(128) NOT NULL,
     prop_key           VARCHAR(128) NOT NULL,
     value_type         VARCHAR(16) NOT NULL,

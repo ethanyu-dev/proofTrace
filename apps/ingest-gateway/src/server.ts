@@ -7,9 +7,10 @@ async function main() {
   const storage = await createStorageFromEnv(process.env);
   const { app } = createIngestGatewayApp({ storage });
 
-  const server = serve({ fetch: app.fetch, port }, (info) => {
+  const hostname = process.env.HOST ?? '::';
+  const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
     console.log(
-      `[ingest-gateway] listening on http://localhost:${info.port} (queue=${storage.queue.mode})`
+      `[ingest-gateway] listening on http://[${hostname}]:${info.port} (queue=${storage.queue.mode})`
     );
   });
 

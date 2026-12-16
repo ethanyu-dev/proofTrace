@@ -254,6 +254,10 @@ export const App: React.FC = () => {
     ...(overview?.timeseries.map((b) => b.pageviews + b.custom_events + b.errors) ?? [1])
   );
 
+  const demoSiteUrl =
+    (window as { __PROOFTRACE_CONFIG__?: { demoSiteUrl?: string } }).__PROOFTRACE_CONFIG__
+      ?.demoSiteUrl || 'http://localhost:5174';
+
   return (
     <div className="v-shell">
       {/* ==================== Vercel Two-Row Sticky Header ==================== */}
@@ -292,7 +296,7 @@ export const App: React.FC = () => {
 
           <div className="v-header-actions">
             <a
-              href="http://localhost:5174"
+              href={demoSiteUrl}
               target="_blank"
               rel="noreferrer"
               className="g-btn"

@@ -2,16 +2,67 @@ import crypto from 'node:crypto';
 import { Pool } from 'pg';
 import type { EventSchemaEntry, ProjectConfig, ReplayMode } from '@prooftrace/protocol';
 import type { ControlPlaneStore, CreateProjectInput } from '../interfaces.js';
+import { DEFAULT_DEMO_API_KEY, DEFAULT_DEMO_PROJECT_ID } from './sqlite-store.js';
 
 export class PostgresControlPlaneStore implements ControlPlaneStore {
   private readonly pool: Pool;
+  private readonly seedDemoProject: boolean;
 
-  constructor(connectionString: string) {
+  constructor(connectionString: string, options?: { seedDemoProject?: boolean }) {
     this.pool = new Pool({ connectionString, max: 10 });
+    this.seedDemoProject = options?.seedDemoProject ?? true;
   }
 
   async init(): Promise<void> {
-    await this.pool.query('SELECT 1');
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS projects (
+        id                 VARCHAR(64) PRIMARY KEY,
+        name               VARCHAR(128) NOT NULL,
+        public_api_key     VARCHAR(64) UNIQUE NOT NULL,
+        allowed_origins    TEXT[] NOT NULL DEFAULT ARRAY['*'],
+        replay_mode        VARCHAR(32) NOT NULL DEFAULT 'always',
+        replay_sample_rate NUMERIC(4,3) NOT NULL DEFAULT 1.000,
+        rate_limit_qps     INT NOT NULL DEFAULT 2000,
+        retention_days     INT NOT NULL DEFAULT 180,
+        created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+    `);
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS event_schema_registry (
+        project_id         VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        event_name         VARCHAR(128) NOT NULL,
+        prop_key           VARCHAR(128) NOT NULL,
+        value_type         VARCHAR(16) NOT NULL,
+        last_seen_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (project_id, event_name, prop_key)
+      );
+    `);
+
+    await this.pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_event_schema_project_event
+      ON event_schema_registry (project_id, event_name);
+    `);
+
+    if (this.seedDemoProject) {
+      await this.pool.query(
+        `INSERT INTO projects (
+          id, name, public_api_key, allowed_origins, replay_mode,
+          replay_sample_rate, rate_limit_qps, retention_days
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        ON CONFLICT (id) DO NOTHING`,
+        [
+          DEFAULT_DEMO_PROJECT_ID,
+          'Demo SaaS Storefront',
+          DEFAULT_DEMO_API_KEY,
+          ['*'],
+          'always',
+          1.0,
+          2000,
+          180,
+        ]
+      );
+    }
   }
 
   async getProjectByApiKey(apiKey: string): Promise<ProjectConfig | null> {
@@ -33,15 +84,17 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async createProject(input: CreateProjectInput): Promise<ProjectConfig> {
+    const id = input.id ?? `proj_${crypto.randomBytes(6).toString('hex')}`;
     const apiKey =
       input.public_api_key ?? `pk_live_${crypto.randomBytes(12).toString('hex')}`;
     const res = await this.pool.query(
       `INSERT INTO projects (
-        name, public_api_key, allowed_origins, replay_mode,
+        id, name, public_api_key, allowed_origins, replay_mode,
         replay_sample_rate, rate_limit_qps, retention_days
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
       RETURNING *`,
       [
+        id,
         input.name,
         apiKey,
         input.allowed_origins ?? ['*'],

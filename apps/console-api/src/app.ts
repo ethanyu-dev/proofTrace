@@ -52,6 +52,14 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     return next();
   });
 
+  app.get('/health', (c) =>
+    c.json({
+      status: 'ok',
+      service: 'console-api',
+      timestamp: new Date().toISOString(),
+    })
+  );
+
   // ==================== Projects & Schema Control Plane ====================
   app.get('/api/projects', async (c) => {
     const projects = await storage.controlPlane.listProjects();

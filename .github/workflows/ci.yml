@@ -96,6 +96,8 @@ jobs:
             dockerfile: deploy/docker/Dockerfile.worker
           - target: console
             dockerfile: deploy/docker/Dockerfile.console
+          - target: demo
+            dockerfile: deploy/docker/Dockerfile.demo
 
     steps:
       - name: Checkout repository

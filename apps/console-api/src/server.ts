@@ -19,9 +19,10 @@ async function main() {
   }
   rootApp.route('/', consoleApp);
 
-  const server = serve({ fetch: rootApp.fetch, port }, (info) => {
+  const hostname = process.env.HOST ?? '::';
+  const server = serve({ fetch: rootApp.fetch, port, hostname }, (info) => {
     console.log(
-      `[console-api] listening on http://localhost:${info.port} (unified=${unifiedMode}, demoApi=${enableDemoApi}, queue=${storage.queue.mode})`
+      `[console-api] listening on http://[${hostname}]:${info.port} (unified=${unifiedMode}, demoApi=${enableDemoApi}, queue=${storage.queue.mode})`
     );
   });
 

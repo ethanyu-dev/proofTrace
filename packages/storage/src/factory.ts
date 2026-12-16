@@ -55,7 +55,9 @@ export async function createStorageFromEnv(
     });
 
     if (env.DATABASE_URL) {
-      controlPlane = new PostgresControlPlaneStore(env.DATABASE_URL);
+      controlPlane = new PostgresControlPlaneStore(env.DATABASE_URL, {
+        seedDemoProject: env.SEED_DEMO_PROJECT !== '0',
+      });
     } else {
       sharedSqlite = new SqliteUnifiedStore({
         dbPath: path.join(dataDir, 'control-plane.sqlite'),
@@ -109,12 +111,30 @@ export async function createStorageFromEnv(
     );
   }
 
-  const isSeparateControlPlane = (controlPlane as unknown) !== (analytics as unknown);
-  await analytics.init();
-  if (isSeparateControlPlane) {
-    await controlPlane.init();
+  async function initWithRetry(label: string, fn: () => Promise<void>): Promise<void> {
+    const maxAttempts = Number(env.STORAGE_INIT_RETRIES ?? 12);
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        await fn();
+        return;
+      } catch (err) {
+        if (attempt === maxAttempts) throw err;
+        const delayMs = Math.min(5000, attempt * 1000);
+        console.warn(
+          `[storage] ${label} init attempt ${attempt}/${maxAttempts} failed, retrying in ${delayMs}ms:`,
+          err instanceof Error ? err.message : String(err)
+        );
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
   }
-  await blobs.init();
+
+  const isSeparateControlPlane = (controlPlane as unknown) !== (analytics as unknown);
+  await initWithRetry('analytics', () => analytics.init());
+  if (isSeparateControlPlane) {
+    await initWithRetry('controlPlane', () => controlPlane.init());
+  }
+  await initWithRetry('blobs', () => blobs.init());
 
   return {
     analytics,

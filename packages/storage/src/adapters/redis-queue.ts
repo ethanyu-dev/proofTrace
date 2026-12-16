@@ -26,6 +26,7 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
 
   constructor(config: RedisStreamConfig) {
     this.redis = new Redis(config.redisUrl, {
+      family: 0, // Support dual-stack IPv4 + IPv6 (required for Railway *.railway.internal)
       maxRetriesPerRequest: 3,
       enableReadyCheck: true,
     });
