@@ -28,6 +28,12 @@ import type {
   UserRole,
 } from '@prooftrace/protocol';
 import type { ModuleUsageQueryFilter, UserActivityQueryFilter } from './analytics-compute.js';
+import type {
+  DependencyHealth,
+  EngineDiagnostics,
+  PgPoolStats,
+  QueueHealthStats,
+} from './observability/alerts.js';
 
 export interface SessionFilter {
   projectId: string;
@@ -166,6 +172,10 @@ export interface AnalyticsStore {
   deleteActorData(projectId: string, actorId: string): Promise<{ deletedObjectKeys: string[] }>;
   /** Purges all telemetry, identity mappings, and replay metadata for a deleted project. */
   deleteProjectData(projectId: string): Promise<{ deletedObjectKeys: string[] }>;
+  /** Health probe for readiness checks. */
+  ping?(): Promise<DependencyHealth>;
+  /** Engine-level performance and multi-project diagnostics for ops/alerting. */
+  getEngineDiagnostics?(): Promise<EngineDiagnostics>;
   close(): Promise<void>;
 }
 
@@ -229,6 +239,9 @@ export interface ControlPlaneStore {
   revokeProjectInvite(projectId: string, inviteId: string): Promise<boolean>;
   redeemProjectInvite(tokenDigest: string, userId: string): Promise<RedeemInviteResult | null>;
 
+  ping?(): Promise<DependencyHealth>;
+  getPoolStats?(): PgPoolStats;
+
   close(): Promise<void>;
 }
 
@@ -237,6 +250,7 @@ export interface ReplayBlobStore {
   putChunk(objectKey: string, gzipData: Uint8Array): Promise<void>;
   getChunk(objectKey: string): Promise<Uint8Array | null>;
   deleteChunks(objectKeys: string[]): Promise<void>;
+  ping?(): Promise<DependencyHealth>;
 }
 
 export interface IngestQueueBatch {
@@ -248,5 +262,7 @@ export interface IngestQueueBatch {
 export interface IngestQueueAdapter {
   readonly mode: 'direct' | 'redis_stream';
   enqueue(batch: IngestQueueBatch): Promise<void>;
+  ping?(): Promise<DependencyHealth>;
+  getQueueHealth?(): Promise<QueueHealthStats>;
   close(): Promise<void>;
 }

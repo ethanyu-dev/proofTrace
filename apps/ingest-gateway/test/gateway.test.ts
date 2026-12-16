@@ -126,11 +126,69 @@ describe('@prooftrace/ingest-gateway', () => {
     });
     expect(goodReplay.status).toBe(202);
 
-    // 4. Prometheus metrics reflect ingested counts
+    // 4. Prometheus metrics reflect ingested counts & multi-project labels
     const metricsRes = await app.request('/metrics');
     const metricsText = await metricsRes.text();
     expect(metricsText).toContain('prooftrace_ingest_events_accepted_total 3');
     expect(metricsText).toContain('prooftrace_ingest_overflow_events_total 1');
     expect(metricsText).toContain('prooftrace_ingest_replay_chunks_total 1');
+    expect(metricsText).toContain('prooftrace_ingest_auth_rejected_total 1');
+    expect(metricsText).toContain('prooftrace_ingest_project_events_total{outcome="accepted",project_id="proj_demo",reason="ok"} 3');
+    expect(metricsText).toContain('prooftrace_ingest_project_schema_names_count{project_id="proj_demo"} 2');
+    expect(metricsText).toContain('prooftrace_ingest_request_duration_seconds_bucket');
+    expect(metricsText).toContain('prooftrace_process_resident_memory_bytes');
+
+    // 5. Liveness & readiness probes
+    expect((await app.request('/healthz')).status).toBe(200);
+    const readyRes = await app.request('/readyz');
+    expect(readyRes.status).toBe(200);
+    const readyJson = (await readyRes.json()) as { ready: boolean; dependencies: Record<string, { ok: boolean }> };
+    expect(readyJson.ready).toBe(true);
+    expect(readyJson.dependencies.sqlite.ok).toBe(true);
+  });
+
+  it('enforces readiness draining state, negative key cache, and streaming zip-bomb rejection', async () => {
+    let lookupCount = 0;
+    const origLookup = storage.controlPlane.getProjectByApiKey.bind(storage.controlPlane);
+    storage.controlPlane.getProjectByApiKey = async (key: string) => {
+      lookupCount++;
+      return origLookup(key);
+    };
+
+    try {
+      const gw = createIngestGatewayApp({ storage, disableRateLimit: true });
+
+      // Repeated invalid api_key hits negative cache (only 1 DB lookup)
+      for (let i = 0; i < 3; i++) {
+        const res = await gw.app.request('/v1/e', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            api_key: 'pk_nonexistent_flood_test',
+            sent_at: Date.now(),
+            context: { anonymous_id: 'anon_neg', session_id: 'sess_neg', tab_id: 't1' },
+            events: [
+              {
+                event_id: `0193ce92-0100-7000-a999-00000000000${i}`,
+                seq_id: i,
+                event_type: 'custom',
+                event_name: 'ev_neg',
+                client_ts: Date.now(),
+                url: 'https://demo.local/',
+              },
+            ],
+          }),
+        });
+        expect(res.status).toBe(401);
+      }
+      expect(lookupCount).toBe(1);
+
+      // Draining state fails /readyz with 503 while /healthz stays 200
+      gw.setDraining(true);
+      expect((await gw.app.request('/healthz')).status).toBe(200);
+      expect((await gw.app.request('/readyz')).status).toBe(503);
+    } finally {
+      storage.controlPlane.getProjectByApiKey = origLookup;
+    }
   });
 });

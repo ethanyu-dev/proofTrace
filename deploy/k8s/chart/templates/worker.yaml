@@ -11,11 +11,21 @@ spec:
     metadata:
       labels:
         app: {{ .Release.Name }}-worker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "{{ .Values.worker.metricsPort }}"
     spec:
+      terminationGracePeriodSeconds: 30
       containers:
         - name: ingest-worker
           image: {{ .Values.worker.image }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.worker.metricsPort }}
           env:
+            - name: WORKER_METRICS_PORT
+              value: "{{ .Values.worker.metricsPort }}"
             - name: STORAGE_DRIVER
               value: "{{ .Values.config.storageDriver }}"
             - name: QUEUE_DRIVER
@@ -33,6 +43,18 @@ spec:
                 secretKeyRef:
                   name: {{ .Release.Name }}-secrets
                   key: databaseUrl
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.worker.metricsPort }}
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: {{ .Values.worker.metricsPort }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
           resources:
             {{- toYaml .Values.worker.resources | nindent 12 }}
 ---

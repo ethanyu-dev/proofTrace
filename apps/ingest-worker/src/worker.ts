@@ -4,27 +4,63 @@ import type {
   IdentityMapping,
   NormalizedEvent,
 } from '@prooftrace/protocol';
-import type {
-  AnalyticsStore,
-  ControlPlaneStore,
-  RedisStreamQueueAdapter,
+import {
+  DEFAULT_BATCH_SIZE_BUCKETS,
+  DEFAULT_LAG_BUCKETS_SEC,
+  DEFAULT_QUERY_BUCKETS_SEC,
+  MetricsRegistry,
+  StructuredLogger,
+  evaluateOperationalAlerts,
+  type AlertDispatcher,
+  type AnalyticsStore,
+  type ControlPlaneStore,
+  type CounterMetric,
+  type GaugeMetric,
+  type HistogramMetric,
+  type QueueHealthStats,
+  type RedisStreamQueueAdapter,
 } from '@prooftrace/storage';
 
 export interface IngestWorkerOptions {
   redisQueue: RedisStreamQueueAdapter;
   analytics: AnalyticsStore;
   controlPlane: ControlPlaneStore;
+  metrics?: MetricsRegistry;
+  logger?: StructuredLogger;
+  alerts?: AlertDispatcher;
   consumerName?: string;
   batchFlushSize?: number; // default 2000 events
   batchFlushMs?: number; // default 1500 ms
   readCount?: number; // default 100 stream messages per XREADGROUP
   blockMs?: number; // default 1000 ms
+  reclaimIdleMs?: number; // default 30_000 ms
+  reclaimIntervalMs?: number; // default 15_000 ms
+  healthPollIntervalMs?: number; // default 10_000 ms
+  maxDeliveries?: number; // default 5 retries before DLQ
+  schemaDedupeTtlMs?: number; // default 10 min
 }
+
+export interface WorkerStatusSnapshot {
+  consumer_name: string;
+  running: boolean;
+  draining: boolean;
+  last_tick_age_ms: number;
+  consecutive_errors: number;
+  processed_events_total: number;
+  flushed_batches_total: number;
+  reclaimed_messages_total: number;
+  dlq_messages_total: number;
+  buffered_events: number;
+  queue: QueueHealthStats | null;
+}
+
+const MAX_SCHEMA_DEDUPE_ENTRIES = 50_000;
 
 /**
  * Container / Kubernetes Redis Streams batch consumer.
  * Accumulates incoming event envelopes into ClickHouse-optimal batches (2000 rows or 1.5s),
- * deduplicates identity mappings & schema updates, and XACKs only after durable persistence.
+ * deduplicates identity mappings & schema updates, recovers stuck PEL entries via XAUTOCLAIM,
+ * routes poison-pill messages to a Dead-Letter Stream, and exposes full Prometheus & lag telemetry.
  */
 export class RedisIngestWorker {
   private readonly consumerName: string;
@@ -32,16 +68,54 @@ export class RedisIngestWorker {
   private readonly batchFlushMs: number;
   private readonly readCount: number;
   private readonly blockMs: number;
+  private readonly reclaimIdleMs: number;
+  private readonly reclaimIntervalMs: number;
+  private readonly healthPollIntervalMs: number;
+  private readonly maxDeliveries: number;
+  private readonly schemaDedupeTtlMs: number;
+
+  public readonly metrics: MetricsRegistry;
+  private readonly logger: StructuredLogger;
+  private readonly alerts?: AlertDispatcher;
 
   private running = false;
+  private draining = false;
   private pendingIds: string[] = [];
   private pendingEvents: NormalizedEvent[] = [];
   private pendingIdentities = new Map<string, IdentityMapping>();
   private pendingSchemas = new Map<string, EventSchemaEntry>();
+  private seenSchemaAt = new Map<string, number>();
+
   private lastFlushTs = Date.now();
+  private lastTickTs = Date.now();
+  private lastReclaimTs = 0;
+  private lastHealthPollTs = 0;
+  private lastQueueHealth: QueueHealthStats | null = null;
 
   public processedEventsTotal = 0;
   public flushedBatchesTotal = 0;
+  public reclaimedMessagesTotal = 0;
+  public dlqMessagesTotal = 0;
+  public consecutiveErrors = 0;
+
+  // Prometheus metric handles
+  private readonly cEventsProcessed: CounterMetric;
+  private readonly cProjectEventsProcessed: CounterMetric;
+  private readonly cBatchesFlushed: CounterMetric;
+  private readonly cFlushErrors: CounterMetric;
+  private readonly cReclaimed: CounterMetric;
+  private readonly cDlq: CounterMetric;
+  private readonly hFlushDuration: HistogramMetric;
+  private readonly hBatchRows: HistogramMetric;
+  private readonly hE2eLag: HistogramMetric;
+  private readonly gConsecutiveErrors: GaugeMetric;
+  private readonly gLastFlushTs: GaugeMetric;
+  private readonly gBufferedEvents: GaugeMetric;
+  private readonly gStreamLength: GaugeMetric;
+  private readonly gConsumerLag: GaugeMetric;
+  private readonly gPendingCount: GaugeMetric;
+  private readonly gDlqLength: GaugeMetric;
+  private readonly gConsumers: GaugeMetric;
 
   constructor(private readonly opts: IngestWorkerOptions) {
     this.consumerName = opts.consumerName ?? `worker-${os.hostname()}-${process.pid}`;
@@ -49,16 +123,233 @@ export class RedisIngestWorker {
     this.batchFlushMs = opts.batchFlushMs ?? 1500;
     this.readCount = opts.readCount ?? 100;
     this.blockMs = opts.blockMs ?? 1000;
+    this.reclaimIdleMs = opts.reclaimIdleMs ?? 30_000;
+    this.reclaimIntervalMs = opts.reclaimIntervalMs ?? 15_000;
+    this.healthPollIntervalMs = opts.healthPollIntervalMs ?? 10_000;
+    this.maxDeliveries = opts.maxDeliveries ?? 5;
+    this.schemaDedupeTtlMs = opts.schemaDedupeTtlMs ?? 10 * 60_000;
+
+    this.metrics = opts.metrics ?? new MetricsRegistry();
+    this.logger = opts.logger ?? new StructuredLogger({ service: 'ingest-worker' });
+    this.alerts = opts.alerts;
+
+    this.cEventsProcessed = this.metrics.counter(
+      'prooftrace_worker_events_processed_total',
+      'Total telemetry events durably persisted by ingest worker'
+    );
+    this.cProjectEventsProcessed = this.metrics.counter(
+      'prooftrace_worker_project_events_processed_total',
+      'Telemetry events persisted by ingest worker labeled by project_id'
+    );
+    this.cBatchesFlushed = this.metrics.counter(
+      'prooftrace_worker_batches_flushed_total',
+      'Total batches flushed by ingest worker labeled by trigger reason'
+    );
+    this.cFlushErrors = this.metrics.counter(
+      'prooftrace_worker_flush_errors_total',
+      'Total flush failures labeled by persistence stage'
+    );
+    this.cReclaimed = this.metrics.counter(
+      'prooftrace_worker_reclaimed_messages_total',
+      'Total idle PEL messages reclaimed via XAUTOCLAIM'
+    );
+    this.cDlq = this.metrics.counter(
+      'prooftrace_worker_dlq_messages_total',
+      'Total messages moved to the Dead-Letter Stream'
+    );
+    this.hFlushDuration = this.metrics.histogram(
+      'prooftrace_worker_flush_duration_seconds',
+      'Worker persistence stage duration in seconds',
+      DEFAULT_QUERY_BUCKETS_SEC
+    );
+    this.hBatchRows = this.metrics.histogram(
+      'prooftrace_worker_batch_rows',
+      'Distribution of event row counts per ClickHouse flush batch',
+      DEFAULT_BATCH_SIZE_BUCKETS
+    );
+    this.hE2eLag = this.metrics.histogram(
+      'prooftrace_worker_e2e_ingest_lag_seconds',
+      'End-to-end latency from gateway ingestion to ClickHouse persistence in seconds',
+      DEFAULT_LAG_BUCKETS_SEC
+    );
+    this.gConsecutiveErrors = this.metrics.gauge(
+      'prooftrace_worker_consecutive_errors',
+      'Current streak of consecutive worker batch failures'
+    );
+    this.gLastFlushTs = this.metrics.gauge(
+      'prooftrace_worker_last_flush_timestamp_seconds',
+      'Unix timestamp (seconds) of the last successful worker flush'
+    );
+    this.gBufferedEvents = this.metrics.gauge(
+      'prooftrace_worker_buffered_events',
+      'Current number of events accumulated in worker memory awaiting flush'
+    );
+    this.gStreamLength = this.metrics.gauge(
+      'prooftrace_queue_stream_length',
+      'Current Redis ingest stream length (XLEN)'
+    );
+    this.gConsumerLag = this.metrics.gauge(
+      'prooftrace_queue_consumer_lag',
+      'Current Redis consumer group lag (unconsumed messages)'
+    );
+    this.gPendingCount = this.metrics.gauge(
+      'prooftrace_queue_pending_count',
+      'Current Redis PEL (unacknowledged) message count'
+    );
+    this.gDlqLength = this.metrics.gauge(
+      'prooftrace_queue_dlq_length',
+      'Current Dead-Letter Stream length'
+    );
+    this.gConsumers = this.metrics.gauge(
+      'prooftrace_queue_consumers',
+      'Active Redis consumer count in the consumer group'
+    );
+
+    // Initialize zero-value gauges/counters so scrapes always see baseline series
+    this.cEventsProcessed.inc(undefined, 0);
+    this.cReclaimed.inc(undefined, 0);
+    this.cDlq.inc(undefined, 0);
+    this.gConsecutiveErrors.set(0);
+    this.gBufferedEvents.set(0);
   }
 
   async init(): Promise<void> {
     await this.opts.redisQueue.ensureConsumerGroup();
+    await this.refreshQueueHealth(true);
+  }
+
+  private isSchemaFresh(key: string, now: number): boolean {
+    const prev = this.seenSchemaAt.get(key);
+    return prev !== undefined && now - prev < this.schemaDedupeTtlMs;
+  }
+
+  private markSchemasPersisted(schemas: EventSchemaEntry[], now: number): void {
+    if (this.seenSchemaAt.size + schemas.length >= MAX_SCHEMA_DEDUPE_ENTRIES) {
+      for (const [k, ts] of this.seenSchemaAt.entries()) {
+        if (now - ts >= this.schemaDedupeTtlMs || this.seenSchemaAt.size > MAX_SCHEMA_DEDUPE_ENTRIES * 0.8) {
+          this.seenSchemaAt.delete(k);
+        }
+        if (this.seenSchemaAt.size < MAX_SCHEMA_DEDUPE_ENTRIES * 0.7) break;
+      }
+    }
+    for (const sc of schemas) {
+      this.seenSchemaAt.set(`${sc.project_id}:${sc.event_name}:${sc.prop_key}`, now);
+    }
+  }
+
+  private enqueueMessageToBuffer(msg: { id: string; batch: { events: NormalizedEvent[]; identities: IdentityMapping[]; schemas: EventSchemaEntry[] } }): void {
+    const now = Date.now();
+    this.pendingIds.push(msg.id);
+    for (const ev of msg.batch.events) {
+      this.pendingEvents.push(ev);
+    }
+    for (const idm of msg.batch.identities) {
+      this.pendingIdentities.set(`${idm.project_id}:${idm.anonymous_id}`, idm);
+    }
+    for (const sc of msg.batch.schemas) {
+      const sk = `${sc.project_id}:${sc.event_name}:${sc.prop_key}`;
+      if (!this.isSchemaFresh(sk, now)) {
+        this.pendingSchemas.set(sk, sc);
+      }
+    }
+    this.gBufferedEvents.set(this.pendingEvents.length);
+  }
+
+  async reclaimPending(force = false): Promise<{ reclaimed: number; movedToDlq: number }> {
+    const now = Date.now();
+    if (!force && now - this.lastReclaimTs < this.reclaimIntervalMs) {
+      return { reclaimed: 0, movedToDlq: 0 };
+    }
+    this.lastReclaimTs = now;
+
+    const result = await this.opts.redisQueue.claimIdlePending(
+      this.consumerName,
+      this.reclaimIdleMs,
+      Math.min(50, this.readCount),
+      this.maxDeliveries
+    );
+
+    if (result.reclaimed.length > 0) {
+      this.reclaimedMessagesTotal += result.reclaimed.length;
+      this.cReclaimed.inc(undefined, result.reclaimed.length);
+      this.logger.warn('Reclaimed idle PEL messages for retry', {
+        consumer: this.consumerName,
+        reclaimed_count: result.reclaimed.length,
+      });
+      for (const msg of result.reclaimed) {
+        this.enqueueMessageToBuffer(msg);
+      }
+    }
+
+    if (result.movedToDlq > 0) {
+      this.dlqMessagesTotal += result.movedToDlq;
+      this.cDlq.inc(undefined, result.movedToDlq);
+      void this.alerts?.emitImmediate({
+        code: 'REDIS_DLQ_NON_EMPTY',
+        fingerprint: 'REDIS_DLQ_NON_EMPTY:worker',
+        severity: 'warning',
+        service: 'ingest-worker',
+        title: 'Ingest Worker 已将多次失败批次转入死信队列 (DLQ)',
+        message: `本次转移 ${result.movedToDlq} 条消息至 ${this.opts.redisQueue.dlqStreamKey}（累计 ${this.dlqMessagesTotal} 条）`,
+        metric_value: this.dlqMessagesTotal,
+        threshold: 0,
+        hint: '排查死信流中消息的 reason 字段与对应项目数据格式',
+      });
+    }
+
+    return { reclaimed: result.reclaimed.length, movedToDlq: result.movedToDlq };
+  }
+
+  async refreshQueueHealth(force = false): Promise<QueueHealthStats | null> {
+    const now = Date.now();
+    if (!force && now - this.lastHealthPollTs < this.healthPollIntervalMs) {
+      return this.lastQueueHealth;
+    }
+    this.lastHealthPollTs = now;
+    try {
+      const q = await this.opts.redisQueue.getQueueHealth();
+      this.lastQueueHealth = q;
+      const labels = {
+        stream: this.opts.redisQueue.streamKey,
+        group: this.opts.redisQueue.consumerGroup,
+      };
+      this.gStreamLength.set(q.stream_length ?? 0, labels);
+      if (q.consumer_group_lag !== null && q.consumer_group_lag !== undefined) {
+        this.gConsumerLag.set(q.consumer_group_lag, labels);
+      }
+      this.gPendingCount.set(q.pending_count ?? 0, labels);
+      this.gDlqLength.set(q.dlq_length ?? 0, labels);
+      this.gConsumers.set(q.consumers ?? 0, labels);
+
+      if (this.alerts) {
+        const evalAlerts = evaluateOperationalAlerts({
+          service: 'ingest-worker',
+          runtime: this.metrics.getNodeRuntimeSnapshot(),
+          dependencies: {},
+          queue: q,
+          workerConsecutiveErrors: this.consecutiveErrors,
+          workerLastTickAgeMs: Date.now() - this.lastTickTs,
+        });
+        await this.alerts.notify(evalAlerts);
+      }
+      return q;
+    } catch (err) {
+      this.logger.warn('Failed to refresh Redis queue health metrics', { err });
+      return this.lastQueueHealth;
+    }
   }
 
   /**
-   * Executes one poll + conditional flush cycle (useful for deterministic testing and main loop).
+   * Executes one poll + PEL reclaim + conditional flush cycle (useful for deterministic testing and main loop).
    */
   async tick(forceFlush = false): Promise<number> {
+    this.lastTickTs = Date.now();
+
+    // Periodically recover stuck PEL messages before polling new entries
+    await this.reclaimPending(false).catch((err) => {
+      this.logger.warn('PEL reclaim cycle failed', { err });
+    });
+
     const messages = await this.opts.redisQueue.readBatch(
       this.consumerName,
       this.readCount,
@@ -66,73 +357,166 @@ export class RedisIngestWorker {
     );
 
     for (const msg of messages) {
-      this.pendingIds.push(msg.id);
-      for (const ev of msg.batch.events) {
-        this.pendingEvents.push(ev);
-      }
-      for (const idm of msg.batch.identities) {
-        this.pendingIdentities.set(`${idm.project_id}:${idm.anonymous_id}`, idm);
-      }
-      for (const sc of msg.batch.schemas) {
-        this.pendingSchemas.set(`${sc.project_id}:${sc.event_name}:${sc.prop_key}`, sc);
-      }
+      this.enqueueMessageToBuffer(msg);
     }
 
-    const shouldFlush =
-      this.pendingIds.length > 0 &&
-      (forceFlush ||
-        this.pendingEvents.length >= this.batchFlushSize ||
-        Date.now() - this.lastFlushTs >= this.batchFlushMs);
+    await this.refreshQueueHealth(false);
 
-    if (shouldFlush) {
-      return this.flushPending();
+    let reason: 'force' | 'size' | 'timeout' | null = null;
+    if (this.pendingIds.length > 0) {
+      if (forceFlush) reason = 'force';
+      else if (this.pendingEvents.length >= this.batchFlushSize) reason = 'size';
+      else if (Date.now() - this.lastFlushTs >= this.batchFlushMs) reason = 'timeout';
+    }
+
+    if (reason) {
+      return this.flushPending(reason);
     }
     return 0;
   }
 
-  async flushPending(): Promise<number> {
+  async flushPending(reason: 'force' | 'size' | 'timeout' | 'shutdown' = 'force'): Promise<number> {
     if (this.pendingIds.length === 0) return 0;
 
+    // Drain local buffers to keep memory bounded; Redis PEL durably holds unacked IDs
+    // so if any stage fails, XAUTOCLAIM will recover & retry (up to maxDeliveries -> DLQ).
     const ids = this.pendingIds.splice(0);
     const events = this.pendingEvents.splice(0);
     const identities = Array.from(this.pendingIdentities.values());
     const schemas = Array.from(this.pendingSchemas.values());
     this.pendingIdentities.clear();
     this.pendingSchemas.clear();
+    this.gBufferedEvents.set(0);
     this.lastFlushTs = Date.now();
 
-    if (events.length > 0) {
-      await this.opts.analytics.insertEvents(events, { asyncInsert: false });
-    }
-    if (identities.length > 0) {
-      await this.opts.analytics.upsertIdentityMappings(identities);
-    }
-    if (schemas.length > 0) {
-      await this.opts.controlPlane.upsertEventSchemas(schemas);
-    }
+    const totalStart = performance.now();
+    let activeStage = 'clickhouse_events';
 
-    await this.opts.redisQueue.ack(ids);
-    this.processedEventsTotal += events.length;
-    this.flushedBatchesTotal += 1;
-    return events.length;
+    try {
+      if (events.length > 0) {
+        const s = performance.now();
+        await this.opts.analytics.insertEvents(events, { asyncInsert: false });
+        this.hFlushDuration.observe((performance.now() - s) / 1000, { stage: 'clickhouse_events' });
+      }
+
+      if (identities.length > 0) {
+        activeStage = 'clickhouse_identities';
+        const s = performance.now();
+        await this.opts.analytics.upsertIdentityMappings(identities);
+        this.hFlushDuration.observe((performance.now() - s) / 1000, {
+          stage: 'clickhouse_identities',
+        });
+      }
+
+      if (schemas.length > 0) {
+        activeStage = 'pg_schemas';
+        const s = performance.now();
+        await this.opts.controlPlane.upsertEventSchemas(schemas);
+        this.hFlushDuration.observe((performance.now() - s) / 1000, { stage: 'pg_schemas' });
+        this.markSchemasPersisted(schemas, Date.now());
+      }
+
+      activeStage = 'redis_ack';
+      const ackStart = performance.now();
+      await this.opts.redisQueue.ack(ids);
+      this.hFlushDuration.observe((performance.now() - ackStart) / 1000, { stage: 'redis_ack' });
+
+      const totalSec = (performance.now() - totalStart) / 1000;
+      this.hFlushDuration.observe(totalSec, { stage: 'total' });
+      this.hBatchRows.observe(events.length);
+
+      this.processedEventsTotal += events.length;
+      this.flushedBatchesTotal += 1;
+      this.consecutiveErrors = 0;
+
+      this.cEventsProcessed.inc(undefined, events.length);
+      this.cBatchesFlushed.inc({ reason });
+      this.gConsecutiveErrors.set(0);
+      this.gLastFlushTs.set(Math.floor(Date.now() / 1000));
+
+      // Per-project throughput & end-to-end ingest lag tracking
+      const nowMs = Date.now();
+      const countsByProject = new Map<string, number>();
+      const maxLagByProject = new Map<string, number>();
+      for (const ev of events) {
+        countsByProject.set(ev.project_id, (countsByProject.get(ev.project_id) ?? 0) + 1);
+        const ingestedMs = Date.parse(ev.ingested_at);
+        if (Number.isFinite(ingestedMs)) {
+          const lagSec = Math.max(0, (nowMs - ingestedMs) / 1000);
+          const prevMax = maxLagByProject.get(ev.project_id) ?? 0;
+          if (lagSec > prevMax) maxLagByProject.set(ev.project_id, lagSec);
+        }
+      }
+      for (const [pid, cnt] of countsByProject.entries()) {
+        this.cProjectEventsProcessed.inc({ project_id: pid }, cnt);
+        const maxLag = maxLagByProject.get(pid);
+        if (maxLag !== undefined) {
+          this.hE2eLag.observe(maxLag, { project_id: pid });
+        }
+      }
+
+      return events.length;
+    } catch (err) {
+      this.consecutiveErrors += 1;
+      this.gConsecutiveErrors.set(this.consecutiveErrors);
+      this.cFlushErrors.inc({ stage: activeStage });
+      this.logger.error('Worker batch flush failed (messages remain in Redis PEL for XAUTOCLAIM retry)', {
+        consumer: this.consumerName,
+        stage: activeStage,
+        stream_ids_count: ids.length,
+        events_count: events.length,
+        schemas_count: schemas.length,
+        consecutive_errors: this.consecutiveErrors,
+        err,
+      });
+      throw err;
+    }
+  }
+
+  getStatus(): WorkerStatusSnapshot {
+    return {
+      consumer_name: this.consumerName,
+      running: this.running,
+      draining: this.draining,
+      last_tick_age_ms: Date.now() - this.lastTickTs,
+      consecutive_errors: this.consecutiveErrors,
+      processed_events_total: this.processedEventsTotal,
+      flushed_batches_total: this.flushedBatchesTotal,
+      reclaimed_messages_total: this.reclaimedMessagesTotal,
+      dlq_messages_total: this.dlqMessagesTotal,
+      buffered_events: this.pendingEvents.length,
+      queue: this.lastQueueHealth,
+    };
   }
 
   async start(): Promise<void> {
     await this.init();
     this.running = true;
+    this.draining = false;
     while (this.running) {
       try {
         await this.tick(false);
       } catch (err) {
-        console.error('[ingest-worker] batch cycle error:', err);
-        await new Promise((r) => setTimeout(r, 1000));
+        const backoffMs = Math.min(15_000, 1000 * Math.pow(2, Math.min(4, this.consecutiveErrors)));
+        this.logger.error('Worker cycle error; backing off before next poll', {
+          consumer: this.consumerName,
+          backoff_ms: backoffMs,
+          consecutive_errors: this.consecutiveErrors,
+          err,
+        });
+        await new Promise((r) => setTimeout(r, backoffMs));
       }
     }
     // Drain any in-flight accumulated records before exiting
-    await this.flushPending();
+    try {
+      await this.flushPending('shutdown');
+    } catch (err) {
+      this.logger.error('Final shutdown flush failed; messages remain safely in Redis PEL', { err });
+    }
   }
 
   stop(): void {
+    this.draining = true;
     this.running = false;
   }
 }

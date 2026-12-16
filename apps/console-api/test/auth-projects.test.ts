@@ -528,5 +528,21 @@ describe('@prooftrace/console-api Feishu SSO, user projects, invites, and scoped
       body: JSON.stringify({ role: 'member' }),
     });
     expect(selfDemote.status).toBe(400);
+
+    // Non-admin member cannot read /api/admin/ops/health; admin Charlie can
+    expect(
+      (
+        await app.request('http://console.test/api/admin/ops/health', {
+          headers: { cookie: alice.sessionCookie },
+        })
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await app.request('http://console.test/api/admin/ops/health', {
+          headers: { cookie: charlie.sessionCookie },
+        })
+      ).status
+    ).toBe(200);
   });
 });

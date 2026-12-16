@@ -1,5 +1,4 @@
 import { Hono } from 'hono';
-import { gunzipSync } from 'fflate';
 import {
   BatchEnvelopeSchema,
   calibrateEventTimestamp,
@@ -17,7 +16,15 @@ import {
   type NormalizedEvent,
   type ProjectConfig,
 } from '@prooftrace/protocol';
-import type { StorageRuntime } from '@prooftrace/storage';
+import {
+  extractOrCreateRequestIds,
+  isMetricsAuthorized,
+  runWithRequestContext,
+  safeGunzipStreamWithLimit,
+  updateRequestContext,
+  type ProjectMetricsSignal,
+  type StorageRuntime,
+} from '@prooftrace/storage';
 import { IngestMetrics } from './metrics.js';
 import { TokenBucketLimiter } from './rate-limit.js';
 import { extractGeoFromHeaders, parseUserAgent } from './ua.js';
@@ -26,9 +33,18 @@ export interface IngestGatewayOptions {
   storage: StorageRuntime;
   maxDistinctEventNamesPerProject?: number; // High-cardinality explosion guardrail
   disableRateLimit?: boolean;
+  /** Suppresses registering /health and /healthz when mounted alongside console-api in unified mode */
+  disableHealthRoutes?: boolean;
+  /** TTL for skipping duplicate PostgreSQL event_schema_registry upserts (default 10 min) */
+  schemaDedupeTtlMs?: number;
+  /** Slow ingest log threshold in ms (default 300ms) */
+  slowIngestMs?: number;
 }
 
 const PROJECT_CACHE_TTL_MS = 30_000;
+const NEGATIVE_KEY_CACHE_TTL_MS = 10_000;
+const MAX_NEGATIVE_CACHE_ENTRIES = 5_000;
+const MAX_SCHEMA_DEDUPE_ENTRIES = 50_000;
 
 function isOriginAllowed(origin: string | undefined, allowedOrigins: string[]): boolean {
   if (!origin) return true; // Non-browser / server-side / same-origin no-Origin calls
@@ -48,36 +64,72 @@ function isOriginAllowed(origin: string | undefined, allowedOrigins: string[]): 
   });
 }
 
-function safeGunzipWithLimit(compressed: Uint8Array, maxOutputBytes: number): Uint8Array {
-  // Check Gzip magic bytes 0x1f 0x8b
-  if (compressed.byteLength < 2 || compressed[0] !== 0x1f || compressed[1] !== 0x8b) {
-    throw new Error('Invalid gzip header');
-  }
-  const out = gunzipSync(compressed);
-  if (out.byteLength > maxOutputBytes) {
-    throw new Error(`Decompressed payload exceeds ${maxOutputBytes} byte safety limit`);
-  }
-  return out;
-}
-
 export function createIngestGatewayApp(options: IngestGatewayOptions) {
   const { storage } = options;
   const maxDistinctNames = options.maxDistinctEventNamesPerProject ?? 2000;
-  const metrics = new IngestMetrics();
+  const schemaDedupeTtlMs = options.schemaDedupeTtlMs ?? 10 * 60_000;
+  const slowIngestMs = options.slowIngestMs ?? Number(process.env.SLOW_INGEST_MS ?? 300);
+
+  const metrics = new IngestMetrics(storage.metrics);
+  const logger = storage.logger.child('ingest-gateway');
   const limiter = new TokenBucketLimiter();
 
+  let draining = false;
+
   const projectCache = new Map<string, { project: ProjectConfig; expiresAt: number }>();
+  // Keep negative cache strictly separate so invalid-key floods can never evict valid projects
+  const negativeKeyCache = new Map<string, number>();
   const knownEventNamesByProject = new Map<string, Set<string>>();
+  // Deduplicates repetitive (project_id, event_name, prop_key) upserts against PostgreSQL
+  const seenSchemaAt = new Map<string, number>();
+
+  function isSchemaFresh(key: string, now: number): boolean {
+    const prev = seenSchemaAt.get(key);
+    return prev !== undefined && now - prev < schemaDedupeTtlMs;
+  }
+
+  function markSchemasPersisted(keys: string[], now: number): void {
+    if (seenSchemaAt.size + keys.length >= MAX_SCHEMA_DEDUPE_ENTRIES) {
+      for (const [k, ts] of seenSchemaAt.entries()) {
+        if (now - ts >= schemaDedupeTtlMs || seenSchemaAt.size > MAX_SCHEMA_DEDUPE_ENTRIES * 0.8) {
+          seenSchemaAt.delete(k);
+        }
+        if (seenSchemaAt.size < MAX_SCHEMA_DEDUPE_ENTRIES * 0.7) break;
+      }
+    }
+    for (const k of keys) {
+      seenSchemaAt.set(k, now);
+    }
+  }
 
   async function resolveProject(apiKey: string): Promise<ProjectConfig | null> {
+    const authStart = performance.now();
     const now = Date.now();
     const cached = projectCache.get(apiKey);
     if (cached && cached.expiresAt > now) {
+      metrics.observeStage('auth_cache_hit', performance.now() - authStart);
       return cached.project;
     }
+    const negUntil = negativeKeyCache.get(apiKey);
+    if (negUntil !== undefined && negUntil > now) {
+      metrics.observeStage('auth_neg_cache_hit', performance.now() - authStart);
+      return null;
+    }
+    if (negUntil !== undefined) {
+      negativeKeyCache.delete(apiKey);
+    }
+
     const project = await storage.controlPlane.getProjectByApiKey(apiKey);
+    metrics.observeStage('auth_db_lookup', performance.now() - authStart);
     if (project) {
       projectCache.set(apiKey, { project, expiresAt: now + PROJECT_CACHE_TTL_MS });
+    } else {
+      // Negative cache prevents invalid api_key floods from hammering PostgreSQL
+      if (negativeKeyCache.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
+        const firstKey = negativeKeyCache.keys().next().value;
+        if (firstKey) negativeKeyCache.delete(firstKey);
+      }
+      negativeKeyCache.set(apiKey, now + NEGATIVE_KEY_CACHE_TTL_MS);
     }
     return project;
   }
@@ -88,13 +140,30 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       const existing = await storage.controlPlane.listEventSchemas(projectId);
       set = new Set(existing.map((e) => e.event_name));
       knownEventNamesByProject.set(projectId, set);
+      // Pre-warm seenSchemaAt so already-known properties don't hammer PG right after restart
+      const now = Date.now();
+      for (const e of existing) {
+        seenSchemaAt.set(`${projectId}:${e.event_name}:${e.prop_key}`, now);
+      }
+      metrics.recordSchemaCount(projectId, set.size);
     }
     return set;
   }
 
   const app = new Hono();
 
-  // Dynamic CORS handling for ingest endpoints only (/v1/*), so unified deployments
+  app.onError((err, c) => {
+    const route = c.req.path;
+    metrics.recordAsyncError(route);
+    logger.error('Unhandled ingest gateway error', {
+      route,
+      method: c.req.method,
+      err,
+    });
+    return c.json({ error: 'Internal ingest error' }, 500);
+  });
+
+  // Request correlation + CORS for ingest endpoints only (/v1/*), so unified deployments
   // mounting console-api alongside ingest-gateway do not leak wildcard CORS onto /api/* routes.
   app.use('/v1/*', async (c, next) => {
     const origin = c.req.header('origin');
@@ -107,50 +176,102 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
     c.header('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
     c.header(
       'Access-Control-Allow-Headers',
-      'Content-Type, Content-Encoding, X-Api-Key, X-Session-Id, X-Tab-Id, X-Chunk-Index, X-Start-Client-Ts, X-End-Client-Ts, X-Has-Full-Snapshot, X-Events-Count'
+      'Content-Type, Content-Encoding, X-Api-Key, X-Session-Id, X-Tab-Id, X-Chunk-Index, X-Start-Client-Ts, X-End-Client-Ts, X-Has-Full-Snapshot, X-Events-Count, X-Request-Id, traceparent'
     );
     c.header('Access-Control-Max-Age', '86400');
 
     if (c.req.method === 'OPTIONS') {
       return c.body(null, 204);
     }
-    return next();
+
+    const { requestId, traceId, traceparent } = extractOrCreateRequestIds((n) => c.req.header(n));
+    c.header('X-Request-Id', requestId);
+    c.header('traceparent', traceparent);
+
+    return runWithRequestContext(
+      {
+        requestId,
+        traceId,
+        service: 'ingest-gateway',
+        route: c.req.path,
+        method: c.req.method,
+      },
+      () => next()
+    );
   });
 
-  app.get('/health', (c) =>
-    c.json({
-      status: 'ok',
-      queue_mode: storage.queue.mode,
-      timestamp: new Date().toISOString(),
-    })
-  );
+  if (!options.disableHealthRoutes) {
+    app.get('/health', (c) =>
+      c.json({
+        status: draining ? 'draining' : 'ok',
+        service: 'ingest-gateway',
+        queue_mode: storage.queue.mode,
+        timestamp: new Date().toISOString(),
+      })
+    );
 
-  app.get('/metrics', (c) =>
-    c.text(metrics.renderPrometheus(), 200, {
+    app.get('/healthz', (c) =>
+      c.json({
+        status: 'ok',
+        service: 'ingest-gateway',
+        timestamp: new Date().toISOString(),
+      })
+    );
+
+    app.get('/readyz', async (c) => {
+      if (draining) {
+        return c.json({ status: 'draining', ready: false }, 503);
+      }
+      const health = await storage.checkHealth();
+      return c.json(
+        {
+          status: health.ok ? 'ready' : 'degraded',
+          ready: health.ok,
+          queue_mode: storage.queue.mode,
+          dependencies: health.dependencies,
+          timestamp: new Date().toISOString(),
+        },
+        health.ok ? 200 : 503
+      );
+    });
+  }
+
+  app.get('/metrics', (c) => {
+    if (!isMetricsAuthorized((n) => c.req.header(n))) {
+      return c.json({ error: 'Unauthorized metrics scrape' }, 401);
+    }
+    return c.text(metrics.renderPrometheus(), 200, {
       'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
-    })
-  );
+    });
+  });
 
   // ==================== Structured Event Batch Endpoint ====================
   app.post('/v1/e', async (c) => {
     const reqStart = performance.now();
     const serverRecvTs = Date.now();
-    metrics.requestCount++;
+    let statusCode = 202;
+    let resolvedProjectId = 'unknown';
+    metrics.recordRequestStart('/v1/e');
 
     try {
       const rawBuf = new Uint8Array(await c.req.arrayBuffer());
       if (rawBuf.byteLength === 0 || rawBuf.byteLength > MAX_EVENT_BATCH_BYTES) {
-        metrics.eventsDropped++;
+        statusCode = 413;
+        metrics.recordEventsDropped('unknown', 1, 'payload_too_large');
         return c.json({ error: 'Payload empty or exceeds 512KB limit' }, 413);
       }
 
       let jsonBytes: Uint8Array = rawBuf;
       const contentEncoding = (c.req.header('content-encoding') || '').toLowerCase();
       if (contentEncoding.includes('gzip')) {
+        const gzStart = performance.now();
         try {
-          jsonBytes = safeGunzipWithLimit(rawBuf, MAX_EVENT_BATCH_BYTES * 8);
+          jsonBytes = await safeGunzipStreamWithLimit(rawBuf, MAX_EVENT_BATCH_BYTES * 8);
+          metrics.observeStage('gunzip', performance.now() - gzStart);
         } catch {
-          metrics.eventsDropped++;
+          statusCode = 400;
+          metrics.observeStage('gunzip', performance.now() - gzStart);
+          metrics.recordEventsDropped('unknown', 1, 'invalid_gzip');
           return c.json({ error: 'Invalid gzip body' }, 400);
         }
       }
@@ -159,13 +280,17 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       try {
         rawJson = JSON.parse(new TextDecoder().decode(jsonBytes));
       } catch {
-        metrics.eventsDropped++;
+        statusCode = 400;
+        metrics.recordEventsDropped('unknown', 1, 'malformed_json');
         return c.json({ error: 'Malformed JSON body' }, 400);
       }
 
+      const valStart = performance.now();
       const parsed = BatchEnvelopeSchema.safeParse(rawJson);
+      metrics.observeStage('validate', performance.now() - valStart);
       if (!parsed.success) {
-        metrics.eventsDropped++;
+        statusCode = 400;
+        metrics.recordEventsDropped('unknown', 1, 'schema_validation');
         return c.json(
           { error: 'Validation failed', details: parsed.error.issues.slice(0, 5) },
           400
@@ -173,19 +298,25 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       }
 
       const envelope = parsed.data;
-      metrics.eventsReceived += envelope.events.length;
+      metrics.recordEventsReceived(envelope.events.length);
 
       const project = await resolveProject(envelope.api_key);
       if (!project) {
-        metrics.authRejectedRequests++;
-        metrics.eventsDropped += envelope.events.length;
+        statusCode = 401;
+        metrics.recordAuthRejected('unknown', 'invalid_api_key', envelope.events.length);
         return c.json({ error: 'Invalid api_key' }, 401);
       }
+      resolvedProjectId = project.id;
+      updateRequestContext({ projectId: project.id });
 
       const origin = c.req.header('origin');
       if (!isOriginAllowed(origin, project.allowed_origins)) {
-        metrics.authRejectedRequests++;
-        metrics.eventsDropped += envelope.events.length;
+        statusCode = 403;
+        metrics.recordAuthRejected(project.id, 'origin_not_allowed', envelope.events.length);
+        logger.warn('Rejected ingest request due to disallowed origin', {
+          project_id: project.id,
+          origin,
+        });
         return c.json({ error: 'Origin not allowed for project' }, 403);
       }
 
@@ -213,9 +344,16 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         const ipAllowed = limiter.consume(`ip:${maskedIp}`, 1, 50, 150);
 
         if (!projectAllowed || !sessionAllowed || !ipAllowed) {
-          metrics.rateLimitedRequests++;
-          metrics.eventsDropped += envelope.events.length;
-          return c.json({ error: 'Rate limit exceeded' }, 429);
+          statusCode = 429;
+          const dim = !projectAllowed ? 'project' : !sessionAllowed ? 'session' : 'ip';
+          metrics.recordRateLimited(project.id, dim, envelope.events.length);
+          logger.warn('Rate limited ingest event batch', {
+            project_id: project.id,
+            dimension: dim,
+            events_count: envelope.events.length,
+          });
+          c.header('Retry-After', '2');
+          return c.json({ error: 'Rate limit exceeded', dimension: dim }, 429);
         }
       }
 
@@ -228,7 +366,8 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       const normalizedEvents: NormalizedEvent[] = [];
       const identities: IdentityMapping[] = [];
       const schemaEntries: EventSchemaEntry[] = [];
-      const seenSchemaKeys = new Set<string>();
+      const seenBatchSchemaKeys = new Set<string>();
+      let batchOverflowCount = 0;
 
       const ctxUserId = (envelope.context.user_id || '').trim();
       if (ctxUserId) {
@@ -256,16 +395,18 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
             if (knownNames.size >= maxDistinctNames) {
               props_str['$original_event_name'] = finalEventName;
               finalEventName = '$overflow_event';
-              metrics.overflowEventsCapped++;
+              metrics.recordOverflowEvent(project.id);
+              batchOverflowCount++;
             } else {
               knownNames.add(finalEventName);
+              metrics.recordSchemaCount(project.id, knownNames.size);
             }
           }
 
           for (const d of discovered) {
-            const sk = `${finalEventName}:${d.key}`;
-            if (!seenSchemaKeys.has(sk)) {
-              seenSchemaKeys.add(sk);
+            const globalKey = `${project.id}:${finalEventName}:${d.key}`;
+            if (!seenBatchSchemaKeys.has(globalKey) && !isSchemaFresh(globalKey, serverRecvTs)) {
+              seenBatchSchemaKeys.add(globalKey);
               schemaEntries.push({
                 project_id: project.id,
                 event_name: finalEventName,
@@ -277,9 +418,9 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
           }
           // Register the event name itself even if it had no props
           if (discovered.length === 0) {
-            const sk = `${finalEventName}:__event__`;
-            if (!seenSchemaKeys.has(sk)) {
-              seenSchemaKeys.add(sk);
+            const globalKey = `${project.id}:${finalEventName}:__event__`;
+            if (!seenBatchSchemaKeys.has(globalKey) && !isSchemaFresh(globalKey, serverRecvTs)) {
+              seenBatchSchemaKeys.add(globalKey);
               schemaEntries.push({
                 project_id: project.id,
                 event_name: finalEventName,
@@ -342,17 +483,51 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         });
       }
 
-      const enqueuePromise = storage.queue.enqueue({
-        events: normalizedEvents,
-        identities,
-        schemas: schemaEntries,
-      });
+      if (batchOverflowCount > 0) {
+        void storage.alerts.emitImmediate({
+          code: 'PROJECT_OVERFLOW_EVENTS',
+          fingerprint: `PROJECT_OVERFLOW_EVENTS:${project.id}`,
+          severity: 'warning',
+          service: 'ingest-gateway',
+          project_id: project.id,
+          title: `项目触发基数溢出保护: ${project.id}`,
+          message: `项目 ${project.id} 已达到 ${maxDistinctNames} 个自定义事件上限，本次折叠 ${batchOverflowCount} 条事件`,
+          metric_value: knownNames.size,
+          threshold: maxDistinctNames,
+          hint: '检查业务代码是否把动态 ID 拼进了 event_name',
+        });
+      }
+
+      const enqueueStart = performance.now();
+      const pendingSchemaKeys = Array.from(seenBatchSchemaKeys);
+      const enqueuePromise = storage.queue
+        .enqueue({
+          events: normalizedEvents,
+          identities,
+          schemas: schemaEntries,
+        })
+        .then(() => {
+          metrics.observeStage('enqueue', performance.now() - enqueueStart);
+          if (pendingSchemaKeys.length > 0) {
+            markSchemasPersisted(pendingSchemaKeys, serverRecvTs);
+          }
+        });
 
       // On Vercel / Cloudflare Workers runtimes with executionCtx.waitUntil, return 202 immediately
       let usedWaitUntil = false;
       try {
         if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
-          c.executionCtx.waitUntil(enqueuePromise);
+          c.executionCtx.waitUntil(
+            enqueuePromise.catch((err) => {
+              metrics.recordAsyncError('/v1/e');
+              metrics.recordEventsDropped(project.id, normalizedEvents.length, 'async_enqueue_error');
+              logger.error('Background waitUntil event enqueue failed', {
+                project_id: project.id,
+                events_count: normalizedEvents.length,
+                err,
+              });
+            })
+          );
           usedWaitUntil = true;
         }
       } catch {
@@ -363,17 +538,36 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         await enqueuePromise;
       }
 
-      metrics.eventsAccepted += normalizedEvents.length;
+      metrics.recordEventsAccepted(project.id, normalizedEvents.length, envelope.sdk?.version);
+      statusCode = 202;
       return c.json({ accepted: normalizedEvents.length }, 202);
+    } catch (err) {
+      statusCode = 500;
+      metrics.recordAsyncError('/v1/e');
+      logger.error('Failed to process /v1/e batch', {
+        project_id: resolvedProjectId,
+        err,
+      });
+      return c.json({ error: 'Internal ingest error' }, 500);
     } finally {
-      metrics.requestLatencySumMs += performance.now() - reqStart;
+      const durMs = performance.now() - reqStart;
+      metrics.recordRequestEnd('/v1/e', statusCode, durMs);
+      if (durMs >= slowIngestMs) {
+        logger.warn('Slow /v1/e ingest request', {
+          project_id: resolvedProjectId,
+          status: statusCode,
+          duration_ms: Number(durMs.toFixed(2)),
+        });
+      }
     }
   });
 
   // ==================== rrweb Session Replay Chunk Endpoint ====================
   app.post('/v1/r', async (c) => {
     const reqStart = performance.now();
-    metrics.requestCount++;
+    let statusCode = 202;
+    let resolvedProjectId = 'unknown';
+    metrics.recordRequestStart('/v1/r');
 
     try {
       const headerParsed = ReplayChunkHeadersSchema.safeParse({
@@ -389,6 +583,8 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       });
 
       if (!headerParsed.success) {
+        statusCode = 400;
+        metrics.recordReplayRejected('unknown', 'invalid_headers');
         return c.json(
           { error: 'Invalid replay headers', details: headerParsed.error.issues.slice(0, 5) },
           400
@@ -398,33 +594,49 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       const meta = headerParsed.data;
       const project = await resolveProject(meta.api_key);
       if (!project) {
-        metrics.authRejectedRequests++;
+        statusCode = 401;
+        metrics.recordAuthRejected('unknown', 'invalid_api_key');
+        metrics.recordReplayRejected('unknown', 'invalid_api_key');
         return c.json({ error: 'Invalid api_key' }, 401);
       }
+      resolvedProjectId = project.id;
+      updateRequestContext({ projectId: project.id });
 
       const origin = c.req.header('origin');
       if (!isOriginAllowed(origin, project.allowed_origins)) {
-        metrics.authRejectedRequests++;
+        statusCode = 403;
+        metrics.recordAuthRejected(project.id, 'origin_not_allowed');
+        metrics.recordReplayRejected(project.id, 'origin_not_allowed');
         return c.json({ error: 'Origin not allowed' }, 403);
       }
 
       if (!options.disableRateLimit) {
         const allowed = limiter.consume(`replay:${project.id}:${meta.session_id}`, 1, 0.5, 25);
         if (!allowed) {
-          metrics.rateLimitedRequests++;
+          statusCode = 429;
+          metrics.recordRateLimited(project.id, 'replay');
+          metrics.recordReplayRejected(project.id, 'rate_limited');
+          c.header('Retry-After', '5');
           return c.json({ error: 'Replay rate limit exceeded' }, 429);
         }
       }
 
       const gzipBytes = new Uint8Array(await c.req.arrayBuffer());
       if (gzipBytes.byteLength === 0 || gzipBytes.byteLength > MAX_REPLAY_CHUNK_BYTES) {
+        statusCode = 413;
+        metrics.recordReplayRejected(project.id, 'payload_too_large');
         return c.json({ error: 'Replay chunk empty or exceeds 2MB limit' }, 413);
       }
 
-      // Zip-bomb & Gzip validity guard
+      // Off-main-thread streaming zip-bomb & Gzip validity guard
+      const gzStart = performance.now();
       try {
-        safeGunzipWithLimit(gzipBytes, MAX_REPLAY_DECOMPRESSED_BYTES);
+        await safeGunzipStreamWithLimit(gzipBytes, MAX_REPLAY_DECOMPRESSED_BYTES);
+        metrics.observeStage('gunzip_replay', performance.now() - gzStart);
       } catch (err) {
+        statusCode = 400;
+        metrics.observeStage('gunzip_replay', performance.now() - gzStart);
+        metrics.recordReplayRejected(project.id, 'invalid_gzip');
         return c.json(
           { error: err instanceof Error ? err.message : 'Invalid gzip replay payload' },
           400
@@ -437,9 +649,14 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       const safeTab = meta.tab_id.replace(/[^a-zA-Z0-9_-]/g, '');
       const objectKey = `replays/${project.id}/${dateStr}/${safeSession}/${safeTab}_${meta.chunk_index}_${Math.floor(meta.start_client_ts)}.json.gz`;
 
-      const persistPromise = Promise.all([
-        storage.blobs.putChunk(objectKey, gzipBytes),
-        storage.analytics.insertReplayChunkMeta({
+      const s3Start = performance.now();
+      const putTask = storage.blobs.putChunk(objectKey, gzipBytes).then(() => {
+        metrics.observeStage('s3_put', performance.now() - s3Start);
+      });
+
+      const metaStart = performance.now();
+      const metaTask = storage.analytics
+        .insertReplayChunkMeta({
           project_id: project.id,
           session_id: meta.session_id,
           tab_id: meta.tab_id,
@@ -451,13 +668,27 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
           byte_size: gzipBytes.byteLength,
           object_key: objectKey,
           created_at: nowIso,
-        }),
-      ]);
+        })
+        .then(() => {
+          metrics.observeStage('ch_replay_meta', performance.now() - metaStart);
+        });
+
+      const persistPromise = Promise.all([putTask, metaTask]);
 
       let usedWaitUntil = false;
       try {
         if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
-          c.executionCtx.waitUntil(persistPromise);
+          c.executionCtx.waitUntil(
+            persistPromise.catch((err) => {
+              metrics.recordAsyncError('/v1/r');
+              logger.error('Background waitUntil replay persist failed', {
+                project_id: project.id,
+                session_id: meta.session_id,
+                object_key: objectKey,
+                err,
+              });
+            })
+          );
           usedWaitUntil = true;
         }
       } catch {
@@ -467,22 +698,47 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         await persistPromise;
       }
 
-      metrics.replayChunksAccepted++;
-      metrics.replayBytesTotal += gzipBytes.byteLength;
-
+      metrics.recordReplayAccepted(project.id, gzipBytes.byteLength);
+      statusCode = 202;
       return c.json({ accepted: true, object_key: objectKey, byte_size: gzipBytes.byteLength }, 202);
+    } catch (err) {
+      statusCode = 500;
+      metrics.recordAsyncError('/v1/r');
+      logger.error('Failed to process /v1/r replay chunk', {
+        project_id: resolvedProjectId,
+        err,
+      });
+      return c.json({ error: 'Internal replay ingest error' }, 500);
     } finally {
-      metrics.requestLatencySumMs += performance.now() - reqStart;
+      const durMs = performance.now() - reqStart;
+      metrics.recordRequestEnd('/v1/r', statusCode, durMs);
+      if (durMs >= slowIngestMs * 3) {
+        logger.warn('Slow /v1/r replay ingest request', {
+          project_id: resolvedProjectId,
+          status: statusCode,
+          duration_ms: Number(durMs.toFixed(2)),
+        });
+      }
     }
   });
 
   function invalidateProjectCache(apiKey?: string): void {
     if (apiKey) {
       projectCache.delete(apiKey);
+      negativeKeyCache.delete(apiKey);
     } else {
       projectCache.clear();
+      negativeKeyCache.clear();
     }
   }
 
-  return { app, metrics, invalidateProjectCache };
+  function setDraining(next: boolean): void {
+    draining = next;
+  }
+
+  function getProjectAlertSignals(): ProjectMetricsSignal[] {
+    return metrics.getProjectAlertSignals(maxDistinctNames);
+  }
+
+  return { app, metrics, invalidateProjectCache, setDraining, getProjectAlertSignals };
 }

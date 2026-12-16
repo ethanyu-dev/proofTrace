@@ -37,6 +37,14 @@ export class DirectAsyncQueueAdapter implements IngestQueueAdapter {
     await Promise.all(tasks);
   }
 
+  async ping(): Promise<{ ok: boolean; latency_ms: number; error?: string }> {
+    return { ok: true, latency_ms: 0 };
+  }
+
+  async getQueueHealth(): Promise<{ mode: 'direct' }> {
+    return { mode: 'direct' };
+  }
+
   async close(): Promise<void> {
     // Nothing to close
   }

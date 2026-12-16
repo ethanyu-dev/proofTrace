@@ -18,6 +18,7 @@ gateway:
 worker:
   image: ghcr.io/ethanyu-dev/prooftrace-worker:latest
   replicas: 2
+  metricsPort: 4002
   batchFlushSize: 2000
   batchFlushMs: 1500
   resources:

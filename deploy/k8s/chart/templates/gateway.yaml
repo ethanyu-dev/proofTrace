@@ -16,6 +16,7 @@ spec:
         prometheus.io/path: "/metrics"
         prometheus.io/port: "{{ .Values.gateway.port }}"
     spec:
+      terminationGracePeriodSeconds: 30
       containers:
         - name: ingest-gateway
           image: {{ .Values.gateway.image }}
@@ -59,13 +60,13 @@ spec:
                   key: s3SecretAccessKey
           livenessProbe:
             httpGet:
-              path: /health
+              path: /healthz
               port: {{ .Values.gateway.port }}
             initialDelaySeconds: 5
             periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /health
+              path: /readyz
               port: {{ .Values.gateway.port }}
             initialDelaySeconds: 3
             periodSeconds: 10

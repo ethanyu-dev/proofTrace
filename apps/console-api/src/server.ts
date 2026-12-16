@@ -1,6 +1,10 @@
 import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
-import { createStorageFromEnv } from '@prooftrace/storage';
+import {
+  createStorageFromEnv,
+  evaluateOperationalAlerts,
+  type ProjectMetricsSignal,
+} from '@prooftrace/storage';
 import { createIngestGatewayApp } from '@prooftrace/ingest-gateway';
 import { createConsoleApiApp } from './app.js';
 import { parseAuthOptionsFromEnv } from './auth.js';
@@ -11,13 +15,26 @@ async function main() {
   const enableDemoApi = process.env.ENABLE_DEMO_API === '1';
 
   const authOptions = parseAuthOptionsFromEnv(process.env);
-  const storage = await createStorageFromEnv(process.env);
+  const storage = await createStorageFromEnv({
+    SERVICE_NAME: unifiedMode ? 'prooftrace-unified' : 'console-api',
+    ...process.env,
+  });
+  const logger = storage.logger.child('console-api');
   const rootApp = new Hono();
 
+  let draining = false;
   let invalidateProjectCache: ((apiKey?: string) => void) | undefined;
+  let setGatewayDraining: ((val: boolean) => void) | undefined;
+  let getGatewayAlertSignals: (() => ProjectMetricsSignal[]) | undefined;
+
   if (unifiedMode) {
-    const gateway = createIngestGatewayApp({ storage });
+    const gateway = createIngestGatewayApp({
+      storage,
+      disableHealthRoutes: true,
+    });
     invalidateProjectCache = gateway.invalidateProjectCache;
+    setGatewayDraining = gateway.setDraining;
+    getGatewayAlertSignals = gateway.getProjectAlertSignals;
     rootApp.route('/', gateway.app);
   }
   const consoleApp = createConsoleApiApp({
@@ -25,24 +42,88 @@ async function main() {
     enableDemoApi,
     auth: authOptions,
     onProjectMutated: invalidateProjectCache,
+    getGatewayAlertSignals,
+    isDraining: () => draining,
+    disableMetricsRoute: unifiedMode,
   });
   rootApp.route('/', consoleApp);
 
+  // Optional proactive background alert monitor (enabled automatically when Feishu webhook or ALERT_MONITOR_ENABLED=1 is set)
+  let alertTimer: ReturnType<typeof setInterval> | null = null;
+  const monitorEnabled =
+    process.env.ALERT_MONITOR_ENABLED === '1' || storage.alerts.isWebhookConfigured();
+  if (monitorEnabled) {
+    const intervalMs = Math.max(15_000, Number(process.env.ALERT_CHECK_INTERVAL_MS ?? 60_000));
+    alertTimer = setInterval(() => {
+      void (async () => {
+        try {
+          const [depHealth, queueHealth, engineDiag] = await Promise.all([
+            storage.checkHealth(),
+            storage.queue.getQueueHealth
+              ? storage.queue.getQueueHealth().catch(() => null)
+              : Promise.resolve(null),
+            storage.analytics.getEngineDiagnostics
+              ? storage.analytics.getEngineDiagnostics().catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          const alerts = evaluateOperationalAlerts({
+            service: unifiedMode ? 'prooftrace-unified' : 'console-api',
+            runtime: storage.metrics.getNodeRuntimeSnapshot(),
+            dependencies: depHealth.dependencies,
+            pgPool: storage.controlPlane.getPoolStats ? storage.controlPlane.getPoolStats() : null,
+            queue: queueHealth,
+            engine: engineDiag,
+            projectSignals: getGatewayAlertSignals?.() ?? [],
+          });
+          await storage.alerts.notify(alerts);
+        } catch (err) {
+          logger.warn('Background alert evaluation cycle failed', { err });
+        }
+      })();
+    }, intervalMs);
+    alertTimer.unref();
+  }
+
   const hostname = process.env.HOST ?? '::';
   const server = serve({ fetch: rootApp.fetch, port, hostname }, (info) => {
-    console.log(
-      `[console-api] listening on http://[${hostname}]:${info.port} (unified=${unifiedMode}, demoApi=${enableDemoApi}, queue=${storage.queue.mode})`
-    );
+    logger.info('console-api started', {
+      hostname,
+      port: info.port,
+      unified: unifiedMode,
+      demo_api: enableDemoApi,
+      queue_mode: storage.queue.mode,
+      alert_monitor: monitorEnabled,
+    });
   });
 
-  const shutdown = async () => {
-    console.log('[console-api] shutting down...');
-    server.close();
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    draining = true;
+    setGatewayDraining?.(true);
+    if (alertTimer) {
+      clearInterval(alertTimer);
+      alertTimer = null;
+    }
+    logger.info('console-api shutting down gracefully', { signal });
+
+    const forceTimer = setTimeout(() => {
+      logger.error('console-api forced shutdown after timeout');
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref();
+
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
     await storage.close();
+    clearTimeout(forceTimer);
+    logger.info('console-api stopped cleanly');
     process.exit(0);
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
 }
 
 main().catch((err) => {

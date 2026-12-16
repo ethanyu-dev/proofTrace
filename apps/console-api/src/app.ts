@@ -1,17 +1,29 @@
 import crypto from 'node:crypto';
 import { Hono } from 'hono';
-import { gunzipSync } from 'fflate';
 import { z } from 'zod';
 import {
   ApiTokenScopeSchema,
   EventTypeSchema,
+  MAX_REPLAY_DECOMPRESSED_BYTES,
   ProjectEnvironmentSchema,
   ProjectMemberRoleSchema,
   ProjectSemanticCatalogInputSchema,
   ProjectVisibilitySchema,
   UserRoleSchema,
 } from '@prooftrace/protocol';
-import { SqlGuardError, type StorageRuntime } from '@prooftrace/storage';
+import {
+  DEFAULT_HTTP_BUCKETS_SEC,
+  SqlGuardError,
+  evaluateOperationalAlerts,
+  extractOrCreateRequestIds,
+  isMetricsAuthorized,
+  runWithRequestContext,
+  safeGunzipStreamWithLimit,
+  updateRequestContext,
+  type OpsAlert,
+  type ProjectMetricsSignal,
+  type StorageRuntime,
+} from '@prooftrace/storage';
 import {
   AuthHttpError,
   AuthService,
@@ -33,6 +45,41 @@ export interface ConsoleApiOptions {
   auth?: AuthServiceOptions;
   /** Optional hook to immediately evict stale project API keys/origins in unified ingest-gateway */
   onProjectMutated?: (apiKey?: string) => void;
+  /** Optional hook returning per-project ingest gateway alert signals in unified deployments */
+  getGatewayAlertSignals?: () => ProjectMetricsSignal[];
+  /** Optional draining state callback for readiness probes during graceful shutdown */
+  isDraining?: () => boolean;
+  /** Suppress registering /metrics when mounted alongside ingest-gateway */
+  disableMetricsRoute?: boolean;
+  /** Slow query warning log threshold in ms (default 1000ms) */
+  slowQueryMs?: number;
+}
+
+function normalizeConsoleRoute(pathname: string): string {
+  if (pathname === '/health' || pathname === '/healthz' || pathname === '/readyz' || pathname === '/metrics' || pathname === '/mcp') {
+    return pathname;
+  }
+  if (pathname.startsWith('/api/projects/')) {
+    const rest = pathname.slice('/api/projects/'.length).split('/');
+    if (rest.length === 1) return '/api/projects/:projectId';
+    if (rest[1] === 'members' && rest.length >= 3) return '/api/projects/:projectId/members/:userId';
+    if (rest[1] === 'invites' && rest.length >= 3) return '/api/projects/:projectId/invites/:inviteId';
+    return `/api/projects/:projectId/${rest[1] || ''}`;
+  }
+  if (/^\/api\/sessions\/[^/]+\/timeline$/.test(pathname)) return '/api/sessions/:sessionId/timeline';
+  if (/^\/api\/users\/[^/]+\/timeline$/.test(pathname)) return '/api/users/:actorId/timeline';
+  if (/^\/api\/replays\/[^/]+\/chunks$/.test(pathname)) return '/api/replays/:sessionId/chunks';
+  if (/^\/api\/replays\/[^/]+\/stream$/.test(pathname)) return '/api/replays/:sessionId/stream';
+  if (/^\/api\/privacy\/actor\/[^/]+$/.test(pathname)) return '/api/privacy/actor/:actorId';
+  if (/^\/api\/analytics\/users\/[^/]+\/summary$/.test(pathname)) return '/api/analytics/users/:actorId/summary';
+  if (/^\/api\/auth\/tokens\/[^/]+\/revoke$/.test(pathname)) return '/api/auth/tokens/:tokenId/revoke';
+  if (/^\/api\/admin\/users\/[^/]+\/(role|status)$/.test(pathname)) {
+    return pathname.endsWith('/role') ? '/api/admin/users/:userId/role' : '/api/admin/users/:userId/status';
+  }
+  if (pathname.startsWith('/api/') || pathname.startsWith('/demo-api/')) {
+    return pathname.slice(0, 64);
+  }
+  return '/other';
 }
 
 const CreateProjectSchema = z.object({
@@ -122,14 +169,48 @@ const AgentSqlRequestSchema = z.object({
 });
 
 export function createConsoleApiApp(options: ConsoleApiOptions) {
-  const { storage, onProjectMutated } = options;
+  const { storage, onProjectMutated, getGatewayAlertSignals, isDraining } = options;
   const auth = new AuthService(storage, options.auth);
+  const logger = storage.logger.child('console-api');
+  const slowQueryMs = options.slowQueryMs ?? Number(process.env.SLOW_QUERY_MS ?? 1000);
   const app = new Hono();
+
+  const httpRequests = storage.metrics.counter(
+    'prooftrace_http_requests_total',
+    'Total HTTP requests handled by service, normalized route, method, and status'
+  );
+  const httpDuration = storage.metrics.histogram(
+    'prooftrace_http_request_duration_seconds',
+    'HTTP request duration in seconds by service and normalized route',
+    DEFAULT_HTTP_BUCKETS_SEC
+  );
+  const httpInFlight = storage.metrics.gauge(
+    'prooftrace_http_requests_in_flight',
+    'Current in-flight HTTP requests by service and normalized route'
+  );
+  const replayStreamChunks = storage.metrics.histogram(
+    'prooftrace_replay_stream_chunks_fetched',
+    'Number of S3 replay chunks fetched per /api/replays/:sessionId/stream call',
+    [1, 2, 5, 10, 25, 50, 100, 250]
+  );
 
   app.onError((err, c) => {
     if (err instanceof AuthHttpError) {
+      if (err.status >= 500) {
+        logger.error('Console API auth server error', {
+          route: normalizeConsoleRoute(c.req.path),
+          status: err.status,
+          code: err.code,
+          err,
+        });
+      }
       return c.json({ error: err.message, code: err.code }, err.status);
     }
+    logger.error('Unhandled Console API error', {
+      route: normalizeConsoleRoute(c.req.path),
+      method: c.req.method,
+      err,
+    });
     return c.json(
       { error: err instanceof Error ? err.message : 'Internal server error' },
       500
@@ -152,17 +233,171 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     );
     c.header('Access-Control-Expose-Headers', 'x-request-id, traceparent, x-trace-id');
     if (c.req.method === 'OPTIONS') return c.body(null, 204);
-    return next();
+
+    const route = normalizeConsoleRoute(c.req.path);
+    const method = c.req.method;
+    const { requestId, traceId, traceparent } = extractOrCreateRequestIds((n) => c.req.header(n));
+    const queryProjectId = c.req.query('projectId') || undefined;
+    c.header('X-Request-Id', requestId);
+    c.header('traceparent', traceparent);
+
+    const start = performance.now();
+    httpInFlight.inc({ service: 'console-api', route });
+
+    try {
+      return await runWithRequestContext(
+        {
+          requestId,
+          traceId,
+          service: 'console-api',
+          route,
+          method,
+          projectId: queryProjectId,
+        },
+        () => next()
+      );
+    } finally {
+      const durMs = performance.now() - start;
+      const status = c.res.status || 200;
+      httpInFlight.dec({ service: 'console-api', route });
+      httpRequests.inc({ service: 'console-api', route, method, status: String(status) });
+      httpDuration.observe(durMs / 1000, { service: 'console-api', route });
+
+      const isProbe = route === '/health' || route === '/healthz' || route === '/readyz' || route === '/metrics';
+      if (!isProbe) {
+        const fields = {
+          method,
+          route,
+          status,
+          duration_ms: Number(durMs.toFixed(2)),
+          ...(queryProjectId ? { project_id: queryProjectId } : {}),
+        };
+        if (status >= 500) {
+          logger.error('HTTP request failed', fields);
+        } else if (durMs >= slowQueryMs) {
+          logger.warn('Slow Console API request', fields);
+        } else {
+          logger.info('HTTP request completed', fields);
+        }
+      }
+    }
   });
+
+  async function buildOpsHealthSnapshot(): Promise<{
+    status: 'ok' | 'warning' | 'critical';
+    alerts: OpsAlert[];
+    alert_count: number;
+    webhook_configured: boolean;
+    runtime: ReturnType<typeof storage.metrics.getNodeRuntimeSnapshot>;
+    dependencies: Awaited<ReturnType<typeof storage.checkHealth>>['dependencies'];
+    pg_pool: ReturnType<NonNullable<typeof storage.controlPlane.getPoolStats>> | null;
+    queue: Awaited<ReturnType<NonNullable<typeof storage.queue.getQueueHealth>>> | null;
+    engine: Awaited<ReturnType<NonNullable<typeof storage.analytics.getEngineDiagnostics>>> | null;
+    timestamp: string;
+  }> {
+    const [depHealth, queueHealth, engineDiag] = await Promise.all([
+      storage.checkHealth(),
+      storage.queue.getQueueHealth ? storage.queue.getQueueHealth().catch(() => null) : Promise.resolve(null),
+      storage.analytics.getEngineDiagnostics
+        ? storage.analytics.getEngineDiagnostics().catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    const pgPool = storage.controlPlane.getPoolStats ? storage.controlPlane.getPoolStats() : null;
+    const runtime = storage.metrics.getNodeRuntimeSnapshot();
+
+    // Merge gateway signals with analytics truncation counters from shared registry
+    const sigMap = new Map<string, ProjectMetricsSignal>();
+    for (const s of getGatewayAlertSignals?.() ?? []) {
+      sigMap.set(s.project_id, { ...s });
+    }
+    const truncMetric = storage.metrics.counter(
+      'prooftrace_analytics_truncated_total',
+      'Total analytics queries truncated by max row safety limit'
+    );
+    for (const entry of truncMetric.values()) {
+      const pid = entry.labels.project_id;
+      if (!pid || entry.value <= 0) continue;
+      const prev = sigMap.get(pid) ?? {
+        project_id: pid,
+        rate_limited_total: 0,
+        overflow_total: 0,
+      };
+      prev.truncated_queries_total = (prev.truncated_queries_total ?? 0) + entry.value;
+      sigMap.set(pid, prev);
+    }
+
+    const alerts = evaluateOperationalAlerts({
+      service: 'console-api',
+      runtime,
+      dependencies: depHealth.dependencies,
+      pgPool,
+      queue: queueHealth,
+      engine: engineDiag,
+      projectSignals: Array.from(sigMap.values()),
+    });
+
+    const hasCritical = alerts.some((a) => a.severity === 'critical');
+    const status = hasCritical ? 'critical' : alerts.length > 0 ? 'warning' : 'ok';
+
+    return {
+      status,
+      alerts,
+      alert_count: alerts.length,
+      webhook_configured: storage.alerts.isWebhookConfigured(),
+      runtime,
+      dependencies: depHealth.dependencies,
+      pg_pool: pgPool,
+      queue: queueHealth,
+      engine: engineDiag,
+      timestamp: new Date().toISOString(),
+    };
+  }
 
   app.get('/health', (c) =>
     c.json({
-      status: 'ok',
+      status: isDraining?.() ? 'draining' : 'ok',
       service: 'console-api',
+      queue_mode: storage.queue.mode,
       auth_required: auth.isAuthRequired(),
       timestamp: new Date().toISOString(),
     })
   );
+
+  app.get('/healthz', (c) =>
+    c.json({
+      status: 'ok',
+      service: 'console-api',
+      timestamp: new Date().toISOString(),
+    })
+  );
+
+  app.get('/readyz', async (c) => {
+    if (isDraining?.()) {
+      return c.json({ status: 'draining', ready: false }, 503);
+    }
+    const health = await storage.checkHealth();
+    return c.json(
+      {
+        status: health.ok ? 'ready' : 'degraded',
+        ready: health.ok,
+        queue_mode: storage.queue.mode,
+        dependencies: health.dependencies,
+        timestamp: new Date().toISOString(),
+      },
+      health.ok ? 200 : 503
+    );
+  });
+
+  if (!options.disableMetricsRoute) {
+    app.get('/metrics', (c) => {
+      if (!isMetricsAuthorized((n) => c.req.header(n))) {
+        return c.json({ error: 'Unauthorized metrics scrape' }, 401);
+      }
+      return c.text(storage.metrics.renderPrometheus(), 200, {
+        'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
+      });
+    });
+  }
 
   // ==================== Auth: Feishu OAuth SSO, Local Login, Sessions & Personal Tokens ====================
   app.get('/api/auth/config', (c) => {
@@ -181,7 +416,8 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     try {
       const target = await auth.completeFeishuLogin(c);
       return c.redirect(target, 302);
-    } catch {
+    } catch (err) {
+      logger.warn('Feishu OAuth callback failed', { err });
       return c.redirect('/?auth_error=login_failed', 302);
     }
   });
@@ -288,6 +524,31 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
         role: u.role,
       }));
     return c.json({ users });
+  });
+
+  // Admin-only Operational Health & Active Bottleneck Alerts
+  app.get('/api/admin/ops/health', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    auth.assertAdmin(principal);
+    const snapshot = await buildOpsHealthSnapshot();
+    return c.json(snapshot);
+  });
+
+  app.post('/api/admin/ops/alerts/check', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    auth.assertAdmin(principal);
+    const snapshot = await buildOpsHealthSnapshot();
+    const dispatched = await storage.alerts.notify(snapshot.alerts);
+    return c.json({
+      status: snapshot.status,
+      alert_count: snapshot.alert_count,
+      alerts: snapshot.alerts,
+      dispatched,
+      webhook_configured: snapshot.webhook_configured,
+      timestamp: snapshot.timestamp,
+    });
   });
 
   // Admin-only user management
@@ -405,6 +666,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     }
     const updated = await storage.controlPlane.updateProject(projectId, parsed.data);
     if (!updated) return c.json({ error: 'Project not found' }, 404);
+    auth.invalidateAccessCache({ projectId });
     onProjectMutated?.(updated.public_api_key);
     return c.json({ project: { ...updated, effective_role: effectiveRole } });
   });
@@ -417,6 +679,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
 
     const rotated = await storage.controlPlane.rotateProjectApiKey(projectId);
     if (!rotated) return c.json({ error: 'Project not found' }, 404);
+    auth.invalidateAccessCache({ projectId });
     onProjectMutated?.(rotated.previous_api_key);
     return c.json({
       project: { ...rotated.project, effective_role: effectiveRole },
@@ -435,6 +698,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       await storage.blobs.deleteChunks(deletedObjectKeys);
     }
     await storage.controlPlane.deleteProject(projectId);
+    auth.invalidateAccessCache({ projectId });
     onProjectMutated?.(project.public_api_key);
     return c.json({
       deleted: true,
@@ -481,6 +745,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       role: parsed.data.role,
       added_by: principal.userId || 'local',
     });
+    auth.invalidateAccessCache({ projectId, userId: targetUser.id });
     return c.json({ member }, 201);
   });
 
@@ -492,6 +757,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     await auth.assertProjectAccess(principal, projectId, 'edit');
     const removed = await storage.controlPlane.removeProjectMember(projectId, userId);
     if (!removed) return c.json({ error: 'Member not found' }, 404);
+    auth.invalidateAccessCache({ projectId, userId });
     return c.json({ removed: true, project_id: projectId, user_id: userId });
   });
 
@@ -571,6 +837,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     if (!redeemed) {
       return c.json({ error: 'Invite link is invalid, expired, revoked, or exhausted' }, 404);
     }
+    auth.invalidateAccessCache({ projectId: redeemed.project_id, userId: principal.user.id });
     const project = await storage.controlPlane.getProjectById(redeemed.project_id);
     return c.json({
       joined: true,
@@ -682,6 +949,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       return c.json({ error: 'Invalid funnel query', details: parsed.error.issues }, 400);
     }
     await auth.assertProjectAccess(principal, parsed.data.project_id, 'read');
+    updateRequestContext({ projectId: parsed.data.project_id });
     const now = Date.now();
     const res = await storage.analytics.runFunnel({
       project_id: parsed.data.project_id,
@@ -744,22 +1012,46 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     }
 
     const selectedChunks = tabChunks.slice(startIdx);
+    replayStreamChunks.observe(selectedChunks.length);
     const mergedEvents: Array<Record<string, unknown>> = [];
     const decoder = new TextDecoder();
 
-    for (const ch of selectedChunks) {
-      const gz = await storage.blobs.getChunk(ch.object_key);
-      if (!gz) continue;
-      try {
-        const rawJson = decoder.decode(gunzipSync(gz));
-        const parsed = JSON.parse(rawJson) as Array<Record<string, unknown>>;
-        if (Array.isArray(parsed)) {
-          for (const ev of parsed) {
-            mergedEvents.push(ev);
+    // Bounded-concurrency S3 fetch + off-main-thread streaming gunzip (avoids serial RTT & Event Loop stall)
+    const FETCH_CONCURRENCY = 6;
+    const chunkEventsByIdx: Array<Array<Record<string, unknown>>> = new Array(selectedChunks.length);
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < selectedChunks.length) {
+        const idx = cursor++;
+        const ch = selectedChunks[idx];
+        const gz = await storage.blobs.getChunk(ch.object_key);
+        if (!gz) continue;
+        try {
+          const rawBytes = await safeGunzipStreamWithLimit(gz, MAX_REPLAY_DECOMPRESSED_BYTES);
+          const parsed = JSON.parse(decoder.decode(rawBytes)) as Array<Record<string, unknown>>;
+          if (Array.isArray(parsed)) {
+            chunkEventsByIdx[idx] = parsed;
           }
+        } catch (err) {
+          logger.warn('Skipped corrupt replay chunk during stream decode', {
+            project_id: projectId,
+            session_id: sessionId,
+            object_key: ch.object_key,
+            err,
+          });
         }
-      } catch {
-        // Skip corrupt chunk gracefully
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(FETCH_CONCURRENCY, selectedChunks.length) }, () => worker())
+    );
+
+    for (const chunkEvents of chunkEventsByIdx) {
+      if (!chunkEvents) continue;
+      for (const ev of chunkEvents) {
+        mergedEvents.push(ev);
       }
     }
 
@@ -886,6 +1178,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       return c.json({ error: 'Invalid cohort compare payload', details: parsed.error.issues }, 400);
     }
     await auth.assertProjectAccess(principal, parsed.data.project_id, 'read');
+    updateRequestContext({ projectId: parsed.data.project_id });
     const now = Date.now();
     const hours = parsed.data.hours ?? 24 * 7;
     const result = await storage.analytics.compareCohorts({

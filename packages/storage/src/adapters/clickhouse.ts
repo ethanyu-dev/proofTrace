@@ -29,6 +29,14 @@ import {
 } from '../analytics-compute.js';
 import { prepareSafeReadonlySql } from '../safe-sql.js';
 import type { AnalyticsStore, SessionFilter } from '../interfaces.js';
+import {
+  DEFAULT_QUERY_BUCKETS_SEC,
+  getRequestContext,
+  type DependencyHealth,
+  type EngineDiagnostics,
+  type MetricsRegistry,
+  type StructuredLogger,
+} from '../observability/index.js';
 
 export interface ClickHouseConfig {
   url: string;
@@ -37,6 +45,14 @@ export interface ClickHouseConfig {
   database?: string;
   defaultAsyncInsert?: boolean;
   asyncInsertBusyTimeoutMs?: number;
+  replayMetaAsyncInsert?: boolean;
+  queryTimeoutSec?: number;
+  maxRowsToRead?: string;
+  maxMemoryUsage?: string;
+  analyticsMaxRows?: number;
+  slowQueryMs?: number;
+  metrics?: MetricsRegistry;
+  logger?: StructuredLogger;
 }
 
 function toClickHouseDateTime(iso: string): string {
@@ -61,22 +77,119 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
   private readonly client: ClickHouseClient;
   private readonly defaultAsyncInsert: boolean;
   private readonly asyncInsertBusyTimeoutMs: number;
+  private readonly replayMetaAsyncInsert: boolean;
+  private readonly queryTimeoutSec: number;
+  private readonly maxRowsToRead: string;
+  private readonly maxMemoryUsage: string;
+  private readonly analyticsMaxRows: number;
+  private readonly slowQueryMs: number;
   private readonly username: string;
   private readonly password: string;
   private readonly database: string;
+  private readonly metrics?: MetricsRegistry;
+  private readonly logger?: StructuredLogger;
 
   constructor(config: ClickHouseConfig) {
     this.defaultAsyncInsert = config.defaultAsyncInsert ?? false;
     this.asyncInsertBusyTimeoutMs = config.asyncInsertBusyTimeoutMs ?? 2000;
+    this.replayMetaAsyncInsert = config.replayMetaAsyncInsert ?? true;
+    this.queryTimeoutSec = Math.max(2, config.queryTimeoutSec ?? 15);
+    this.maxRowsToRead = config.maxRowsToRead ?? '20000000';
+    this.maxMemoryUsage = config.maxMemoryUsage ?? '2000000000';
+    this.analyticsMaxRows = Math.max(1000, config.analyticsMaxRows ?? 200_000);
+    this.slowQueryMs = Math.max(100, config.slowQueryMs ?? 1000);
     this.username = config.username ?? 'default';
     this.password = config.password ?? '';
     this.database = config.database ?? 'default';
+    this.metrics = config.metrics;
+    this.logger = config.logger;
     this.client = createClient({
       url: config.url,
       username: this.username,
       password: this.password,
       database: this.database,
     });
+  }
+
+  private observeOp(op: string, startMs: number, status: 'ok' | 'error'): number {
+    const durMs = performance.now() - startMs;
+    this.metrics
+      ?.histogram(
+        'prooftrace_storage_query_duration_seconds',
+        'Storage backend operation duration in seconds',
+        DEFAULT_QUERY_BUCKETS_SEC
+      )
+      .observe(durMs / 1000, { store: 'clickhouse', operation: op, status });
+    return durMs;
+  }
+
+  private buildQueryTelemetry(op: string, projectId?: string): {
+    queryId: string;
+    logComment: string;
+  } {
+    const ctx = getRequestContext();
+    const rawReq = (ctx?.requestId || 'bg').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+    const cleanOp = op.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+    const suffix = Math.random().toString(36).slice(2, 8);
+    const queryId = `pt_${rawReq}_${cleanOp}_${suffix}`.slice(0, 120);
+    const logComment = JSON.stringify({
+      op,
+      ...(projectId ? { project_id: projectId } : {}),
+      ...(ctx?.requestId ? { request_id: ctx.requestId } : {}),
+      ...(ctx?.traceId ? { trace_id: ctx.traceId } : {}),
+      ...(ctx?.route ? { route: ctx.route } : {}),
+    });
+    return { queryId, logComment };
+  }
+
+  private async queryJsonRows<T>(
+    op: string,
+    projectId: string | undefined,
+    params: {
+      query: string;
+      query_params?: Record<string, unknown>;
+      clickhouse_settings?: Record<string, string | number | boolean | undefined>;
+    }
+  ): Promise<T[]> {
+    const start = performance.now();
+    const { queryId, logComment } = this.buildQueryTelemetry(op, projectId);
+    try {
+      const res = await this.client.query({
+        query: params.query,
+        query_params: params.query_params,
+        format: 'JSONEachRow',
+        query_id: queryId,
+        clickhouse_settings: {
+          max_execution_time: this.queryTimeoutSec,
+          max_rows_to_read: this.maxRowsToRead,
+          max_memory_usage: this.maxMemoryUsage,
+          log_comment: logComment,
+          ...(params.clickhouse_settings ?? {}),
+        },
+      });
+      const rows = await res.json<T>();
+      const durMs = this.observeOp(op, start, 'ok');
+      if (durMs >= this.slowQueryMs) {
+        this.logger?.warn('Slow ClickHouse query detected', {
+          operation: op,
+          project_id: projectId,
+          query_id: queryId,
+          duration_ms: Number(durMs.toFixed(2)),
+          row_count: rows.length,
+        });
+      }
+      return rows;
+    } catch (err) {
+      const durMs = this.observeOp(op, start, 'error');
+      this.logger?.error('ClickHouse query failed', {
+        operation: op,
+        project_id: projectId,
+        query_id: queryId,
+        duration_ms: Number(durMs.toFixed(2)),
+        err,
+      });
+      throw err;
+    }
   }
 
   async init(): Promise<void> {
@@ -301,60 +414,86 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       props_num: e.props_num,
     }));
 
-    await this.client.insert({
-      table: 'events',
-      values: rows,
-      format: 'JSONEachRow',
-      clickhouse_settings: useAsync
-        ? {
-            async_insert: 1,
-            wait_for_async_insert: 0,
-            async_insert_busy_timeout_ms: this.asyncInsertBusyTimeoutMs,
-          }
-        : undefined,
-    });
+    const start = performance.now();
+    try {
+      await this.client.insert({
+        table: 'events',
+        values: rows,
+        format: 'JSONEachRow',
+        clickhouse_settings: useAsync
+          ? {
+              async_insert: 1,
+              wait_for_async_insert: 0,
+              async_insert_busy_timeout_ms: this.asyncInsertBusyTimeoutMs,
+            }
+          : undefined,
+      });
+      this.observeOp('insert_events', start, 'ok');
+    } catch (err) {
+      this.observeOp('insert_events', start, 'error');
+      throw err;
+    }
   }
 
   async upsertIdentityMappings(mappings: IdentityMapping[]): Promise<void> {
     if (mappings.length === 0) return;
-    await this.client.insert({
-      table: 'identity_mappings',
-      values: mappings.map((m) => ({
-        project_id: m.project_id,
-        anonymous_id: m.anonymous_id,
-        canonical_user_id: m.canonical_user_id,
-        updated_at: toClickHouseDateTime(m.updated_at),
-      })),
-      format: 'JSONEachRow',
-      clickhouse_settings: this.defaultAsyncInsert
-        ? { async_insert: 1, wait_for_async_insert: 0 }
-        : undefined,
-    });
+    const start = performance.now();
+    try {
+      await this.client.insert({
+        table: 'identity_mappings',
+        values: mappings.map((m) => ({
+          project_id: m.project_id,
+          anonymous_id: m.anonymous_id,
+          canonical_user_id: m.canonical_user_id,
+          updated_at: toClickHouseDateTime(m.updated_at),
+        })),
+        format: 'JSONEachRow',
+        clickhouse_settings: this.defaultAsyncInsert
+          ? { async_insert: 1, wait_for_async_insert: 0 }
+          : undefined,
+      });
+      this.observeOp('upsert_identities', start, 'ok');
+    } catch (err) {
+      this.observeOp('upsert_identities', start, 'error');
+      throw err;
+    }
   }
 
   async insertReplayChunkMeta(meta: ReplayChunkMeta): Promise<void> {
-    await this.client.insert({
-      table: 'replay_chunks_meta',
-      values: [
-        {
-          project_id: meta.project_id,
-          session_id: meta.session_id,
-          tab_id: meta.tab_id,
-          chunk_index: meta.chunk_index,
-          start_client_ts: meta.start_client_ts,
-          end_client_ts: meta.end_client_ts,
-          has_full_snapshot: meta.has_full_snapshot ? 1 : 0,
-          events_count: meta.events_count,
-          byte_size: meta.byte_size,
-          object_key: meta.object_key,
-          created_at: toClickHouseDateTime(meta.created_at),
-        },
-      ],
-      format: 'JSONEachRow',
-      clickhouse_settings: this.defaultAsyncInsert
-        ? { async_insert: 1, wait_for_async_insert: 0 }
-        : undefined,
-    });
+    const start = performance.now();
+    const useAsync = this.defaultAsyncInsert || this.replayMetaAsyncInsert;
+    try {
+      await this.client.insert({
+        table: 'replay_chunks_meta',
+        values: [
+          {
+            project_id: meta.project_id,
+            session_id: meta.session_id,
+            tab_id: meta.tab_id,
+            chunk_index: meta.chunk_index,
+            start_client_ts: meta.start_client_ts,
+            end_client_ts: meta.end_client_ts,
+            has_full_snapshot: meta.has_full_snapshot ? 1 : 0,
+            events_count: meta.events_count,
+            byte_size: meta.byte_size,
+            object_key: meta.object_key,
+            created_at: toClickHouseDateTime(meta.created_at),
+          },
+        ],
+        format: 'JSONEachRow',
+        clickhouse_settings: useAsync
+          ? {
+              async_insert: 1,
+              wait_for_async_insert: 0,
+              async_insert_busy_timeout_ms: this.asyncInsertBusyTimeoutMs,
+            }
+          : undefined,
+      });
+      this.observeOp('insert_replay_meta', start, 'ok');
+    } catch (err) {
+      this.observeOp('insert_replay_meta', start, 'error');
+      throw err;
+    }
   }
 
   async getOverviewMetrics(
@@ -365,8 +504,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     const fromIso = toClickHouseDateTime(new Date(fromTsMs).toISOString());
     const toIso = toClickHouseDateTime(new Date(toTsMs).toISOString());
 
-    const [kpiRes, seriesRes, topCustomRes, topErrRes, replayCountRes] = await Promise.all([
-      this.client.query({
+    const [kpiRows, seriesRows, topCustomRows, topErrRows, replayRows] = await Promise.all([
+      this.queryJsonRows<Record<string, string | number>>('overview_kpi', projectId, {
         query: `
           SELECT
             count() AS total_events,
@@ -389,9 +528,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
         `,
         query_params: { projectId, fromIso, toIso },
-        format: 'JSONEachRow',
       }),
-      this.client.query({
+      this.queryJsonRows<Record<string, string | number>>('overview_series', projectId, {
         query: `
           SELECT
             formatDateTime(toStartOfHour(event_time), '%Y-%m-%dT%H:00:00Z') AS bucket,
@@ -406,9 +544,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           ORDER BY bucket ASC
         `,
         query_params: { projectId, fromIso, toIso },
-        format: 'JSONEachRow',
       }),
-      this.client.query({
+      this.queryJsonRows<Record<string, string | number>>('overview_top_custom', projectId, {
         query: `
           SELECT
             event_name,
@@ -430,9 +567,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           LIMIT 10
         `,
         query_params: { projectId, fromIso, toIso },
-        format: 'JSONEachRow',
       }),
-      this.client.query({
+      this.queryJsonRows<Record<string, string | number>>('overview_top_errors', projectId, {
         query: `
           SELECT
             error_fingerprint,
@@ -449,24 +585,24 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           LIMIT 10
         `,
         query_params: { projectId, fromIso, toIso },
-        format: 'JSONEachRow',
       }),
-      this.client.query({
-        query: `
-          SELECT uniqExact(session_id) AS sessions_with_replay
-          FROM replay_chunks_meta
-          WHERE project_id = {projectId:String}
-            AND created_at >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
-            AND created_at <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
-        `,
-        query_params: { projectId, fromIso, toIso },
-        format: 'JSONEachRow',
-      }),
+      this.queryJsonRows<{ sessions_with_replay: string | number }>(
+        'overview_replay_count',
+        projectId,
+        {
+          query: `
+            SELECT uniqExact(session_id) AS sessions_with_replay
+            FROM replay_chunks_meta
+            WHERE project_id = {projectId:String}
+              AND created_at >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+              AND created_at <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+          `,
+          query_params: { projectId, fromIso, toIso },
+        }
+      ),
     ]);
 
-    const kpiRows = await kpiRes.json<Record<string, string | number>>();
     const kpi = kpiRows[0] ?? {};
-    const replayRows = await replayCountRes.json<{ sessions_with_replay: string | number }>();
 
     return {
       total_events: Number(kpi.total_events ?? 0),
@@ -478,18 +614,18 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       total_sessions: Number(kpi.total_sessions ?? 0),
       sessions_with_replay: Number(replayRows[0]?.sessions_with_replay ?? 0),
       avg_active_duration_ms: Math.round(Number(kpi.avg_active_duration_ms ?? 0)),
-      timeseries: (await seriesRes.json<Record<string, string | number>>()).map((r) => ({
+      timeseries: seriesRows.map((r) => ({
         bucket: String(r.bucket),
         pageviews: Number(r.pageviews),
         custom_events: Number(r.custom_events),
         errors: Number(r.errors),
       })),
-      top_custom_events: (await topCustomRes.json<Record<string, string | number>>()).map((r) => ({
+      top_custom_events: topCustomRows.map((r) => ({
         event_name: String(r.event_name),
         count: Number(r.count),
         unique_actors: Number(r.unique_actors),
       })),
-      top_errors: (await topErrRes.json<Record<string, string | number>>()).map((r) => ({
+      top_errors: topErrRows.map((r) => ({
         error_fingerprint: String(r.error_fingerprint || 'unknown'),
         error_message: String(r.error_message || 'Unknown error'),
         count: Number(r.count),
@@ -528,51 +664,54 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     }
 
     const havingSql = havingClauses.length > 0 ? `HAVING ${havingClauses.join(' AND ')}` : '';
-    const res = await this.client.query({
-      query: `
-        SELECT
-          s.project_id AS project_id,
-          s.session_id AS session_id,
-          any(s.anonymous_id) AS anonymous_id,
-          max(s.user_id) AS user_id,
-          coalesce(
-            nullIf(max(s.user_id), ''),
-            dictGetOrDefault('identity_dict', 'canonical_user_id', (s.project_id, any(s.anonymous_id)), ''),
-            any(s.anonymous_id)
-          ) AS resolved_actor_id,
-          min(s.start_time) AS start_time,
-          max(s.end_time) AS end_time,
-          argMinMerge(s.entry_path) AS entry_path,
-          argMaxMerge(s.exit_path) AS exit_path,
-          any(s.country) AS country,
-          any(s.device_type) AS device_type,
-          any(s.browser_name) AS browser_name,
-          sum(s.pv_count) AS pv_count,
-          sum(s.custom_event_count) AS custom_event_count,
-          sum(s.js_error_count) AS js_error_count,
-          sum(s.api_error_count) AS api_error_count,
-          sum(s.total_active_ms) AS total_active_ms,
-          groupUniqArrayMerge(100)(s.triggered_events) AS triggered_events,
-          ifNull(any(r.chunk_count), 0) AS replay_chunk_count
-        FROM sessions_agg AS s
-        LEFT JOIN (
-          SELECT session_id, count() AS chunk_count
-          FROM replay_chunks_meta
-          WHERE project_id = {projectId:String}
-          GROUP BY session_id
-        ) AS r ON s.session_id = r.session_id
-        WHERE s.project_id = {projectId:String}
-          AND s.session_date >= toDate({fromDate:String})
-        GROUP BY s.project_id, s.session_id
-        ${havingSql}
-        ORDER BY start_time DESC
-        LIMIT {limit:UInt32}
-      `,
-      query_params: params,
-      format: 'JSONEachRow',
-    });
+    const rows = await this.queryJsonRows<Record<string, unknown>>(
+      'list_sessions',
+      filter.projectId,
+      {
+        query: `
+          SELECT
+            s.project_id AS project_id,
+            s.session_id AS session_id,
+            any(s.anonymous_id) AS anonymous_id,
+            max(s.user_id) AS user_id,
+            coalesce(
+              nullIf(max(s.user_id), ''),
+              dictGetOrDefault('identity_dict', 'canonical_user_id', (s.project_id, any(s.anonymous_id)), ''),
+              any(s.anonymous_id)
+            ) AS resolved_actor_id,
+            min(s.start_time) AS start_time,
+            max(s.end_time) AS end_time,
+            argMinMerge(s.entry_path) AS entry_path,
+            argMaxMerge(s.exit_path) AS exit_path,
+            any(s.country) AS country,
+            any(s.device_type) AS device_type,
+            any(s.browser_name) AS browser_name,
+            sum(s.pv_count) AS pv_count,
+            sum(s.custom_event_count) AS custom_event_count,
+            sum(s.js_error_count) AS js_error_count,
+            sum(s.api_error_count) AS api_error_count,
+            sum(s.total_active_ms) AS total_active_ms,
+            groupUniqArrayMerge(100)(s.triggered_events) AS triggered_events,
+            ifNull(any(r.chunk_count), 0) AS replay_chunk_count
+          FROM sessions_agg AS s
+          LEFT JOIN (
+            SELECT session_id, count() AS chunk_count
+            FROM replay_chunks_meta
+            WHERE project_id = {projectId:String}
+              AND created_at >= toDateTime({fromDate:String}) - INTERVAL 1 DAY
+            GROUP BY session_id
+          ) AS r ON s.session_id = r.session_id
+          WHERE s.project_id = {projectId:String}
+            AND s.session_date >= toDate({fromDate:String})
+          GROUP BY s.project_id, s.session_id
+          ${havingSql}
+          ORDER BY start_time DESC
+          LIMIT {limit:UInt32}
+        `,
+        query_params: params,
+      }
+    );
 
-    const rows = await res.json<Record<string, unknown>>();
     return rows.map((r) => ({
       project_id: String(r.project_id),
       session_id: String(r.session_id),
@@ -598,33 +737,35 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
   }
 
   async getSessionTimeline(projectId: string, sessionId: string): Promise<TimelineEvent[]> {
-    const res = await this.client.query({
-      query: `
-        WITH replay_base AS (
-          SELECT session_id, tab_id, min(start_client_ts) AS replay_start_ts
-          FROM replay_chunks_meta
-          WHERE project_id = {projectId:String} AND session_id = {sessionId:String}
-          GROUP BY session_id, tab_id
-        )
-        SELECT
-          e.*,
-          coalesce(
-            nullIf(e.user_id, ''),
-            dictGetOrDefault('identity_dict', 'canonical_user_id', (e.project_id, e.anonymous_id), ''),
-            e.anonymous_id
-          ) AS resolved_actor_id,
-          ifNull(r.replay_start_ts, 0) AS replay_start_ts
-        FROM events AS e
-        LEFT JOIN replay_base AS r ON e.session_id = r.session_id AND e.tab_id = r.tab_id
-        WHERE e.project_id = {projectId:String}
-          AND e.session_id = {sessionId:String}
-        ORDER BY e.client_ts ASC, e.seq_id ASC
-      `,
-      query_params: { projectId, sessionId },
-      format: 'JSONEachRow',
-    });
+    const rows = await this.queryJsonRows<Record<string, unknown>>(
+      'session_timeline',
+      projectId,
+      {
+        query: `
+          WITH replay_base AS (
+            SELECT session_id, tab_id, min(start_client_ts) AS replay_start_ts
+            FROM replay_chunks_meta
+            WHERE project_id = {projectId:String} AND session_id = {sessionId:String}
+            GROUP BY session_id, tab_id
+          )
+          SELECT
+            e.*,
+            coalesce(
+              nullIf(e.user_id, ''),
+              dictGetOrDefault('identity_dict', 'canonical_user_id', (e.project_id, e.anonymous_id), ''),
+              e.anonymous_id
+            ) AS resolved_actor_id,
+            ifNull(r.replay_start_ts, 0) AS replay_start_ts
+          FROM events AS e
+          LEFT JOIN replay_base AS r ON e.session_id = r.session_id AND e.tab_id = r.tab_id
+          WHERE e.project_id = {projectId:String}
+            AND e.session_id = {sessionId:String}
+          ORDER BY e.client_ts ASC, e.seq_id ASC
+        `,
+        query_params: { projectId, sessionId },
+      }
+    );
 
-    const rows = await res.json<Record<string, unknown>>();
     return rows.map((row) => this.mapTimelineRow(row));
   }
 
@@ -634,12 +775,13 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     fromTsMs = Date.now() - 30 * 86_400_000
   ): Promise<TimelineEvent[]> {
     const fromIso = toClickHouseDateTime(new Date(fromTsMs).toISOString());
-    const res = await this.client.query({
+    const rows = await this.queryJsonRows<Record<string, unknown>>('actor_timeline', projectId, {
       query: `
         WITH replay_base AS (
           SELECT session_id, tab_id, min(start_client_ts) AS replay_start_ts
           FROM replay_chunks_meta
           WHERE project_id = {projectId:String}
+            AND created_at >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC') - INTERVAL 1 DAY
           GROUP BY session_id, tab_id
         )
         SELECT
@@ -663,10 +805,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         LIMIT 2000
       `,
       query_params: { projectId, actorId, fromIso },
-      format: 'JSONEachRow',
     });
 
-    const rows = await res.json<Record<string, unknown>>();
     return rows.map((row) => this.mapTimelineRow(row));
   }
 
@@ -698,46 +838,48 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       return `(${parts.join(' AND ')})`;
     });
 
-    const res = await this.client.query({
-      query: `
-        WITH actor_steps AS (
-          SELECT
-            actor_id,
-            windowFunnel({windowSeconds:UInt64})(
-              toDateTime(event_time),
-              ${stepConds.join(',\n              ')}
-            ) AS max_step
-          FROM (
+    const rows = await this.queryJsonRows<{ step: number | string; actors_reached: number | string }>(
+      'run_funnel',
+      req.project_id,
+      {
+        query: `
+          WITH actor_steps AS (
             SELECT
-              event_time,
-              event_type,
-              event_name,
-              url_path,
-              coalesce(
-                nullIf(user_id, ''),
-                dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''),
-                anonymous_id
-              ) AS actor_id
-            FROM events
-            WHERE project_id = {projectId:String}
-              AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
-              AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+              actor_id,
+              windowFunnel({windowSeconds:UInt64})(
+                toDateTime(event_time),
+                ${stepConds.join(',\n              ')}
+              ) AS max_step
+            FROM (
+              SELECT
+                event_time,
+                event_type,
+                event_name,
+                url_path,
+                coalesce(
+                  nullIf(user_id, ''),
+                  dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''),
+                  anonymous_id
+                ) AS actor_id
+              FROM events
+              WHERE project_id = {projectId:String}
+                AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+                AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+            )
+            GROUP BY actor_id
           )
-          GROUP BY actor_id
-        )
-        SELECT
-          level AS step,
-          count() AS actors_reached
-        FROM actor_steps
-        ARRAY JOIN range(1, max_step + 1) AS level
-        GROUP BY level
-        ORDER BY level ASC
-      `,
-      query_params: params,
-      format: 'JSONEachRow',
-    });
+          SELECT
+            level AS step,
+            count() AS actors_reached
+          FROM actor_steps
+          ARRAY JOIN range(1, max_step + 1) AS level
+          GROUP BY level
+          ORDER BY level ASC
+        `,
+        query_params: params,
+      }
+    );
 
-    const rows = await res.json<{ step: number | string; actors_reached: number | string }>();
     const countsByStep = new Map<number, number>();
     for (const r of rows) {
       countsByStep.set(Number(r.step), Number(r.actors_reached));
@@ -768,7 +910,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     sessionId: string,
     tabId?: string
   ): Promise<ReplayChunkMeta[]> {
-    const res = await this.client.query({
+    const rows = await this.queryJsonRows<Record<string, unknown>>('list_replay_chunks', projectId, {
       query: `
         SELECT *
         FROM replay_chunks_meta FINAL
@@ -778,11 +920,35 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         ORDER BY tab_id ASC, chunk_index ASC
       `,
       query_params: { projectId, sessionId, ...(tabId ? { tabId } : {}) },
-      format: 'JSONEachRow',
     });
 
-    const rows = await res.json<Record<string, unknown>>();
-    return rows.map((r) => ({
+    return rows.map((r) => this.mapReplayChunkRow(r));
+  }
+
+  private async listReplayChunksForSessions(
+    projectId: string,
+    sessionIds: string[]
+  ): Promise<ReplayChunkMeta[]> {
+    if (sessionIds.length === 0) return [];
+    const rows = await this.queryJsonRows<Record<string, unknown>>(
+      'list_replay_chunks_batch',
+      projectId,
+      {
+        query: `
+          SELECT *
+          FROM replay_chunks_meta FINAL
+          WHERE project_id = {projectId:String}
+            AND session_id IN ({sessionIds:Array(String)})
+          ORDER BY session_id ASC, tab_id ASC, chunk_index ASC
+        `,
+        query_params: { projectId, sessionIds },
+      }
+    );
+    return rows.map((r) => this.mapReplayChunkRow(r));
+  }
+
+  private mapReplayChunkRow(r: Record<string, unknown>): ReplayChunkMeta {
+    return {
       project_id: String(r.project_id),
       session_id: String(r.session_id),
       tab_id: String(r.tab_id),
@@ -794,25 +960,64 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       byte_size: Number(r.byte_size),
       object_key: String(r.object_key),
       created_at: parseClickHouseUtcIso(r.created_at),
-    }));
+    };
   }
 
-  private async queryAnalyticsRows(
-    projectId: string,
-    fromTsMs: number,
-    toTsMs: number,
-    actorId?: string
-  ): Promise<AnalyticsEventRow[]> {
+  private async queryAnalyticsRows(params: {
+    projectId: string;
+    fromTsMs: number;
+    toTsMs: number;
+    operation: string;
+    actorId?: string;
+    brand?: string;
+    runtimeMode?: string;
+    moduleGroup?: string;
+    moduleKey?: string;
+  }): Promise<AnalyticsEventRow[]> {
+    const { projectId, fromTsMs, toTsMs, operation, actorId, brand, runtimeMode, moduleGroup, moduleKey } =
+      params;
     const fromIso = toClickHouseDateTime(new Date(fromTsMs).toISOString());
     const toIso = toClickHouseDateTime(new Date(toTsMs).toISOString());
-    const actorFilter = actorId
-      ? `AND if(user_id != '', user_id, dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), anonymous_id)) = {actorId:String}`
-      : '';
+    const queryParams: Record<string, unknown> = {
+      projectId,
+      fromIso,
+      toIso,
+      limitPlusOne: this.analyticsMaxRows + 1,
+    };
 
-    const res = await this.client.query({
+    const extraFilters: string[] = [];
+    if (actorId) {
+      extraFilters.push(
+        `AND if(user_id != '', user_id, dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), anonymous_id)) = {actorId:String}`
+      );
+      queryParams.actorId = actorId;
+    }
+    if (brand) {
+      extraFilters.push(`AND lower(props_str['brand']) = lower({brand:String})`);
+      queryParams.brand = brand;
+    }
+    if (runtimeMode) {
+      extraFilters.push(`AND lower(props_str['runtime_mode']) = lower({runtimeMode:String})`);
+      queryParams.runtimeMode = runtimeMode;
+    }
+    // Preserve path-derived fallback rows when props_str['module_group'/'module_key'] is empty
+    if (moduleGroup) {
+      extraFilters.push(
+        `AND (props_str['module_group'] = {moduleGroup:String} OR props_str['module_group'] = '')`
+      );
+      queryParams.moduleGroup = moduleGroup;
+    }
+    if (moduleKey) {
+      extraFilters.push(
+        `AND (props_str['module_key'] = {moduleKey:String} OR props_str['module_key'] = '')`
+      );
+      queryParams.moduleKey = moduleKey;
+    }
+
+    // Project ONLY required columns and targeted map keys to cut network & Node.js heap by 5-10x
+    const rawRows = await this.queryJsonRows<Record<string, unknown>>(operation, projectId, {
       query: `
         SELECT
-          event_id,
           seq_id,
           event_time,
           client_ts,
@@ -823,35 +1028,107 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           anonymous_id,
           user_id,
           if(user_id != '', user_id, dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), anonymous_id)) AS resolved_actor_id,
-          url,
           url_path,
           release_version,
           active_duration_ms,
-          max_scroll_pct,
           http_status,
           net_duration_ms,
-          trace_id,
-          error_fingerprint,
-          error_message,
-          props_str,
-          props_num
+          props_str['normalized_path'] AS p_normalized_path,
+          props_str['module_group'] AS p_module_group,
+          props_str['module_key'] AS p_module_key,
+          props_str['module_label'] AS p_module_label,
+          props_str['sub_module'] AS p_sub_module,
+          props_str['brand'] AS p_brand,
+          props_str['runtime_mode'] AS p_runtime_mode,
+          props_str['display_name'] AS p_display_name,
+          props_str['displayName'] AS p_displayName,
+          props_str['user_name'] AS p_user_name,
+          props_str['name'] AS p_name,
+          props_str['is_mutation'] AS p_is_mutation,
+          props_str['biz_success'] AS p_biz_success,
+          props_str['category'] AS p_category,
+          props_str['status'] AS p_status,
+          props_str['leave_reason'] AS p_leave_reason,
+          mapContains(props_num, 'active_start_ts') AS has_active_start_ts,
+          props_num['active_start_ts'] AS n_active_start_ts,
+          mapContains(props_num, 'active_end_ts') AS has_active_end_ts,
+          props_num['active_end_ts'] AS n_active_end_ts,
+          mapContains(props_num, 'wall_duration_ms') AS has_wall_duration_ms,
+          props_num['wall_duration_ms'] AS n_wall_duration_ms,
+          mapContains(props_num, 'total_duration_ms') AS has_total_duration_ms,
+          props_num['total_duration_ms'] AS n_total_duration_ms,
+          mapContains(props_num, 'duration_ms') AS has_duration_ms,
+          props_num['duration_ms'] AS n_duration_ms,
+          mapContains(props_num, 'is_mutation') AS has_n_is_mutation,
+          props_num['is_mutation'] AS n_is_mutation,
+          mapContains(props_num, 'biz_success') AS has_n_biz_success,
+          props_num['biz_success'] AS n_biz_success
         FROM events
         WHERE project_id = {projectId:String}
           AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
           AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
-          ${actorFilter}
+          ${extraFilters.join('\n          ')}
         ORDER BY client_ts ASC, seq_id ASC
-        LIMIT 200000
+        LIMIT {limitPlusOne:UInt32}
       `,
-      query_params: { projectId, fromIso, toIso, ...(actorId ? { actorId } : {}) },
-      format: 'JSONEachRow',
+      query_params: queryParams,
     });
 
-    const rows = await res.json<Record<string, unknown>>();
+    const truncated = rawRows.length > this.analyticsMaxRows;
+    const rows = truncated ? rawRows.slice(0, this.analyticsMaxRows) : rawRows;
+    if (truncated) {
+      this.metrics
+        ?.counter(
+          'prooftrace_analytics_truncated_total',
+          'Total analytics queries truncated by max row safety limit'
+        )
+        .inc({ project_id: projectId, operation });
+      this.logger?.warn('Analytics query hit row limit and was truncated', {
+        project_id: projectId,
+        operation,
+        max_rows: this.analyticsMaxRows,
+        from_iso: fromIso,
+        to_iso: toIso,
+      });
+    }
+
     return rows.map((r) => {
       const eventTimeIso = parseClickHouseUtcIso(r.event_time);
+      const props_str: Record<string, string> = {};
+      const strFields: Array<[string, string]> = [
+        ['normalized_path', 'p_normalized_path'],
+        ['module_group', 'p_module_group'],
+        ['module_key', 'p_module_key'],
+        ['module_label', 'p_module_label'],
+        ['sub_module', 'p_sub_module'],
+        ['brand', 'p_brand'],
+        ['runtime_mode', 'p_runtime_mode'],
+        ['display_name', 'p_display_name'],
+        ['displayName', 'p_displayName'],
+        ['user_name', 'p_user_name'],
+        ['name', 'p_name'],
+        ['is_mutation', 'p_is_mutation'],
+        ['biz_success', 'p_biz_success'],
+        ['category', 'p_category'],
+        ['status', 'p_status'],
+        ['leave_reason', 'p_leave_reason'],
+      ];
+      for (const [k, col] of strFields) {
+        const val = r[col];
+        if (typeof val === 'string' && val !== '') props_str[k] = val;
+      }
+
+      const props_num: Record<string, number> = {};
+      if (Number(r.has_active_start_ts) === 1) props_num.active_start_ts = Number(r.n_active_start_ts);
+      if (Number(r.has_active_end_ts) === 1) props_num.active_end_ts = Number(r.n_active_end_ts);
+      if (Number(r.has_wall_duration_ms) === 1) props_num.wall_duration_ms = Number(r.n_wall_duration_ms);
+      if (Number(r.has_total_duration_ms) === 1) props_num.total_duration_ms = Number(r.n_total_duration_ms);
+      if (Number(r.has_duration_ms) === 1) props_num.duration_ms = Number(r.n_duration_ms);
+      if (Number(r.has_n_is_mutation) === 1) props_num.is_mutation = Number(r.n_is_mutation);
+      if (Number(r.has_n_biz_success) === 1) props_num.biz_success = Number(r.n_biz_success);
+
       return {
-        event_id: String(r.event_id),
+        event_id: '',
         seq_id: Number(r.seq_id),
         event_time: eventTimeIso,
         event_time_ms: Date.parse(eventTimeIso),
@@ -863,39 +1140,47 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         anonymous_id: String(r.anonymous_id),
         user_id: String(r.user_id ?? ''),
         resolved_actor_id: String(r.resolved_actor_id),
-        url: String(r.url ?? ''),
+        url: '',
         url_path: String(r.url_path ?? '/'),
         release_version: String(r.release_version ?? ''),
         active_duration_ms: Number(r.active_duration_ms ?? 0),
-        max_scroll_pct: Number(r.max_scroll_pct ?? 0),
+        max_scroll_pct: 0,
         http_status: Number(r.http_status ?? 0),
         net_duration_ms: Number(r.net_duration_ms ?? 0),
-        trace_id: String(r.trace_id ?? ''),
-        error_fingerprint: String(r.error_fingerprint ?? ''),
-        error_message: String(r.error_message ?? ''),
-        props_str: (r.props_str as Record<string, string>) ?? {},
-        props_num: (r.props_num as Record<string, number>) ?? {},
+        trace_id: '',
+        error_fingerprint: '',
+        error_message: '',
+        props_str,
+        props_num,
       };
     });
   }
 
   async getUserActivitySummaries(filter: UserActivityQueryFilter): Promise<UserActivitySummary[]> {
-    const rows = await this.queryAnalyticsRows(
-      filter.projectId,
-      filter.fromTsMs,
-      filter.toTsMs,
-      filter.actorId
-    );
+    const rows = await this.queryAnalyticsRows({
+      projectId: filter.projectId,
+      fromTsMs: filter.fromTsMs,
+      toTsMs: filter.toTsMs,
+      operation: 'user_activity_summaries',
+      actorId: filter.actorId,
+      brand: filter.brand,
+      runtimeMode: filter.runtimeMode,
+    });
     return computeUserActivitySummaries(filter.projectId, rows, filter);
   }
 
   async getModuleUsageReport(filter: ModuleUsageQueryFilter): Promise<ModuleUsageReport> {
-    const rows = await this.queryAnalyticsRows(
-      filter.projectId,
-      filter.fromTsMs,
-      filter.toTsMs,
-      filter.actorId
-    );
+    const rows = await this.queryAnalyticsRows({
+      projectId: filter.projectId,
+      fromTsMs: filter.fromTsMs,
+      toTsMs: filter.toTsMs,
+      operation: 'module_usage_report',
+      actorId: filter.actorId,
+      brand: filter.brand,
+      runtimeMode: filter.runtimeMode,
+      moduleGroup: filter.moduleGroup,
+      moduleKey: filter.moduleKey,
+    });
     return computeModuleUsageReport(filter.projectId, rows, filter);
   }
 
@@ -910,7 +1195,14 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       req.left.to_ts_ms ?? req.to_ts_ms,
       req.right.to_ts_ms ?? req.to_ts_ms
     );
-    const rows = await this.queryAnalyticsRows(req.project_id, minFrom, maxTo);
+    const rows = await this.queryAnalyticsRows({
+      projectId: req.project_id,
+      fromTsMs: minFrom,
+      toTsMs: maxTo,
+      operation: 'compare_cohorts',
+      moduleGroup: req.module_group,
+      moduleKey: req.module_key,
+    });
     return computeCohortComparison(rows, req);
   }
 
@@ -946,9 +1238,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       (e) => e.event_time_ms <= toMs
     );
     const sessionIds = Array.from(new Set(allEvents.map((e) => e.session_id)));
-    const chunks = (
-      await Promise.all(sessionIds.map((sid) => this.listReplayChunks(projectId, sid)))
-    ).flat();
+    // Single batched query instead of N+1 FINAL lookups
+    const chunks = await this.listReplayChunksForSessions(projectId, sessionIds);
 
     return buildSessionNarrative({
       projectId,
@@ -972,16 +1263,14 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       maxRows: options?.limit,
     });
 
-    const res = await this.client.query({
+    const rawRows = await this.queryJsonRows<Record<string, unknown>>('readonly_sql', projectId, {
       query: wrappedSql,
-      format: 'JSONEachRow',
       clickhouse_settings: {
         max_execution_time: 10,
         max_rows_to_read: '5000000',
         readonly: '2',
       },
     });
-    const rawRows = await res.json<Record<string, unknown>>();
     const truncated = rawRows.length > limit;
     const sliced = truncated ? rawRows.slice(0, limit) : rawRows;
     const columns = sliced.length > 0 ? Object.keys(sliced[0]) : [];
@@ -1062,14 +1351,15 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
   }
 
   async deleteProjectData(projectId: string): Promise<{ deletedObjectKeys: string[] }> {
-    const chunksRes = await this.client.query({
-      query: `SELECT object_key FROM replay_chunks_meta WHERE project_id = {projectId:String}`,
-      query_params: { projectId },
-      format: 'JSONEachRow',
-    });
-    const deletedObjectKeys = (await chunksRes.json<{ object_key: string }>()).map(
-      (c) => c.object_key
+    const chunkRows = await this.queryJsonRows<{ object_key: string }>(
+      'delete_project_chunks_list',
+      projectId,
+      {
+        query: `SELECT object_key FROM replay_chunks_meta WHERE project_id = {projectId:String}`,
+        query_params: { projectId },
+      }
     );
+    const deletedObjectKeys = chunkRows.map((c) => c.object_key);
 
     await this.client.command({
       query: `ALTER TABLE replay_chunks_meta DELETE WHERE project_id = {projectId:String}`,
@@ -1080,11 +1370,160 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       query_params: { projectId },
     });
     await this.client.command({
+      query: `ALTER TABLE sessions_agg DELETE WHERE project_id = {projectId:String}`,
+      query_params: { projectId },
+    });
+    await this.client.command({
+      query: `ALTER TABLE module_hourly_agg DELETE WHERE project_id = {projectId:String}`,
+      query_params: { projectId },
+    });
+    await this.client.command({
       query: `ALTER TABLE events DELETE WHERE project_id = {projectId:String}`,
       query_params: { projectId },
     });
 
     return { deletedObjectKeys };
+  }
+
+  async ping(): Promise<DependencyHealth> {
+    const start = performance.now();
+    try {
+      const res = await this.client.ping();
+      const latency_ms = Number((performance.now() - start).toFixed(2));
+      if (!res.success) {
+        return {
+          ok: false,
+          latency_ms,
+          error: res.error instanceof Error ? res.error.message : 'ClickHouse ping failed',
+        };
+      }
+      return { ok: true, latency_ms };
+    } catch (err) {
+      return {
+        ok: false,
+        latency_ms: Number((performance.now() - start).toFixed(2)),
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async getEngineDiagnostics(): Promise<EngineDiagnostics> {
+    const [topEvents, topReplays, partsRows, mutRows, dictRows, slowRows] = await Promise.all([
+      this.queryJsonRows<Record<string, string | number>>('diag_top_projects', undefined, {
+        query: `
+          SELECT
+            project_id,
+            count() AS events_24h,
+            countIf(event_type = '$error' OR (event_type = '$network' AND (http_status >= 400 OR http_status = 0))) AS errors_24h
+          FROM events
+          WHERE event_time >= now() - INTERVAL 24 HOUR
+          GROUP BY project_id
+          ORDER BY events_24h DESC
+          LIMIT 20
+        `,
+      }).catch(() => [] as Array<Record<string, string | number>>),
+      this.queryJsonRows<Record<string, string | number>>('diag_top_replays', undefined, {
+        query: `
+          SELECT
+            project_id,
+            count() AS replay_chunks_24h,
+            sum(byte_size) AS replay_bytes_24h
+          FROM replay_chunks_meta
+          WHERE created_at >= now() - INTERVAL 24 HOUR
+          GROUP BY project_id
+        `,
+      }).catch(() => [] as Array<Record<string, string | number>>),
+      this.queryJsonRows<Record<string, string | number>>('diag_parts', undefined, {
+        query: `
+          SELECT
+            max(part_cnt) AS max_parts_per_partition,
+            sum(part_cnt) AS total_active_parts
+          FROM (
+            SELECT table, partition, count() AS part_cnt
+            FROM system.parts
+            WHERE active = 1 AND database = {db:String}
+            GROUP BY table, partition
+          )
+        `,
+        query_params: { db: this.database },
+      }).catch(() => [] as Array<Record<string, string | number>>),
+      this.queryJsonRows<Record<string, string | number>>('diag_mutations', undefined, {
+        query: `
+          SELECT
+            countIf(is_done = 0) AS unfinished_mutations,
+            countIf(latest_fail_reason != '') AS failed_mutations
+          FROM system.mutations
+          WHERE database = {db:String}
+        `,
+        query_params: { db: this.database },
+      }).catch(() => [] as Array<Record<string, string | number>>),
+      this.queryJsonRows<Record<string, string | number>>('diag_dict', undefined, {
+        query: `
+          SELECT status, bytes_allocated, element_count
+          FROM system.dictionaries
+          WHERE database = {db:String} AND name = 'identity_dict'
+          LIMIT 1
+        `,
+        query_params: { db: this.database },
+      }).catch(() => [] as Array<Record<string, string | number>>),
+      this.queryJsonRows<Record<string, string | number>>('diag_slow_queries', undefined, {
+        query: `
+          SELECT
+            query_id,
+            query_duration_ms AS duration_ms,
+            read_rows,
+            memory_usage AS memory_bytes,
+            log_comment
+          FROM system.query_log
+          WHERE type = 'QueryFinish'
+            AND event_time >= now() - INTERVAL 1 HOUR
+            AND query_duration_ms >= 2000
+            AND startsWith(query_id, 'pt_')
+          ORDER BY query_duration_ms DESC
+          LIMIT 10
+        `,
+      }).catch(() => [] as Array<Record<string, string | number>>),
+    ]);
+
+    const replayMap = new Map(topReplays.map((r) => [String(r.project_id), r]));
+    const eventMap = new Map(topEvents.map((e) => [String(e.project_id), e]));
+    const projectIds = new Set<string>([...eventMap.keys(), ...replayMap.keys()]);
+
+    const top_projects_24h = Array.from(projectIds)
+      .map((pid) => ({
+        project_id: pid,
+        events_24h: Number(eventMap.get(pid)?.events_24h ?? 0),
+        errors_24h: Number(eventMap.get(pid)?.errors_24h ?? 0),
+        replay_chunks_24h: Number(replayMap.get(pid)?.replay_chunks_24h ?? 0),
+        replay_bytes_24h: Number(replayMap.get(pid)?.replay_bytes_24h ?? 0),
+      }))
+      .sort((a, b) => b.events_24h - a.events_24h || b.replay_bytes_24h - a.replay_bytes_24h)
+      .slice(0, 20);
+
+    const parts = partsRows[0] ?? {};
+    const muts = mutRows[0] ?? {};
+    const dict = dictRows[0];
+
+    return {
+      engine: 'clickhouse',
+      top_projects_24h,
+      clickhouse: {
+        max_parts_per_partition: Number(parts.max_parts_per_partition ?? 0),
+        total_active_parts: Number(parts.total_active_parts ?? 0),
+        unfinished_mutations: Number(muts.unfinished_mutations ?? 0),
+        failed_mutations: Number(muts.failed_mutations ?? 0),
+        identity_dict_status: dict?.status ? String(dict.status) : undefined,
+        identity_dict_bytes: dict?.bytes_allocated !== undefined ? Number(dict.bytes_allocated) : undefined,
+        identity_dict_elements: dict?.element_count !== undefined ? Number(dict.element_count) : undefined,
+        slow_queries_1h: slowRows.map((s) => ({
+          query_id: String(s.query_id ?? ''),
+          duration_ms: Number(s.duration_ms ?? 0),
+          read_rows: Number(s.read_rows ?? 0),
+          memory_bytes: Number(s.memory_bytes ?? 0),
+          log_comment: String(s.log_comment ?? ''),
+        })),
+      },
+    };
   }
 
   async close(): Promise<void> {

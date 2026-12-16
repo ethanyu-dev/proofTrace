@@ -3,11 +3,16 @@ services:
     image: clickhouse/clickhouse-server:latest
     ports:
       - "8123:8123"
-      - "9000:9000"
+      - "9002:9000"
     environment:
       CLICKHOUSE_DB: default
       CLICKHOUSE_USER: default
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8123/ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     volumes:
       - ../../packages/storage/src/migrations/clickhouse.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
       - ch_data:/var/lib/clickhouse
@@ -85,6 +90,8 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.worker
+    ports:
+      - "4002:4002"
     environment:
       STORAGE_DRIVER: clickhouse
       QUEUE_DRIVER: redis
@@ -93,6 +100,12 @@ services:
       REDIS_URL: redis://redis:6379
       BATCH_FLUSH_SIZE: "2000"
       BATCH_FLUSH_MS: "1500"
+      WORKER_METRICS_PORT: "4002"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4002/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     depends_on:
       - clickhouse
       - postgres
