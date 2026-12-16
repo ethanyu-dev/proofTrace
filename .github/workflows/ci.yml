@@ -61,6 +61,9 @@ jobs:
           test -s packages/storage/src/migrations/clickhouse.sql
           test -s packages/storage/src/migrations/postgres.sql
 
+      - name: Verify public npm packages (offline pack & consumer smoke)
+        run: node scripts/verify-npm-packages.mjs --skip-build
+
   validate-deploy-manifests:
     name: Validate Helm Chart, Compose & Vercel Config
     runs-on: ubuntu-latest

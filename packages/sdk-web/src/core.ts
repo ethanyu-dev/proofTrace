@@ -23,8 +23,11 @@ import type {
   TrackerStateSnapshot,
 } from './types.js';
 
-const SDK_NAME = '@prooftrace/sdk-web';
-const SDK_VERSION = '1.1.0';
+declare const __PROOFTRACE_SDK_VERSION__: string | undefined;
+
+export const SDK_NAME = '@prooftrace/sdk-web';
+export const SDK_VERSION: string =
+  typeof __PROOFTRACE_SDK_VERSION__ === 'string' ? __PROOFTRACE_SDK_VERSION__ : '0.1.0';
 const MAX_BREADCRUMBS = 50;
 
 export class BehaviorTracker implements TrackerKernel {

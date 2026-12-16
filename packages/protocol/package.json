@@ -1,7 +1,33 @@
 {
   "name": "@prooftrace/protocol",
-  "version": "1.0.0",
+  "version": "0.1.0",
+  "description": "Public TypeScript types, Zod validation schemas, URL/PII sanitization, and telemetry contracts for ProofTrace.",
+  "license": "MIT",
   "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ethanyu-dev/proofTrace.git",
+    "directory": "packages/protocol"
+  },
+  "homepage": "https://github.com/ethanyu-dev/proofTrace#readme",
+  "bugs": {
+    "url": "https://github.com/ethanyu-dev/proofTrace/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "prooftrace",
+    "protocol",
+    "telemetry",
+    "analytics",
+    "rrweb",
+    "zod"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -10,6 +36,11 @@
       "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "tsup src/index.ts --format esm --clean && tsc --emitDeclarationOnly",
     "typecheck": "tsc --noEmit"
