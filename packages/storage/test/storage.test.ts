@@ -699,6 +699,15 @@ describe('@prooftrace/storage', () => {
       await expect(
         isoStore.runReadonlySql('proj_demo', 'PRAGMA table_info(events)')
       ).rejects.toThrow(SqlGuardError);
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'SELECT * FROM events e, projects p')
+      ).rejects.toThrow(SqlGuardError);
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'SELECT * FROM (SELECT 1) a, projects')
+      ).rejects.toThrow(SqlGuardError);
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'SELECT * FROM events SETTINGS readonly = 0')
+      ).rejects.toThrow(SqlGuardError);
     } finally {
       await isoStore.close();
     }

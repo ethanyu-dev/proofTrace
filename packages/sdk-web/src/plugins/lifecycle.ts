@@ -248,7 +248,7 @@ export class LifecyclePlugin implements TrackerPlugin {
 
     this.sliceWallStartTs = now;
     this.pageEnterTs = now;
-    if (reason === 'unmount') {
+    if (reason === 'unmount' || reason.endsWith('_unmount')) {
       this.unmounted = true;
     }
   }

@@ -34,6 +34,14 @@ const FORBIDDEN_KEYWORDS = new Set([
   'INFILE',
   'INTO',
   'LOAD_EXTENSION',
+  'SETTINGS',
+  'FORMAT',
+  'EXPLAIN',
+  'DESCRIBE',
+  'DESC_TABLE',
+  'SHOW',
+  'USE',
+  'SET',
 ]);
 
 const FORBIDDEN_FUNCTIONS = new Set([
@@ -52,6 +60,8 @@ const FORBIDDEN_FUNCTIONS = new Set([
   'load_extension',
   'sqlite_master',
   'sqlite_schema',
+  'sqlite_temp_master',
+  'sqlite_temp_schema',
 ]);
 
 const NON_ALIAS_SQL_KEYWORDS = new Set([
@@ -306,48 +316,50 @@ export function prepareSafeReadonlySql(params: {
   }
 
   // Second pass: validate and scope every physical table reference after FROM / JOIN
+  // including comma-separated FROM lists (e.g. `FROM events e, projects p`).
   const escapedProjectId = escapeSqlString(params.projectId);
   const out: string[] = [];
 
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i];
-    out.push(tok.raw);
-
-    if (tok.type !== 'word') continue;
-    const upper = tok.raw.toUpperCase();
-    if (upper !== 'FROM' && upper !== 'JOIN') continue;
-
-    // Look ahead to the target after FROM / JOIN
-    const targetIdx = nextSignificantIndex(tokens, i + 1);
-    if (targetIdx === -1) continue;
+  const rewriteTableTarget = (startIdx: number): number => {
+    const targetIdx = nextSignificantIndex(tokens, startIdx);
+    if (targetIdx === -1) return startIdx - 1;
     const targetTok = tokens[targetIdx];
 
-    // Subquery FROM (...) is fine; inner FROMs will be processed as the loop advances
-    if (targetTok.type === 'punct' && targetTok.raw === '(') continue;
-    if (targetTok.type !== 'word') continue;
+    // Subquery FROM (...) — emit up to '(' and let main loop process inner FROMs
+    if (targetTok.type === 'punct' && targetTok.raw === '(') {
+      return startIdx - 1;
+    }
+    if (targetTok.type !== 'word') {
+      return startIdx - 1;
+    }
 
     // Reject qualified schema.table references like system.tables or main.projects
     const afterTargetIdx = nextSignificantIndex(tokens, targetIdx + 1);
-    if (afterTargetIdx !== -1 && tokens[afterTargetIdx].type === 'punct' && tokens[afterTargetIdx].raw === '.') {
+    if (
+      afterTargetIdx !== -1 &&
+      tokens[afterTargetIdx].type === 'punct' &&
+      tokens[afterTargetIdx].raw === '.'
+    ) {
       throw new SqlGuardError(`Qualified table reference is not allowed: ${targetTok.raw}.*`);
     }
 
     const tableName = unquoteIdentifier(targetTok.raw).toLowerCase();
 
-    // If it's a CTE defined by the query itself, do not rewrite
+    // Emit any whitespace between preceding keyword/comma and tableName
+    for (let k = startIdx; k < targetIdx; k++) {
+      out.push(tokens[k].raw);
+    }
+
+    // If it's a CTE defined by the query itself, preserve as-is
     if (cteNames.has(tableName)) {
-      continue;
+      out.push(targetTok.raw);
+      return targetIdx;
     }
 
     if (!ALLOWED_TABLES.has(tableName)) {
       throw new SqlGuardError(
         `Table "${tableName}" is not queryable. Allowed tables: ${Array.from(ALLOWED_TABLES).join(', ')}`
       );
-    }
-
-    // Emit any whitespace between FROM/JOIN and tableName
-    for (let k = i + 1; k < targetIdx; k++) {
-      out.push(tokens[k].raw);
     }
 
     // Determine whether the query already supplies an alias right after the table name
@@ -367,7 +379,68 @@ export function prepareSafeReadonlySql(params: {
       : `(SELECT * FROM ${tableName} WHERE project_id = '${escapedProjectId}') AS ${tableName}`;
 
     out.push(scopedSubquery);
-    i = targetIdx;
+    return targetIdx;
+  };
+
+  // Track whether we are inside a FROM table list at each parenthesis depth so comma joins
+  // (`FROM events e, projects p` or `FROM (SELECT 1) a, projects`) are always checked.
+  const inFromClauseByDepth: boolean[] = [false];
+  let depth = 0;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+
+    if (tok.type === 'punct' && tok.raw === '(') {
+      out.push(tok.raw);
+      depth++;
+      inFromClauseByDepth[depth] = false;
+      continue;
+    }
+
+    if (tok.type === 'punct' && tok.raw === ')') {
+      out.push(tok.raw);
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+
+    if (tok.type === 'punct' && tok.raw === ',' && inFromClauseByDepth[depth]) {
+      out.push(tok.raw);
+      i = rewriteTableTarget(i + 1);
+      continue;
+    }
+
+    out.push(tok.raw);
+    if (tok.type !== 'word') continue;
+
+    const upper = tok.raw.toUpperCase();
+    if (upper === 'FROM') {
+      inFromClauseByDepth[depth] = true;
+      i = rewriteTableTarget(i + 1);
+      continue;
+    }
+
+    if (upper === 'JOIN') {
+      i = rewriteTableTarget(i + 1);
+      continue;
+    }
+
+    if (
+      inFromClauseByDepth[depth] &&
+      (upper === 'WHERE' ||
+        upper === 'GROUP' ||
+        upper === 'ORDER' ||
+        upper === 'HAVING' ||
+        upper === 'LIMIT' ||
+        upper === 'OFFSET' ||
+        upper === 'UNION' ||
+        upper === 'INTERSECT' ||
+        upper === 'EXCEPT' ||
+        upper === 'WINDOW' ||
+        upper === 'QUALIFY' ||
+        upper === 'PREWHERE')
+    ) {
+      inFromClauseByDepth[depth] = false;
+    }
   }
 
   const rewrittenInnerSql = out.join('').trim();

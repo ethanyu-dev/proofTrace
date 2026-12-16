@@ -238,11 +238,11 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       `CREATE MATERIALIZED VIEW IF NOT EXISTS module_hourly_agg_mv TO module_hourly_agg AS
       SELECT
         project_id,
-        toStartOfHour(event_time) AS hour_bucket,
-        props_str['brand'] AS brand,
-        if(props_str['module_group'] != '', props_str['module_group'], 'root') AS module_group,
-        if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) AS module_key,
-        props_str['sub_module'] AS sub_module,
+        toDateTime(toStartOfHour(event_time), 'UTC') AS hour_bucket,
+        toLowCardinality(props_str['brand']) AS brand,
+        toLowCardinality(if(props_str['module_group'] != '', props_str['module_group'], 'root')) AS module_group,
+        toLowCardinality(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path))) AS module_key,
+        toLowCardinality(props_str['sub_module']) AS sub_module,
         sum(toUInt64(event_type = '$pageview')) AS visit_count,
         sum(toUInt64(active_duration_ms)) AS total_active_ms,
         sum(toUInt64(event_name = '$api_action' AND props_str['is_mutation'] = 'true')) AS write_action_count,
@@ -976,9 +976,9 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       query: wrappedSql,
       format: 'JSONEachRow',
       clickhouse_settings: {
-        readonly: '1',
         max_execution_time: 10,
         max_rows_to_read: '5000000',
+        readonly: '2',
       },
     });
     const rawRows = await res.json<Record<string, unknown>>();

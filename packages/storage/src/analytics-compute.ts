@@ -445,6 +445,7 @@ export function computeModuleUsageReport(
     actor_id: string;
     session_id: string;
     enterTs: number;
+    lastSliceEndTs: number;
     activeMs: number;
     wallMs: number;
     firstWriteRecorded: boolean;
@@ -592,6 +593,7 @@ export function computeModuleUsageReport(
         actor_id: r.resolved_actor_id,
         session_id: r.session_id,
         enterTs: r.event_time_ms,
+        lastSliceEndTs: r.event_time_ms,
         activeMs: 0,
         wallMs: 0,
         firstWriteRecorded: false,
@@ -607,6 +609,11 @@ export function computeModuleUsageReport(
       if (curVisit && curVisit.groupKey === groupKey) {
         curVisit.activeMs += r.active_duration_ms;
         curVisit.wallMs += wall;
+        const sliceEnd = r.props_num.active_end_ts;
+        curVisit.lastSliceEndTs = Math.max(
+          curVisit.lastSliceEndTs,
+          Number.isFinite(sliceEnd) && sliceEnd > 0 ? sliceEnd : r.event_time_ms
+        );
       }
     }
 
@@ -619,8 +626,12 @@ export function computeModuleUsageReport(
           if (curVisit && curVisit.groupKey === groupKey && !curVisit.firstWriteRecorded) {
             curVisit.firstWriteRecorded = true;
             const elapsed = Math.max(0, r.event_time_ms - curVisit.enterTs);
-            curVisit.firstWriteMs =
-              curVisit.activeMs > 0 ? Math.min(elapsed, curVisit.activeMs) : elapsed;
+            if (curVisit.activeMs > 0) {
+              const tailDelta = Math.max(0, r.event_time_ms - curVisit.lastSliceEndTs);
+              curVisit.firstWriteMs = Math.min(elapsed, curVisit.activeMs + Math.min(tailDelta, 60_000));
+            } else {
+              curVisit.firstWriteMs = elapsed;
+            }
           }
         } else {
           b.write_error_count++;
