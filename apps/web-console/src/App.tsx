@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -7,7 +7,10 @@ import {
   Check,
   Clock,
   Copy,
+  FolderKanban,
   GitBranch,
+  Lock,
+  LogOut,
   Moon,
   Play,
   Plus,
@@ -21,6 +24,8 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AuthConfig,
+  CurrentUser,
   EventType,
   FunnelResult,
   FunnelStepInput,
@@ -31,7 +36,9 @@ import type {
   UserActivitySummary,
 } from '@prooftrace/protocol';
 import {
+  ApiError,
   consoleApi,
+  setApiCsrfToken,
   type ActorTimelineResponse,
   type ReplayStreamResponse,
   type SchemaResponse,
@@ -40,8 +47,10 @@ import { ReplayViewer } from './ReplayViewer';
 import { BrandLogo } from './BrandLogo';
 import { formatDuration, ModuleAnalyticsView } from './ModuleAnalyticsView';
 import { AgentWorkbenchView } from './AgentWorkbenchView';
+import { LoginGate } from './LoginGate';
+import { ProjectsWorkspaceView } from './ProjectsWorkspaceView';
 
-type TabKey = 'overview' | 'analytics' | 'sessions' | 'user' | 'funnel' | 'agent';
+type TabKey = 'overview' | 'analytics' | 'sessions' | 'user' | 'funnel' | 'agent' | 'projects';
 type TimelineFilter = 'all' | 'custom' | 'errors' | 'nav';
 type ThemeMode = 'dark' | 'light';
 
@@ -87,8 +96,22 @@ export const App: React.FC = () => {
     return saved === 'light' ? 'light' : 'dark';
   });
   const [tab, setTab] = useState<TabKey>('overview');
+  const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
+  const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authError] = useState<string | null>(() =>
+    new URLSearchParams(window.location.search).get('auth_error')
+  );
+  const [pendingInviteToken, setPendingInviteToken] = useState<string | null>(() =>
+    new URLSearchParams(window.location.search).get('invite')
+  );
+  const [inviteBanner, setInviteBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
+    null
+  );
+  const redeemingInviteRef = useRef(false);
+
   const [projects, setProjects] = useState<ProjectConfig[]>([]);
-  const [projectId, setProjectId] = useState<string>('proj_demo');
+  const [projectId, setProjectId] = useState<string>('');
   const [overview, setOverview] = useState<OverviewMetrics | null>(null);
   const [schema, setSchema] = useState<SchemaResponse | null>(null);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -126,16 +149,127 @@ export const App: React.FC = () => {
     window.localStorage.setItem('prooftrace-theme', theme);
   }, [theme]);
 
-  useEffect(() => {
-    void consoleApi.listProjects().then(({ projects: list }) => {
-      setProjects(list);
-      if (list.length > 0 && !list.some((p) => p.id === projectId)) {
-        setProjectId(list[0].id);
-      }
-    });
+  const isAuthenticated = !authChecking && (!authConfig?.auth_required || Boolean(currentUser));
+
+  const handleAuthExpired = useCallback((err: unknown) => {
+    if (err instanceof ApiError && err.status === 401) {
+      setApiCsrfToken('');
+      setCurrentUser(null);
+    }
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const [cfg, meRes] = await Promise.all([
+          consoleApi.getAuthConfig().catch(
+            (): AuthConfig => ({
+              feishu: false,
+              local: false,
+              auth_required: false,
+            })
+          ),
+          consoleApi.getMe().catch(() => ({ user: null })),
+        ]);
+        if (!active) return;
+        setAuthConfig(cfg);
+        if (meRes.user) {
+          setApiCsrfToken(meRes.user.csrf);
+          setCurrentUser(meRes.user);
+        } else {
+          setApiCsrfToken('');
+          setCurrentUser(null);
+        }
+      } finally {
+        if (active) setAuthChecking(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const loadProjects = useCallback(
+    async (preferredProjectId?: string) => {
+      if (!isAuthenticated) return;
+      try {
+        const { projects: list } = await consoleApi.listProjects();
+        setProjects(list);
+        setProjectId((prev) => {
+          if (preferredProjectId && list.some((p) => p.id === preferredProjectId)) {
+            return preferredProjectId;
+          }
+          if (prev && list.some((p) => p.id === prev)) {
+            return prev;
+          }
+          return list[0]?.id ?? '';
+        });
+        if (list.length === 0) {
+          setTab('projects');
+        }
+      } catch (err) {
+        handleAuthExpired(err);
+      }
+    },
+    [isAuthenticated, handleAuthExpired]
+  );
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    void loadProjects();
+  }, [isAuthenticated, loadProjects]);
+
+  // Auto-redeem shareable invite link (?invite=inv_...) once authenticated
+  useEffect(() => {
+    if (!isAuthenticated || !pendingInviteToken || redeemingInviteRef.current) return;
+    redeemingInviteRef.current = true;
+    const token = pendingInviteToken;
+    setPendingInviteToken(null);
+
+    const url = new URL(window.location.href);
+    url.searchParams.delete('invite');
+    url.searchParams.delete('auth_error');
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+
+    void (async () => {
+      try {
+        const res = await consoleApi.redeemInvite(token);
+        setInviteBanner({
+          kind: 'ok',
+          text: `已通过邀请链接加入项目「${res.project_name}」（权限：${res.role}）`,
+        });
+        await loadProjects(res.project_id);
+        setTab('overview');
+      } catch (err) {
+        handleAuthExpired(err);
+        setInviteBanner({
+          kind: 'err',
+          text: `邀请链接兑换失败：${err instanceof Error ? err.message : String(err)}`,
+        });
+      } finally {
+        redeemingInviteRef.current = false;
+      }
+    })();
+  }, [isAuthenticated, pendingInviteToken, loadProjects, handleAuthExpired]);
+
+  // Reset per-project views when active project changes
+  useEffect(() => {
+    setSelectedSession(null);
+    setSessionEvents([]);
+    setReplayStream(null);
+    setActorData(null);
+    setActorSummary(null);
+    setFunnelResult(null);
+  }, [projectId]);
+
   const refreshData = useCallback(async () => {
+    if (!isAuthenticated || !projectId) {
+      setOverview(null);
+      setSchema(null);
+      setSessions([]);
+      return;
+    }
     setLoading(true);
     try {
       const [ov, sc, sess] = await Promise.all([
@@ -152,10 +286,20 @@ export const App: React.FC = () => {
       setOverview(ov);
       setSchema(sc);
       setSessions(sess.sessions);
+    } catch (err) {
+      handleAuthExpired(err);
     } finally {
       setLoading(false);
     }
-  }, [projectId, filterEventName, filterHasErrors, filterHasReplay, filterQuery]);
+  }, [
+    isAuthenticated,
+    projectId,
+    filterEventName,
+    filterHasErrors,
+    filterHasReplay,
+    filterQuery,
+    handleAuthExpired,
+  ]);
 
   useEffect(() => {
     void refreshData();
@@ -226,31 +370,51 @@ export const App: React.FC = () => {
   };
 
   const executeFunnel = useCallback(async () => {
-    const res = await consoleApi.runFunnel({
-      project_id: projectId,
-      window_seconds: funnelWindowSec,
-      steps: funnelSteps,
-    });
-    setFunnelResult(res);
-  }, [projectId, funnelWindowSec, funnelSteps]);
+    if (!isAuthenticated || !projectId) return;
+    try {
+      const res = await consoleApi.runFunnel({
+        project_id: projectId,
+        window_seconds: funnelWindowSec,
+        steps: funnelSteps,
+      });
+      setFunnelResult(res);
+    } catch (err) {
+      handleAuthExpired(err);
+    }
+  }, [isAuthenticated, projectId, funnelWindowSec, funnelSteps, handleAuthExpired]);
 
   useEffect(() => {
-    if (tab === 'funnel') {
+    if (tab === 'funnel' && isAuthenticated && projectId) {
       void executeFunnel();
     }
-  }, [tab, executeFunnel]);
+  }, [tab, isAuthenticated, projectId, executeFunnel]);
 
   const handlePurgeActor = async () => {
-    if (!actorData) return;
+    if (!actorData || !projectId) return;
     await consoleApi.deleteActorData(projectId, actorData.actor_id);
     setActorData(null);
     await refreshData();
   };
 
+  const handleLogout = async () => {
+    try {
+      await consoleApi.logout();
+    } catch {
+      // ignore network errors on logout
+    }
+    setApiCsrfToken('');
+    setCurrentUser(null);
+    setProjects([]);
+    setProjectId('');
+    setOverview(null);
+    setSessions([]);
+  };
+
   const activeProject = projects.find((p) => p.id === projectId);
+  const isMaskedKey = Boolean(activeProject?.public_api_key.includes('••••'));
 
   const handleCopyKey = () => {
-    if (!activeProject) return;
+    if (!activeProject || isMaskedKey) return;
     void navigator.clipboard?.writeText(activeProject.public_api_key);
     setCopiedKey(true);
     setTimeout(() => setCopiedKey(false), 1500);
@@ -283,6 +447,32 @@ export const App: React.FC = () => {
     (window as { __PROOFTRACE_CONFIG__?: { demoSiteUrl?: string } }).__PROOFTRACE_CONFIG__
       ?.demoSiteUrl || 'http://localhost:5174';
 
+  if (authChecking) {
+    return (
+      <div className="v-shell" style={{ alignItems: 'center', justifyContent: 'center' }}>
+        <div style={{ fontSize: 13, color: 'var(--ds-gray-800)' }}>正在校验登录会话...</div>
+      </div>
+    );
+  }
+
+  if (authConfig?.auth_required && !currentUser) {
+    return (
+      <LoginGate
+        authConfig={authConfig}
+        authError={authError}
+        pendingInvite={Boolean(pendingInviteToken)}
+        onAuthenticated={(user) => {
+          setCurrentUser(user);
+          if (authError) {
+            const url = new URL(window.location.href);
+            url.searchParams.delete('auth_error');
+            window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+          }
+        }}
+      />
+    );
+  }
+
   return (
     <div className="v-shell">
       {/* ==================== Vercel Two-Row Sticky Header ==================== */}
@@ -298,25 +488,50 @@ export const App: React.FC = () => {
               className="v-project-select"
               value={projectId}
               aria-label="Project selector"
+              disabled={projects.length === 0}
               onChange={(e) => setProjectId(e.target.value)}
             >
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
+              {projects.length === 0 ? (
+                <option value="">暂无可见项目</option>
+              ) : (
+                projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    [{(p.environment || 'prod').toUpperCase()}] {p.name}
+                  </option>
+                ))
+              )}
             </select>
-            {activeProject && (
-              <button
-                type="button"
-                className="v-key-pill geist-mono"
-                onClick={handleCopyKey}
-                title="点击复制 SDK Public API Key"
-              >
-                <span>{activeProject.public_api_key.slice(0, 16)}...</span>
-                {copiedKey ? <Check size={11} /> : <Copy size={11} />}
-              </button>
-            )}
+            <button
+              type="button"
+              className="g-btn"
+              style={{ height: 30, padding: '0 8px' }}
+              title="新建或管理 Project 与密钥"
+              aria-label="Manage projects"
+              onClick={() => setTab('projects')}
+            >
+              <Plus size={13} />
+            </button>
+            {activeProject &&
+              (isMaskedKey ? (
+                <span
+                  className="v-key-pill geist-mono"
+                  style={{ cursor: 'default' }}
+                  title="仅项目所有者或编辑者可查看和复制完整上报 Key"
+                >
+                  <Lock size={11} />
+                  <span>{activeProject.public_api_key}</span>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="v-key-pill geist-mono"
+                  onClick={handleCopyKey}
+                  title="点击复制 SDK Public API Key"
+                >
+                  <span>{activeProject.public_api_key.slice(0, 16)}...</span>
+                  {copiedKey ? <Check size={11} /> : <Copy size={11} />}
+                </button>
+              ))}
           </div>
 
           <div className="v-header-actions">
@@ -333,7 +548,7 @@ export const App: React.FC = () => {
               type="button"
               className="g-btn"
               onClick={() => void refreshData()}
-              disabled={loading}
+              disabled={loading || !projectId}
             >
               <RefreshCw size={13} />
               {loading ? '刷新中' : '刷新数据'}
@@ -358,6 +573,53 @@ export const App: React.FC = () => {
                 <Sun size={13} />
               </button>
             </div>
+            {currentUser && (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginLeft: 4 }}>
+                <span
+                  className="g-badge g-badge-gray"
+                  style={{ height: 28, padding: '0 8px', gap: 6 }}
+                  title={`${currentUser.name} (${currentUser.role})`}
+                >
+                  {currentUser.avatar_url ? (
+                    <img
+                      src={currentUser.avatar_url}
+                      alt={currentUser.name}
+                      style={{ width: 16, height: 16, borderRadius: '50%', objectFit: 'cover' }}
+                    />
+                  ) : (
+                    <span
+                      style={{
+                        width: 16,
+                        height: 16,
+                        borderRadius: '50%',
+                        background: 'var(--ds-blue-700)',
+                        color: '#fff',
+                        fontSize: 10,
+                        fontWeight: 600,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      {(currentUser.name || 'U').slice(0, 1).toUpperCase()}
+                    </span>
+                  )}
+                  <span style={{ maxWidth: 96, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {currentUser.name}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  className="g-btn g-btn-ghost"
+                  style={{ height: 28, padding: '0 8px' }}
+                  onClick={() => void handleLogout()}
+                  title="退出登录"
+                  aria-label="退出登录"
+                >
+                  <LogOut size={13} />
+                </button>
+              </div>
+            )}
           </div>
         </div>
 
@@ -416,10 +678,63 @@ export const App: React.FC = () => {
             <Sparkles size={14} />
             <span>Agent 分析台 / MCP</span>
           </button>
+          <button
+            type="button"
+            className={`v-tab ${tab === 'projects' ? 'active' : ''}`}
+            onClick={() => setTab('projects')}
+            data-testid="tab-projects"
+          >
+            <FolderKanban size={14} />
+            <span>项目管理与密钥</span>
+            <span className="g-badge g-badge-gray geist-mono">{projects.length}</span>
+          </button>
         </nav>
       </header>
 
       <main className="v-main">
+        {inviteBanner && (
+          <div
+            style={{
+              marginBottom: 16,
+              padding: '10px 14px',
+              borderRadius: 'var(--ds-radius-md)',
+              background:
+                inviteBanner.kind === 'ok' ? 'var(--ds-green-100)' : 'var(--ds-red-100)',
+              color: inviteBanner.kind === 'ok' ? 'var(--ds-green-900)' : 'var(--ds-red-900)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              fontSize: 13,
+            }}
+          >
+            <span>{inviteBanner.text}</span>
+            <button
+              type="button"
+              className="g-btn g-btn-ghost g-btn-sm"
+              onClick={() => setInviteBanner(null)}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+
+        {!projectId && tab !== 'projects' && (
+          <section className="g-card" style={{ padding: 32, textAlign: 'center' }}>
+            <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>
+              你还没有可访问的 Project
+            </div>
+            <div style={{ fontSize: 13, color: 'var(--ds-gray-800)', marginBottom: 16 }}>
+              你可以直接创建属于自己的测试 / 生产环境 Project 并生成上报 API Key，或通过同事分享的邀请链接加入已有项目。
+            </div>
+            <button
+              type="button"
+              className="g-btn g-btn-primary"
+              onClick={() => setTab('projects')}
+            >
+              <Plus size={14} /> 前往项目管理并新建 Project
+            </button>
+          </section>
+        )}
         {/* ==================== OVERVIEW TAB ==================== */}
         {tab === 'overview' && overview && (
           <>
@@ -665,7 +980,7 @@ export const App: React.FC = () => {
         )}
 
         {/* ==================== SESSIONS LIST ==================== */}
-        {tab === 'sessions' && !selectedSession && (
+        {projectId && tab === 'sessions' && !selectedSession && (
           <>
             <div className="v-page-head">
               <div>
@@ -852,7 +1167,7 @@ export const App: React.FC = () => {
         )}
 
         {/* ==================== SESSION DETAIL + REPLAY INSPECTOR ==================== */}
-        {tab === 'sessions' && selectedSession && (
+        {projectId && tab === 'sessions' && selectedSession && (
           <>
             <div className="v-page-head">
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -1010,7 +1325,7 @@ export const App: React.FC = () => {
         )}
 
         {/* ==================== IDENTITY STITCHING VIEW ==================== */}
-        {tab === 'user' && (
+        {projectId && tab === 'user' && (
           <>
             <div className="v-page-head">
               <div>
@@ -1192,7 +1507,7 @@ export const App: React.FC = () => {
         )}
 
         {/* ==================== CUSTOM FUNNEL VIEW ==================== */}
-        {tab === 'funnel' && (
+        {projectId && tab === 'funnel' && (
           <>
             <div className="v-page-head">
               <div>
@@ -1368,7 +1683,7 @@ export const App: React.FC = () => {
         )}
 
         {/* ==================== MODULE & DWELL ANALYTICS VIEW ==================== */}
-        {tab === 'analytics' && (
+        {projectId && tab === 'analytics' && (
           <ModuleAnalyticsView
             projectId={projectId}
             onInspectActor={(aid) => void openActorProfile(aid)}
@@ -1377,10 +1692,23 @@ export const App: React.FC = () => {
         )}
 
         {/* ==================== AGENT WORKBENCH & MCP VIEW ==================== */}
-        {tab === 'agent' && (
+        {projectId && tab === 'agent' && (
           <AgentWorkbenchView
             projectId={projectId}
             initialNarrativeActorId={agentNarrativeActor}
+            onNavigateProjects={() => setTab('projects')}
+          />
+        )}
+
+        {/* ==================== PROJECTS, KEYS, MEMBERS & TOKENS VIEW ==================== */}
+        {tab === 'projects' && (
+          <ProjectsWorkspaceView
+            projects={projects}
+            activeProjectId={projectId}
+            currentUser={currentUser}
+            authRequired={Boolean(authConfig?.auth_required)}
+            onSelectProject={(pid) => setProjectId(pid)}
+            onProjectsChanged={loadProjects}
           />
         )}
       </main>

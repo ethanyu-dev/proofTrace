@@ -133,15 +133,97 @@ export interface ReplayChunkMeta {
   created_at: string;
 }
 
+export type ProjectEnvironment = 'dev' | 'test' | 'staging' | 'prod';
+export type ProjectVisibility = 'private' | 'team';
+export type UserRole = 'member' | 'admin';
+export type ProjectMemberRole = 'viewer' | 'editor';
+export type EffectiveProjectRole = 'owner' | 'admin' | 'editor' | 'viewer';
+export type ApiTokenScope = 'read' | 'write' | 'admin';
+
 export interface ProjectConfig {
   id: string;
   name: string;
+  environment: ProjectEnvironment;
+  visibility: ProjectVisibility;
+  owner_user_id: string;
+  owner_name: string;
   public_api_key: string;
   allowed_origins: string[];
   replay_mode: ReplayMode;
   replay_sample_rate: number;
   rate_limit_qps: number;
   retention_days: number;
+  created_at: string;
+  effective_role?: EffectiveProjectRole;
+}
+
+export interface AuthConfig {
+  auth_required: boolean;
+  feishu: boolean;
+  local: boolean;
+}
+
+export interface ConsoleUser {
+  id: string;
+  provider: string;
+  subject: string;
+  tenant_key: string;
+  name: string;
+  avatar_url: string;
+  role: UserRole;
+  enabled: boolean;
+  last_login_at: string | null;
+  created_at: string;
+}
+
+export interface CurrentUser {
+  id: string;
+  name: string;
+  avatar_url: string;
+  role: UserRole;
+  provider: string;
+  csrf: string;
+}
+
+export interface DirectoryUser {
+  id: string;
+  name: string;
+  avatar_url: string;
+  role: UserRole;
+}
+
+export interface UserApiTokenRecord {
+  id: string;
+  user_id: string;
+  name: string;
+  prefix: string;
+  scopes: ApiTokenScope[];
+  created_at: string;
+  last_used_at: string | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface ProjectMemberRecord {
+  project_id: string;
+  user_id: string;
+  user_name: string;
+  user_avatar_url: string;
+  role: ProjectMemberRole;
+  added_by: string;
+  created_at: string;
+}
+
+export interface ProjectInviteRecord {
+  id: string;
+  project_id: string;
+  role: ProjectMemberRole;
+  created_by: string;
+  created_by_name: string;
+  max_uses: number;
+  use_count: number;
+  expires_at: string;
+  revoked_at: string | null;
   created_at: string;
 }
 

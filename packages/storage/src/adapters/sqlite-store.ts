@@ -11,8 +11,10 @@ function openNodeSqlite(dbPath: string): NodeDatabaseSync {
 }
 import {
   computeReplaySeekOffsetMs,
+  type ApiTokenScope,
   type CohortCompareRequest,
   type CohortCompareResult,
+  type ConsoleUser,
   type EventSchemaEntry,
   type FunnelDropoffError,
   type FunnelRequest,
@@ -23,7 +25,12 @@ import {
   type NormalizedEvent,
   type OverviewMetrics,
   type ProjectConfig,
+  type ProjectEnvironment,
+  type ProjectInviteRecord,
+  type ProjectMemberRecord,
+  type ProjectMemberRole,
   type ProjectSemanticCatalog,
+  type ProjectVisibility,
   type ReadonlyQueryResult,
   type ReplayChunkMeta,
   type ReplayMode,
@@ -31,6 +38,8 @@ import {
   type SessionSummary,
   type TimelineEvent,
   type UserActivitySummary,
+  type UserApiTokenRecord,
+  type UserRole,
 } from '@prooftrace/protocol';
 import {
   buildSessionNarrative,
@@ -45,8 +54,17 @@ import { prepareSafeReadonlySql } from '../safe-sql.js';
 import type {
   AnalyticsStore,
   ControlPlaneStore,
+  CreateLoginStateInput,
   CreateProjectInput,
+  CreateProjectInviteInput,
+  CreateSessionInput,
+  CreateUserApiTokenInput,
+  RedeemInviteResult,
   SessionFilter,
+  SessionWithUser,
+  UpdateProjectInput,
+  UpsertUserInput,
+  UserApiTokenWithUser,
 } from '../interfaces.js';
 
 export const DEFAULT_DEMO_PROJECT_ID = 'proj_demo';
@@ -71,7 +89,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       fs.mkdirSync(path.dirname(config.dbPath), { recursive: true });
     }
     this.db = openNodeSqlite(config.dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
   }
 
   async init(): Promise<void> {
@@ -79,6 +97,10 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       CREATE TABLE IF NOT EXISTS projects (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
+        environment TEXT NOT NULL DEFAULT 'prod',
+        visibility TEXT NOT NULL DEFAULT 'private',
+        owner_user_id TEXT NOT NULL DEFAULT '',
+        owner_name TEXT NOT NULL DEFAULT '',
         public_api_key TEXT UNIQUE NOT NULL,
         allowed_origins TEXT NOT NULL DEFAULT '["*"]',
         replay_mode TEXT NOT NULL DEFAULT 'always',
@@ -102,6 +124,76 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         catalog_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        tenant_key TEXT NOT NULL,
+        name TEXT NOT NULL,
+        avatar_url TEXT NOT NULL DEFAULT '',
+        role TEXT NOT NULL DEFAULT 'member',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_login_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(provider, subject, tenant_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        digest TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        csrf_token TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions (user_id);
+
+      CREATE TABLE IF NOT EXISTS login_states (
+        digest TEXT PRIMARY KEY,
+        browser_digest TEXT NOT NULL,
+        return_to TEXT,
+        expires_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS user_api_tokens (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        prefix TEXT NOT NULL,
+        token_digest TEXT UNIQUE NOT NULL,
+        scopes TEXT NOT NULL DEFAULT '["read","write"]',
+        created_at TEXT NOT NULL,
+        last_used_at TEXT,
+        expires_at TEXT,
+        revoked_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_api_tokens_user ON user_api_tokens (user_id);
+
+      CREATE TABLE IF NOT EXISTS project_members (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL DEFAULT 'viewer',
+        added_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_project_members_user ON project_members (user_id);
+
+      CREATE TABLE IF NOT EXISTS project_invites (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        token_digest TEXT UNIQUE NOT NULL,
+        role TEXT NOT NULL DEFAULT 'viewer',
+        created_by TEXT NOT NULL DEFAULT '',
+        created_by_name TEXT NOT NULL DEFAULT '',
+        max_uses INTEGER NOT NULL DEFAULT 10,
+        use_count INTEGER NOT NULL DEFAULT 0,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_project_invites_project ON project_invites (project_id);
 
       CREATE TABLE IF NOT EXISTS events (
         project_id TEXT NOT NULL,
@@ -169,12 +261,35 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       );
     `);
 
+    // Backward-compatible schema upgrade for pre-existing local SQLite databases
+    const projectCols = new Set(
+      (this.db.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>).map(
+        (c) => c.name
+      )
+    );
+    if (!projectCols.has('environment')) {
+      this.db.exec(`ALTER TABLE projects ADD COLUMN environment TEXT NOT NULL DEFAULT 'prod'`);
+    }
+    if (!projectCols.has('visibility')) {
+      this.db.exec(`ALTER TABLE projects ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'`);
+    }
+    if (!projectCols.has('owner_user_id')) {
+      this.db.exec(`ALTER TABLE projects ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!projectCols.has('owner_name')) {
+      this.db.exec(`ALTER TABLE projects ADD COLUMN owner_name TEXT NOT NULL DEFAULT ''`);
+    }
+
     if (this.seedDemoProject) {
       const existing = await this.getProjectByApiKey(DEFAULT_DEMO_API_KEY);
       if (!existing) {
         await this.createProject({
           id: DEFAULT_DEMO_PROJECT_ID,
           name: 'Demo SaaS Storefront',
+          environment: 'dev',
+          visibility: 'team',
+          owner_user_id: '',
+          owner_name: 'System',
           public_api_key: DEFAULT_DEMO_API_KEY,
           allowed_origins: ['*'],
           replay_mode: 'always',
@@ -211,12 +326,19 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
 
   async createProject(input: CreateProjectInput): Promise<ProjectConfig> {
     const id = input.id ?? `proj_${crypto.randomBytes(6).toString('hex')}`;
+    const environment: ProjectEnvironment = input.environment ?? 'prod';
+    const visibility: ProjectVisibility = input.visibility ?? 'private';
+    const keyPrefix = environment === 'prod' ? 'pk_live_' : 'pk_test_';
     const public_api_key =
-      input.public_api_key ?? `pk_live_${crypto.randomBytes(12).toString('hex')}`;
+      input.public_api_key ?? `${keyPrefix}${crypto.randomBytes(12).toString('hex')}`;
     const created_at = new Date().toISOString();
     const project: ProjectConfig = {
       id,
       name: input.name,
+      environment,
+      visibility,
+      owner_user_id: input.owner_user_id ?? '',
+      owner_name: input.owner_name ?? '',
       public_api_key,
       allowed_origins: input.allowed_origins ?? ['*'],
       replay_mode: input.replay_mode ?? 'on_error',
@@ -229,13 +351,18 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     this.db
       .prepare(
         `INSERT INTO projects (
-          id, name, public_api_key, allowed_origins, replay_mode,
+          id, name, environment, visibility, owner_user_id, owner_name,
+          public_api_key, allowed_origins, replay_mode,
           replay_sample_rate, rate_limit_qps, retention_days, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         project.id,
         project.name,
+        project.environment,
+        project.visibility,
+        project.owner_user_id,
+        project.owner_name,
         project.public_api_key,
         JSON.stringify(project.allowed_origins),
         project.replay_mode,
@@ -246,6 +373,67 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       );
 
     return project;
+  }
+
+  async updateProject(
+    projectId: string,
+    patch: UpdateProjectInput
+  ): Promise<ProjectConfig | null> {
+    const existing = await this.getProjectById(projectId);
+    if (!existing) return null;
+    const updated: ProjectConfig = {
+      ...existing,
+      name: patch.name ?? existing.name,
+      environment: patch.environment ?? existing.environment,
+      visibility: patch.visibility ?? existing.visibility,
+      allowed_origins: patch.allowed_origins ?? existing.allowed_origins,
+      replay_mode: patch.replay_mode ?? existing.replay_mode,
+      replay_sample_rate: patch.replay_sample_rate ?? existing.replay_sample_rate,
+      rate_limit_qps: patch.rate_limit_qps ?? existing.rate_limit_qps,
+      retention_days: patch.retention_days ?? existing.retention_days,
+    };
+    this.db
+      .prepare(
+        `UPDATE projects
+         SET name = ?, environment = ?, visibility = ?, allowed_origins = ?,
+             replay_mode = ?, replay_sample_rate = ?, rate_limit_qps = ?, retention_days = ?
+         WHERE id = ?`
+      )
+      .run(
+        updated.name,
+        updated.environment,
+        updated.visibility,
+        JSON.stringify(updated.allowed_origins),
+        updated.replay_mode,
+        updated.replay_sample_rate,
+        updated.rate_limit_qps,
+        updated.retention_days,
+        projectId
+      );
+    return updated;
+  }
+
+  async rotateProjectApiKey(
+    projectId: string
+  ): Promise<{ project: ProjectConfig; previous_api_key: string } | null> {
+    const existing = await this.getProjectById(projectId);
+    if (!existing) return null;
+    const prefix = existing.environment === 'prod' ? 'pk_live_' : 'pk_test_';
+    const nextKey = `${prefix}${crypto.randomBytes(12).toString('hex')}`;
+    this.db
+      .prepare('UPDATE projects SET public_api_key = ? WHERE id = ?')
+      .run(nextKey, projectId);
+    return {
+      project: { ...existing, public_api_key: nextKey },
+      previous_api_key: existing.public_api_key,
+    };
+  }
+
+  async deleteProject(projectId: string): Promise<boolean> {
+    this.db.prepare('DELETE FROM event_schema_registry WHERE project_id = ?').run(projectId);
+    this.db.prepare('DELETE FROM project_semantic_catalogs WHERE project_id = ?').run(projectId);
+    const res = this.db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
+    return Number(res.changes ?? 0) > 0;
   }
 
   async upsertEventSchemas(entries: EventSchemaEntry[]): Promise<void> {
@@ -323,6 +511,487 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       )
       .run(projectId, JSON.stringify(normalized), normalized.updated_at);
     return normalized;
+  }
+
+  // ==================== Users, Sessions, Tokens, Members & Invites ====================
+
+  async upsertUser(input: UpsertUserInput): Promise<ConsoleUser> {
+    const now = new Date().toISOString();
+    const existing = this.db
+      .prepare(
+        'SELECT * FROM users WHERE provider = ? AND subject = ? AND tenant_key = ? LIMIT 1'
+      )
+      .get(input.provider, input.subject, input.tenant_key) as Record<string, unknown> | undefined;
+
+    if (existing) {
+      const nextRole: UserRole = input.promote_to_admin
+        ? 'admin'
+        : (String(existing.role) as UserRole);
+      this.db
+        .prepare(
+          `UPDATE users
+           SET name = ?, avatar_url = ?, role = ?, last_login_at = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          input.name,
+          input.avatar_url ?? String(existing.avatar_url ?? ''),
+          nextRole,
+          now,
+          now,
+          String(existing.id)
+        );
+      return (await this.getUserById(String(existing.id)))!;
+    }
+
+    const id = `usr_${crypto.randomBytes(8).toString('hex')}`;
+    const role: UserRole = input.promote_to_admin ? 'admin' : input.initial_role;
+    this.db
+      .prepare(
+        `INSERT INTO users (
+          id, provider, subject, tenant_key, name, avatar_url, role, enabled,
+          last_login_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.provider,
+        input.subject,
+        input.tenant_key,
+        input.name,
+        input.avatar_url ?? '',
+        role,
+        now,
+        now,
+        now
+      );
+    return (await this.getUserById(id))!;
+  }
+
+  async getUserById(userId: string): Promise<ConsoleUser | null> {
+    const row = this.db
+      .prepare('SELECT * FROM users WHERE id = ? LIMIT 1')
+      .get(userId) as Record<string, unknown> | undefined;
+    return row ? this.mapUser(row) : null;
+  }
+
+  async listUsers(): Promise<ConsoleUser[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM users ORDER BY created_at ASC, id ASC LIMIT 500')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapUser(r));
+  }
+
+  async updateUserRole(userId: string, role: UserRole): Promise<ConsoleUser | null> {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare('UPDATE users SET role = ?, updated_at = ? WHERE id = ?')
+      .run(role, now, userId);
+    if (Number(res.changes ?? 0) === 0) return null;
+    return this.getUserById(userId);
+  }
+
+  async updateUserEnabled(userId: string, enabled: boolean): Promise<ConsoleUser | null> {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare('UPDATE users SET enabled = ?, updated_at = ? WHERE id = ?')
+      .run(enabled ? 1 : 0, now, userId);
+    if (Number(res.changes ?? 0) === 0) return null;
+    if (!enabled) {
+      await this.deleteSessionsByUserId(userId);
+    }
+    return this.getUserById(userId);
+  }
+
+  async createSession(input: CreateSessionInput): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO user_sessions (digest, user_id, csrf_token, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.digest,
+        input.user_id,
+        input.csrf_token,
+        input.expires_at,
+        new Date().toISOString()
+      );
+  }
+
+  async getSessionByDigest(digest: string): Promise<SessionWithUser | null> {
+    const now = new Date().toISOString();
+    const row = this.db
+      .prepare(
+        `SELECT s.digest, s.csrf_token, s.expires_at,
+                u.id AS u_id, u.provider AS u_provider, u.subject AS u_subject,
+                u.tenant_key AS u_tenant_key, u.name AS u_name, u.avatar_url AS u_avatar_url,
+                u.role AS u_role, u.enabled AS u_enabled, u.last_login_at AS u_last_login_at,
+                u.created_at AS u_created_at
+         FROM user_sessions s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.digest = ? AND s.expires_at > ? AND u.enabled = 1
+         LIMIT 1`
+      )
+      .get(digest, now) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      digest: String(row.digest),
+      csrf_token: String(row.csrf_token),
+      expires_at: String(row.expires_at),
+      user: {
+        id: String(row.u_id),
+        provider: String(row.u_provider),
+        subject: String(row.u_subject),
+        tenant_key: String(row.u_tenant_key),
+        name: String(row.u_name),
+        avatar_url: String(row.u_avatar_url ?? ''),
+        role: String(row.u_role) as UserRole,
+        enabled: Number(row.u_enabled) === 1,
+        last_login_at: row.u_last_login_at ? String(row.u_last_login_at) : null,
+        created_at: String(row.u_created_at),
+      },
+    };
+  }
+
+  async deleteSessionByDigest(digest: string): Promise<void> {
+    this.db.prepare('DELETE FROM user_sessions WHERE digest = ?').run(digest);
+  }
+
+  async deleteSessionsByUserId(userId: string): Promise<void> {
+    this.db.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
+  }
+
+  async createLoginState(input: CreateLoginStateInput): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO login_states (digest, browser_digest, return_to, expires_at)
+         VALUES (?, ?, ?, ?)`
+      )
+      .run(input.digest, input.browser_digest, input.return_to, input.expires_at);
+  }
+
+  async consumeLoginState(
+    digest: string,
+    browserDigest: string
+  ): Promise<{ return_to: string | null } | null> {
+    const now = new Date().toISOString();
+    const row = this.db
+      .prepare(
+        `SELECT return_to FROM login_states
+         WHERE digest = ? AND browser_digest = ? AND expires_at > ? LIMIT 1`
+      )
+      .get(digest, browserDigest, now) as { return_to?: string | null } | undefined;
+    if (!row) return null;
+    const del = this.db
+      .prepare('DELETE FROM login_states WHERE digest = ? AND browser_digest = ?')
+      .run(digest, browserDigest);
+    if (Number(del.changes ?? 0) === 0) return null;
+    return { return_to: row.return_to ?? null };
+  }
+
+  async purgeExpiredAuthRecords(): Promise<void> {
+    const now = new Date().toISOString();
+    this.db.prepare('DELETE FROM user_sessions WHERE expires_at <= ?').run(now);
+    this.db.prepare('DELETE FROM login_states WHERE expires_at <= ?').run(now);
+  }
+
+  async createUserApiToken(input: CreateUserApiTokenInput): Promise<UserApiTokenRecord> {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO user_api_tokens (
+          id, user_id, name, prefix, token_digest, scopes, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.user_id,
+        input.name,
+        input.prefix,
+        input.token_digest,
+        JSON.stringify(input.scopes),
+        now,
+        input.expires_at
+      );
+    return {
+      id: input.id,
+      user_id: input.user_id,
+      name: input.name,
+      prefix: input.prefix,
+      scopes: input.scopes,
+      created_at: now,
+      last_used_at: null,
+      expires_at: input.expires_at,
+      revoked_at: null,
+    };
+  }
+
+  async listUserApiTokens(userId: string): Promise<UserApiTokenRecord[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM user_api_tokens WHERE user_id = ? ORDER BY created_at DESC LIMIT 100`
+      )
+      .all(userId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapApiToken(r));
+  }
+
+  async getUserApiTokenByDigest(digest: string): Promise<UserApiTokenWithUser | null> {
+    const now = new Date().toISOString();
+    const row = this.db
+      .prepare(
+        `SELECT t.*,
+                u.id AS u_id, u.provider AS u_provider, u.subject AS u_subject,
+                u.tenant_key AS u_tenant_key, u.name AS u_name, u.avatar_url AS u_avatar_url,
+                u.role AS u_role, u.enabled AS u_enabled, u.last_login_at AS u_last_login_at,
+                u.created_at AS u_created_at
+         FROM user_api_tokens t
+         JOIN users u ON u.id = t.user_id
+         WHERE t.token_digest = ?
+           AND t.revoked_at IS NULL
+           AND (t.expires_at IS NULL OR t.expires_at > ?)
+           AND u.enabled = 1
+         LIMIT 1`
+      )
+      .get(digest, now) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      token: this.mapApiToken(row),
+      user: {
+        id: String(row.u_id),
+        provider: String(row.u_provider),
+        subject: String(row.u_subject),
+        tenant_key: String(row.u_tenant_key),
+        name: String(row.u_name),
+        avatar_url: String(row.u_avatar_url ?? ''),
+        role: String(row.u_role) as UserRole,
+        enabled: Number(row.u_enabled) === 1,
+        last_login_at: row.u_last_login_at ? String(row.u_last_login_at) : null,
+        created_at: String(row.u_created_at),
+      },
+    };
+  }
+
+  async touchUserApiToken(tokenId: string): Promise<void> {
+    this.db
+      .prepare('UPDATE user_api_tokens SET last_used_at = ? WHERE id = ?')
+      .run(new Date().toISOString(), tokenId);
+  }
+
+  async revokeUserApiToken(tokenId: string, userId?: string): Promise<boolean> {
+    const now = new Date().toISOString();
+    const res = userId
+      ? this.db
+          .prepare(
+            'UPDATE user_api_tokens SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL'
+          )
+          .run(now, tokenId, userId)
+      : this.db
+          .prepare(
+            'UPDATE user_api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL'
+          )
+          .run(now, tokenId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  async listProjectMembers(projectId: string): Promise<ProjectMemberRecord[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT pm.*, u.name AS user_name, u.avatar_url AS user_avatar_url
+         FROM project_members pm
+         JOIN users u ON u.id = pm.user_id
+         WHERE pm.project_id = ?
+         ORDER BY pm.created_at ASC`
+      )
+      .all(projectId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      project_id: String(r.project_id),
+      user_id: String(r.user_id),
+      user_name: String(r.user_name ?? ''),
+      user_avatar_url: String(r.user_avatar_url ?? ''),
+      role: String(r.role) as ProjectMemberRole,
+      added_by: String(r.added_by ?? ''),
+      created_at: String(r.created_at),
+    }));
+  }
+
+  async listMembershipsForUser(
+    userId: string
+  ): Promise<Array<{ project_id: string; role: ProjectMemberRole }>> {
+    const rows = this.db
+      .prepare('SELECT project_id, role FROM project_members WHERE user_id = ?')
+      .all(userId) as Array<{ project_id: string; role: string }>;
+    return rows.map((r) => ({
+      project_id: String(r.project_id),
+      role: String(r.role) as ProjectMemberRole,
+    }));
+  }
+
+  async upsertProjectMember(input: {
+    project_id: string;
+    user_id: string;
+    role: ProjectMemberRole;
+    added_by: string;
+  }): Promise<ProjectMemberRecord> {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO project_members (project_id, user_id, role, added_by, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(project_id, user_id)
+         DO UPDATE SET role = excluded.role, added_by = excluded.added_by`
+      )
+      .run(input.project_id, input.user_id, input.role, input.added_by, now);
+
+    const user = await this.getUserById(input.user_id);
+    return {
+      project_id: input.project_id,
+      user_id: input.user_id,
+      user_name: user?.name ?? input.user_id,
+      user_avatar_url: user?.avatar_url ?? '',
+      role: input.role,
+      added_by: input.added_by,
+      created_at: now,
+    };
+  }
+
+  async removeProjectMember(projectId: string, userId: string): Promise<boolean> {
+    const res = this.db
+      .prepare('DELETE FROM project_members WHERE project_id = ? AND user_id = ?')
+      .run(projectId, userId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  async createProjectInvite(input: CreateProjectInviteInput): Promise<ProjectInviteRecord> {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO project_invites (
+          id, project_id, token_digest, role, created_by, created_by_name,
+          max_uses, use_count, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.project_id,
+        input.token_digest,
+        input.role,
+        input.created_by,
+        input.created_by_name,
+        input.max_uses,
+        input.expires_at,
+        now
+      );
+    return {
+      id: input.id,
+      project_id: input.project_id,
+      role: input.role,
+      created_by: input.created_by,
+      created_by_name: input.created_by_name,
+      max_uses: input.max_uses,
+      use_count: 0,
+      expires_at: input.expires_at,
+      revoked_at: null,
+      created_at: now,
+    };
+  }
+
+  async listProjectInvites(projectId: string): Promise<ProjectInviteRecord[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM project_invites WHERE project_id = ? ORDER BY created_at DESC LIMIT 50`
+      )
+      .all(projectId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      project_id: String(r.project_id),
+      role: String(r.role) as ProjectMemberRole,
+      created_by: String(r.created_by ?? ''),
+      created_by_name: String(r.created_by_name ?? ''),
+      max_uses: Number(r.max_uses),
+      use_count: Number(r.use_count),
+      expires_at: String(r.expires_at),
+      revoked_at: r.revoked_at ? String(r.revoked_at) : null,
+      created_at: String(r.created_at),
+    }));
+  }
+
+  async revokeProjectInvite(projectId: string, inviteId: string): Promise<boolean> {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        'UPDATE project_invites SET revoked_at = ? WHERE id = ? AND project_id = ? AND revoked_at IS NULL'
+      )
+      .run(now, inviteId, projectId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  async redeemProjectInvite(
+    tokenDigest: string,
+    userId: string
+  ): Promise<RedeemInviteResult | null> {
+    const now = new Date().toISOString();
+    this.db.exec('BEGIN');
+    try {
+      const invite = this.db
+        .prepare(
+          `SELECT * FROM project_invites
+           WHERE token_digest = ?
+             AND revoked_at IS NULL
+             AND expires_at > ?
+             AND use_count < max_uses
+           LIMIT 1`
+        )
+        .get(tokenDigest, now) as Record<string, unknown> | undefined;
+
+      if (!invite) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+
+      const projectId = String(invite.project_id);
+      const inviteRole = String(invite.role) as ProjectMemberRole;
+      const inviteId = String(invite.id);
+
+      // Project owner already has full access: do not pollute project_members or burn a use
+      const projectRow = this.db
+        .prepare('SELECT owner_user_id FROM projects WHERE id = ? LIMIT 1')
+        .get(projectId) as { owner_user_id?: string } | undefined;
+      if (projectRow?.owner_user_id && projectRow.owner_user_id === userId) {
+        this.db.exec('COMMIT');
+        return { project_id: projectId, role: 'editor', invite_id: inviteId };
+      }
+
+      // Preserve higher existing role ('editor' > 'viewer') and avoid burning uses on repeat clicks
+      const existingMember = this.db
+        .prepare('SELECT role FROM project_members WHERE project_id = ? AND user_id = ? LIMIT 1')
+        .get(projectId, userId) as { role?: string } | undefined;
+      const effectiveRole: ProjectMemberRole =
+        existingMember?.role === 'editor' || inviteRole === 'editor' ? 'editor' : 'viewer';
+
+      if (existingMember?.role === effectiveRole) {
+        this.db.exec('COMMIT');
+        return { project_id: projectId, role: effectiveRole, invite_id: inviteId };
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO project_members (project_id, user_id, role, added_by, created_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(project_id, user_id)
+           DO UPDATE SET role = excluded.role`
+        )
+        .run(projectId, userId, effectiveRole, String(invite.created_by ?? ''), now);
+
+      this.db
+        .prepare('UPDATE project_invites SET use_count = use_count + 1 WHERE id = ?')
+        .run(inviteId);
+
+      this.db.exec('COMMIT');
+      return { project_id: projectId, role: effectiveRole, invite_id: inviteId };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   // ==================== AnalyticsStore ====================
@@ -1110,6 +1779,24 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     return { deletedObjectKeys };
   }
 
+  async deleteProjectData(projectId: string): Promise<{ deletedObjectKeys: string[] }> {
+    const chunkRows = this.db
+      .prepare('SELECT object_key FROM replay_chunks_meta WHERE project_id = ?')
+      .all(projectId) as Array<{ object_key: string }>;
+    const deletedObjectKeys = chunkRows.map((c) => c.object_key);
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('DELETE FROM replay_chunks_meta WHERE project_id = ?').run(projectId);
+      this.db.prepare('DELETE FROM events WHERE project_id = ?').run(projectId);
+      this.db.prepare('DELETE FROM identity_mappings WHERE project_id = ?').run(projectId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return { deletedObjectKeys };
+  }
+
   async close(): Promise<void> {
     this.db.close();
   }
@@ -1124,6 +1811,10 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     return {
       id: String(row.id),
       name: String(row.name),
+      environment: (String(row.environment || 'prod') as ProjectEnvironment),
+      visibility: (String(row.visibility || 'private') as ProjectVisibility),
+      owner_user_id: String(row.owner_user_id ?? ''),
+      owner_name: String(row.owner_name ?? ''),
       public_api_key: String(row.public_api_key),
       allowed_origins: origins,
       replay_mode: String(row.replay_mode) as ReplayMode,
@@ -1131,6 +1822,41 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       rate_limit_qps: Number(row.rate_limit_qps),
       retention_days: Number(row.retention_days),
       created_at: String(row.created_at),
+    };
+  }
+
+  private mapUser(row: Record<string, unknown>): ConsoleUser {
+    return {
+      id: String(row.id),
+      provider: String(row.provider),
+      subject: String(row.subject),
+      tenant_key: String(row.tenant_key),
+      name: String(row.name),
+      avatar_url: String(row.avatar_url ?? ''),
+      role: String(row.role) as UserRole,
+      enabled: Number(row.enabled) === 1,
+      last_login_at: row.last_login_at ? String(row.last_login_at) : null,
+      created_at: String(row.created_at),
+    };
+  }
+
+  private mapApiToken(row: Record<string, unknown>): UserApiTokenRecord {
+    let scopes: ApiTokenScope[] = ['read', 'write'];
+    try {
+      scopes = JSON.parse(String(row.scopes)) as ApiTokenScope[];
+    } catch {
+      scopes = ['read', 'write'];
+    }
+    return {
+      id: String(row.id),
+      user_id: String(row.user_id),
+      name: String(row.name),
+      prefix: String(row.prefix),
+      scopes,
+      created_at: String(row.created_at),
+      last_used_at: row.last_used_at ? String(row.last_used_at) : null,
+      expires_at: row.expires_at ? String(row.expires_at) : null,
+      revoked_at: row.revoked_at ? String(row.revoked_at) : null,
     };
   }
 

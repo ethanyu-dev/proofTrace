@@ -1,6 +1,8 @@
 import type {
+  ApiTokenScope,
   CohortCompareRequest,
   CohortCompareResult,
+  ConsoleUser,
   EventSchemaEntry,
   FunnelRequest,
   FunnelResult,
@@ -9,7 +11,12 @@ import type {
   NormalizedEvent,
   OverviewMetrics,
   ProjectConfig,
+  ProjectEnvironment,
+  ProjectInviteRecord,
+  ProjectMemberRecord,
+  ProjectMemberRole,
   ProjectSemanticCatalog,
+  ProjectVisibility,
   ReadonlyQueryResult,
   ReplayChunkMeta,
   ReplayMode,
@@ -17,6 +24,8 @@ import type {
   SessionSummary,
   TimelineEvent,
   UserActivitySummary,
+  UserApiTokenRecord,
+  UserRole,
 } from '@prooftrace/protocol';
 import type { ModuleUsageQueryFilter, UserActivityQueryFilter } from './analytics-compute.js';
 
@@ -34,12 +43,90 @@ export interface SessionFilter {
 export interface CreateProjectInput {
   id?: string;
   name: string;
+  environment?: ProjectEnvironment;
+  visibility?: ProjectVisibility;
+  owner_user_id?: string;
+  owner_name?: string;
   public_api_key?: string;
   allowed_origins?: string[];
   replay_mode?: ReplayMode;
   replay_sample_rate?: number;
   rate_limit_qps?: number;
   retention_days?: number;
+}
+
+export interface UpdateProjectInput {
+  name?: string;
+  environment?: ProjectEnvironment;
+  visibility?: ProjectVisibility;
+  allowed_origins?: string[];
+  replay_mode?: ReplayMode;
+  replay_sample_rate?: number;
+  rate_limit_qps?: number;
+  retention_days?: number;
+}
+
+export interface UpsertUserInput {
+  provider: string;
+  subject: string;
+  tenant_key: string;
+  name: string;
+  avatar_url?: string;
+  initial_role: UserRole;
+  promote_to_admin?: boolean;
+}
+
+export interface SessionWithUser {
+  digest: string;
+  csrf_token: string;
+  expires_at: string;
+  user: ConsoleUser;
+}
+
+export interface CreateSessionInput {
+  digest: string;
+  user_id: string;
+  csrf_token: string;
+  expires_at: string;
+}
+
+export interface CreateLoginStateInput {
+  digest: string;
+  browser_digest: string;
+  return_to: string | null;
+  expires_at: string;
+}
+
+export interface CreateUserApiTokenInput {
+  id: string;
+  user_id: string;
+  name: string;
+  prefix: string;
+  token_digest: string;
+  scopes: ApiTokenScope[];
+  expires_at: string | null;
+}
+
+export interface UserApiTokenWithUser {
+  token: UserApiTokenRecord;
+  user: ConsoleUser;
+}
+
+export interface CreateProjectInviteInput {
+  id: string;
+  project_id: string;
+  token_digest: string;
+  role: ProjectMemberRole;
+  created_by: string;
+  created_by_name: string;
+  max_uses: number;
+  expires_at: string;
+}
+
+export interface RedeemInviteResult {
+  project_id: string;
+  role: ProjectMemberRole;
+  invite_id: string;
 }
 
 export interface AnalyticsStore {
@@ -77,15 +164,26 @@ export interface AnalyticsStore {
 
   /** GDPR / PIPL Right-to-be-Forgotten deletion; returns object keys to purge from blob storage. */
   deleteActorData(projectId: string, actorId: string): Promise<{ deletedObjectKeys: string[] }>;
+  /** Purges all telemetry, identity mappings, and replay metadata for a deleted project. */
+  deleteProjectData(projectId: string): Promise<{ deletedObjectKeys: string[] }>;
   close(): Promise<void>;
 }
 
 export interface ControlPlaneStore {
   init(): Promise<void>;
+
+  // Projects
   getProjectByApiKey(apiKey: string): Promise<ProjectConfig | null>;
   getProjectById(projectId: string): Promise<ProjectConfig | null>;
   listProjects(): Promise<ProjectConfig[]>;
   createProject(input: CreateProjectInput): Promise<ProjectConfig>;
+  updateProject(projectId: string, patch: UpdateProjectInput): Promise<ProjectConfig | null>;
+  rotateProjectApiKey(
+    projectId: string
+  ): Promise<{ project: ProjectConfig; previous_api_key: string } | null>;
+  deleteProject(projectId: string): Promise<boolean>;
+
+  // Schemas & Semantic Catalog
   upsertEventSchemas(entries: EventSchemaEntry[]): Promise<void>;
   listEventSchemas(projectId: string): Promise<EventSchemaEntry[]>;
   countDistinctEventNames(projectId: string): Promise<number>;
@@ -94,6 +192,43 @@ export interface ControlPlaneStore {
     projectId: string,
     catalog: ProjectSemanticCatalog
   ): Promise<ProjectSemanticCatalog>;
+
+  // Users, Sessions & OAuth Login States
+  upsertUser(input: UpsertUserInput): Promise<ConsoleUser>;
+  getUserById(userId: string): Promise<ConsoleUser | null>;
+  listUsers(): Promise<ConsoleUser[]>;
+  updateUserRole(userId: string, role: UserRole): Promise<ConsoleUser | null>;
+  updateUserEnabled(userId: string, enabled: boolean): Promise<ConsoleUser | null>;
+  createSession(input: CreateSessionInput): Promise<void>;
+  getSessionByDigest(digest: string): Promise<SessionWithUser | null>;
+  deleteSessionByDigest(digest: string): Promise<void>;
+  deleteSessionsByUserId(userId: string): Promise<void>;
+  createLoginState(input: CreateLoginStateInput): Promise<void>;
+  consumeLoginState(digest: string, browserDigest: string): Promise<{ return_to: string | null } | null>;
+  purgeExpiredAuthRecords(): Promise<void>;
+
+  // Personal API / MCP Bearer Tokens
+  createUserApiToken(input: CreateUserApiTokenInput): Promise<UserApiTokenRecord>;
+  listUserApiTokens(userId: string): Promise<UserApiTokenRecord[]>;
+  getUserApiTokenByDigest(digest: string): Promise<UserApiTokenWithUser | null>;
+  touchUserApiToken(tokenId: string): Promise<void>;
+  revokeUserApiToken(tokenId: string, userId?: string): Promise<boolean>;
+
+  // Project Members & Shareable Invite Links
+  listProjectMembers(projectId: string): Promise<ProjectMemberRecord[]>;
+  listMembershipsForUser(userId: string): Promise<Array<{ project_id: string; role: ProjectMemberRole }>>;
+  upsertProjectMember(input: {
+    project_id: string;
+    user_id: string;
+    role: ProjectMemberRole;
+    added_by: string;
+  }): Promise<ProjectMemberRecord>;
+  removeProjectMember(projectId: string, userId: string): Promise<boolean>;
+  createProjectInvite(input: CreateProjectInviteInput): Promise<ProjectInviteRecord>;
+  listProjectInvites(projectId: string): Promise<ProjectInviteRecord[]>;
+  revokeProjectInvite(projectId: string, inviteId: string): Promise<boolean>;
+  redeemProjectInvite(tokenDigest: string, userId: string): Promise<RedeemInviteResult | null>;
+
   close(): Promise<void>;
 }
 
