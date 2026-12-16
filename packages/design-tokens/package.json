@@ -1,0 +1,13 @@
+{
+  "name": "@behavior-infra/design-tokens",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./geist.css": "./geist.css"
+  },
+  "scripts": {
+    "build": "echo 'CSS tokens ready'",
+    "typecheck": "echo 'CSS tokens ok'"
+  }
+}

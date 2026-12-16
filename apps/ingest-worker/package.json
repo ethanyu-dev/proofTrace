@@ -1,0 +1,17 @@
+{
+  "name": "@behavior-infra/ingest-worker",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsup src/index.ts src/worker.ts --format esm --clean && tsc --emitDeclarationOnly",
+    "typecheck": "tsc --noEmit",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@behavior-infra/protocol": "workspace:*",
+    "@behavior-infra/storage": "workspace:*"
+  }
+}

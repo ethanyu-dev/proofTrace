@@ -1,0 +1,601 @@
+/* ==================== Vercel Geist Shell Layout ==================== */
+.v-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--ds-background-200);
+}
+
+.v-header {
+  background: var(--ds-background-100);
+  border-bottom: 1px solid var(--ds-gray-alpha-200);
+  position: sticky;
+  top: 0;
+  z-index: 40;
+}
+
+.v-header-top {
+  max-width: 1360px;
+  margin: 0 auto;
+  height: 56px;
+  padding: 0 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.v-scope {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.v-logo-mark {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ds-gray-1000);
+  flex-shrink: 0;
+}
+
+.v-slash {
+  color: var(--ds-gray-500);
+  font-size: 18px;
+  font-weight: 300;
+  user-select: none;
+}
+
+.v-brand-name {
+  font-weight: 600;
+  font-size: 14px;
+  letter-spacing: -0.02em;
+  color: var(--ds-gray-1000);
+}
+
+.v-project-select {
+  height: 30px;
+  padding: 0 26px 0 10px;
+  border-radius: var(--ds-radius-sm);
+  border: 0;
+  background: var(--ds-background-100);
+  color: var(--ds-gray-1000);
+  box-shadow: var(--ds-shadow-border);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.v-project-select:hover {
+  background: var(--ds-gray-100);
+}
+
+.v-key-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--ds-radius-full);
+  background: var(--ds-gray-alpha-100);
+  box-shadow: inset 0 0 0 1px var(--ds-gray-alpha-200);
+  color: var(--ds-gray-900);
+  font-size: 11px;
+  border: 0;
+  cursor: pointer;
+  transition: color 0.12s ease, background-color 0.12s ease;
+}
+
+.v-key-pill:hover {
+  background: var(--ds-gray-alpha-200);
+  color: var(--ds-gray-1000);
+}
+
+.v-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Row 2: Geist Underline Sub-Navigation */
+.v-subnav-wrap {
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 0 24px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 44px;
+  overflow-x: auto;
+}
+
+.v-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 44px;
+  padding: 0 12px;
+  border: 0;
+  background: transparent;
+  color: var(--ds-gray-900);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s ease;
+}
+
+.v-tab::before {
+  content: "";
+  position: absolute;
+  inset: 7px 2px;
+  border-radius: var(--ds-radius-sm);
+  background: transparent;
+  transition: background-color 0.15s ease;
+  z-index: 0;
+}
+
+.v-tab > * {
+  position: relative;
+  z-index: 1;
+}
+
+.v-tab:hover {
+  color: var(--ds-gray-1000);
+}
+
+.v-tab:hover::before {
+  background: var(--ds-gray-alpha-100);
+}
+
+.v-tab.active {
+  color: var(--ds-gray-1000);
+}
+
+.v-tab.active::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: -1px;
+  height: 2px;
+  background: var(--ds-gray-1000);
+  border-radius: 1px;
+}
+
+/* ==================== Main Container ==================== */
+.v-main {
+  width: 100%;
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 28px 24px 64px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.v-page-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.v-page-title {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.25;
+}
+
+.v-page-subtitle {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--ds-gray-900);
+}
+
+/* ==================== Connected Geist KPI Grid ==================== */
+.v-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  background: var(--ds-background-100);
+  border-radius: var(--ds-radius-md);
+  box-shadow: var(--ds-shadow-border-small);
+  overflow: hidden;
+}
+
+@media (max-width: 1120px) {
+  .v-kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .v-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.v-kpi-cell {
+  padding: 18px 20px;
+  border-right: 1px solid var(--ds-gray-alpha-200);
+  border-bottom: 1px solid var(--ds-gray-alpha-200);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.v-kpi-cell:last-child {
+  border-right: 0;
+}
+
+.v-kpi-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ds-gray-900);
+  font-weight: 500;
+}
+
+.v-kpi-value {
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  line-height: 1.15;
+  color: var(--ds-gray-1000);
+  font-variant-numeric: tabular-nums;
+}
+
+.v-kpi-sub {
+  font-size: 12px;
+  color: var(--ds-gray-700);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==================== Card Sections & Tables ==================== */
+.v-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+@media (max-width: 960px) {
+  .v-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.v-card-head {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--ds-gray-alpha-200);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.v-card-title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ds-gray-1000);
+}
+
+.v-card-body {
+  padding: 18px;
+}
+
+/* Activity Mini Bar Chart */
+.v-chart-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  height: 112px;
+  padding-top: 8px;
+}
+
+.v-chart-col {
+  flex: 1;
+  min-width: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  justify-content: flex-end;
+}
+
+.v-chart-stack {
+  width: 100%;
+  max-width: 34px;
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 1px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--ds-gray-alpha-100);
+}
+
+.v-chart-label {
+  font-size: 10px;
+  color: var(--ds-gray-700);
+  font-family: var(--font-mono);
+}
+
+/* Geist Table */
+.v-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.v-table th {
+  text-align: left;
+  padding: 10px 16px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ds-gray-900);
+  background: var(--ds-background-200);
+  border-bottom: 1px solid var(--ds-gray-alpha-200);
+  white-space: nowrap;
+}
+
+.v-table td {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--ds-gray-alpha-100);
+  vertical-align: middle;
+}
+
+.v-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.v-table tbody tr.clickable {
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.v-table tbody tr.clickable:hover {
+  background: var(--ds-gray-alpha-100);
+}
+
+/* Relative proportion bar row (Vercel Web Analytics style) */
+.v-bar-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: var(--ds-radius-sm);
+  cursor: pointer;
+  overflow: hidden;
+  transition: background-color 0.12s ease;
+}
+
+.v-bar-row:hover {
+  background: var(--ds-gray-alpha-100);
+}
+
+.v-bar-bg {
+  position: absolute;
+  left: 0;
+  top: 2px;
+  bottom: 2px;
+  border-radius: 4px;
+  background: var(--ds-gray-alpha-100);
+  pointer-events: none;
+}
+
+.v-bar-row > :not(.v-bar-bg) {
+  position: relative;
+  z-index: 1;
+}
+
+/* ==================== Filter Toolbar ==================== */
+.v-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.v-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 1;
+  min-width: 240px;
+  max-width: 380px;
+}
+
+.v-search-wrap svg {
+  position: absolute;
+  left: 10px;
+  color: var(--ds-gray-700);
+  pointer-events: none;
+}
+
+.v-search-wrap .g-input {
+  width: 100%;
+  padding-left: 32px;
+}
+
+.v-toggle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: var(--ds-radius-sm);
+  border: 0;
+  background: var(--ds-background-100);
+  color: var(--ds-gray-900);
+  box-shadow: var(--ds-shadow-border);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.v-toggle-pill:hover {
+  color: var(--ds-gray-1000);
+  background: var(--ds-gray-100);
+}
+
+.v-toggle-pill.active {
+  background: var(--ds-gray-200);
+  color: var(--ds-gray-1000);
+  box-shadow: 0 0 0 1px var(--ds-gray-alpha-600);
+}
+
+/* ==================== Session Replay + Log Inspector Split ==================== */
+.v-replay-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.32fr) minmax(360px, 0.95fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 1120px) {
+  .v-replay-split {
+    grid-template-columns: 1fr;
+  }
+}
+
+.v-player-card {
+  background: var(--ds-background-100);
+  border-radius: var(--ds-radius-md);
+  box-shadow: var(--ds-shadow-border-small);
+  overflow: hidden;
+}
+
+.v-player-stage {
+  padding: 16px;
+  background: var(--ds-background-200);
+  display: flex;
+  justify-content: center;
+}
+
+.v-player-mount {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+}
+
+.v-player-mount .rr-player {
+  border-radius: var(--ds-radius-md);
+  overflow: hidden;
+  box-shadow: var(--ds-shadow-border-medium);
+}
+
+.v-ruler-footer {
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--ds-gray-alpha-200);
+  background: var(--ds-background-100);
+}
+
+.v-anchor-track {
+  position: relative;
+  height: 28px;
+  margin-top: 8px;
+  border-radius: var(--ds-radius-xs);
+  background: var(--ds-background-200);
+  box-shadow: inset 0 0 0 1px var(--ds-gray-alpha-200);
+}
+
+.v-anchor-tick {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid var(--ds-background-100);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.12s ease;
+}
+
+.v-anchor-tick:hover {
+  transform: translate(-50%, -50%) scale(1.5);
+  z-index: 5;
+}
+
+/* Vercel Runtime Logs-inspired Timeline List */
+.v-log-list {
+  max-height: 620px;
+  overflow-y: auto;
+}
+
+.v-log-row {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--ds-gray-alpha-100);
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.v-log-row:last-child {
+  border-bottom: 0;
+}
+
+.v-log-row:hover {
+  background: var(--ds-gray-alpha-100);
+}
+
+.v-log-row.selected {
+  background: var(--ds-gray-100);
+  box-shadow: inset 2px 0 0 0 var(--ds-gray-1000);
+}
+
+.v-log-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.v-log-json {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: var(--ds-radius-xs);
+  background: var(--ds-background-200);
+  box-shadow: inset 0 0 0 1px var(--ds-gray-alpha-200);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ds-gray-900);
+  overflow-x: auto;
+}
+
+/* ==================== Geist Funnel Visualization ==================== */
+.v-funnel-track {
+  height: 24px;
+  border-radius: var(--ds-radius-xs);
+  background: var(--ds-gray-alpha-100);
+  box-shadow: inset 0 0 0 1px var(--ds-gray-alpha-200);
+  overflow: hidden;
+}
+
+.v-funnel-fill {
+  height: 100%;
+  border-radius: var(--ds-radius-xs);
+  background: var(--ds-contrast-bg);
+  opacity: 0.9;
+  transition: width 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.v-empty {
+  padding: 44px 20px;
+  text-align: center;
+  color: var(--ds-gray-900);
+  font-size: 13px;
+}

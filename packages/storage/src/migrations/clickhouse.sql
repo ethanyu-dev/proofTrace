@@ -1,0 +1,137 @@
+-- ClickHouse Production Schema for Behavior Tracking & Session Replay Infrastructure
+
+CREATE TABLE IF NOT EXISTS events (
+    project_id         LowCardinality(String),
+    event_time         DateTime64(3, 'UTC'),
+    client_ts          Int64,
+    ingested_at        DateTime64(3, 'UTC') DEFAULT now64(3),
+
+    event_id           UUID,
+    seq_id             UInt32,
+    event_type         LowCardinality(String),
+    event_name         LowCardinality(String),
+
+    session_id         String,
+    tab_id             String,
+    anonymous_id       String,
+    user_id            String,
+
+    url                String,
+    url_path           LowCardinality(String),
+    referrer_domain    LowCardinality(String),
+    utm_source         LowCardinality(String),
+    utm_medium         LowCardinality(String),
+    utm_campaign       LowCardinality(String),
+
+    country            LowCardinality(String),
+    region             LowCardinality(String),
+    device_type        LowCardinality(String),
+    os_name            LowCardinality(String),
+    browser_name       LowCardinality(String),
+    release_version    LowCardinality(String),
+
+    active_duration_ms UInt32 DEFAULT 0,
+    max_scroll_pct     UInt8  DEFAULT 0,
+    http_status        UInt16 DEFAULT 0,
+    net_duration_ms    UInt32 DEFAULT 0,
+    trace_id           String DEFAULT '',
+    error_fingerprint  LowCardinality(String) DEFAULT '',
+    error_message      String DEFAULT '',
+
+    props_str          Map(String, String),
+    props_num          Map(String, Float64),
+
+    INDEX idx_session_id session_id TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_anon_id    anonymous_id TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_user_id    user_id TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_trace_id   trace_id TYPE bloom_filter(0.01) GRANULARITY 4
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (project_id, event_type, event_name, toStartOfHour(event_time), session_id, client_ts, seq_id)
+TTL toDateTime(event_time) + INTERVAL 180 DAY
+SETTINGS index_granularity = 8192;
+
+CREATE TABLE IF NOT EXISTS identity_mappings (
+    project_id        LowCardinality(String),
+    anonymous_id      String,
+    canonical_user_id String,
+    updated_at        DateTime64(3, 'UTC')
+)
+ENGINE = ReplacingMergeTree(updated_at)
+ORDER BY (project_id, anonymous_id);
+
+CREATE DICTIONARY IF NOT EXISTS identity_dict (
+    project_id        String,
+    anonymous_id      String,
+    canonical_user_id String
+)
+PRIMARY KEY project_id, anonymous_id
+SOURCE(CLICKHOUSE(TABLE 'identity_mappings'))
+LIFETIME(MIN 5 MAX 30)
+LAYOUT(COMPLEX_KEY_HASHED());
+
+CREATE TABLE IF NOT EXISTS sessions_agg (
+    project_id          LowCardinality(String),
+    session_id          String,
+    session_date        Date SimpleAggregateFunction(min, Date),
+    start_time          SimpleAggregateFunction(min, DateTime64(3, 'UTC')),
+    end_time            SimpleAggregateFunction(max, DateTime64(3, 'UTC')),
+    anonymous_id        SimpleAggregateFunction(any, String),
+    user_id             SimpleAggregateFunction(anyLast, String),
+    entry_path          AggregateFunction(argMin, String, DateTime64(3, 'UTC')),
+    exit_path           AggregateFunction(argMax, String, DateTime64(3, 'UTC')),
+    country             SimpleAggregateFunction(any, String),
+    device_type         SimpleAggregateFunction(any, String),
+    browser_name        SimpleAggregateFunction(any, String),
+    pv_count            SimpleAggregateFunction(sum, UInt64),
+    custom_event_count  SimpleAggregateFunction(sum, UInt64),
+    js_error_count      SimpleAggregateFunction(sum, UInt64),
+    api_error_count     SimpleAggregateFunction(sum, UInt64),
+    total_active_ms     SimpleAggregateFunction(sum, UInt64),
+    triggered_events    AggregateFunction(groupUniqArray(100), String)
+)
+ENGINE = AggregatingMergeTree
+PARTITION BY toYYYYMM(session_date)
+ORDER BY (project_id, session_date, session_id);
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS sessions_agg_mv TO sessions_agg AS
+SELECT
+    project_id,
+    session_id,
+    min(toDate(event_time)) AS session_date,
+    min(event_time) AS start_time,
+    max(event_time) AS end_time,
+    any(anonymous_id) AS anonymous_id,
+    anyLastIf(user_id, user_id != '') AS user_id,
+    argMinState(url_path, event_time) AS entry_path,
+    argMaxState(url_path, event_time) AS exit_path,
+    any(country) AS country,
+    any(device_type) AS device_type,
+    any(browser_name) AS browser_name,
+    sum(toUInt64(event_type = '$pageview')) AS pv_count,
+    sum(toUInt64(event_type = 'custom')) AS custom_event_count,
+    sum(toUInt64(event_type = '$error')) AS js_error_count,
+    sum(toUInt64(event_type = '$network' AND http_status >= 400)) AS api_error_count,
+    sum(toUInt64(active_duration_ms)) AS total_active_ms,
+    groupUniqArrayState(100)(event_name) AS triggered_events
+FROM events
+GROUP BY project_id, session_id;
+
+CREATE TABLE IF NOT EXISTS replay_chunks_meta (
+    project_id        LowCardinality(String),
+    session_id        String,
+    tab_id            String,
+    chunk_index       UInt32,
+    start_client_ts   Int64,
+    end_client_ts     Int64,
+    has_full_snapshot UInt8,
+    events_count      UInt32,
+    byte_size         UInt32,
+    object_key        String,
+    created_at        DateTime64(3, 'UTC') DEFAULT now64(3)
+)
+ENGINE = ReplacingMergeTree(created_at)
+PARTITION BY toYYYYMM(created_at)
+ORDER BY (project_id, session_id, tab_id, chunk_index, start_client_ts)
+TTL toDateTime(created_at) + INTERVAL 30 DAY;

@@ -1,0 +1,136 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { gzipSync, strToU8 } from 'fflate';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  createStorageFromEnv,
+  DEFAULT_DEMO_API_KEY,
+  type StorageRuntime,
+} from '@behavior-infra/storage';
+import { createIngestGatewayApp } from '../src/app.js';
+
+describe('@behavior-infra/ingest-gateway', () => {
+  let tmpDir: string;
+  let storage: StorageRuntime;
+
+  beforeAll(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'behavior-gw-test-'));
+    storage = await createStorageFromEnv({
+      STORAGE_DRIVER: 'sqlite',
+      BLOB_DRIVER: 'local',
+      QUEUE_DRIVER: 'direct',
+      LOCAL_DATA_DIR: tmpDir,
+      SQLITE_PATH: ':memory:',
+    });
+  });
+
+  afterAll(async () => {
+    await storage.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('ingests JSON, gzip, and sendBeacon text/plain batches, enforces auth/origin/cardinality guards, and stores replay chunks', async () => {
+    const { app } = createIngestGatewayApp({
+      storage,
+      maxDistinctEventNamesPerProject: 2,
+      disableRateLimit: true,
+    });
+
+    // 1. Invalid api_key -> 401
+    const unauth = await app.request('/v1/e', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        api_key: 'pk_invalid_key',
+        sent_at: Date.now(),
+        context: { anonymous_id: 'anon_001', session_id: 'sess_001', tab_id: 't1' },
+        events: [
+          {
+            event_id: '0193ce92-0100-7000-a001-000000000001',
+            seq_id: 1,
+            event_type: 'custom',
+            event_name: 'ev_1',
+            client_ts: Date.now(),
+            url: 'https://demo.local/',
+          },
+        ],
+      }),
+    });
+    expect(unauth.status).toBe(401);
+
+    // 2. Gzipped batch with 3 distinct custom event names -> 3rd gets remapped to $overflow_event
+    const now = Date.now();
+    const payload = JSON.stringify({
+      api_key: DEFAULT_DEMO_API_KEY,
+      sent_at: now,
+      context: { anonymous_id: 'anon_gz', session_id: 'sess_gz', tab_id: 't1' },
+      events: [
+        { event_id: '0193ce92-0100-7000-a001-000000000011', seq_id: 1, event_type: 'custom', event_name: 'ev_alpha', client_ts: now, url: 'https://demo.local/' },
+        { event_id: '0193ce92-0100-7000-a001-000000000012', seq_id: 2, event_type: 'custom', event_name: 'ev_beta', client_ts: now + 10, url: 'https://demo.local/' },
+        { event_id: '0193ce92-0100-7000-a001-000000000013', seq_id: 3, event_type: 'custom', event_name: 'ev_gamma_overflow', client_ts: now + 20, url: 'https://demo.local/' },
+      ],
+    });
+    const gzRes = await app.request('/v1/e', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'gzip',
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36',
+      },
+      body: gzipSync(strToU8(payload)),
+    });
+    expect(gzRes.status).toBe(202);
+
+    const timeline = await storage.analytics.getSessionTimeline('proj_demo', 'sess_gz');
+    expect(timeline.length).toBe(3);
+    expect(timeline[2].event_name).toBe('$overflow_event');
+    expect(timeline[2].props_str['$original_event_name']).toBe('ev_gamma_overflow');
+    expect(timeline[0].browser_name).toBe('Chrome');
+    expect(timeline[0].os_name).toBe('macOS');
+
+    // 3. Replay chunk upload (valid gzip vs invalid plain text)
+    const badReplay = await app.request('/v1/r', {
+      method: 'POST',
+      headers: {
+        'X-Api-Key': DEFAULT_DEMO_API_KEY,
+        'X-Session-Id': 'sess_gz',
+        'X-Tab-Id': 't1',
+        'X-Chunk-Index': '0',
+        'X-Start-Client-Ts': String(now),
+        'X-End-Client-Ts': String(now + 1000),
+        'X-Has-Full-Snapshot': '1',
+        'X-Events-Count': '2',
+      },
+      body: 'not-gzip',
+    });
+    expect(badReplay.status).toBe(400);
+
+    const goodReplayGz = gzipSync(
+      strToU8(JSON.stringify([{ type: 4, timestamp: now }, { type: 2, timestamp: now + 50 }]))
+    );
+    const goodReplay = await app.request('/v1/r', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/gzip',
+        'X-Api-Key': DEFAULT_DEMO_API_KEY,
+        'X-Session-Id': 'sess_gz',
+        'X-Tab-Id': 't1',
+        'X-Chunk-Index': '0',
+        'X-Start-Client-Ts': String(now),
+        'X-End-Client-Ts': String(now + 1000),
+        'X-Has-Full-Snapshot': '1',
+        'X-Events-Count': '2',
+      },
+      body: goodReplayGz,
+    });
+    expect(goodReplay.status).toBe(202);
+
+    // 4. Prometheus metrics reflect ingested counts
+    const metricsRes = await app.request('/metrics');
+    const metricsText = await metricsRes.text();
+    expect(metricsText).toContain('behavior_ingest_events_accepted_total 3');
+    expect(metricsText).toContain('behavior_ingest_overflow_events_total 1');
+    expect(metricsText).toContain('behavior_ingest_replay_chunks_total 1');
+  });
+});

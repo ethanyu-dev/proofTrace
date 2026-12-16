@@ -1,0 +1,43 @@
+import type {
+  AnalyticsStore,
+  ControlPlaneStore,
+  IngestQueueAdapter,
+  IngestQueueBatch,
+} from '../interfaces.js';
+
+/**
+ * Direct / Serverless Queue Adapter.
+ * On Vercel Serverless + ClickHouse, writes directly via ClickHouse HTTP with `async_insert=1`,
+ * letting ClickHouse buffer micro-batches server-side without requiring an external message broker.
+ */
+export class DirectAsyncQueueAdapter implements IngestQueueAdapter {
+  readonly mode = 'direct' as const;
+
+  constructor(
+    private readonly analytics: AnalyticsStore,
+    private readonly controlPlane: ControlPlaneStore,
+    private readonly useClickHouseAsyncInsert = true
+  ) {}
+
+  async enqueue(batch: IngestQueueBatch): Promise<void> {
+    const tasks: Array<Promise<unknown>> = [];
+    if (batch.events.length > 0) {
+      tasks.push(
+        this.analytics.insertEvents(batch.events, {
+          asyncInsert: this.useClickHouseAsyncInsert,
+        })
+      );
+    }
+    if (batch.identities.length > 0) {
+      tasks.push(this.analytics.upsertIdentityMappings(batch.identities));
+    }
+    if (batch.schemas.length > 0) {
+      tasks.push(this.controlPlane.upsertEventSchemas(batch.schemas));
+    }
+    await Promise.all(tasks);
+  }
+
+  async close(): Promise<void> {
+    // Nothing to close
+  }
+}

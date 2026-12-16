@@ -1,0 +1,6 @@
+apiVersion: v2
+name: behavior-infra
+description: Open-source User Behavior Tracking, Custom Events & rrweb Session Replay Infrastructure
+type: application
+version: 1.0.0
+appVersion: "1.0.0"

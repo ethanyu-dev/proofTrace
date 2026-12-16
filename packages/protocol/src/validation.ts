@@ -1,0 +1,143 @@
+import { z } from 'zod';
+import { truncateString } from './privacy.js';
+
+export const MAX_EVENTS_PER_BATCH = 200;
+export const MAX_PROPS_KEYS = 64;
+export const MAX_PROP_STRING_LENGTH = 2048;
+export const MAX_EVENT_NAME_LENGTH = 128;
+export const MAX_EVENT_BATCH_BYTES = 512 * 1024; // 512 KB
+export const MAX_REPLAY_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB compressed
+export const MAX_REPLAY_DECOMPRESSED_BYTES = 15 * 1024 * 1024; // 15 MB zip-bomb guard
+
+export const EventTypeSchema = z.enum([
+  '$pageview',
+  '$pageleave',
+  'custom',
+  '$error',
+  '$network',
+  '$identify',
+]);
+
+export const EventContextSchema = z.object({
+  anonymous_id: z.string().min(4).max(128),
+  user_id: z.string().max(128).optional().default(''),
+  session_id: z.string().min(4).max(128),
+  tab_id: z.string().min(1).max(64).default('default'),
+  release: z.string().max(128).optional().default(''),
+  locale: z.string().max(32).optional().default(''),
+  timezone: z.string().max(64).optional().default(''),
+  referrer: z.string().max(2048).optional().default(''),
+  screen: z
+    .object({
+      w: z.number().int().min(0).max(20000),
+      h: z.number().int().min(0).max(20000),
+      dpr: z.number().min(0).max(10).optional(),
+    })
+    .optional(),
+  utm: z
+    .object({
+      source: z.string().max(128).optional(),
+      medium: z.string().max(128).optional(),
+      campaign: z.string().max(128).optional(),
+      term: z.string().max(128).optional(),
+      content: z.string().max(128).optional(),
+    })
+    .optional(),
+});
+
+export const RawTelemetryEventSchema = z.object({
+  event_id: z.string().min(8).max(64),
+  seq_id: z.number().int().min(0).max(2_147_483_647),
+  event_type: EventTypeSchema,
+  event_name: z.string().min(1).max(MAX_EVENT_NAME_LENGTH),
+  client_ts: z.number().finite(),
+  url: z.string().max(4096).default(''),
+  path: z.string().max(1024).optional(),
+  referrer_page: z.string().max(1024).optional(),
+  active_duration_ms: z.number().min(0).max(86_400_000).optional(),
+  max_scroll_pct: z.number().min(0).max(100).optional(),
+  http_status: z.number().int().min(0).max(999).optional(),
+  net_duration_ms: z.number().min(0).max(3_600_000).optional(),
+  trace_id: z.string().max(128).optional(),
+  error_fingerprint: z.string().max(128).optional(),
+  error_message: z.string().max(2048).optional(),
+  props: z.record(z.string(), z.unknown()).optional(),
+});
+
+export const BatchEnvelopeSchema = z.object({
+  api_key: z.string().min(6).max(128),
+  sdk: z
+    .object({
+      name: z.string().max(64),
+      version: z.string().max(32),
+    })
+    .optional(),
+  sent_at: z.number().finite(),
+  context: EventContextSchema,
+  events: z.array(RawTelemetryEventSchema).min(1).max(MAX_EVENTS_PER_BATCH),
+});
+
+export const ReplayChunkHeadersSchema = z.object({
+  api_key: z.string().min(6).max(128),
+  session_id: z.string().min(4).max(128),
+  tab_id: z.string().min(1).max(64).default('default'),
+  chunk_index: z.coerce.number().int().min(0).max(100_000),
+  start_client_ts: z.coerce.number().finite(),
+  end_client_ts: z.coerce.number().finite(),
+  has_full_snapshot: z
+    .union([z.literal('1'), z.literal('0'), z.literal('true'), z.literal('false')])
+    .transform((v) => v === '1' || v === 'true'),
+  events_count: z.coerce.number().int().min(1).max(50_000),
+});
+
+/**
+ * Splits arbitrary dynamic properties into ClickHouse-optimized typed maps
+ * (`props_str` and `props_num`) while enforcing cardinality & string length guardrails.
+ */
+export function sanitizeProperties(rawProps?: Record<string, unknown>): {
+  props_str: Record<string, string>;
+  props_num: Record<string, number>;
+  discovered: Array<{ key: string; value_type: 'string' | 'number' | 'boolean' }>;
+} {
+  const props_str: Record<string, string> = {};
+  const props_num: Record<string, number> = {};
+  const discovered: Array<{ key: string; value_type: 'string' | 'number' | 'boolean' }> = [];
+
+  if (!rawProps || typeof rawProps !== 'object') {
+    return { props_str, props_num, discovered };
+  }
+
+  let count = 0;
+  for (const [rawKey, val] of Object.entries(rawProps)) {
+    if (count >= MAX_PROPS_KEYS) break;
+    if (val === undefined || val === null) continue;
+
+    const key = rawKey.trim().slice(0, 128);
+    if (!key) continue;
+
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      props_num[key] = val;
+      discovered.push({ key, value_type: 'number' });
+      count++;
+    } else if (typeof val === 'boolean') {
+      props_str[key] = val ? 'true' : 'false';
+      props_num[key] = val ? 1 : 0;
+      discovered.push({ key, value_type: 'boolean' });
+      count++;
+    } else if (typeof val === 'string') {
+      props_str[key] = truncateString(val, MAX_PROP_STRING_LENGTH);
+      discovered.push({ key, value_type: 'string' });
+      count++;
+    } else {
+      try {
+        props_str[key] = truncateString(JSON.stringify(val), MAX_PROP_STRING_LENGTH);
+        discovered.push({ key, value_type: 'string' });
+        count++;
+      } catch {
+        // Ignore unserializable objects
+      }
+    }
+  }
+
+  return { props_str, props_num, discovered };
+}

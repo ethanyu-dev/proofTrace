@@ -1,0 +1,111 @@
+import { describe, expect, it } from 'vitest';
+import {
+  BatchEnvelopeSchema,
+  calibrateEventTimestamp,
+  computeReplaySeekOffsetMs,
+  maskIpAddress,
+  MAX_PROPS_KEYS,
+  sanitizeProperties,
+  sanitizeUrl,
+} from '../src/index.js';
+
+describe('@behavior-infra/protocol', () => {
+  it('calibrates skewed client clocks while preserving accurate clocks', () => {
+    const serverRecvTs = 1_765_856_215_000;
+
+    // 1. Accurate client clock (within 5s tolerance) -> keeps clientTs
+    const accurate = calibrateEventTimestamp({
+      clientTs: serverRecvTs - 2000,
+      sentAt: serverRecvTs - 100,
+      serverRecvTs,
+    });
+    expect(accurate).toBe(serverRecvTs - 2000);
+
+    // 2. Client clock is 2 hours fast -> reconstructs true UTC using (sentAt - clientTs)
+    const twoHours = 2 * 3600 * 1000;
+    const skewedFast = calibrateEventTimestamp({
+      clientTs: serverRecvTs + twoHours - 3500,
+      sentAt: serverRecvTs + twoHours,
+      serverRecvTs,
+    });
+    expect(skewedFast).toBe(serverRecvTs - 3500);
+  });
+
+  it('computes rrweb seek offset with 2s preroll and floors at 0', () => {
+    expect(
+      computeReplaySeekOffsetMs({
+        targetEventClientTs: 100_000 + 12_500,
+        replayStartClientTs: 100_000,
+      })
+    ).toBe(10_500);
+
+    expect(
+      computeReplaySeekOffsetMs({
+        targetEventClientTs: 100_000 + 800,
+        replayStartClientTs: 100_000,
+      })
+    ).toBe(0);
+
+    expect(
+      computeReplaySeekOffsetMs({
+        targetEventClientTs: 100_000,
+        replayStartClientTs: 0,
+      })
+    ).toBe(-1);
+  });
+
+  it('redacts sensitive query parameters and masks IPv4/IPv6 addresses', () => {
+    const clean = sanitizeUrl(
+      'https://app.example.com/reset?token=secret123&page=2&password=abc&utm_source=x'
+    );
+    expect(clean.path).toBe('/reset');
+    expect(clean.url).toContain('token=%5BREDACTED%5D');
+    expect(clean.url).toContain('password=%5BREDACTED%5D');
+    expect(clean.url).toContain('page=2');
+    expect(clean.url).toContain('utm_source=x');
+
+    expect(maskIpAddress('203.0.113.42, 10.0.0.1')).toBe('203.0.113.0');
+    expect(maskIpAddress('2001:0db8:85a3:0000:0000:8a2e:0370:7334')).toBe('2001:0db8:85a3::');
+  });
+
+  it('splits custom properties into props_str/props_num and enforces 64-key guardrail', () => {
+    const huge: Record<string, unknown> = {
+      price: 199.5,
+      is_vip: true,
+      note: 'x'.repeat(3000),
+    };
+    for (let i = 0; i < 80; i++) {
+      huge[`k_${i}`] = `v_${i}`;
+    }
+
+    const { props_str, props_num, discovered } = sanitizeProperties(huge);
+    expect(props_num.price).toBe(199.5);
+    expect(props_str.is_vip).toBe('true');
+    expect(props_num.is_vip).toBe(1);
+    expect(props_str.note.length).toBeLessThanOrEqual(2048);
+    expect(discovered.length).toBe(MAX_PROPS_KEYS);
+  });
+
+  it('validates BatchEnvelopeSchema strictly', () => {
+    const ok = BatchEnvelopeSchema.safeParse({
+      api_key: 'pk_demo_123456',
+      sent_at: Date.now(),
+      context: {
+        anonymous_id: 'anon_1234',
+        session_id: 'sess_1234',
+        tab_id: 'tab_1',
+      },
+      events: [
+        {
+          event_id: '0193ce92-0100-7000-a001-000000000001',
+          seq_id: 1,
+          event_type: 'custom',
+          event_name: 'submit_order',
+          client_ts: Date.now(),
+          url: 'https://shop.example.com/checkout',
+        },
+      ],
+    });
+    expect(ok.success).toBe(true);
+  });
+});

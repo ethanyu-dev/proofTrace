@@ -1,0 +1,22 @@
+{
+  "name": "@behavior-infra/sdk-web",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsup && tsc --emitDeclarationOnly",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@behavior-infra/protocol": "workspace:*",
+    "fflate": "^0.8.4",
+    "rrweb": "^2.4.0"
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "name": "behavior-infra",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Open-source user behavior tracking, custom events, error/network correlation, and rrweb session replay infrastructure",
+  "packageManager": "pnpm@11.28.10",
+  "scripts": {
+    "build": "pnpm -r --workspace-concurrency=1 run build",
+    "typecheck": "pnpm -r run typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "dev:api": "pnpm --filter @behavior-infra/console-api run dev:all",
+    "dev:console": "pnpm --filter @behavior-infra/web-console run dev",
+    "dev:demo": "pnpm --filter @behavior-infra/demo-site run dev",
+    "dev": "pnpm --parallel --filter @behavior-infra/console-api --filter @behavior-infra/web-console --filter @behavior-infra/demo-site run dev"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "jsdom": "^31.3.0",
+    "tsup": "^9.0.0",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

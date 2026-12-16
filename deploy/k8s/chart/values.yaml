@@ -1,0 +1,48 @@
+gateway:
+  image: ghcr.io/ethanyu-dev/behavior-infra-gateway:latest
+  replicas: 2
+  port: 4001
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 12
+    targetCPUUtilizationPercentage: 65
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+
+worker:
+  image: ghcr.io/ethanyu-dev/behavior-infra-worker:latest
+  replicas: 2
+  batchFlushSize: 2000
+  batchFlushMs: 1500
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+
+console:
+  image: ghcr.io/ethanyu-dev/behavior-infra-console:latest
+  replicas: 2
+
+config:
+  storageDriver: clickhouse
+  queueDriver: redis
+  blobDriver: s3
+  clickhouseUrl: "http://clickhouse:8123"
+  redisUrl: "redis://redis:6379"
+  s3Endpoint: "http://minio:9000"
+  s3Bucket: "behavior-replays"
+  s3Region: "us-east-1"
+
+secrets:
+  databaseUrl: "postgres://postgres:postgres@postgres:5432/behavior_infra"
+  s3AccessKeyId: "minioadmin"
+  s3SecretAccessKey: "minioadmin"

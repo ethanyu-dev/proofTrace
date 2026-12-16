@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-worker
+spec:
+  replicas: {{ .Values.worker.replicas }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-worker
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-worker
+    spec:
+      containers:
+        - name: ingest-worker
+          image: {{ .Values.worker.image }}
+          env:
+            - name: STORAGE_DRIVER
+              value: "{{ .Values.config.storageDriver }}"
+            - name: QUEUE_DRIVER
+              value: "redis"
+            - name: CLICKHOUSE_URL
+              value: "{{ .Values.config.clickhouseUrl }}"
+            - name: REDIS_URL
+              value: "{{ .Values.config.redisUrl }}"
+            - name: BATCH_FLUSH_SIZE
+              value: "{{ .Values.worker.batchFlushSize }}"
+            - name: BATCH_FLUSH_MS
+              value: "{{ .Values.worker.batchFlushMs }}"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: databaseUrl
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .Release.Name }}-secrets
+type: Opaque
+stringData:
+  databaseUrl: {{ .Values.secrets.databaseUrl | quote }}
+  s3AccessKeyId: {{ .Values.secrets.s3AccessKeyId | quote }}
+  s3SecretAccessKey: {{ .Values.secrets.s3SecretAccessKey | quote }}

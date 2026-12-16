@@ -1,0 +1,36 @@
+# Multi-stage Dockerfile for Ingest Gateway / Unified API (Railway & Kubernetes)
+FROM node:26-alpine AS builder
+WORKDIR /app
+RUN corepack enable && corepack prepare pnpm@11.28.10 --activate
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY packages/design-tokens/package.json packages/design-tokens/
+COPY packages/protocol/package.json packages/protocol/
+COPY packages/storage/package.json packages/storage/
+COPY packages/sdk-web/package.json packages/sdk-web/
+COPY apps/ingest-gateway/package.json apps/ingest-gateway/
+COPY apps/ingest-worker/package.json apps/ingest-worker/
+COPY apps/console-api/package.json apps/console-api/
+COPY apps/web-console/package.json apps/web-console/
+COPY apps/demo-site/package.json apps/demo-site/
+
+RUN pnpm install --frozen-lockfile --filter . --filter @behavior-infra/ingest-gateway... --filter @behavior-infra/console-api...
+
+COPY packages/protocol packages/protocol
+COPY packages/storage packages/storage
+COPY apps/ingest-gateway apps/ingest-gateway
+COPY apps/console-api apps/console-api
+
+RUN pnpm --filter @behavior-infra/protocol build \
+ && pnpm --filter @behavior-infra/storage build \
+ && pnpm --filter @behavior-infra/ingest-gateway build \
+ && pnpm --filter @behavior-infra/console-api build
+
+FROM node:26-alpine AS runner
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=4000
+COPY --from=builder /app ./
+
+EXPOSE 4000
+CMD ["node", "apps/ingest-gateway/dist/server.js"]

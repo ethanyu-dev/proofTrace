@@ -1,0 +1,29 @@
+# Multi-stage Dockerfile for Web Console SPA (served via lightweight nginx)
+FROM node:26-alpine AS builder
+WORKDIR /app
+RUN corepack enable && corepack prepare pnpm@11.28.10 --activate
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY packages/design-tokens/package.json packages/design-tokens/
+COPY packages/protocol/package.json packages/protocol/
+COPY packages/storage/package.json packages/storage/
+COPY packages/sdk-web/package.json packages/sdk-web/
+COPY apps/ingest-gateway/package.json apps/ingest-gateway/
+COPY apps/ingest-worker/package.json apps/ingest-worker/
+COPY apps/console-api/package.json apps/console-api/
+COPY apps/web-console/package.json apps/web-console/
+COPY apps/demo-site/package.json apps/demo-site/
+
+RUN pnpm install --frozen-lockfile --filter . --filter @behavior-infra/web-console...
+
+COPY packages/design-tokens packages/design-tokens
+COPY packages/protocol packages/protocol
+COPY apps/web-console apps/web-console
+
+RUN pnpm --filter @behavior-infra/protocol build \
+ && pnpm --filter @behavior-infra/web-console build
+
+FROM nginx:stable-alpine AS runner
+COPY --from=builder /app/apps/web-console/dist /usr/share/nginx/html
+RUN printf 'server {\n  listen 80;\n  root /usr/share/nginx/html;\n  index index.html;\n  location /api/ { proxy_pass http://console-api:4000; }\n  location /v1/  { proxy_pass http://ingest-gateway:4001; }\n  location /     { try_files $uri $uri/ /index.html; }\n}\n' > /etc/nginx/conf.d/default.conf
+EXPOSE 80
