@@ -117,3 +117,4 @@ PROOFTRACE_ADMIN_OPEN_IDS=ou_xxx,ou_yyy         # 管理员 open_id / union_id�
 
 - **[.github/workflows/ci.yml](./.github/workflows/ci.yml)**：PR 与 `main` 分支自动执行 Monorepo 全量构建、TypeScript 7 类型检查、Vitest 5 单元与真实 Redis 8 Streams 集成测试、Helm Chart 校验，以及三大生产 Dockerfile 镜像构建验证。
 - **[.github/workflows/release-images.yml](./.github/workflows/release-images.yml)**：推送 `v*.*.*` 标签或手动触发时，自动构建并推送 `linux/amd64` + `linux/arm64` 多架构生产镜像至 GitHub Container Registry (`ghcr.io/ethanyu-dev/prooftrace-*`)。
+- **[.github/workflows/release-npm.yml](./.github/workflows/release-npm.yml)**：手动触发 `Release npm Packages`，按拓扑顺序对 `@prooftrace/protocol` 与 `@prooftrace/sdk-web` 执行 lockstep 版本同步、离线解包与隔离消费者 TypeScript 验收、`dry_run` 演练、npm 发布（需在仓库配置 `NPM_TOKEN` Secret）以及 `dist.integrity` SRI 回读校验与不可变 `sdk-v<version>` GitHub Release。

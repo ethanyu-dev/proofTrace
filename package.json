@@ -10,6 +10,8 @@
     "typecheck": "pnpm -r run typecheck",
     "test": "vitest run",
     "test:watch": "vitest",
+    "verify:npm": "node scripts/verify-npm-packages.mjs",
+    "release:prepare": "node scripts/prepare-npm-release.mjs",
     "dev:api": "pnpm --filter @prooftrace/console-api run dev:all",
     "dev:console": "pnpm --filter @prooftrace/web-console run dev",
     "dev:demo": "pnpm --filter @prooftrace/demo-site run dev",

@@ -1,0 +1,167 @@
+name: Release npm Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Target SemVer version (e.g. 0.1.0 or 0.1.0-alpha.1, without leading v)'
+        required: true
+        type: string
+      dist_tag:
+        description: 'npm dist-tag (prerelease versions cannot use latest)'
+        required: true
+        type: choice
+        default: latest
+        options:
+          - latest
+          - next
+          - alpha
+      dry_run:
+        description: 'Run full build, offline pack audit & registry duplicate check without pushing to npm or creating a GitHub Release'
+        required: true
+        type: boolean
+        default: true
+      resume_partial:
+        description: 'Resume a partially published release after verifying byte-for-byte parity with already-published tarballs'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prooftrace-npm-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  verify-and-pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Guard release branch & parameters
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          GITHUB_REF_NAME_CHECK: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" != "true" ] && [ "$GITHUB_REF_NAME_CHECK" != "refs/heads/main" ]; then
+            echo "Production npm release must run from main branch (current: $GITHUB_REF_NAME_CHECK)" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+
+      - name: Ensure target Git tag does not already exist
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          tag="sdk-v${RELEASE_VERSION}"
+          if gh api "repos/${RELEASE_REPOSITORY}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+            echo "Tag ${tag} already exists; refusing to overwrite published release" >&2
+            exit 1
+          fi
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Sync lockstep package versions & validate dist-tag
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_DIST_TAG: ${{ inputs.dist_tag }}
+        run: node scripts/prepare-npm-release.mjs --version "$RELEASE_VERSION" --dist-tag "$RELEASE_DIST_TAG"
+
+      - name: Build, typecheck & run unit tests
+        run: |
+          pnpm build
+          pnpm typecheck
+          pnpm test
+
+      - name: Pack & verify isolated external consumer install + TypeScript types
+        run: node scripts/verify-npm-packages.mjs --pack-dir .prooftrace-release --skip-build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prooftrace-npm-release-${{ inputs.version }}
+          path: .prooftrace-release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [verify-and-pack]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: prooftrace-npm-release-${{ inputs.version }}
+          path: release
+
+      - name: Verify tarball SHA-256 checksums
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum --check SHA256SUMS)
+
+      - name: Publish public npm packages & verify registry dist.integrity
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_DIST_TAG: ${{ inputs.dist_tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RESUME_PARTIAL: ${{ inputs.resume_partial }}
+        run: |
+          set -euo pipefail
+          args=(
+            --pack-dir release
+            --version "$RELEASE_VERSION"
+            --dist-tag "$RELEASE_DIST_TAG"
+            --summary-file release/summary.md
+          )
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          if [ "$RESUME_PARTIAL" = "true" ]; then
+            args+=(--resume-partial)
+          fi
+          node scripts/publish-npm-packages.mjs "${args[@]}"
+          cat release/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create immutable sdk-v<version> Git tag & GitHub Release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_COMMIT: ${{ github.sha }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          tag="sdk-v${RELEASE_VERSION}"
+          flags=(--target "$RELEASE_COMMIT" --title "$tag" --notes-file release/summary.md)
+          if [[ "$RELEASE_VERSION" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$tag" release/*.tgz release/SHA256SUMS \
+            --repo "$RELEASE_REPOSITORY" \
+            "${flags[@]}"
