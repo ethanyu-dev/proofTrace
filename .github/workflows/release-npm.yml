@@ -90,12 +90,12 @@ jobs:
           pnpm test
 
       - name: Pack & verify isolated external consumer install + TypeScript types
-        run: node scripts/verify-npm-packages.mjs --pack-dir .prooftrace-release --skip-build
+        run: node scripts/verify-npm-packages.mjs --pack-dir release-artifacts --skip-build
 
       - uses: actions/upload-artifact@v4
         with:
           name: prooftrace-npm-release-${{ inputs.version }}
-          path: .prooftrace-release/*
+          path: release-artifacts/*
           if-no-files-found: error
           retention-days: 7
 
