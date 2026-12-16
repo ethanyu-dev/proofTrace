@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   Check,
+  Clock,
   Copy,
   GitBranch,
   Moon,
@@ -12,6 +13,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Sun,
   Trash2,
   UserCheck,
@@ -26,6 +28,7 @@ import type {
   ProjectConfig,
   SessionSummary,
   TimelineEvent,
+  UserActivitySummary,
 } from '@prooftrace/protocol';
 import {
   consoleApi,
@@ -35,8 +38,10 @@ import {
 } from './api';
 import { ReplayViewer } from './ReplayViewer';
 import { BrandLogo } from './BrandLogo';
+import { formatDuration, ModuleAnalyticsView } from './ModuleAnalyticsView';
+import { AgentWorkbenchView } from './AgentWorkbenchView';
 
-type TabKey = 'overview' | 'sessions' | 'user' | 'funnel';
+type TabKey = 'overview' | 'analytics' | 'sessions' | 'user' | 'funnel' | 'agent';
 type TimelineFilter = 'all' | 'custom' | 'errors' | 'nav';
 type ThemeMode = 'dark' | 'light';
 
@@ -108,6 +113,8 @@ export const App: React.FC = () => {
   // User Identity Stitching View
   const [actorInput, setActorInput] = useState('');
   const [actorData, setActorData] = useState<ActorTimelineResponse | null>(null);
+  const [actorSummary, setActorSummary] = useState<UserActivitySummary | null>(null);
+  const [agentNarrativeActor, setAgentNarrativeActor] = useState('');
 
   // Funnel Builder
   const [funnelSteps, setFunnelSteps] = useState<FunnelStepInput[]>(DEFAULT_FUNNEL_STEPS);
@@ -202,10 +209,20 @@ export const App: React.FC = () => {
 
   const openActorProfile = async (actorId: string) => {
     if (!actorId.trim()) return;
-    setActorInput(actorId);
+    const cleanId = actorId.trim();
+    setActorInput(cleanId);
     setTab('user');
-    const res = await consoleApi.getActorTimeline(projectId, actorId.trim());
-    setActorData(res);
+    const [tlRes, sumRes] = await Promise.all([
+      consoleApi.getActorTimeline(projectId, cleanId),
+      consoleApi.getUserActivitySummary(projectId, cleanId, 24 * 30).catch(() => ({ summary: null })),
+    ]);
+    setActorData(tlRes);
+    setActorSummary(sumRes.summary);
+  };
+
+  const openAgentNarrative = (actorId: string) => {
+    setAgentNarrativeActor(actorId);
+    setTab('agent');
   };
 
   const executeFunnel = useCallback(async () => {
@@ -244,7 +261,15 @@ export const App: React.FC = () => {
     if (timelineFilter === 'errors') {
       return ev.event_type === '$error' || (ev.event_type === '$network' && (ev.http_status >= 400 || ev.http_status === 0));
     }
-    if (timelineFilter === 'nav') return ev.event_type === '$pageview' || ev.event_type === '$pageleave' || ev.event_type === '$identify';
+    if (timelineFilter === 'nav') {
+      return (
+        ev.event_type === '$pageview' ||
+        ev.event_type === '$pageleave' ||
+        ev.event_type === '$subview' ||
+        ev.event_type === '$heartbeat' ||
+        ev.event_type === '$identify'
+      );
+    }
     return true;
   });
 
@@ -350,6 +375,14 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
+            className={`v-tab ${tab === 'analytics' ? 'active' : ''}`}
+            onClick={() => setTab('analytics')}
+          >
+            <Clock size={14} />
+            <span>停留与模块耗时</span>
+          </button>
+          <button
+            type="button"
             className={`v-tab ${tab === 'sessions' ? 'active' : ''}`}
             onClick={() => setTab('sessions')}
           >
@@ -374,6 +407,14 @@ export const App: React.FC = () => {
           >
             <GitBranch size={14} />
             <span>自定义转化漏斗</span>
+          </button>
+          <button
+            type="button"
+            className={`v-tab ${tab === 'agent' ? 'active' : ''}`}
+            onClick={() => setTab('agent')}
+          >
+            <Sparkles size={14} />
+            <span>Agent 分析台 / MCP</span>
           </button>
         </nav>
       </header>
@@ -911,12 +952,13 @@ export const App: React.FC = () => {
                           </span>
                         </div>
 
-                        {ev.event_type === '$pageleave' && (
+                        {(ev.event_type === '$pageleave' || ev.event_type === '$heartbeat') && (
                           <div
                             className="tabular-nums"
                             style={{ fontSize: 12, color: 'var(--ds-gray-900)', marginTop: 5, paddingLeft: 13 }}
                           >
-                            活跃停留 <strong style={{ color: 'var(--ds-gray-1000)' }}>{(ev.active_duration_ms / 1000).toFixed(1)}s</strong>
+                            {ev.event_type === '$heartbeat' ? '活跃切片' : '活跃停留'}{' '}
+                            <strong style={{ color: 'var(--ds-gray-1000)' }}>{(ev.active_duration_ms / 1000).toFixed(1)}s</strong>
                             {' · '}最大滚动 <strong style={{ color: 'var(--ds-gray-1000)' }}>{ev.max_scroll_pct}%</strong>
                           </div>
                         )}
@@ -1012,6 +1054,60 @@ export const App: React.FC = () => {
             </div>
 
             {actorData ? (
+              <>
+                {actorSummary && (
+                  <section className="v-kpi-strip" style={{ marginBottom: 16 }}>
+                    <div className="v-kpi-cell">
+                      <div className="v-kpi-label">
+                        <span>去重活跃总时长 (30d)</span>
+                        <span className="g-dot g-dot-green" />
+                      </div>
+                      <div className="v-kpi-value tabular-nums">
+                        {formatDuration(actorSummary.deduped_active_ms)}
+                      </div>
+                      <div className="v-kpi-sub">
+                        总会话跨度 {formatDuration(actorSummary.wall_span_ms)}
+                      </div>
+                    </div>
+                    <div className="v-kpi-cell">
+                      <div className="v-kpi-label">
+                        <span>活跃天数 / 会话数</span>
+                        <span className="g-dot g-dot-purple" />
+                      </div>
+                      <div className="v-kpi-value tabular-nums">
+                        {actorSummary.active_days} 天 / {actorSummary.session_count}
+                      </div>
+                      <div className="v-kpi-sub">{actorSummary.pageview_count} 次模块访问</div>
+                    </div>
+                    <div className="v-kpi-cell">
+                      <div className="v-kpi-label">
+                        <span>写操作 / 失败数</span>
+                        <span className="g-dot g-dot-blue" />
+                      </div>
+                      <div className="v-kpi-value tabular-nums">
+                        {actorSummary.write_action_count}{' '}
+                        <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--ds-amber-900)' }}>
+                          / {actorSummary.write_error_count} 败
+                        </span>
+                      </div>
+                      <div className="v-kpi-sub">AI 工具调用 {actorSummary.ai_tool_call_count} 次</div>
+                    </div>
+                    <div className="v-kpi-cell">
+                      <div className="v-kpi-label">
+                        <span>Top 耗时模块</span>
+                        <span className="g-dot g-dot-gray" />
+                      </div>
+                      <div className="geist-mono" style={{ fontSize: 12.5, fontWeight: 600, marginTop: 4 }}>
+                        {actorSummary.top_modules[0]?.module_key || '—'}
+                      </div>
+                      <div className="v-kpi-sub">
+                        {actorSummary.top_modules[0]
+                          ? formatDuration(actorSummary.top_modules[0].active_ms)
+                          : '无停留记录'}
+                      </div>
+                    </div>
+                  </section>
+                )}
               <section className="g-card" style={{ overflow: 'hidden' }}>
                 <div className="v-card-head">
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -1084,6 +1180,7 @@ export const App: React.FC = () => {
                   </tbody>
                 </table>
               </section>
+              </>
             ) : (
               <section className="g-card">
                 <div className="v-empty">
@@ -1268,6 +1365,23 @@ export const App: React.FC = () => {
               </section>
             )}
           </>
+        )}
+
+        {/* ==================== MODULE & DWELL ANALYTICS VIEW ==================== */}
+        {tab === 'analytics' && (
+          <ModuleAnalyticsView
+            projectId={projectId}
+            onInspectActor={(aid) => void openActorProfile(aid)}
+            onInspectNarrative={(aid) => openAgentNarrative(aid)}
+          />
+        )}
+
+        {/* ==================== AGENT WORKBENCH & MCP VIEW ==================== */}
+        {tab === 'agent' && (
+          <AgentWorkbenchView
+            projectId={projectId}
+            initialNarrativeActorId={agentNarrativeActor}
+          />
         )}
       </main>
     </div>

@@ -11,20 +11,37 @@ function openNodeSqlite(dbPath: string): NodeDatabaseSync {
 }
 import {
   computeReplaySeekOffsetMs,
+  type CohortCompareRequest,
+  type CohortCompareResult,
   type EventSchemaEntry,
   type FunnelDropoffError,
   type FunnelRequest,
   type FunnelResult,
   type FunnelStepResult,
   type IdentityMapping,
+  type ModuleUsageReport,
   type NormalizedEvent,
   type OverviewMetrics,
   type ProjectConfig,
+  type ProjectSemanticCatalog,
+  type ReadonlyQueryResult,
   type ReplayChunkMeta,
   type ReplayMode,
+  type SessionNarrativeResult,
   type SessionSummary,
   type TimelineEvent,
+  type UserActivitySummary,
 } from '@prooftrace/protocol';
+import {
+  buildSessionNarrative,
+  computeCohortComparison,
+  computeModuleUsageReport,
+  computeUserActivitySummaries,
+  type AnalyticsEventRow,
+  type ModuleUsageQueryFilter,
+  type UserActivityQueryFilter,
+} from '../analytics-compute.js';
+import { prepareSafeReadonlySql } from '../safe-sql.js';
 import type {
   AnalyticsStore,
   ControlPlaneStore,
@@ -78,6 +95,12 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         value_type TEXT NOT NULL,
         last_seen_at TEXT NOT NULL,
         PRIMARY KEY (project_id, event_name, prop_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS project_semantic_catalogs (
+        project_id TEXT PRIMARY KEY,
+        catalog_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS events (
@@ -268,6 +291,38 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       .prepare('SELECT COUNT(DISTINCT event_name) AS cnt FROM event_schema_registry WHERE project_id = ?')
       .get(projectId) as { cnt?: number } | undefined;
     return Number(row?.cnt ?? 0);
+  }
+
+  async getProjectSemanticCatalog(projectId: string): Promise<ProjectSemanticCatalog | null> {
+    const row = this.db
+      .prepare('SELECT catalog_json FROM project_semantic_catalogs WHERE project_id = ? LIMIT 1')
+      .get(projectId) as { catalog_json?: string } | undefined;
+    if (!row?.catalog_json) return null;
+    try {
+      return JSON.parse(row.catalog_json) as ProjectSemanticCatalog;
+    } catch {
+      return null;
+    }
+  }
+
+  async upsertProjectSemanticCatalog(
+    projectId: string,
+    catalog: ProjectSemanticCatalog
+  ): Promise<ProjectSemanticCatalog> {
+    const normalized: ProjectSemanticCatalog = {
+      ...catalog,
+      project_id: projectId,
+      updated_at: catalog.updated_at || new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        `INSERT INTO project_semantic_catalogs (project_id, catalog_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(project_id)
+         DO UPDATE SET catalog_json = excluded.catalog_json, updated_at = excluded.updated_at`
+      )
+      .run(projectId, JSON.stringify(normalized), normalized.updated_at);
+    return normalized;
   }
 
   // ==================== AnalyticsStore ====================
@@ -824,6 +879,173 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       object_key: String(r.object_key),
       created_at: String(r.created_at),
     }));
+  }
+
+  private queryAnalyticsRows(
+    projectId: string,
+    fromTsMs: number,
+    toTsMs: number,
+    actorId?: string
+  ): AnalyticsEventRow[] {
+    const sql = actorId
+      ? `SELECT e.*, COALESCE(NULLIF(e.user_id, ''), m.canonical_user_id, e.anonymous_id) AS resolved_actor_id
+         FROM events e
+         LEFT JOIN identity_mappings m
+           ON e.project_id = m.project_id AND e.anonymous_id = m.anonymous_id
+         WHERE e.project_id = ? AND e.event_time_ms >= ? AND e.event_time_ms <= ?
+           AND COALESCE(NULLIF(e.user_id, ''), m.canonical_user_id, e.anonymous_id) = ?
+         ORDER BY e.client_ts ASC, e.seq_id ASC`
+      : `SELECT e.*, COALESCE(NULLIF(e.user_id, ''), m.canonical_user_id, e.anonymous_id) AS resolved_actor_id
+         FROM events e
+         LEFT JOIN identity_mappings m
+           ON e.project_id = m.project_id AND e.anonymous_id = m.anonymous_id
+         WHERE e.project_id = ? AND e.event_time_ms >= ? AND e.event_time_ms <= ?
+         ORDER BY e.client_ts ASC, e.seq_id ASC`;
+
+    const rows = (
+      actorId
+        ? this.db.prepare(sql).all(projectId, fromTsMs, toTsMs, actorId)
+        : this.db.prepare(sql).all(projectId, fromTsMs, toTsMs)
+    ) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      event_id: String(r.event_id),
+      seq_id: Number(r.seq_id),
+      event_time: String(r.event_time),
+      event_time_ms: Number(r.event_time_ms),
+      client_ts: Number(r.client_ts),
+      event_type: String(r.event_type),
+      event_name: String(r.event_name),
+      session_id: String(r.session_id),
+      tab_id: String(r.tab_id),
+      anonymous_id: String(r.anonymous_id),
+      user_id: String(r.user_id ?? ''),
+      resolved_actor_id: String(r.resolved_actor_id),
+      url: String(r.url ?? ''),
+      url_path: String(r.url_path ?? '/'),
+      release_version: String(r.release_version ?? ''),
+      active_duration_ms: Number(r.active_duration_ms ?? 0),
+      max_scroll_pct: Number(r.max_scroll_pct ?? 0),
+      http_status: Number(r.http_status ?? 0),
+      net_duration_ms: Number(r.net_duration_ms ?? 0),
+      trace_id: String(r.trace_id ?? ''),
+      error_fingerprint: String(r.error_fingerprint ?? ''),
+      error_message: String(r.error_message ?? ''),
+      props_str: JSON.parse(String(r.props_str || '{}')) as Record<string, string>,
+      props_num: JSON.parse(String(r.props_num || '{}')) as Record<string, number>,
+    }));
+  }
+
+  async getUserActivitySummaries(filter: UserActivityQueryFilter): Promise<UserActivitySummary[]> {
+    const rows = this.queryAnalyticsRows(
+      filter.projectId,
+      filter.fromTsMs,
+      filter.toTsMs,
+      filter.actorId
+    );
+    return computeUserActivitySummaries(filter.projectId, rows, filter);
+  }
+
+  async getModuleUsageReport(filter: ModuleUsageQueryFilter): Promise<ModuleUsageReport> {
+    const rows = this.queryAnalyticsRows(
+      filter.projectId,
+      filter.fromTsMs,
+      filter.toTsMs,
+      filter.actorId
+    );
+    return computeModuleUsageReport(filter.projectId, rows, filter);
+  }
+
+  async compareCohorts(req: CohortCompareRequest): Promise<CohortCompareResult> {
+    const minFrom = Math.min(
+      req.from_ts_ms,
+      req.left.from_ts_ms ?? req.from_ts_ms,
+      req.right.from_ts_ms ?? req.from_ts_ms
+    );
+    const maxTo = Math.max(
+      req.to_ts_ms,
+      req.left.to_ts_ms ?? req.to_ts_ms,
+      req.right.to_ts_ms ?? req.to_ts_ms
+    );
+    const rows = this.queryAnalyticsRows(req.project_id, minFrom, maxTo);
+    return computeCohortComparison(rows, req);
+  }
+
+  async getSessionNarrative(
+    projectId: string,
+    opts: {
+      sessionId?: string;
+      actorId?: string;
+      fromTsMs?: number;
+      toTsMs?: number;
+      maxSteps?: number;
+    }
+  ): Promise<SessionNarrativeResult> {
+    if (opts.sessionId) {
+      const [events, chunks] = await Promise.all([
+        this.getSessionTimeline(projectId, opts.sessionId),
+        this.listReplayChunks(projectId, opts.sessionId),
+      ]);
+      return buildSessionNarrative({
+        projectId,
+        scope: 'session',
+        targetId: opts.sessionId,
+        events,
+        replayChunks: chunks,
+        maxSteps: opts.maxSteps,
+      });
+    }
+
+    const actorId = opts.actorId || '';
+    const fromMs = opts.fromTsMs ?? Date.now() - 30 * 86_400_000;
+    const toMs = opts.toTsMs ?? Date.now() + 60_000;
+    const allEvents = (await this.getActorTimeline(projectId, actorId, fromMs)).filter(
+      (e) => e.event_time_ms <= toMs
+    );
+    const sessionIds = Array.from(new Set(allEvents.map((e) => e.session_id)));
+    const chunks = (
+      await Promise.all(sessionIds.map((sid) => this.listReplayChunks(projectId, sid)))
+    ).flat();
+
+    return buildSessionNarrative({
+      projectId,
+      scope: 'actor',
+      targetId: actorId,
+      events: allEvents,
+      replayChunks: chunks,
+      maxSteps: opts.maxSteps,
+    });
+  }
+
+  async runReadonlySql(
+    projectId: string,
+    sql: string,
+    options?: { limit?: number }
+  ): Promise<ReadonlyQueryResult> {
+    const start = performance.now();
+    const { wrappedSql, limit } = prepareSafeReadonlySql({
+      sql,
+      projectId,
+      maxRows: options?.limit,
+    });
+
+    this.db.exec('PRAGMA query_only = ON;');
+    try {
+      const rawRows = this.db.prepare(wrappedSql).all() as Array<Record<string, unknown>>;
+      const truncated = rawRows.length > limit;
+      const sliced = truncated ? rawRows.slice(0, limit) : rawRows;
+      const columns = sliced.length > 0 ? Object.keys(sliced[0]) : [];
+      return {
+        columns,
+        rows: sliced.map((r) => ({ ...r })),
+        row_count: sliced.length,
+        truncated,
+        engine: 'sqlite',
+        elapsed_ms: Number((performance.now() - start).toFixed(2)),
+      };
+    } finally {
+      this.db.exec('PRAGMA query_only = OFF;');
+    }
   }
 
   async deleteActorData(

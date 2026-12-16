@@ -1,11 +1,18 @@
 import type {
+  CohortCompareRequest,
+  CohortCompareResult,
   FunnelRequest,
   FunnelResult,
+  ModuleUsageReport,
   OverviewMetrics,
   ProjectConfig,
+  ProjectSemanticCatalog,
+  ReadonlyQueryResult,
   ReplayChunkMeta,
+  SessionNarrativeResult,
   SessionSummary,
   TimelineEvent,
+  UserActivitySummary,
 } from '@prooftrace/protocol';
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || '';
@@ -46,6 +53,24 @@ export interface SchemaResponse {
   events: Array<{
     event_name: string;
     properties: Array<{ prop_key: string; value_type: string }>;
+  }>;
+}
+
+export interface AgentCatalogResponse extends ProjectSemanticCatalog {
+  sql_tables: Array<{
+    table: string;
+    description: string;
+    key_columns: string[];
+  }>;
+}
+
+export interface AgentToolsResponse {
+  mcp_endpoint: string;
+  protocol: string;
+  tools: Array<{
+    name: string;
+    description: string;
+    inputSchema: Record<string, unknown>;
   }>;
 }
 
@@ -101,4 +126,87 @@ export const consoleApi = {
       `/api/privacy/actor/${encodeURIComponent(actorId)}?projectId=${encodeURIComponent(projectId)}`,
       { method: 'DELETE' }
     ),
+
+  // Phase 1: User Dwell & Module Duration Analytics
+  getUsersActivity: (params: {
+    projectId: string;
+    hours?: number;
+    brand?: string;
+    runtimeMode?: string;
+    q?: string;
+    limit?: number;
+  }) => {
+    const sp = new URLSearchParams({
+      projectId: params.projectId,
+      hours: String(params.hours ?? 24 * 7),
+    });
+    if (params.brand) sp.set('brand', params.brand);
+    if (params.runtimeMode) sp.set('runtimeMode', params.runtimeMode);
+    if (params.q) sp.set('q', params.q);
+    if (params.limit) sp.set('limit', String(params.limit));
+    return requestJson<{ project_id: string; hours: number; users: UserActivitySummary[] }>(
+      `/api/analytics/users?${sp.toString()}`
+    );
+  },
+
+  getUserActivitySummary: (projectId: string, actorId: string, hours = 24 * 30) =>
+    requestJson<{ project_id: string; actor_id: string; hours: number; summary: UserActivitySummary | null }>(
+      `/api/analytics/users/${encodeURIComponent(actorId)}/summary?projectId=${encodeURIComponent(projectId)}&hours=${hours}`
+    ),
+
+  getModuleUsage: (params: {
+    projectId: string;
+    hours?: number;
+    actorId?: string;
+    brand?: string;
+    runtimeMode?: string;
+    moduleGroup?: string;
+    groupBy?: 'module_key' | 'module_group' | 'sub_module' | 'actor';
+  }) => {
+    const sp = new URLSearchParams({
+      projectId: params.projectId,
+      hours: String(params.hours ?? 24 * 7),
+      groupBy: params.groupBy ?? 'module_key',
+    });
+    if (params.actorId) sp.set('actorId', params.actorId);
+    if (params.brand) sp.set('brand', params.brand);
+    if (params.runtimeMode) sp.set('runtimeMode', params.runtimeMode);
+    if (params.moduleGroup) sp.set('moduleGroup', params.moduleGroup);
+    return requestJson<ModuleUsageReport>(`/api/analytics/modules?${sp.toString()}`);
+  },
+
+  compareCohorts: (payload: Omit<CohortCompareRequest, 'from_ts_ms' | 'to_ts_ms'> & { hours?: number }) =>
+    requestJson<CohortCompareResult>('/api/analytics/compare', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Phase 3: Agent Catalog, Narrative & Guarded SQL
+  getAgentCatalog: (projectId: string) =>
+    requestJson<AgentCatalogResponse>(
+      `/api/agent/catalog?projectId=${encodeURIComponent(projectId)}`
+    ),
+
+  getAgentTools: () => requestJson<AgentToolsResponse>('/api/agent/tools'),
+
+  getAgentNarrative: (params: {
+    projectId: string;
+    sessionId?: string;
+    actorId?: string;
+    hours?: number;
+    maxSteps?: number;
+  }) => {
+    const sp = new URLSearchParams({ projectId: params.projectId });
+    if (params.sessionId) sp.set('sessionId', params.sessionId);
+    if (params.actorId) sp.set('actorId', params.actorId);
+    if (params.hours) sp.set('hours', String(params.hours));
+    if (params.maxSteps) sp.set('maxSteps', String(params.maxSteps));
+    return requestJson<SessionNarrativeResult>(`/api/agent/narrative?${sp.toString()}`);
+  },
+
+  runAgentSql: (payload: { project_id: string; sql: string; limit?: number }) =>
+    requestJson<ReadonlyQueryResult>('/api/agent/query', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

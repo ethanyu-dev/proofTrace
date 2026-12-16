@@ -2,8 +2,14 @@ import crypto from 'node:crypto';
 import { Hono } from 'hono';
 import { gunzipSync } from 'fflate';
 import { z } from 'zod';
-import { EventTypeSchema } from '@prooftrace/protocol';
-import type { StorageRuntime } from '@prooftrace/storage';
+import { EventTypeSchema, ProjectSemanticCatalogInputSchema } from '@prooftrace/protocol';
+import { SqlGuardError, type StorageRuntime } from '@prooftrace/storage';
+import { buildMergedSemanticCatalog } from './catalog.js';
+import {
+  handleMcpJsonRpc,
+  MCP_TOOL_DEFINITIONS,
+  type JsonRpcRequest,
+} from './mcp.js';
 
 export interface ConsoleApiOptions {
   storage: StorageRuntime;
@@ -37,6 +43,31 @@ const FunnelRequestSchema = z.object({
     .max(10),
 });
 
+const CohortSelectorSchema = z.object({
+  label: z.string().max(128).optional(),
+  value: z.string().max(256).optional(),
+  from_ts_ms: z.number().finite().optional(),
+  to_ts_ms: z.number().finite().optional(),
+});
+
+const CohortCompareRequestSchema = z.object({
+  project_id: z.string().min(1),
+  dimension: z.enum(['brand', 'runtime_mode', 'actor_id', 'release_version', 'time_window']),
+  from_ts_ms: z.number().finite().optional(),
+  to_ts_ms: z.number().finite().optional(),
+  hours: z.number().min(1).max(24 * 90).optional(),
+  module_group: z.string().max(128).optional(),
+  module_key: z.string().max(128).optional(),
+  left: CohortSelectorSchema,
+  right: CohortSelectorSchema,
+});
+
+const AgentSqlRequestSchema = z.object({
+  project_id: z.string().min(1).default('proj_demo'),
+  sql: z.string().min(1).max(16_000),
+  limit: z.number().int().min(1).max(500).optional(),
+});
+
 export function createConsoleApiApp(options: ConsoleApiOptions) {
   const { storage } = options;
   const app = new Hono();
@@ -45,8 +76,11 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const origin = c.req.header('origin');
     c.header('Access-Control-Allow-Origin', origin || '*');
     c.header('Vary', 'Origin');
-    c.header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-    c.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Request-Id, traceparent');
+    c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    c.header(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Request-Id, traceparent, Mcp-Session-Id, Accept'
+    );
     c.header('Access-Control-Expose-Headers', 'x-request-id, traceparent, x-trace-id');
     if (c.req.method === 'OPTIONS') return c.body(null, 204);
     return next();
@@ -280,6 +314,207 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       actor_id: actorId,
       purged_replay_chunks: deletedObjectKeys.length,
     });
+  });
+
+  // ==================== Phase 1: User Dwell & Module Usage Analytics ====================
+  app.get('/api/analytics/users', async (c) => {
+    const projectId = c.req.query('projectId') || 'proj_demo';
+    const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24 * 7)));
+    const brand = c.req.query('brand') || undefined;
+    const runtimeMode = c.req.query('runtimeMode') || undefined;
+    const actorQuery = c.req.query('q') || undefined;
+    const limit = Math.min(200, Math.max(1, Number(c.req.query('limit') || 50)));
+    const now = Date.now();
+
+    const users = await storage.analytics.getUserActivitySummaries({
+      projectId,
+      fromTsMs: now - hours * 3_600_000,
+      toTsMs: now + 60_000,
+      brand,
+      runtimeMode,
+      actorQuery,
+      limit,
+    });
+    return c.json({ project_id: projectId, hours, users });
+  });
+
+  app.get('/api/analytics/users/:actorId/summary', async (c) => {
+    const projectId = c.req.query('projectId') || 'proj_demo';
+    const actorId = decodeURIComponent(c.req.param('actorId'));
+    const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24 * 30)));
+    const brand = c.req.query('brand') || undefined;
+    const runtimeMode = c.req.query('runtimeMode') || undefined;
+    const now = Date.now();
+
+    const users = await storage.analytics.getUserActivitySummaries({
+      projectId,
+      fromTsMs: now - hours * 3_600_000,
+      toTsMs: now + 60_000,
+      actorId,
+      brand,
+      runtimeMode,
+      limit: 1,
+    });
+    return c.json({
+      project_id: projectId,
+      actor_id: actorId,
+      hours,
+      summary: users[0] ?? null,
+    });
+  });
+
+  app.get('/api/analytics/modules', async (c) => {
+    const projectId = c.req.query('projectId') || 'proj_demo';
+    const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24 * 7)));
+    const actorId = c.req.query('actorId') || undefined;
+    const brand = c.req.query('brand') || undefined;
+    const runtimeMode = c.req.query('runtimeMode') || undefined;
+    const moduleGroup = c.req.query('moduleGroup') || undefined;
+    const moduleKey = c.req.query('moduleKey') || undefined;
+    const rawGroupBy = c.req.query('groupBy') || 'module_key';
+    const groupBy = (['module_key', 'module_group', 'sub_module', 'actor'].includes(rawGroupBy)
+      ? rawGroupBy
+      : 'module_key') as 'module_key' | 'module_group' | 'sub_module' | 'actor';
+    const now = Date.now();
+
+    const report = await storage.analytics.getModuleUsageReport({
+      projectId,
+      fromTsMs: now - hours * 3_600_000,
+      toTsMs: now + 60_000,
+      actorId,
+      brand,
+      runtimeMode,
+      moduleGroup,
+      moduleKey,
+      groupBy,
+    });
+    return c.json(report);
+  });
+
+  app.post('/api/analytics/compare', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = CohortCompareRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid cohort compare payload', details: parsed.error.issues }, 400);
+    }
+    const now = Date.now();
+    const hours = parsed.data.hours ?? 24 * 7;
+    const result = await storage.analytics.compareCohorts({
+      project_id: parsed.data.project_id,
+      dimension: parsed.data.dimension,
+      from_ts_ms: parsed.data.from_ts_ms ?? now - hours * 3_600_000,
+      to_ts_ms: parsed.data.to_ts_ms ?? now + 60_000,
+      module_group: parsed.data.module_group,
+      module_key: parsed.data.module_key,
+      left: parsed.data.left,
+      right: parsed.data.right,
+    });
+    return c.json(result);
+  });
+
+  // ==================== Phase 3: Semantic Catalog, Agent Query API & MCP Server ====================
+  app.get('/api/agent/catalog', async (c) => {
+    const projectId = c.req.query('projectId') || 'proj_demo';
+    const catalog = await buildMergedSemanticCatalog(storage, projectId);
+    return c.json(catalog);
+  });
+
+  app.put('/api/projects/:projectId/catalog', async (c) => {
+    const projectId = c.req.param('projectId');
+    const project = await storage.controlPlane.getProjectById(projectId);
+    if (!project) {
+      return c.json({ error: `Project not found: ${projectId}` }, 404);
+    }
+    const body = await c.req.json().catch(() => null);
+    const parsed = ProjectSemanticCatalogInputSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid semantic catalog payload', details: parsed.error.issues }, 400);
+    }
+    const saved = await storage.controlPlane.upsertProjectSemanticCatalog(projectId, {
+      project_id: projectId,
+      app_name: parsed.data.app_name,
+      updated_at: new Date().toISOString(),
+      modules: parsed.data.modules,
+      events: parsed.data.events,
+      metrics_glossary: parsed.data.metrics_glossary ?? [],
+      notes: parsed.data.notes,
+    });
+    return c.json({ catalog: saved });
+  });
+
+  app.get('/api/agent/narrative', async (c) => {
+    const projectId = c.req.query('projectId') || 'proj_demo';
+    const sessionId = c.req.query('sessionId') || undefined;
+    const actorId = c.req.query('actorId') || undefined;
+    if (!sessionId && !actorId) {
+      return c.json({ error: 'Query parameter sessionId or actorId is required' }, 400);
+    }
+    const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24 * 7)));
+    const maxSteps = Math.min(200, Math.max(10, Number(c.req.query('maxSteps') || 80)));
+    const now = Date.now();
+    const narrative = await storage.analytics.getSessionNarrative(projectId, {
+      sessionId,
+      actorId,
+      fromTsMs: now - hours * 3_600_000,
+      toTsMs: now + 60_000,
+      maxSteps,
+    });
+    return c.json(narrative);
+  });
+
+  app.post('/api/agent/query', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = AgentSqlRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid SQL query payload', details: parsed.error.issues }, 400);
+    }
+    try {
+      const result = await storage.analytics.runReadonlySql(
+        parsed.data.project_id,
+        parsed.data.sql,
+        { limit: parsed.data.limit }
+      );
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof SqlGuardError) {
+        return c.json({ error: err.message, code: 'SQL_GUARD_REJECTED' }, 400);
+      }
+      return c.json(
+        { error: err instanceof Error ? err.message : 'SQL execution failed', code: 'SQL_EXEC_ERROR' },
+        400
+      );
+    }
+  });
+
+  app.get('/api/agent/tools', (c) =>
+    c.json({
+      mcp_endpoint: '/mcp',
+      protocol: 'JSON-RPC 2.0 (Model Context Protocol)',
+      tools: MCP_TOOL_DEFINITIONS,
+    })
+  );
+
+  // Streamable HTTP MCP JSON-RPC 2.0 Endpoint
+  app.post('/mcp', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== 'object') {
+      return c.json(
+        { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error: invalid JSON' } },
+        400
+      );
+    }
+
+    if (Array.isArray(body)) {
+      const responses = (
+        await Promise.all(body.map((item) => handleMcpJsonRpc(storage, item as JsonRpcRequest)))
+      ).filter(Boolean);
+      if (responses.length === 0) return c.body(null, 202);
+      return c.json(responses);
+    }
+
+    const res = await handleMcpJsonRpc(storage, body as JsonRpcRequest);
+    if (!res) return c.body(null, 202);
+    return c.json(res);
   });
 
   // ==================== Optional Demo Storefront Backend API (for Live Verification) ====================

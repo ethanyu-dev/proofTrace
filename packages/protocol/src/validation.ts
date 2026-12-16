@@ -12,6 +12,8 @@ export const MAX_REPLAY_DECOMPRESSED_BYTES = 15 * 1024 * 1024; // 15 MB zip-bomb
 export const EventTypeSchema = z.enum([
   '$pageview',
   '$pageleave',
+  '$heartbeat',
+  '$subview',
   'custom',
   '$error',
   '$network',
@@ -141,3 +143,43 @@ export function sanitizeProperties(rawProps?: Record<string, unknown>): {
 
   return { props_str, props_num, discovered };
 }
+
+export const ModuleCatalogItemSchema = z.object({
+  module_group: z.string().min(1).max(128),
+  module_key: z.string().min(1).max(128),
+  label: z.string().min(1).max(256),
+  path: z.string().min(1).max(512),
+  sub_modules: z.array(z.string().min(1).max(128)).max(64).optional(),
+  spec_summary: z.string().max(4000).optional(),
+  hidden_brands: z.array(z.string().min(1).max(64)).max(16).optional(),
+});
+
+export const SemanticEventPropertyDocSchema = z.object({
+  key: z.string().min(1).max(128),
+  type: z.string().min(1).max(32),
+  description: z.string().max(512),
+  enum_values: z.array(z.string().max(128)).max(64).optional(),
+});
+
+export const SemanticEventDocSchema = z.object({
+  event_name: z.string().min(1).max(128),
+  event_type: EventTypeSchema.optional(),
+  description: z.string().max(1024),
+  properties: z.array(SemanticEventPropertyDocSchema).max(64).optional(),
+});
+
+export const MetricGlossaryItemSchema = z.object({
+  name: z.string().min(1).max(128),
+  unit: z.string().min(1).max(32),
+  description: z.string().max(1024),
+  formula: z.string().max(1024),
+  caveats: z.string().max(1024).optional(),
+});
+
+export const ProjectSemanticCatalogInputSchema = z.object({
+  app_name: z.string().max(128).optional(),
+  modules: z.array(ModuleCatalogItemSchema).max(500).default([]),
+  events: z.array(SemanticEventDocSchema).max(500).default([]),
+  metrics_glossary: z.array(MetricGlossaryItemSchema).max(100).optional(),
+  notes: z.string().max(8000).optional(),
+});

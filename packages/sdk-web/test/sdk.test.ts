@@ -178,4 +178,133 @@ describe('@prooftrace/sdk-web', () => {
     ) as RrwebEvent[];
     expect(decompressed.length).toBe(3);
   });
+
+  it('normalizes micro-frontend basename, tracks sub-module tabs, inner container scroll, heartbeat slices, HTTP-200 business errors, and clean unmount', async () => {
+    vi.useFakeTimers();
+    try {
+      window.history.replaceState({}, '', '/product-ops/whitelist-config');
+
+      // Override fetch for HTTP-200 business error test
+      const baseMock = window.fetch;
+      window.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('/v1/admin/whitelist/create')) {
+          return new Response(JSON.stringify({ code: 400, error: 'Duplicate user whitelist' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return baseMock(input, init);
+      }) as unknown as typeof window.fetch;
+
+      tracker = createTracker({
+        apiKey: 'pk_test_123456',
+        endpoint: 'http://ingest.test',
+        batchSize: 100,
+        flushIntervalMs: 120_000,
+        replay: { enabled: false },
+        lifecycle: {
+          routerBasename: '/product-ops',
+          heartbeatIntervalMs: 10_000,
+          idleTimeoutMs: 60_000,
+          routeResolver: ({ normalizedPath }) =>
+            normalizedPath === '/whitelist-config'
+              ? {
+                  module_group: 'whitelist-config',
+                  module_key: 'whitelist-config',
+                  module_label: '白名单配置',
+                  sub_module: 'whitelist',
+                }
+              : null,
+        },
+        network: {
+          captureMutations: true,
+          inspectJsonError: (body) => {
+            const b = body as { code?: number; error?: string };
+            if (b?.error || (b?.code && b.code >= 400)) {
+              return { isError: true, code: b.code ?? 400, message: b.error || 'Biz error' };
+            }
+            return null;
+          },
+        },
+      });
+
+      // Simulate scrolling inside an Ant Design <Content style={{ overflow: 'auto' }}> container
+      const innerScrollBox = document.createElement('div');
+      Object.defineProperty(innerScrollBox, 'scrollHeight', { value: 1000, configurable: true });
+      Object.defineProperty(innerScrollBox, 'clientHeight', { value: 400, configurable: true });
+      Object.defineProperty(innerScrollBox, 'scrollTop', { value: 400, configurable: true });
+      document.body.appendChild(innerScrollBox);
+      innerScrollBox.dispatchEvent(new Event('scroll', { bubbles: false }));
+
+      // Advance 10s -> triggers periodic $heartbeat slice (10,000ms active)
+      vi.advanceTimersByTime(10_000);
+
+      // Advance 4s -> switch tab to 'retention' -> flushes 4s slice under 'whitelist', emits $subview
+      vi.advanceTimersByTime(4_000);
+      tracker.setSubModule('retention');
+
+      // Advance 3s -> trigger HTTP-200 business error on mutation API
+      vi.advanceTimersByTime(3_000);
+      await window.fetch('https://admin.test/v1/admin/whitelist/create', { method: 'POST' });
+
+      // Explicit trackApiAction for AI tool call
+      tracker.trackApiAction({
+        method: 'POST',
+        apiPath: '/server/ai-tools/schema-create',
+        durationMs: 4200,
+        httpStatus: 200,
+        bizSuccess: true,
+        category: 'ai_tool',
+      });
+
+      // Advance 2s -> simulate Wujie micro-frontend unmount -> emits final $pageleave (5s under 'retention') and flushes
+      vi.advanceTimersByTime(2_000);
+      await tracker.unmount('wujie_unmount');
+
+      innerScrollBox.remove();
+
+      const eventPayloads = requests
+        .filter((r) => r.url.endsWith('/v1/e'))
+        .flatMap((r) => (r.body as { events: Array<Record<string, unknown>> }).events);
+
+      const pv = eventPayloads.find((e) => e.event_type === '$pageview');
+      expect(pv?.path).toBe('/whitelist-config');
+      expect((pv?.props as Record<string, unknown>)?.module_key).toBe('whitelist-config');
+
+      const heartbeats = eventPayloads.filter((e) => e.event_type === '$heartbeat');
+      expect(heartbeats.length).toBe(2); // 10s periodic + 4s submodule_switch
+      expect(heartbeats[0].active_duration_ms).toBe(10_000);
+      expect(heartbeats[0].max_scroll_pct).toBe(80); // (400 + 400) / 1000 = 80% from inner container!
+      expect((heartbeats[0].props as Record<string, unknown>)?.sub_module).toBe('whitelist');
+      expect(heartbeats[1].active_duration_ms).toBe(4_000);
+      expect((heartbeats[1].props as Record<string, unknown>)?.slice_reason).toBe('submodule_switch');
+
+      const subview = eventPayloads.find((e) => e.event_type === '$subview');
+      expect((subview?.props as Record<string, unknown>)?.sub_module).toBe('retention');
+      expect((subview?.props as Record<string, unknown>)?.prev_sub_module).toBe('whitelist');
+
+      const apiActions = eventPayloads.filter((e) => e.event_name === '$api_action');
+      expect(apiActions.length).toBe(2);
+      const bizErrAction = apiActions.find(
+        (e) => (e.props as Record<string, unknown>)?.api_path === '/v1/admin/whitelist/create'
+      );
+      expect((bizErrAction?.props as Record<string, unknown>)?.biz_success).toBe(false);
+      expect((bizErrAction?.props as Record<string, unknown>)?.biz_error_code).toBe('400');
+
+      const pageLeave = eventPayloads.find((e) => e.event_type === '$pageleave');
+      expect(pageLeave?.active_duration_ms).toBe(5_000); // 3s + 2s under 'retention', zero double-counting!
+      expect((pageLeave?.props as Record<string, unknown>)?.leave_reason).toBe('wujie_unmount');
+      expect((pageLeave?.props as Record<string, unknown>)?.sub_module).toBe('retention');
+
+      // Total active across heartbeats + pageleave = 10s + 4s + 5s = exact 19s
+      const totalActive = [...heartbeats, pageLeave].reduce(
+        (acc, e) => acc + Number(e?.active_duration_ms ?? 0),
+        0
+      );
+      expect(totalActive).toBe(19_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -11,10 +11,11 @@
     }
   },
   "scripts": {
-    "build": "tsup src/index.ts src/server.ts src/vercel.ts --format esm --clean && tsc --emitDeclarationOnly",
+    "build": "tsup src/index.ts src/server.ts src/vercel.ts src/mcp-stdio.ts --format esm --clean && tsc --emitDeclarationOnly",
     "typecheck": "tsc --noEmit",
     "dev": "UNIFIED_MODE=1 ENABLE_DEMO_API=1 tsx watch src/server.ts",
     "dev:all": "UNIFIED_MODE=1 ENABLE_DEMO_API=1 tsx src/server.ts",
+    "mcp": "tsx src/mcp-stdio.ts",
     "start": "node dist/server.js"
   },
   "dependencies": {

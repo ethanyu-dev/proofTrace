@@ -1,5 +1,7 @@
 export * from './interfaces.js';
 export * from './factory.js';
+export * from './analytics-compute.js';
+export * from './safe-sql.js';
 export * from './adapters/clickhouse.js';
 export * from './adapters/postgres.js';
 export * from './adapters/s3-blob.js';

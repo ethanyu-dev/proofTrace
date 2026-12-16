@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import { Pool } from 'pg';
-import type { EventSchemaEntry, ProjectConfig, ReplayMode } from '@prooftrace/protocol';
+import type {
+  EventSchemaEntry,
+  ProjectConfig,
+  ProjectSemanticCatalog,
+  ReplayMode,
+} from '@prooftrace/protocol';
 import type { ControlPlaneStore, CreateProjectInput } from '../interfaces.js';
 import { DEFAULT_DEMO_API_KEY, DEFAULT_DEMO_PROJECT_ID } from './sqlite-store.js';
 
@@ -42,6 +47,14 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     await this.pool.query(`
       CREATE INDEX IF NOT EXISTS idx_event_schema_project_event
       ON event_schema_registry (project_id, event_name);
+    `);
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS project_semantic_catalogs (
+        project_id         VARCHAR(64) PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        catalog_json       JSONB NOT NULL,
+        updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
     `);
 
     if (this.seedDemoProject) {
@@ -153,6 +166,35 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       [projectId]
     );
     return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  async getProjectSemanticCatalog(projectId: string): Promise<ProjectSemanticCatalog | null> {
+    const res = await this.pool.query(
+      'SELECT catalog_json FROM project_semantic_catalogs WHERE project_id = $1 LIMIT 1',
+      [projectId]
+    );
+    const raw = res.rows[0]?.catalog_json;
+    if (!raw) return null;
+    return (typeof raw === 'string' ? JSON.parse(raw) : raw) as ProjectSemanticCatalog;
+  }
+
+  async upsertProjectSemanticCatalog(
+    projectId: string,
+    catalog: ProjectSemanticCatalog
+  ): Promise<ProjectSemanticCatalog> {
+    const normalized: ProjectSemanticCatalog = {
+      ...catalog,
+      project_id: projectId,
+      updated_at: catalog.updated_at || new Date().toISOString(),
+    };
+    await this.pool.query(
+      `INSERT INTO project_semantic_catalogs (project_id, catalog_json, updated_at)
+       VALUES ($1, $2::jsonb, $3)
+       ON CONFLICT (project_id)
+       DO UPDATE SET catalog_json = EXCLUDED.catalog_json, updated_at = EXCLUDED.updated_at`,
+      [projectId, JSON.stringify(normalized), normalized.updated_at]
+    );
+    return normalized;
   }
 
   async close(): Promise<void> {

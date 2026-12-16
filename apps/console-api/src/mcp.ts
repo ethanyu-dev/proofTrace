@@ -1,0 +1,421 @@
+import { SqlGuardError, type StorageRuntime } from '@prooftrace/storage';
+import type { CohortDimension } from '@prooftrace/protocol';
+import { buildMergedSemanticCatalog, buildMetricsGuideMarkdown } from './catalog.js';
+
+export interface McpToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface JsonRpcResponse {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  result?: unknown;
+  error?: {
+    code: number;
+    message: string;
+    data?: unknown;
+  };
+}
+
+export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
+  {
+    name: 'get_semantic_catalog',
+    description:
+      'Fetch the project semantic catalog including registered platform modules, Route Spec summaries, metric formulas/caveats, event schemas, and queryable SQL table columns. Call this first when exploring a project.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+      },
+    },
+  },
+  {
+    name: 'get_user_activity_summary',
+    description:
+      'Analyze how long target user(s) stayed on the platform: returns multi-tab deduplicated active time (deduped_active_ms), raw active time, wall-clock session span, active days, top modules, write actions, AI tool calls, and daily breakdown.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+        actor_id: { type: 'string', description: 'Exact user_id or anonymous_id to inspect; omit to list top active users' },
+        query: { type: 'string', description: 'Optional fuzzy filter on actor_id or display_name' },
+        brand: { type: 'string', description: 'Optional brand filter (e.g. novita, ppio, jiekou)' },
+        runtime_mode: { type: 'string', description: 'Optional runtime mode filter (standalone or wujie)' },
+        hours: { type: 'number', description: 'Lookback window in hours (default: 168 = 7 days, max: 2160)' },
+        limit: { type: 'number', description: 'Max users returned when actor_id is omitted (default: 30)' },
+      },
+    },
+  },
+  {
+    name: 'get_module_usage_breakdown',
+    description:
+      'Measure time spent operating each platform module, module group, sub-tab, or user-module pair. Returns total active duration, P50/P90 visit duration, write counts & failures, average time to first successful write, AI tool calls, and errors.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+        actor_id: { type: 'string', description: 'Optional target user_id to scope breakdown to one user' },
+        brand: { type: 'string', description: 'Optional brand filter' },
+        runtime_mode: { type: 'string', description: 'Optional runtime_mode filter (standalone | wujie)' },
+        module_group: { type: 'string', description: 'Optional top-level module group filter (e.g. pricing, llm, api-product)' },
+        module_key: { type: 'string', description: 'Optional specific module key filter (e.g. pricing-discount)' },
+        group_by: {
+          type: 'string',
+          enum: ['module_key', 'module_group', 'sub_module', 'actor'],
+          description: 'Aggregation grain (default: module_key)',
+        },
+        hours: { type: 'number', description: 'Lookback window in hours (default: 168 = 7 days)' },
+      },
+    },
+  },
+  {
+    name: 'compare_cohorts',
+    description:
+      'Compare platform efficiency metrics between two cohorts across brand, runtime_mode (standalone vs wujie), actor_id, release_version, or two time windows.',
+    inputSchema: {
+      type: 'object',
+      required: ['dimension', 'left', 'right'],
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+        dimension: {
+          type: 'string',
+          enum: ['brand', 'runtime_mode', 'actor_id', 'release_version', 'time_window'],
+        },
+        hours: { type: 'number', description: 'Default lookback hours when time windows are not explicitly passed (default: 168)' },
+        module_group: { type: 'string', description: 'Optional module_group filter' },
+        module_key: { type: 'string', description: 'Optional module_key filter' },
+        left: {
+          type: 'object',
+          properties: {
+            label: { type: 'string' },
+            value: { type: 'string' },
+            from_ts_ms: { type: 'number' },
+            to_ts_ms: { type: 'number' },
+          },
+        },
+        right: {
+          type: 'object',
+          properties: {
+            label: { type: 'string' },
+            value: { type: 'string' },
+            from_ts_ms: { type: 'number' },
+            to_ts_ms: { type: 'number' },
+          },
+        },
+      },
+    },
+  },
+  {
+    name: 'get_behavior_narrative',
+    description:
+      'Generate a token-efficient chronological narrative of a specific session or user: collapses heartbeat noise into module stay segments and highlights navigation, sub-tab switches, API writes, AI tool latencies, errors, and replay seek offsets.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+        session_id: { type: 'string', description: 'Target session_id (provide either session_id or actor_id)' },
+        actor_id: { type: 'string', description: 'Target user_id / anonymous_id when inspecting cross-session narrative' },
+        hours: { type: 'number', description: 'Lookback hours for actor_id scope (default: 168)' },
+        max_steps: { type: 'number', description: 'Max chronological steps returned (default: 80, max: 200)' },
+      },
+    },
+  },
+  {
+    name: 'run_readonly_sql',
+    description:
+      'Execute a guarded read-only SELECT / WITH SQL query against project-scoped telemetry tables (events, identity_mappings, replay_chunks_meta) for flexible ad-hoc analysis. Automatically enforces project_id isolation and row limits.',
+    inputSchema: {
+      type: 'object',
+      required: ['sql'],
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+        sql: {
+          type: 'string',
+          description:
+            'Read-only SELECT or WITH query. Do not query internal control-plane tables like projects.',
+        },
+        limit: { type: 'number', description: 'Maximum rows to return (default: 100, max: 500)' },
+      },
+    },
+  },
+];
+
+function resolveTimeWindow(hoursRaw: unknown, defaultHours = 24 * 7): { fromTsMs: number; toTsMs: number } {
+  const hours = Math.min(24 * 90, Math.max(1, Number(hoursRaw ?? defaultHours) || defaultHours));
+  const now = Date.now();
+  return {
+    fromTsMs: now - hours * 3_600_000,
+    toTsMs: now + 60_000,
+  };
+}
+
+export async function executeMcpTool(
+  storage: StorageRuntime,
+  toolName: string,
+  args: Record<string, unknown> = {}
+): Promise<{ data: unknown; isError?: boolean }> {
+  const projectId = String(args.project_id || args.projectId || 'proj_demo');
+
+  try {
+    switch (toolName) {
+      case 'get_semantic_catalog': {
+        const catalog = await buildMergedSemanticCatalog(storage, projectId);
+        return { data: catalog };
+      }
+
+      case 'get_user_activity_summary': {
+        const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24 * 7);
+        const actorId = args.actor_id ? String(args.actor_id) : undefined;
+        const summaries = await storage.analytics.getUserActivitySummaries({
+          projectId,
+          fromTsMs,
+          toTsMs,
+          actorId,
+          actorQuery: args.query ? String(args.query) : undefined,
+          brand: args.brand ? String(args.brand) : undefined,
+          runtimeMode: args.runtime_mode ? String(args.runtime_mode) : undefined,
+          limit: actorId ? 1 : Math.min(200, Math.max(1, Number(args.limit ?? 30) || 30)),
+        });
+        return {
+          data: actorId
+            ? { project_id: projectId, user: summaries[0] ?? null }
+            : { project_id: projectId, count: summaries.length, users: summaries },
+        };
+      }
+
+      case 'get_module_usage_breakdown': {
+        const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24 * 7);
+        const groupByRaw = String(args.group_by || 'module_key');
+        const groupBy = (['module_key', 'module_group', 'sub_module', 'actor'].includes(groupByRaw)
+          ? groupByRaw
+          : 'module_key') as 'module_key' | 'module_group' | 'sub_module' | 'actor';
+
+        const report = await storage.analytics.getModuleUsageReport({
+          projectId,
+          fromTsMs,
+          toTsMs,
+          actorId: args.actor_id ? String(args.actor_id) : undefined,
+          brand: args.brand ? String(args.brand) : undefined,
+          runtimeMode: args.runtime_mode ? String(args.runtime_mode) : undefined,
+          moduleGroup: args.module_group ? String(args.module_group) : undefined,
+          moduleKey: args.module_key ? String(args.module_key) : undefined,
+          groupBy,
+        });
+        return { data: report };
+      }
+
+      case 'compare_cohorts': {
+        const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24 * 7);
+        const dim = String(args.dimension || 'brand') as CohortDimension;
+        const left = (args.left as Record<string, unknown>) || {};
+        const right = (args.right as Record<string, unknown>) || {};
+        const result = await storage.analytics.compareCohorts({
+          project_id: projectId,
+          dimension: dim,
+          from_ts_ms: fromTsMs,
+          to_ts_ms: toTsMs,
+          module_group: args.module_group ? String(args.module_group) : undefined,
+          module_key: args.module_key ? String(args.module_key) : undefined,
+          left: {
+            label: left.label ? String(left.label) : undefined,
+            value: left.value ? String(left.value) : undefined,
+            from_ts_ms: left.from_ts_ms ? Number(left.from_ts_ms) : undefined,
+            to_ts_ms: left.to_ts_ms ? Number(left.to_ts_ms) : undefined,
+          },
+          right: {
+            label: right.label ? String(right.label) : undefined,
+            value: right.value ? String(right.value) : undefined,
+            from_ts_ms: right.from_ts_ms ? Number(right.from_ts_ms) : undefined,
+            to_ts_ms: right.to_ts_ms ? Number(right.to_ts_ms) : undefined,
+          },
+        });
+        return { data: result };
+      }
+
+      case 'get_behavior_narrative': {
+        const sessionId = args.session_id ? String(args.session_id) : undefined;
+        const actorId = args.actor_id ? String(args.actor_id) : undefined;
+        if (!sessionId && !actorId) {
+          return {
+            isError: true,
+            data: { error: 'Must specify either session_id or actor_id' },
+          };
+        }
+        const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24 * 7);
+        const narrative = await storage.analytics.getSessionNarrative(projectId, {
+          sessionId,
+          actorId,
+          fromTsMs,
+          toTsMs,
+          maxSteps: args.max_steps ? Number(args.max_steps) : 80,
+        });
+        return { data: narrative };
+      }
+
+      case 'run_readonly_sql': {
+        const sql = String(args.sql || '');
+        const limit = args.limit ? Number(args.limit) : 100;
+        const res = await storage.analytics.runReadonlySql(projectId, sql, { limit });
+        return { data: res };
+      }
+
+      default:
+        return { isError: true, data: { error: `Unknown MCP tool: ${toolName}` } };
+    }
+  } catch (err) {
+    const message =
+      err instanceof SqlGuardError
+        ? `SQL Guard blocked query: ${err.message}`
+        : err instanceof Error
+          ? err.message
+          : String(err);
+    return { isError: true, data: { error: message } };
+  }
+}
+
+export async function handleMcpJsonRpc(
+  storage: StorageRuntime,
+  req: JsonRpcRequest
+): Promise<JsonRpcResponse | null> {
+  const id = req.id ?? null;
+  const method = req.method;
+  const params = req.params ?? {};
+
+  // JSON-RPC notifications have no id and expect no response body
+  if (method === 'notifications/initialized' || method.startsWith('notifications/')) {
+    return null;
+  }
+
+  if (method === 'ping') {
+    return { jsonrpc: '2.0', id, result: {} };
+  }
+
+  if (method === 'initialize') {
+    const requestedVersion =
+      typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26';
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: requestedVersion,
+        capabilities: {
+          tools: { listChanged: false },
+          resources: { subscribe: false, listChanged: false },
+        },
+        serverInfo: {
+          name: 'prooftrace-analytics-mcp',
+          version: '1.1.0',
+        },
+      },
+    };
+  }
+
+  if (method === 'tools/list') {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        tools: MCP_TOOL_DEFINITIONS,
+      },
+    };
+  }
+
+  if (method === 'tools/call') {
+    const toolName = String(params.name || '');
+    const toolArgs = (params.arguments as Record<string, unknown>) ?? {};
+    const outcome = await executeMcpTool(storage, toolName, toolArgs);
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(outcome.data, null, 2),
+          },
+        ],
+        structuredContent: outcome.data,
+        isError: Boolean(outcome.isError),
+      },
+    };
+  }
+
+  if (method === 'resources/list') {
+    const projects = await storage.controlPlane.listProjects();
+    const resources = projects.flatMap((p) => [
+      {
+        uri: `prooftrace://projects/${p.id}/catalog`,
+        name: `${p.name} — Semantic Catalog & Module Specs`,
+        description: `Modules, Route Specs, metric glossary, and event schemas for project ${p.id}`,
+        mimeType: 'application/json',
+      },
+      {
+        uri: `prooftrace://projects/${p.id}/metrics-guide`,
+        name: `${p.name} — Agent Metrics Playbook`,
+        description: `How to accurately analyze platform dwell, module duration, and writes for project ${p.id}`,
+        mimeType: 'text/markdown',
+      },
+    ]);
+    return { jsonrpc: '2.0', id, result: { resources } };
+  }
+
+  if (method === 'resources/read') {
+    const uri = String(params.uri || '');
+    const match = uri.match(/^prooftrace:\/\/projects\/([^/]+)\/(catalog|metrics-guide)$/);
+    if (!match) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: `Unknown resource URI: ${uri}` },
+      };
+    }
+    const [, projectId, kind] = match;
+    if (kind === 'catalog') {
+      const catalog = await buildMergedSemanticCatalog(storage, projectId);
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          contents: [
+            {
+              uri,
+              mimeType: 'application/json',
+              text: JSON.stringify(catalog, null, 2),
+            },
+          ],
+        },
+      };
+    }
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        contents: [
+          {
+            uri,
+            mimeType: 'text/markdown',
+            text: buildMetricsGuideMarkdown(projectId),
+          },
+        ],
+      },
+    };
+  }
+
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: {
+      code: -32601,
+      message: `Method not found: ${method}`,
+    },
+  };
+}
