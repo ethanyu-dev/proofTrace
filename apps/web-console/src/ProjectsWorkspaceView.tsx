@@ -331,12 +331,16 @@ export const tracker = createTracker({
 });`
     : '';
 
+  const consoleOrigin =
+    (window as { __PROOFTRACE_CONFIG__?: { consoleUrl?: string } }).__PROOFTRACE_CONFIG__
+      ?.consoleUrl || window.location.origin;
+
   const mcpPatSnippet = freshPat
     ? JSON.stringify(
         {
           mcpServers: {
             prooftrace: {
-              url: `${ingestEndpoint.replace(/\/$/, '')}/mcp`,
+              url: `${consoleOrigin.replace(/\/$/, '')}/mcp`,
               headers: {
                 Authorization: `Bearer ${freshPat}`,
               },
