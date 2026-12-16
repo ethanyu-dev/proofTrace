@@ -1,7 +1,7 @@
 # Multi-stage Dockerfile for Web Console SPA (served via lightweight nginx)
 FROM node:26-alpine AS builder
 WORKDIR /app
-RUN corepack enable && corepack prepare pnpm@11.28.10 --activate
+RUN npm install -g pnpm@11.28.10
 
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY packages/design-tokens/package.json packages/design-tokens/
