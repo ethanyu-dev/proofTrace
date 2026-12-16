@@ -74,7 +74,7 @@ LAYOUT(COMPLEX_KEY_HASHED());
 CREATE TABLE IF NOT EXISTS sessions_agg (
     project_id          LowCardinality(String),
     session_id          String,
-    session_date        Date SimpleAggregateFunction(min, Date),
+    session_date        Date,
     start_time          SimpleAggregateFunction(min, DateTime64(3, 'UTC')),
     end_time            SimpleAggregateFunction(max, DateTime64(3, 'UTC')),
     anonymous_id        SimpleAggregateFunction(any, String),
@@ -99,24 +99,24 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS sessions_agg_mv TO sessions_agg AS
 SELECT
     project_id,
     session_id,
-    min(toDate(event_time)) AS session_date,
+    toDate(event_time) AS session_date,
     min(event_time) AS start_time,
     max(event_time) AS end_time,
     any(anonymous_id) AS anonymous_id,
     max(user_id) AS user_id,
-    argMinState(url_path, event_time) AS entry_path,
-    argMaxState(url_path, event_time) AS exit_path,
-    any(country) AS country,
-    any(device_type) AS device_type,
-    any(browser_name) AS browser_name,
+    argMinState(toString(url_path), event_time) AS entry_path,
+    argMaxState(toString(url_path), event_time) AS exit_path,
+    any(toString(country)) AS country,
+    any(toString(device_type)) AS device_type,
+    any(toString(browser_name)) AS browser_name,
     sum(toUInt64(event_type = '$pageview')) AS pv_count,
     sum(toUInt64(event_type = 'custom')) AS custom_event_count,
     sum(toUInt64(event_type = '$error')) AS js_error_count,
     sum(toUInt64(event_type = '$network' AND http_status >= 400)) AS api_error_count,
     sum(toUInt64(active_duration_ms)) AS total_active_ms,
-    groupUniqArrayState(100)(event_name) AS triggered_events
+    groupUniqArrayState(100)(toString(event_name)) AS triggered_events
 FROM events
-GROUP BY project_id, session_id;
+GROUP BY project_id, session_date, session_id;
 
 CREATE TABLE IF NOT EXISTS replay_chunks_meta (
     project_id        LowCardinality(String),
