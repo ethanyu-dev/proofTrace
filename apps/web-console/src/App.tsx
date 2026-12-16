@@ -253,6 +253,17 @@ export const App: React.FC = () => {
     })();
   }, [isAuthenticated, pendingInviteToken, loadProjects, handleAuthExpired]);
 
+  const [debouncedFilterQuery, setDebouncedFilterQuery] = useState(filterQuery);
+  const sessionsReqSeqRef = useRef(0);
+  const overviewReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedFilterQuery(filterQuery);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [filterQuery]);
+
   // Reset per-project views when active project changes
   useEffect(() => {
     setSelectedSession(null);
@@ -263,6 +274,55 @@ export const App: React.FC = () => {
     setFunnelResult(null);
   }, [projectId]);
 
+  const refreshOverviewAndSchema = useCallback(async () => {
+    if (!isAuthenticated || !projectId) {
+      setOverview(null);
+      setSchema(null);
+      return;
+    }
+    const seq = ++overviewReqSeqRef.current;
+    try {
+      const [ov, sc] = await Promise.all([
+        consoleApi.getOverview(projectId, 24),
+        consoleApi.getSchema(projectId),
+      ]);
+      if (seq !== overviewReqSeqRef.current) return;
+      setOverview(ov);
+      setSchema(sc);
+    } catch (err) {
+      handleAuthExpired(err);
+    }
+  }, [isAuthenticated, projectId, handleAuthExpired]);
+
+  const refreshSessions = useCallback(async () => {
+    if (!isAuthenticated || !projectId) {
+      setSessions([]);
+      return;
+    }
+    const seq = ++sessionsReqSeqRef.current;
+    try {
+      const sess = await consoleApi.listSessions({
+        projectId,
+        eventName: filterEventName || undefined,
+        hasErrors: filterHasErrors,
+        hasReplay: filterHasReplay,
+        q: debouncedFilterQuery || undefined,
+      });
+      if (seq !== sessionsReqSeqRef.current) return;
+      setSessions(sess.sessions);
+    } catch (err) {
+      handleAuthExpired(err);
+    }
+  }, [
+    isAuthenticated,
+    projectId,
+    filterEventName,
+    filterHasErrors,
+    filterHasReplay,
+    debouncedFilterQuery,
+    handleAuthExpired,
+  ]);
+
   const refreshData = useCallback(async () => {
     if (!isAuthenticated || !projectId) {
       setOverview(null);
@@ -272,38 +332,19 @@ export const App: React.FC = () => {
     }
     setLoading(true);
     try {
-      const [ov, sc, sess] = await Promise.all([
-        consoleApi.getOverview(projectId, 24),
-        consoleApi.getSchema(projectId),
-        consoleApi.listSessions({
-          projectId,
-          eventName: filterEventName || undefined,
-          hasErrors: filterHasErrors,
-          hasReplay: filterHasReplay,
-          q: filterQuery || undefined,
-        }),
-      ]);
-      setOverview(ov);
-      setSchema(sc);
-      setSessions(sess.sessions);
-    } catch (err) {
-      handleAuthExpired(err);
+      await Promise.all([refreshOverviewAndSchema(), refreshSessions()]);
     } finally {
       setLoading(false);
     }
-  }, [
-    isAuthenticated,
-    projectId,
-    filterEventName,
-    filterHasErrors,
-    filterHasReplay,
-    filterQuery,
-    handleAuthExpired,
-  ]);
+  }, [isAuthenticated, projectId, refreshOverviewAndSchema, refreshSessions]);
 
   useEffect(() => {
-    void refreshData();
-  }, [refreshData]);
+    void refreshOverviewAndSchema();
+  }, [refreshOverviewAndSchema]);
+
+  useEffect(() => {
+    void refreshSessions();
+  }, [refreshSessions]);
 
   const openSessionDetail = async (session: SessionSummary) => {
     setSelectedSession(session);

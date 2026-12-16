@@ -12,6 +12,13 @@ import { RedisStreamQueueAdapter } from './adapters/redis-queue.js';
 import { DirectAsyncQueueAdapter } from './adapters/direct-queue.js';
 import { SqliteUnifiedStore } from './adapters/sqlite-store.js';
 import { LocalFsReplayBlobStore } from './adapters/local-blob.js';
+import {
+  AlertDispatcher,
+  MetricsRegistry,
+  StructuredLogger,
+  parseLogLevel,
+  type DependencyHealth,
+} from './observability/index.js';
 
 export interface StorageRuntime {
   analytics: AnalyticsStore;
@@ -19,6 +26,10 @@ export interface StorageRuntime {
   blobs: ReplayBlobStore;
   queue: IngestQueueAdapter;
   redisQueue?: RedisStreamQueueAdapter;
+  metrics: MetricsRegistry;
+  logger: StructuredLogger;
+  alerts: AlertDispatcher;
+  checkHealth(): Promise<{ ok: boolean; dependencies: Record<string, DependencyHealth> }>;
   close(): Promise<void>;
 }
 
@@ -37,6 +48,19 @@ export async function createStorageFromEnv(
   const deployMode = env.DEPLOY_MODE ?? (env.VERCEL ? 'serverless' : 'container');
   const dataDir = env.LOCAL_DATA_DIR ?? path.resolve(process.cwd(), '.data');
 
+  const logger = new StructuredLogger({
+    service: env.SERVICE_NAME?.trim() || 'prooftrace',
+    level: parseLogLevel(env.LOG_LEVEL, env),
+  });
+  const metrics = new MetricsRegistry();
+  metrics.enableNodeRuntimeMetrics();
+  const alerts = new AlertDispatcher({
+    logger: logger.child('alerts'),
+    feishuWebhookUrl: env.PROOFTRACE_ALERT_FEISHU_WEBHOOK,
+    feishuWebhookSecret: env.PROOFTRACE_ALERT_FEISHU_SECRET,
+    cooldownMs: Number(env.ALERT_COOLDOWN_MS ?? 5 * 60_000),
+  });
+
   let analytics: AnalyticsStore;
   let controlPlane: ControlPlaneStore;
   let sharedSqlite: SqliteUnifiedStore | null = null;
@@ -52,11 +76,23 @@ export async function createStorageFromEnv(
       database: env.CLICKHOUSE_DATABASE ?? 'default',
       defaultAsyncInsert: deployMode === 'serverless' || env.CLICKHOUSE_ASYNC_INSERT === '1',
       asyncInsertBusyTimeoutMs: Number(env.CLICKHOUSE_ASYNC_TIMEOUT_MS ?? 2000),
+      replayMetaAsyncInsert: env.CLICKHOUSE_REPLAY_META_SYNC !== '1',
+      queryTimeoutSec: Number(env.CH_QUERY_TIMEOUT_SEC ?? 15),
+      maxRowsToRead: env.CH_MAX_ROWS_TO_READ ?? '20000000',
+      maxMemoryUsage: env.CH_MAX_MEMORY_USAGE ?? '2000000000',
+      analyticsMaxRows: Number(env.CH_ANALYTICS_MAX_ROWS ?? 200_000),
+      slowQueryMs: Number(env.SLOW_QUERY_MS ?? 1000),
+      metrics,
+      logger: logger.child('clickhouse'),
     });
 
     if (env.DATABASE_URL) {
       controlPlane = new PostgresControlPlaneStore(env.DATABASE_URL, {
         seedDemoProject: env.SEED_DEMO_PROJECT !== '0',
+        maxConnections: Number(env.PG_POOL_MAX ?? 20),
+        statementTimeoutMs: Number(env.PG_STATEMENT_TIMEOUT_MS ?? 10_000),
+        metrics,
+        logger: logger.child('postgres'),
       });
     } else {
       sharedSqlite = new SqliteUnifiedStore({
@@ -87,6 +123,10 @@ export async function createStorageFromEnv(
       accessKeyId: env.S3_ACCESS_KEY_ID,
       secretAccessKey: env.S3_SECRET_ACCESS_KEY,
       forcePathStyle: env.S3_FORCE_PATH_STYLE !== '0',
+      timeoutMs: Number(env.S3_TIMEOUT_MS ?? 15_000),
+      deleteConcurrency: Number(env.S3_DELETE_CONCURRENCY ?? 8),
+      metrics,
+      logger: logger.child('s3'),
     });
   } else {
     blobs = new LocalFsReplayBlobStore(path.join(dataDir, 'replays'));
@@ -100,7 +140,11 @@ export async function createStorageFromEnv(
     redisQueue = new RedisStreamQueueAdapter({
       redisUrl: env.REDIS_URL,
       streamKey: env.REDIS_STREAM_KEY ?? 'prooftrace:ingest:events',
+      dlqStreamKey: env.REDIS_DLQ_STREAM_KEY,
       consumerGroup: env.REDIS_CONSUMER_GROUP ?? 'prooftrace-workers',
+      maxStreamLen: Number(env.REDIS_MAX_STREAM_LEN ?? 1_000_000),
+      metrics,
+      logger: logger.child('redis'),
     });
     queue = redisQueue;
   } else {
@@ -120,10 +164,13 @@ export async function createStorageFromEnv(
       } catch (err) {
         if (attempt === maxAttempts) throw err;
         const delayMs = Math.min(5000, attempt * 1000);
-        console.warn(
-          `[storage] ${label} init attempt ${attempt}/${maxAttempts} failed, retrying in ${delayMs}ms:`,
-          err instanceof Error ? err.message : String(err)
-        );
+        logger.warn(`storage init retry`, {
+          component: label,
+          attempt,
+          max_attempts: maxAttempts,
+          retry_in_ms: delayMs,
+          err,
+        });
         await new Promise((r) => setTimeout(r, delayMs));
       }
     }
@@ -136,13 +183,45 @@ export async function createStorageFromEnv(
   }
   await initWithRetry('blobs', () => blobs.init());
 
+  async function checkHealth(): Promise<{
+    ok: boolean;
+    dependencies: Record<string, DependencyHealth>;
+  }> {
+    const probes: Array<Promise<[string, DependencyHealth]>> = [];
+    if (analytics.ping) {
+      probes.push(analytics.ping().then((h) => [storageDriver, h]));
+    }
+    if (isSeparateControlPlane && controlPlane.ping) {
+      probes.push(controlPlane.ping().then((h) => ['control_plane', h]));
+    }
+    if (queue.mode === 'redis_stream' && queue.ping) {
+      probes.push(queue.ping().then((h) => ['redis', h]));
+    }
+    if (blobs.ping) {
+      probes.push(blobs.ping().then((h) => [`blobs_${blobDriver}`, h]));
+    }
+    const results = await Promise.all(probes);
+    const dependencies: Record<string, DependencyHealth> = {};
+    let ok = true;
+    for (const [name, status] of results) {
+      dependencies[name] = status;
+      if (!status.ok) ok = false;
+    }
+    return { ok, dependencies };
+  }
+
   return {
     analytics,
     controlPlane,
     blobs,
     queue,
     redisQueue,
+    metrics,
+    logger,
+    alerts,
+    checkHealth,
     async close() {
+      metrics.close();
       await queue.close();
       await analytics.close();
       if (isSeparateControlPlane) {

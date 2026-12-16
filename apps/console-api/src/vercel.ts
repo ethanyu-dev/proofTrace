@@ -10,16 +10,22 @@ function getApp(): Promise<Hono> {
   if (!appPromise) {
     const authOptions = parseAuthOptionsFromEnv(process.env);
     appPromise = createStorageFromEnv({
+      SERVICE_NAME: 'prooftrace-vercel',
       ...process.env,
       DEPLOY_MODE: 'serverless',
       QUEUE_DRIVER: process.env.QUEUE_DRIVER ?? 'direct',
     }).then((storage) => {
       const rootApp = new Hono();
-      const gateway = createIngestGatewayApp({ storage });
+      const gateway = createIngestGatewayApp({
+        storage,
+        disableHealthRoutes: true,
+      });
       const consoleApp = createConsoleApiApp({
         storage,
         auth: authOptions,
         onProjectMutated: gateway.invalidateProjectCache,
+        getGatewayAlertSignals: gateway.getProjectAlertSignals,
+        disableMetricsRoute: true,
       });
       rootApp.route('/', gateway.app);
       rootApp.route('/', consoleApp);

@@ -29,14 +29,95 @@ import type {
   UserApiTokenWithUser,
 } from '../interfaces.js';
 import { DEFAULT_DEMO_API_KEY, DEFAULT_DEMO_PROJECT_ID } from './sqlite-store.js';
+import {
+  DEFAULT_QUERY_BUCKETS_SEC,
+  type DependencyHealth,
+  type MetricsRegistry,
+  type PgPoolStats,
+  type StructuredLogger,
+} from '../observability/index.js';
+
+export interface PostgresControlPlaneOptions {
+  seedDemoProject?: boolean;
+  maxConnections?: number;
+  statementTimeoutMs?: number;
+  metrics?: MetricsRegistry;
+  logger?: StructuredLogger;
+}
 
 export class PostgresControlPlaneStore implements ControlPlaneStore {
   private readonly pool: Pool;
+  private readonly maxConnections: number;
   private readonly seedDemoProject: boolean;
+  private readonly metrics?: MetricsRegistry;
+  private readonly logger?: StructuredLogger;
+  private unsubMetrics?: () => void;
 
-  constructor(connectionString: string, options?: { seedDemoProject?: boolean }) {
-    this.pool = new Pool({ connectionString, max: 10 });
+  constructor(connectionString: string, options?: PostgresControlPlaneOptions) {
+    this.maxConnections = Math.max(2, Math.min(100, options?.maxConnections ?? 20));
+    const statementTimeout = Math.max(1000, options?.statementTimeoutMs ?? 10_000);
+    this.pool = new Pool({
+      connectionString,
+      max: this.maxConnections,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 5_000,
+      statement_timeout: statementTimeout,
+    });
     this.seedDemoProject = options?.seedDemoProject ?? true;
+    this.metrics = options?.metrics;
+    this.logger = options?.logger;
+
+    this.pool.on('error', (err) => {
+      this.logger?.error('PostgreSQL pool idle client error', { err });
+    });
+
+    if (this.metrics) {
+      const poolGauge = this.metrics.gauge(
+        'prooftrace_pg_pool_connections',
+        'PostgreSQL control-plane connection pool counts by state'
+      );
+      this.unsubMetrics = this.metrics.onBeforeScrape(() => {
+        const st = this.getPoolStats();
+        poolGauge.set(st.total, { state: 'total' });
+        poolGauge.set(st.idle, { state: 'idle' });
+        poolGauge.set(st.waiting, { state: 'waiting' });
+        poolGauge.set(Math.max(0, st.total - st.idle), { state: 'active' });
+      });
+    }
+  }
+
+  getPoolStats(): PgPoolStats {
+    return {
+      total: this.pool.totalCount,
+      idle: this.pool.idleCount,
+      waiting: this.pool.waitingCount,
+      max: this.maxConnections,
+    };
+  }
+
+  async ping(): Promise<DependencyHealth> {
+    const start = performance.now();
+    try {
+      await this.pool.query('SELECT 1');
+      return { ok: true, latency_ms: Number((performance.now() - start).toFixed(2)) };
+    } catch (err) {
+      return {
+        ok: false,
+        latency_ms: Number((performance.now() - start).toFixed(2)),
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  private observeOp(op: string, startMs: number, status: 'ok' | 'error'): void {
+    const durSec = (performance.now() - startMs) / 1000;
+    this.metrics
+      ?.histogram(
+        'prooftrace_storage_query_duration_seconds',
+        'Storage backend operation duration in seconds',
+        DEFAULT_QUERY_BUCKETS_SEC
+      )
+      .observe(durSec, { store: 'postgres', operation: op, status });
   }
 
   async init(): Promise<void> {
@@ -323,24 +404,38 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
   async upsertEventSchemas(entries: EventSchemaEntry[]): Promise<void> {
     if (entries.length === 0) return;
-    const client = await this.pool.connect();
+    const start = performance.now();
+    // Deduplicate by PK within the batch so PostgreSQL ON CONFLICT DO UPDATE never hits duplicate rows
+    const dedup = new Map<string, EventSchemaEntry>();
+    for (const e of entries) {
+      dedup.set(`${e.project_id}\0${e.event_name}\0${e.prop_key}`, e);
+    }
+    const list = Array.from(dedup.values());
+    const projectIds: string[] = [];
+    const eventNames: string[] = [];
+    const propKeys: string[] = [];
+    const valueTypes: string[] = [];
+    const lastSeenAts: string[] = [];
+    for (const e of list) {
+      projectIds.push(e.project_id);
+      eventNames.push(e.event_name);
+      propKeys.push(e.prop_key);
+      valueTypes.push(e.value_type);
+      lastSeenAts.push(e.last_seen_at);
+    }
+
     try {
-      await client.query('BEGIN');
-      for (const e of entries) {
-        await client.query(
-          `INSERT INTO event_schema_registry (project_id, event_name, prop_key, value_type, last_seen_at)
-           VALUES ($1, $2, $3, $4, $5)
-           ON CONFLICT (project_id, event_name, prop_key)
-           DO UPDATE SET value_type = EXCLUDED.value_type, last_seen_at = EXCLUDED.last_seen_at`,
-          [e.project_id, e.event_name, e.prop_key, e.value_type, e.last_seen_at]
-        );
-      }
-      await client.query('COMMIT');
+      await this.pool.query(
+        `INSERT INTO event_schema_registry (project_id, event_name, prop_key, value_type, last_seen_at)
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::timestamptz[])
+         ON CONFLICT (project_id, event_name, prop_key)
+         DO UPDATE SET value_type = EXCLUDED.value_type, last_seen_at = EXCLUDED.last_seen_at`,
+        [projectIds, eventNames, propKeys, valueTypes, lastSeenAts]
+      );
+      this.observeOp('upsert_event_schemas', start, 'ok');
     } catch (err) {
-      await client.query('ROLLBACK');
+      this.observeOp('upsert_event_schemas', start, 'error');
       throw err;
-    } finally {
-      client.release();
     }
   }
 
@@ -797,6 +892,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async close(): Promise<void> {
+    this.unsubMetrics?.();
     await this.pool.end();
   }
 

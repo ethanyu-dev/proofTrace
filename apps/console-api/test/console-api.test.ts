@@ -398,5 +398,35 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
       result: { contents: Array<{ text: string }> };
     };
     expect(mcpResJson.result.contents[0].text).toContain('deduped_active_ms');
+
+    // 6. Verify observability headers, /readyz, /metrics, and admin ops health/alerts API
+    expect(usersRes.headers.get('x-request-id')).toBeTruthy();
+    expect(usersRes.headers.get('traceparent')).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+
+    const readyRes = await app.request('/readyz');
+    expect(readyRes.status).toBe(200);
+
+    const metricsText = await (await app.request('/metrics')).text();
+    expect(metricsText).toContain('prooftrace_http_requests_total');
+    expect(metricsText).toContain('prooftrace_mcp_tool_calls_total');
+    expect(metricsText).toContain('prooftrace_replay_stream_chunks_fetched');
+
+    const opsHealthRes = await app.request('/api/admin/ops/health');
+    expect(opsHealthRes.status).toBe(200);
+    const opsHealth = (await opsHealthRes.json()) as {
+      status: string;
+      alerts: unknown[];
+      dependencies: Record<string, { ok: boolean }>;
+      engine: { engine: string; top_projects_24h: Array<{ project_id: string }> };
+    };
+    expect(['ok', 'warning', 'critical']).toContain(opsHealth.status);
+    expect(Array.isArray(opsHealth.alerts)).toBe(true);
+    expect(opsHealth.dependencies.sqlite.ok).toBe(true);
+    expect(opsHealth.engine.engine).toBe('sqlite');
+
+    const alertCheckRes = await app.request('/api/admin/ops/alerts/check', { method: 'POST' });
+    expect(alertCheckRes.status).toBe(200);
+    const alertCheckJson = (await alertCheckRes.json()) as { dispatched: { sent: number; resolved: number } };
+    expect(typeof alertCheckJson.dispatched.sent).toBe('number');
   });
 });

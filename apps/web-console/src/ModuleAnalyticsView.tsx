@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Clock, Layers, RefreshCw, Search, Sparkles, UserCheck, X } from 'lucide-react';
 import type { ModuleUsageReport, UserActivitySummary } from '@prooftrace/protocol';
 import { consoleApi } from './api';
@@ -38,39 +38,79 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
 
   const [users, setUsers] = useState<UserActivitySummary[]>([]);
   const [moduleReport, setModuleReport] = useState<ModuleUsageReport | null>(null);
-  const [loading, setLoading] = useState(false);
-
-  const loadAnalytics = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [uRes, mRes] = await Promise.all([
-        consoleApi.getUsersActivity({
-          projectId,
-          hours,
-          brand: brand || undefined,
-          runtimeMode: runtimeMode || undefined,
-          q: actorSearch.trim() || undefined,
-          limit: 50,
-        }),
-        consoleApi.getModuleUsage({
-          projectId,
-          hours,
-          actorId: selectedActorId || undefined,
-          brand: brand || undefined,
-          runtimeMode: runtimeMode || undefined,
-          groupBy,
-        }),
-      ]);
-      setUsers(uRes.users);
-      setModuleReport(mRes);
-    } finally {
-      setLoading(false);
-    }
-  }, [projectId, hours, brand, runtimeMode, actorSearch, selectedActorId, groupBy]);
+  const [loadingUsers, setLoadingUsers] = useState(false);
+  const [loadingModules, setLoadingModules] = useState(false);
+  const loading = loadingUsers || loadingModules;
+  const [debouncedActorSearch, setDebouncedActorSearch] = useState(actorSearch);
+  const usersSeqRef = useRef(0);
+  const modulesSeqRef = useRef(0);
 
   useEffect(() => {
-    void loadAnalytics();
-  }, [loadAnalytics]);
+    const timer = window.setTimeout(() => {
+      setDebouncedActorSearch(actorSearch);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [actorSearch]);
+
+  const loadUsers = useCallback(async () => {
+    const seq = ++usersSeqRef.current;
+    setLoadingUsers(true);
+    try {
+      const uRes = await consoleApi.getUsersActivity({
+        projectId,
+        hours,
+        brand: brand || undefined,
+        runtimeMode: runtimeMode || undefined,
+        q: debouncedActorSearch.trim() || undefined,
+        limit: 50,
+      });
+      if (seq === usersSeqRef.current) {
+        setUsers(uRes.users);
+      }
+    } catch {
+      // keep previous view on transient error
+    } finally {
+      if (seq === usersSeqRef.current) {
+        setLoadingUsers(false);
+      }
+    }
+  }, [projectId, hours, brand, runtimeMode, debouncedActorSearch]);
+
+  const loadModules = useCallback(async () => {
+    const seq = ++modulesSeqRef.current;
+    setLoadingModules(true);
+    try {
+      const mRes = await consoleApi.getModuleUsage({
+        projectId,
+        hours,
+        actorId: selectedActorId || undefined,
+        brand: brand || undefined,
+        runtimeMode: runtimeMode || undefined,
+        groupBy,
+      });
+      if (seq === modulesSeqRef.current) {
+        setModuleReport(mRes);
+      }
+    } catch {
+      // keep previous view on transient error
+    } finally {
+      if (seq === modulesSeqRef.current) {
+        setLoadingModules(false);
+      }
+    }
+  }, [projectId, hours, selectedActorId, brand, runtimeMode, groupBy]);
+
+  const loadAnalytics = useCallback(async () => {
+    await Promise.all([loadUsers(), loadModules()]);
+  }, [loadUsers, loadModules]);
+
+  useEffect(() => {
+    void loadUsers();
+  }, [loadUsers]);
+
+  useEffect(() => {
+    void loadModules();
+  }, [loadModules]);
 
   const totalDedupedActiveMs = users.reduce((s, u) => s + u.deduped_active_ms, 0);
   const totalWrites = users.reduce((s, u) => s + u.write_action_count, 0);

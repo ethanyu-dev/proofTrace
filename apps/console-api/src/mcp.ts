@@ -1,4 +1,9 @@
-import { SqlGuardError, type StorageRuntime } from '@prooftrace/storage';
+import {
+  DEFAULT_QUERY_BUCKETS_SEC,
+  SqlGuardError,
+  updateRequestContext,
+  type StorageRuntime,
+} from '@prooftrace/storage';
 import type { CohortDimension, ProjectConfig } from '@prooftrace/protocol';
 import { buildMergedSemanticCatalog, buildMetricsGuideMarkdown } from './catalog.js';
 
@@ -170,6 +175,50 @@ export async function executeMcpTool(
   access?: McpAccessContext
 ): Promise<{ data: unknown; isError?: boolean }> {
   const projectId = String(args.project_id || args.projectId || 'proj_demo');
+  const start = performance.now();
+  const logger = storage.logger.child('mcp');
+  const callsCounter = storage.metrics.counter(
+    'prooftrace_mcp_tool_calls_total',
+    'Total MCP tool invocations labeled by tool, project_id, and status'
+  );
+  const durHist = storage.metrics.histogram(
+    'prooftrace_mcp_tool_duration_seconds',
+    'MCP tool execution duration in seconds',
+    DEFAULT_QUERY_BUCKETS_SEC
+  );
+  updateRequestContext({ projectId });
+
+  const finish = (
+    status: 'ok' | 'sql_guard_blocked' | 'error',
+    result: { data: unknown; isError?: boolean },
+    err?: unknown
+  ) => {
+    const durMs = performance.now() - start;
+    callsCounter.inc({ tool: toolName || 'unknown', project_id: projectId, status });
+    durHist.observe(durMs / 1000, { tool: toolName || 'unknown' });
+    if (status === 'sql_guard_blocked') {
+      logger.warn('MCP SQL Guard blocked query', {
+        tool: toolName,
+        project_id: projectId,
+        duration_ms: Number(durMs.toFixed(2)),
+        err,
+      });
+    } else if (status === 'error') {
+      logger.warn('MCP tool execution returned error', {
+        tool: toolName,
+        project_id: projectId,
+        duration_ms: Number(durMs.toFixed(2)),
+        err,
+      });
+    } else if (durMs >= Number(process.env.SLOW_QUERY_MS ?? 1000)) {
+      logger.warn('Slow MCP tool call', {
+        tool: toolName,
+        project_id: projectId,
+        duration_ms: Number(durMs.toFixed(2)),
+      });
+    }
+    return result;
+  };
 
   try {
     if (access) {
@@ -178,7 +227,7 @@ export async function executeMcpTool(
     switch (toolName) {
       case 'get_semantic_catalog': {
         const catalog = await buildMergedSemanticCatalog(storage, projectId);
-        return { data: catalog };
+        return finish('ok', { data: catalog });
       }
 
       case 'get_user_activity_summary': {
@@ -194,11 +243,11 @@ export async function executeMcpTool(
           runtimeMode: args.runtime_mode ? String(args.runtime_mode) : undefined,
           limit: actorId ? 1 : Math.min(200, Math.max(1, Number(args.limit ?? 30) || 30)),
         });
-        return {
+        return finish('ok', {
           data: actorId
             ? { project_id: projectId, user: summaries[0] ?? null }
             : { project_id: projectId, count: summaries.length, users: summaries },
-        };
+        });
       }
 
       case 'get_module_usage_breakdown': {
@@ -219,7 +268,7 @@ export async function executeMcpTool(
           moduleKey: args.module_key ? String(args.module_key) : undefined,
           groupBy,
         });
-        return { data: report };
+        return finish('ok', { data: report });
       }
 
       case 'compare_cohorts': {
@@ -247,17 +296,17 @@ export async function executeMcpTool(
             to_ts_ms: right.to_ts_ms ? Number(right.to_ts_ms) : undefined,
           },
         });
-        return { data: result };
+        return finish('ok', { data: result });
       }
 
       case 'get_behavior_narrative': {
         const sessionId = args.session_id ? String(args.session_id) : undefined;
         const actorId = args.actor_id ? String(args.actor_id) : undefined;
         if (!sessionId && !actorId) {
-          return {
+          return finish('error', {
             isError: true,
             data: { error: 'Must specify either session_id or actor_id' },
-          };
+          });
         }
         const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24 * 7);
         const narrative = await storage.analytics.getSessionNarrative(projectId, {
@@ -267,27 +316,27 @@ export async function executeMcpTool(
           toTsMs,
           maxSteps: args.max_steps ? Number(args.max_steps) : 80,
         });
-        return { data: narrative };
+        return finish('ok', { data: narrative });
       }
 
       case 'run_readonly_sql': {
         const sql = String(args.sql || '');
         const limit = args.limit ? Number(args.limit) : 100;
         const res = await storage.analytics.runReadonlySql(projectId, sql, { limit });
-        return { data: res };
+        return finish('ok', { data: res });
       }
 
       default:
-        return { isError: true, data: { error: `Unknown MCP tool: ${toolName}` } };
+        return finish('error', { isError: true, data: { error: `Unknown MCP tool: ${toolName}` } });
     }
   } catch (err) {
-    const message =
-      err instanceof SqlGuardError
-        ? `SQL Guard blocked query: ${err.message}`
-        : err instanceof Error
-          ? err.message
-          : String(err);
-    return { isError: true, data: { error: message } };
+    const isGuard = err instanceof SqlGuardError;
+    const message = isGuard
+      ? `SQL Guard blocked query: ${err.message}`
+      : err instanceof Error
+        ? err.message
+        : String(err);
+    return finish(isGuard ? 'sql_guard_blocked' : 'error', { isError: true, data: { error: message } }, err);
   }
 }
 

@@ -1,28 +1,50 @@
 import Redis from 'ioredis';
 import type { IngestQueueAdapter, IngestQueueBatch } from '../interfaces.js';
+import {
+  DEFAULT_QUERY_BUCKETS_SEC,
+  type DependencyHealth,
+  type MetricsRegistry,
+  type QueueHealthStats,
+  type StructuredLogger,
+} from '../observability/index.js';
 
 export interface RedisStreamConfig {
   redisUrl: string;
   streamKey?: string;
+  dlqStreamKey?: string;
   consumerGroup?: string;
   maxStreamLen?: number;
+  maxDlqLen?: number;
+  metrics?: MetricsRegistry;
+  logger?: StructuredLogger;
 }
 
 export interface RedisStreamMessage {
   id: string;
   batch: IngestQueueBatch;
+  deliveryCount?: number;
+}
+
+export interface ReclaimPendingResult {
+  reclaimed: RedisStreamMessage[];
+  movedToDlq: number;
 }
 
 /**
  * Redis Streams producer & consumer adapter for Railway & Kubernetes deployments.
- * Decouples HTTP ingestion latency (< 2ms XADD) from ClickHouse bulk INSERTs.
+ * Decouples HTTP ingestion latency (< 2ms XADD) from ClickHouse bulk INSERTs,
+ * and supports PEL recovery (XAUTOCLAIM), Dead-Letter Queue routing, and lag observability.
  */
 export class RedisStreamQueueAdapter implements IngestQueueAdapter {
   readonly mode = 'redis_stream' as const;
   private readonly redis: Redis;
   readonly streamKey: string;
+  readonly dlqStreamKey: string;
   readonly consumerGroup: string;
   private readonly maxStreamLen: number;
+  private readonly maxDlqLen: number;
+  private readonly metrics?: MetricsRegistry;
+  private readonly logger?: StructuredLogger;
 
   constructor(config: RedisStreamConfig) {
     this.redis = new Redis(config.redisUrl, {
@@ -31,20 +53,73 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
       enableReadyCheck: true,
     });
     this.streamKey = config.streamKey ?? 'prooftrace:ingest:events';
+    this.dlqStreamKey = config.dlqStreamKey ?? `${this.streamKey}:dlq`;
     this.consumerGroup = config.consumerGroup ?? 'prooftrace-workers';
     this.maxStreamLen = config.maxStreamLen ?? 1_000_000;
+    this.maxDlqLen = config.maxDlqLen ?? 50_000;
+    this.metrics = config.metrics;
+    this.logger = config.logger;
+
+    this.redis.on('error', (err) => {
+      this.logger?.error('Redis client error', { stream: this.streamKey, err });
+    });
+  }
+
+  private observeOp(op: string, startMs: number, status: 'ok' | 'error'): void {
+    const durSec = (performance.now() - startMs) / 1000;
+    this.metrics
+      ?.histogram(
+        'prooftrace_storage_query_duration_seconds',
+        'Storage backend operation duration in seconds',
+        DEFAULT_QUERY_BUCKETS_SEC
+      )
+      .observe(durSec, { store: 'redis', operation: op, status });
   }
 
   async enqueue(batch: IngestQueueBatch): Promise<void> {
-    if (batch.events.length === 0 && batch.identities.length === 0) return;
+    if (batch.events.length === 0 && batch.identities.length === 0 && batch.schemas.length === 0) {
+      return;
+    }
+    const start = performance.now();
+    try {
+      await this.redis.xadd(
+        this.streamKey,
+        'MAXLEN',
+        '~',
+        String(this.maxStreamLen),
+        '*',
+        'payload',
+        JSON.stringify(batch)
+      );
+      this.observeOp('xadd', start, 'ok');
+    } catch (err) {
+      this.observeOp('xadd', start, 'error');
+      throw err;
+    }
+  }
+
+  async enqueueDlq(params: {
+    originalId: string;
+    reason: string;
+    rawPayload: string;
+    deliveries?: number;
+  }): Promise<void> {
     await this.redis.xadd(
-      this.streamKey,
+      this.dlqStreamKey,
       'MAXLEN',
       '~',
-      String(this.maxStreamLen),
+      String(this.maxDlqLen),
       '*',
+      'original_id',
+      params.originalId,
+      'reason',
+      params.reason.slice(0, 512),
+      'deliveries',
+      String(params.deliveries ?? 1),
+      'failed_at',
+      new Date().toISOString(),
       'payload',
-      JSON.stringify(batch)
+      params.rawPayload
     );
   }
 
@@ -64,47 +139,279 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
     count = 100,
     blockMs = 1500
   ): Promise<RedisStreamMessage[]> {
-    const raw = (await this.redis.xreadgroup(
-      'GROUP',
-      this.consumerGroup,
-      consumerName,
-      'COUNT',
-      count,
-      'BLOCK',
-      blockMs,
-      'STREAMS',
-      this.streamKey,
-      '>'
-    )) as Array<[string, Array<[string, string[]]>]> | null;
+    const start = performance.now();
+    let raw: Array<[string, Array<[string, string[]]>]> | null;
+    try {
+      raw = (await this.redis.xreadgroup(
+        'GROUP',
+        this.consumerGroup,
+        consumerName,
+        'COUNT',
+        count,
+        'BLOCK',
+        blockMs,
+        'STREAMS',
+        this.streamKey,
+        '>'
+      )) as Array<[string, Array<[string, string[]]>]> | null;
+      this.observeOp('xreadgroup', start, 'ok');
+    } catch (err) {
+      this.observeOp('xreadgroup', start, 'error');
+      throw err;
+    }
 
     if (!raw || raw.length === 0) return [];
 
     const out: RedisStreamMessage[] = [];
+    const malformedIds: string[] = [];
+
     for (const [, entries] of raw) {
       for (const [id, fields] of entries) {
         const payloadIdx = fields.indexOf('payload');
-        if (payloadIdx >= 0 && fields[payloadIdx + 1]) {
-          try {
-            out.push({
-              id,
-              batch: JSON.parse(fields[payloadIdx + 1]) as IngestQueueBatch,
-            });
-          } catch {
-            // Skip malformed queue entry after logging
-          }
+        const rawPayload = payloadIdx >= 0 ? fields[payloadIdx + 1] : undefined;
+        if (!rawPayload) {
+          this.logger?.error('Malformed Redis stream entry missing payload field; routing to DLQ', {
+            stream_id: id,
+          });
+          await this.enqueueDlq({
+            originalId: id,
+            reason: 'missing_payload_field',
+            rawPayload: JSON.stringify(fields),
+          }).catch(() => {});
+          malformedIds.push(id);
+          continue;
+        }
+        try {
+          out.push({
+            id,
+            batch: JSON.parse(rawPayload) as IngestQueueBatch,
+            deliveryCount: 1,
+          });
+        } catch (err) {
+          this.logger?.error('Malformed JSON in Redis stream entry; routing to DLQ', {
+            stream_id: id,
+            err,
+          });
+          await this.enqueueDlq({
+            originalId: id,
+            reason: 'malformed_json',
+            rawPayload: rawPayload.slice(0, 16_384),
+          }).catch(() => {});
+          malformedIds.push(id);
         }
       }
     }
+
+    if (malformedIds.length > 0) {
+      await this.ack(malformedIds);
+    }
+
     return out;
+  }
+
+  /**
+   * Reclaims idle messages stuck in the Consumer Group PEL (Pending Entries List) via XAUTOCLAIM.
+   * Messages exceeding `maxDeliveries` are routed to `${streamKey}:dlq` and ACKed so poison pills
+   * never permanently leak PEL memory or silently stall ingestion.
+   */
+  async claimIdlePending(
+    consumerName: string,
+    minIdleMs = 30_000,
+    count = 50,
+    maxDeliveries = 5
+  ): Promise<ReclaimPendingResult> {
+    const deliveryCounts = new Map<string, number>();
+    try {
+      const pendingRaw = (await this.redis.xpending(
+        this.streamKey,
+        this.consumerGroup,
+        'IDLE',
+        minIdleMs,
+        '-',
+        '+',
+        count
+      )) as Array<[string, string, number, number]>;
+      for (const item of pendingRaw ?? []) {
+        if (Array.isArray(item) && typeof item[0] === 'string') {
+          deliveryCounts.set(item[0], Number(item[3] ?? 1));
+        }
+      }
+    } catch {
+      // Fallback: proceed with XAUTOCLAIM even if XPENDING extended form isn't available
+    }
+
+    if (deliveryCounts.size === 0) {
+      // Fast exit when no idle pending entries exist
+      const summary = await this.getPendingCount();
+      if (summary === 0) return { reclaimed: [], movedToDlq: 0 };
+    }
+
+    const claimed = (await this.redis.xautoclaim(
+      this.streamKey,
+      this.consumerGroup,
+      consumerName,
+      minIdleMs,
+      '0-0',
+      'COUNT',
+      count
+    )) as [string, Array<[string, string[] | null]>, string[]?];
+
+    const entries = claimed?.[1] ?? [];
+    const reclaimed: RedisStreamMessage[] = [];
+    const dlqAckIds: string[] = [];
+
+    for (const [id, fields] of entries) {
+      if (!fields) {
+        // Entry was trimmed by MAXLEN while in PEL — ACK to clean up stale PEL reference
+        dlqAckIds.push(id);
+        continue;
+      }
+      const prevDeliveries = deliveryCounts.get(id) ?? 1;
+      const nextDeliveries = prevDeliveries + 1;
+      const payloadIdx = fields.indexOf('payload');
+      const rawPayload = payloadIdx >= 0 ? fields[payloadIdx + 1] : undefined;
+
+      if (!rawPayload) {
+        await this.enqueueDlq({
+          originalId: id,
+          reason: 'missing_payload_on_reclaim',
+          rawPayload: JSON.stringify(fields),
+          deliveries: nextDeliveries,
+        });
+        dlqAckIds.push(id);
+        continue;
+      }
+
+      if (prevDeliveries >= maxDeliveries) {
+        this.logger?.error('Redis stream message exceeded max retries; moving to DLQ', {
+          stream_id: id,
+          deliveries: prevDeliveries,
+          max_deliveries: maxDeliveries,
+        });
+        await this.enqueueDlq({
+          originalId: id,
+          reason: `max_deliveries_exceeded (${prevDeliveries})`,
+          rawPayload: rawPayload.slice(0, 65_536),
+          deliveries: prevDeliveries,
+        });
+        dlqAckIds.push(id);
+        continue;
+      }
+
+      try {
+        reclaimed.push({
+          id,
+          batch: JSON.parse(rawPayload) as IngestQueueBatch,
+          deliveryCount: nextDeliveries,
+        });
+      } catch {
+        await this.enqueueDlq({
+          originalId: id,
+          reason: 'malformed_json_on_reclaim',
+          rawPayload: rawPayload.slice(0, 16_384),
+          deliveries: nextDeliveries,
+        });
+        dlqAckIds.push(id);
+      }
+    }
+
+    if (dlqAckIds.length > 0) {
+      await this.ack(dlqAckIds);
+    }
+
+    return { reclaimed, movedToDlq: dlqAckIds.length };
   }
 
   async ack(ids: string[]): Promise<void> {
     if (ids.length === 0) return;
-    await this.redis.xack(this.streamKey, this.consumerGroup, ...ids);
+    const start = performance.now();
+    try {
+      await this.redis.xack(this.streamKey, this.consumerGroup, ...ids);
+      this.observeOp('xack', start, 'ok');
+    } catch (err) {
+      this.observeOp('xack', start, 'error');
+      throw err;
+    }
   }
 
   async getStreamLength(): Promise<number> {
     return this.redis.xlen(this.streamKey);
+  }
+
+  async getDlqLength(): Promise<number> {
+    return this.redis.xlen(this.dlqStreamKey);
+  }
+
+  private async getPendingCount(): Promise<number> {
+    try {
+      const summary = (await this.redis.xpending(this.streamKey, this.consumerGroup)) as [
+        number,
+        string | null,
+        string | null,
+        Array<[string, string]> | null,
+      ];
+      return Number(summary?.[0] ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  async getQueueHealth(): Promise<QueueHealthStats> {
+    const [streamLen, dlqLen] = await Promise.all([
+      this.getStreamLength().catch(() => 0),
+      this.getDlqLength().catch(() => 0),
+    ]);
+
+    let consumerLag: number | null = null;
+    let pendingCount = 0;
+    let consumers = 0;
+
+    try {
+      const groups = (await this.redis.xinfo('GROUPS', this.streamKey)) as Array<
+        Array<string | number | null>
+      >;
+      for (const grp of groups ?? []) {
+        const kv = new Map<string, string | number | null>();
+        for (let i = 0; i < grp.length; i += 2) {
+          kv.set(String(grp[i]), grp[i + 1]);
+        }
+        if (kv.get('name') === this.consumerGroup) {
+          const rawLag = kv.get('lag');
+          consumerLag = rawLag !== null && rawLag !== undefined ? Number(rawLag) : null;
+          pendingCount = Number(kv.get('pending') ?? 0);
+          consumers = Number(kv.get('consumers') ?? 0);
+          break;
+        }
+      }
+    } catch {
+      // Stream or consumer group may not exist yet
+    }
+
+    return {
+      mode: 'redis_stream',
+      stream_length: streamLen,
+      consumer_group_lag: consumerLag,
+      pending_count: pendingCount,
+      dlq_length: dlqLen,
+      consumers,
+    };
+  }
+
+  async ping(): Promise<DependencyHealth> {
+    const start = performance.now();
+    try {
+      const pong = await this.redis.ping();
+      return {
+        ok: pong === 'PONG',
+        latency_ms: Number((performance.now() - start).toFixed(2)),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        latency_ms: Number((performance.now() - start).toFixed(2)),
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   async close(): Promise<void> {

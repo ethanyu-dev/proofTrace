@@ -10,7 +10,7 @@ import type {
   ProjectMemberRole,
   UserApiTokenRecord,
 } from '@prooftrace/protocol';
-import type { StorageRuntime } from '@prooftrace/storage';
+import { updateRequestContext, type StorageRuntime } from '@prooftrace/storage';
 
 const FEISHU_AUTHORIZE_URL = 'https://accounts.feishu.cn/open-apis/authen/v1/authorize';
 const FEISHU_TOKEN_URL = 'https://open.feishu.cn/open-apis/authen/v2/oauth/token';
@@ -163,6 +163,15 @@ export class AuthService {
   private readonly configuredPublicOrigin?: string;
   private readonly fetcher: typeof fetch;
   private lastCleanupAt = 0;
+  private readonly tokenTouchAt = new Map<string, number>();
+  private readonly projectCache = new Map<string, { value: ProjectConfig | null; expiresAt: number }>();
+  private readonly membershipCache = new Map<
+    string,
+    { value: Array<{ project_id: string; role: ProjectMemberRole }>; expiresAt: number }
+  >();
+
+  private static readonly TOKEN_TOUCH_INTERVAL_MS = 5 * 60_000;
+  private static readonly ACCESS_CACHE_TTL_MS = 15_000;
 
   constructor(
     private readonly storage: StorageRuntime,
@@ -174,6 +183,60 @@ export class AuthService {
       ? new URL(options.publicUrl).origin
       : undefined;
     this.fetcher = options.fetcher ?? fetch;
+  }
+
+  invalidateAccessCache(opts?: { projectId?: string; userId?: string }): void {
+    if (!opts) {
+      this.projectCache.clear();
+      this.membershipCache.clear();
+      return;
+    }
+    if (opts.projectId) {
+      this.projectCache.delete(opts.projectId);
+    }
+    if (opts.userId) {
+      this.membershipCache.delete(opts.userId);
+    }
+  }
+
+  private maybeTouchApiToken(tokenId: string): void {
+    const now = Date.now();
+    const last = this.tokenTouchAt.get(tokenId) ?? 0;
+    if (now - last < AuthService.TOKEN_TOUCH_INTERVAL_MS) return;
+    if (this.tokenTouchAt.size > 10_000) {
+      this.tokenTouchAt.clear();
+    }
+    this.tokenTouchAt.set(tokenId, now);
+    void this.storage.controlPlane.touchUserApiToken(tokenId).catch(() => {});
+  }
+
+  private async getCachedProject(projectId: string): Promise<ProjectConfig | null> {
+    const now = Date.now();
+    const cached = this.projectCache.get(projectId);
+    if (cached && cached.expiresAt > now) {
+      return cached.value;
+    }
+    const project = await this.storage.controlPlane.getProjectById(projectId);
+    if (this.projectCache.size > 2000) this.projectCache.clear();
+    this.projectCache.set(projectId, { value: project, expiresAt: now + AuthService.ACCESS_CACHE_TTL_MS });
+    return project;
+  }
+
+  private async getCachedMemberships(
+    userId: string
+  ): Promise<Array<{ project_id: string; role: ProjectMemberRole }>> {
+    const now = Date.now();
+    const cached = this.membershipCache.get(userId);
+    if (cached && cached.expiresAt > now) {
+      return cached.value;
+    }
+    const memberships = await this.storage.controlPlane.listMembershipsForUser(userId);
+    if (this.membershipCache.size > 2000) this.membershipCache.clear();
+    this.membershipCache.set(userId, {
+      value: memberships,
+      expiresAt: now + AuthService.ACCESS_CACHE_TTL_MS,
+    });
+    return memberships;
   }
 
   isAuthRequired(): boolean {
@@ -277,7 +340,7 @@ export class AuthService {
         throw new AuthHttpError(401, 'UNAUTHORIZED', 'Invalid or expired API token');
       }
       this.assertUserProviderStillValid(found.user);
-      void this.storage.controlPlane.touchUserApiToken(found.token.id).catch(() => {});
+      this.maybeTouchApiToken(found.token.id);
       return {
         kind: 'api_token',
         userId: found.user.id,
@@ -656,14 +719,14 @@ export class AuthService {
       );
     }
 
-    const project = await this.storage.controlPlane.getProjectById(projectId);
+    const project = await this.getCachedProject(projectId);
     if (!project) {
       throw new AuthHttpError(404, 'PROJECT_NOT_FOUND', `Project not found: ${projectId}`);
     }
 
     let membershipRole: ProjectMemberRole | undefined;
     if (principal.kind !== 'open_local' && principal.user.role !== 'admin') {
-      const memberships = await this.storage.controlPlane.listMembershipsForUser(principal.user.id);
+      const memberships = await this.getCachedMemberships(principal.user.id);
       membershipRole = memberships.find((m) => m.project_id === projectId)?.role;
     }
 
@@ -687,6 +750,7 @@ export class AuthService {
       );
     }
 
+    updateRequestContext({ projectId });
     return { project, effectiveRole };
   }
 

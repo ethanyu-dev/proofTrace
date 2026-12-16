@@ -66,6 +66,7 @@ import type {
   UpsertUserInput,
   UserApiTokenWithUser,
 } from '../interfaces.js';
+import type { DependencyHealth, EngineDiagnostics } from '../observability/alerts.js';
 
 export const DEFAULT_DEMO_PROJECT_ID = 'proj_demo';
 export const DEFAULT_DEMO_API_KEY = 'pk_demo_prooftrace_2026';
@@ -1795,6 +1796,86 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       throw err;
     }
     return { deletedObjectKeys };
+  }
+
+  async ping(): Promise<DependencyHealth> {
+    const start = performance.now();
+    try {
+      this.db.prepare('SELECT 1 AS ok').get();
+      return { ok: true, latency_ms: Number((performance.now() - start).toFixed(2)) };
+    } catch (err) {
+      return {
+        ok: false,
+        latency_ms: Number((performance.now() - start).toFixed(2)),
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async getEngineDiagnostics(): Promise<EngineDiagnostics> {
+    const sinceMs = Date.now() - 24 * 3_600_000;
+    const sinceIso = new Date(sinceMs).toISOString();
+    const totalEventsRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM events').get() as
+      | { cnt?: number }
+      | undefined;
+    const totalChunksRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM replay_chunks_meta')
+      .get() as { cnt?: number } | undefined;
+
+    const eventStats = this.db
+      .prepare(
+        `SELECT project_id,
+                COUNT(*) AS events_24h,
+                SUM(CASE WHEN event_type = '$error' OR (event_type = '$network' AND (http_status >= 400 OR http_status = 0)) THEN 1 ELSE 0 END) AS errors_24h
+         FROM events
+         WHERE event_time_ms >= ?
+         GROUP BY project_id
+         ORDER BY events_24h DESC
+         LIMIT 20`
+      )
+      .all(sinceMs) as Array<{ project_id: string; events_24h: number; errors_24h: number }>;
+
+    const replayStats = this.db
+      .prepare(
+        `SELECT project_id,
+                COUNT(*) AS replay_chunks_24h,
+                COALESCE(SUM(byte_size), 0) AS replay_bytes_24h
+         FROM replay_chunks_meta
+         WHERE created_at >= ?
+         GROUP BY project_id`
+      )
+      .all(sinceIso) as Array<{
+      project_id: string;
+      replay_chunks_24h: number;
+      replay_bytes_24h: number;
+    }>;
+
+    const replayMap = new Map(replayStats.map((r) => [r.project_id, r]));
+    const projectIds = new Set<string>([
+      ...eventStats.map((e) => e.project_id),
+      ...replayStats.map((r) => r.project_id),
+    ]);
+    const eventMap = new Map(eventStats.map((e) => [e.project_id, e]));
+
+    const top_projects_24h = Array.from(projectIds)
+      .map((pid) => ({
+        project_id: pid,
+        events_24h: Number(eventMap.get(pid)?.events_24h ?? 0),
+        errors_24h: Number(eventMap.get(pid)?.errors_24h ?? 0),
+        replay_chunks_24h: Number(replayMap.get(pid)?.replay_chunks_24h ?? 0),
+        replay_bytes_24h: Number(replayMap.get(pid)?.replay_bytes_24h ?? 0),
+      }))
+      .sort((a, b) => b.events_24h - a.events_24h || b.replay_bytes_24h - a.replay_bytes_24h)
+      .slice(0, 20);
+
+    return {
+      engine: 'sqlite',
+      top_projects_24h,
+      sqlite: {
+        events_count: Number(totalEventsRow?.cnt ?? 0),
+        replay_chunks_count: Number(totalChunksRow?.cnt ?? 0),
+      },
+    };
   }
 
   async close(): Promise<void> {

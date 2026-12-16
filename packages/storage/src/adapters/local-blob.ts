@@ -48,4 +48,18 @@ export class LocalFsReplayBlobStore implements ReplayBlobStore {
       })
     );
   }
+
+  async ping(): Promise<{ ok: boolean; latency_ms: number; error?: string }> {
+    const start = performance.now();
+    try {
+      await fs.access(this.baseDir);
+      return { ok: true, latency_ms: Number((performance.now() - start).toFixed(2)) };
+    } catch (err) {
+      return {
+        ok: false,
+        latency_ms: Number((performance.now() - start).toFixed(2)),
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
 }

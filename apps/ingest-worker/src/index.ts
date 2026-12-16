@@ -1,8 +1,120 @@
-import { createStorageFromEnv } from '@prooftrace/storage';
+import http from 'node:http';
+import {
+  createStorageFromEnv,
+  evaluateOperationalAlerts,
+  isMetricsAuthorized,
+} from '@prooftrace/storage';
 import { RedisIngestWorker } from './worker.js';
+
+function startWorkerOpsServer(params: {
+  port: number;
+  hostname: string;
+  worker: RedisIngestWorker;
+  checkHealth: () => ReturnType<Awaited<ReturnType<typeof createStorageFromEnv>>['checkHealth']>;
+  logger: Awaited<ReturnType<typeof createStorageFromEnv>>['logger'];
+}): http.Server {
+  const { port, hostname, worker, checkHealth, logger } = params;
+
+  const server = http.createServer(async (req, res) => {
+    const urlPath = (req.url ?? '/').split('?')[0];
+
+    if (urlPath === '/healthz') {
+      const status = worker.getStatus();
+      const healthy = status.last_tick_age_ms < 60_000;
+      res.writeHead(healthy ? 200 : 503, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          status: healthy ? 'ok' : 'stalled',
+          service: 'ingest-worker',
+          last_tick_age_ms: status.last_tick_age_ms,
+          timestamp: new Date().toISOString(),
+        })
+      );
+      return;
+    }
+
+    if (urlPath === '/readyz') {
+      const status = worker.getStatus();
+      if (!status.running || status.draining) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: status.draining ? 'draining' : 'starting', ready: false }));
+        return;
+      }
+      const depHealth = await checkHealth();
+      const ready = depHealth.ok && status.consecutive_errors < 10;
+      res.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          status: ready ? 'ready' : 'degraded',
+          ready,
+          dependencies: depHealth.dependencies,
+          worker: status,
+          timestamp: new Date().toISOString(),
+        })
+      );
+      return;
+    }
+
+    if (urlPath === '/health') {
+      const status = worker.getStatus();
+      const depHealth = await checkHealth();
+      const alerts = evaluateOperationalAlerts({
+        service: 'ingest-worker',
+        runtime: worker.metrics.getNodeRuntimeSnapshot(),
+        dependencies: depHealth.dependencies,
+        queue: status.queue,
+        workerConsecutiveErrors: status.consecutive_errors,
+        workerLastTickAgeMs: status.last_tick_age_ms,
+      });
+      res.writeHead(depHealth.ok ? 200 : 503, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          status: depHealth.ok ? 'ok' : 'degraded',
+          service: 'ingest-worker',
+          worker: status,
+          dependencies: depHealth.dependencies,
+          alerts,
+          timestamp: new Date().toISOString(),
+        })
+      );
+      return;
+    }
+
+    if (urlPath === '/metrics') {
+      const getHeader = (name: string) => {
+        const val = req.headers[name.toLowerCase()];
+        return Array.isArray(val) ? val[0] : val;
+      };
+      if (!isMetricsAuthorized(getHeader)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized metrics scrape' }));
+        return;
+      }
+      await worker.refreshQueueHealth(false);
+      const body = worker.metrics.renderPrometheus();
+      res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
+      res.end(body);
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Not Found' }));
+  });
+
+  server.listen(port, hostname, () => {
+    logger.info('ingest-worker ops HTTP server started', {
+      hostname,
+      port,
+      endpoints: ['/healthz', '/readyz', '/health', '/metrics'],
+    });
+  });
+
+  return server;
+}
 
 async function main() {
   const storage = await createStorageFromEnv({
+    SERVICE_NAME: 'ingest-worker',
     ...process.env,
     QUEUE_DRIVER: 'redis',
   });
@@ -11,25 +123,54 @@ async function main() {
     throw new Error('REDIS_URL must be configured to run ingest-worker');
   }
 
+  const logger = storage.logger.child('ingest-worker');
   const worker = new RedisIngestWorker({
     redisQueue: storage.redisQueue,
     analytics: storage.analytics,
     controlPlane: storage.controlPlane,
+    metrics: storage.metrics,
+    logger,
+    alerts: storage.alerts,
     batchFlushSize: Number(process.env.BATCH_FLUSH_SIZE ?? 2000),
     batchFlushMs: Number(process.env.BATCH_FLUSH_MS ?? 1500),
+    reclaimIdleMs: Number(process.env.WORKER_RECLAIM_IDLE_MS ?? 30_000),
+    maxDeliveries: Number(process.env.WORKER_MAX_DELIVERIES ?? 5),
   });
 
-  const shutdown = async () => {
-    console.log('[ingest-worker] received shutdown signal, flushing pending batch...');
+  let opsServer: http.Server | null = null;
+  if (process.env.WORKER_HTTP_DISABLED !== '1') {
+    const port = Number(process.env.WORKER_METRICS_PORT ?? process.env.PORT ?? 4002);
+    const hostname = process.env.HOST ?? '::';
+    opsServer = startWorkerOpsServer({
+      port,
+      hostname,
+      worker,
+      checkHealth: storage.checkHealth,
+      logger,
+    });
+  }
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info('ingest-worker received shutdown signal, draining pending batch', { signal });
     worker.stop();
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 
-  console.log('[ingest-worker] started Redis Streams consumer loop');
+  logger.info('ingest-worker started Redis Streams consumer loop', {
+    stream: storage.redisQueue.streamKey,
+    group: storage.redisQueue.consumerGroup,
+  });
   await worker.start();
+
+  if (opsServer) {
+    await new Promise<void>((resolve) => opsServer!.close(() => resolve()));
+  }
   await storage.close();
-  console.log('[ingest-worker] stopped cleanly');
+  logger.info('ingest-worker stopped cleanly');
 }
 
 main().catch((err) => {

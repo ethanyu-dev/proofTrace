@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -7,6 +8,10 @@ const HOST = process.env.HOST ?? '::';
 const DIST_DIR = path.resolve(process.env.DIST_DIR ?? '/app/dist');
 const CONSOLE_API_URL = (process.env.CONSOLE_API_URL ?? '').replace(/\/+$/, '');
 const INGEST_GATEWAY_URL = (process.env.INGEST_GATEWAY_URL ?? CONSOLE_API_URL).replace(/\/+$/, '');
+const UPSTREAM_TIMEOUT_MS = Number(process.env.PROXY_TIMEOUT_MS ?? 30_000);
+const SLOW_PROXY_MS = Number(process.env.SLOW_PROXY_MS ?? 1_500);
+const ALLOW_PUBLIC_METRICS = process.env.ALLOW_PUBLIC_METRICS === '1';
+const METRICS_BEARER_TOKEN = (process.env.METRICS_BEARER_TOKEN ?? '').trim();
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -21,6 +26,34 @@ const MIME_TYPES = {
   '.woff2': 'font/woff2',
   '.map': 'application/json; charset=utf-8',
 };
+
+function logJson(level, msg, fields = {}) {
+  const line = JSON.stringify({
+    ts: new Date().toISOString(),
+    level,
+    service: 'web-console-proxy',
+    msg,
+    ...fields,
+  });
+  if (level === 'error' || level === 'warn') {
+    process.stderr.write(`${line}\n`);
+  } else {
+    process.stdout.write(`${line}\n`);
+  }
+}
+
+function isMetricsAllowed(req) {
+  if (METRICS_BEARER_TOKEN) {
+    const auth = String(req.headers.authorization || '');
+    const m = auth.match(/^Bearer\s+(.+)$/i);
+    const supplied = (m?.[1] || String(req.headers['x-metrics-token'] || '')).trim();
+    if (!supplied) return false;
+    const a = crypto.createHash('sha256').update(supplied).digest();
+    const b = crypto.createHash('sha256').update(METRICS_BEARER_TOKEN).digest();
+    return crypto.timingSafeEqual(a, b);
+  }
+  return ALLOW_PUBLIC_METRICS;
+}
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -38,16 +71,26 @@ async function proxyRequest(req, res, targetBase) {
     return;
   }
 
+  const start = performance.now();
+  const requestId =
+    String(req.headers['x-request-id'] || '').trim() ||
+    `req_${crypto.randomBytes(8).toString('hex')}`;
   const targetUrl = `${targetBase}${req.url}`;
   const headers = new Headers();
   for (const [k, v] of Object.entries(req.headers)) {
     const lower = k.toLowerCase();
-    if (lower === 'host' || lower === 'connection' || lower === 'transfer-encoding' || lower === 'content-length') {
+    if (
+      lower === 'host' ||
+      lower === 'connection' ||
+      lower === 'transfer-encoding' ||
+      lower === 'content-length'
+    ) {
       continue;
     }
     if (Array.isArray(v)) headers.set(k, v.join(', '));
     else if (v !== undefined) headers.set(k, v);
   }
+  headers.set('x-request-id', requestId);
   if (!headers.has('x-forwarded-host') && req.headers.host) {
     headers.set('x-forwarded-host', String(req.headers.host));
   }
@@ -64,6 +107,7 @@ async function proxyRequest(req, res, targetBase) {
       headers,
       body,
       redirect: 'manual',
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
 
     const outHeaders = {};
@@ -86,14 +130,48 @@ async function proxyRequest(req, res, targetBase) {
     if (setCookies.length > 0) {
       outHeaders['set-cookie'] = setCookies;
     }
+    outHeaders['x-request-id'] = outHeaders['x-request-id'] || requestId;
 
     const buf = Buffer.from(await upstream.arrayBuffer());
     outHeaders['content-length'] = String(buf.byteLength);
     res.writeHead(upstream.status, outHeaders);
     res.end(buf);
+
+    const durMs = Number((performance.now() - start).toFixed(2));
+    if (upstream.status >= 500) {
+      logJson('error', 'Upstream returned 5xx', {
+        request_id: requestId,
+        method: req.method,
+        path: (req.url ?? '/').split('?')[0],
+        status: upstream.status,
+        duration_ms: durMs,
+      });
+    } else if (durMs >= SLOW_PROXY_MS) {
+      logJson('warn', 'Slow proxied upstream request', {
+        request_id: requestId,
+        method: req.method,
+        path: (req.url ?? '/').split('?')[0],
+        status: upstream.status,
+        duration_ms: durMs,
+      });
+    }
   } catch (err) {
-    res.writeHead(502, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Upstream proxy error', message: err instanceof Error ? err.message : String(err) }));
+    const durMs = Number((performance.now() - start).toFixed(2));
+    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    logJson('error', isTimeout ? 'Upstream proxy timeout' : 'Upstream proxy error', {
+      request_id: requestId,
+      method: req.method,
+      path: (req.url ?? '/').split('?')[0],
+      duration_ms: durMs,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    res.writeHead(isTimeout ? 504 : 502, { 'Content-Type': 'application/json', 'x-request-id': requestId });
+    res.end(
+      JSON.stringify({
+        error: isTimeout ? 'Upstream gateway timeout' : 'Upstream proxy error',
+        request_id: requestId,
+      })
+    );
   }
 }
 
@@ -111,9 +189,9 @@ async function serveFile(res, filePath, cacheControl) {
 const server = http.createServer(async (req, res) => {
   const urlPath = (req.url ?? '/').split('?')[0];
 
-  if (urlPath === '/health') {
+  if (urlPath === '/health' || urlPath === '/healthz') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok' }));
+    res.end(JSON.stringify({ status: 'ok', service: 'web-console-proxy' }));
     return;
   }
 
@@ -138,7 +216,22 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (urlPath.startsWith('/v1/') || urlPath === '/metrics') {
+  if (urlPath === '/metrics') {
+    if (!isMetricsAllowed(req)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error:
+            'Metrics endpoint is disabled on public proxy (configure METRICS_BEARER_TOKEN or scrape internal service port)',
+        })
+      );
+      return;
+    }
+    await proxyRequest(req, res, INGEST_GATEWAY_URL);
+    return;
+  }
+
+  if (urlPath.startsWith('/v1/')) {
     await proxyRequest(req, res, INGEST_GATEWAY_URL);
     return;
   }
@@ -168,7 +261,19 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(
-    `[static-server] listening on http://[${HOST}]:${PORT} (dist=${DIST_DIR}, api=${CONSOLE_API_URL || 'unset'}, ingest=${INGEST_GATEWAY_URL || 'unset'})`
-  );
+  logJson('info', 'static-server started', {
+    host: HOST,
+    port: PORT,
+    dist: DIST_DIR,
+    api: CONSOLE_API_URL || 'unset',
+    ingest: INGEST_GATEWAY_URL || 'unset',
+  });
 });
+
+const shutdown = (signal) => {
+  logJson('info', 'static-server shutting down', { signal });
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(1), 8_000).unref();
+};
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

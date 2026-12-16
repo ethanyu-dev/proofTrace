@@ -1,0 +1,629 @@
+import crypto from 'node:crypto';
+import type { StructuredLogger } from './logger.js';
+import type { NodeRuntimeSnapshot } from './metrics.js';
+
+export type AlertSeverity = 'warning' | 'critical';
+
+export interface OpsAlert {
+  code: string;
+  fingerprint: string;
+  severity: AlertSeverity;
+  service: string;
+  project_id?: string;
+  title: string;
+  message: string;
+  metric_value: number | string;
+  threshold: number | string;
+  hint: string;
+  detected_at: string;
+}
+
+export interface DependencyHealth {
+  ok: boolean;
+  latency_ms: number;
+  error?: string;
+}
+
+export interface PgPoolStats {
+  total: number;
+  idle: number;
+  waiting: number;
+  max: number;
+}
+
+export interface QueueHealthStats {
+  mode: 'direct' | 'redis_stream';
+  stream_length?: number;
+  consumer_group_lag?: number | null;
+  pending_count?: number;
+  dlq_length?: number;
+  consumers?: number;
+}
+
+export interface EngineDiagnostics {
+  engine: 'clickhouse' | 'sqlite';
+  top_projects_24h: Array<{
+    project_id: string;
+    events_24h: number;
+    errors_24h: number;
+    replay_chunks_24h: number;
+    replay_bytes_24h: number;
+  }>;
+  clickhouse?: {
+    max_parts_per_partition: number;
+    total_active_parts: number;
+    unfinished_mutations: number;
+    failed_mutations: number;
+    identity_dict_status?: string;
+    identity_dict_bytes?: number;
+    identity_dict_elements?: number;
+    slow_queries_1h: Array<{
+      query_id: string;
+      duration_ms: number;
+      read_rows: number;
+      memory_bytes: number;
+      log_comment: string;
+    }>;
+  };
+  sqlite?: {
+    events_count: number;
+    replay_chunks_count: number;
+  };
+}
+
+export interface ProjectMetricsSignal {
+  project_id: string;
+  rate_limited_total: number;
+  overflow_total: number;
+  schema_names_count?: number;
+  schema_names_limit?: number;
+  truncated_queries_total?: number;
+}
+
+export interface AlertEvaluationInput {
+  service: string;
+  runtime: NodeRuntimeSnapshot;
+  dependencies: Record<string, DependencyHealth>;
+  pgPool?: PgPoolStats | null;
+  queue?: QueueHealthStats | null;
+  engine?: EngineDiagnostics | null;
+  projectSignals?: ProjectMetricsSignal[];
+  workerConsecutiveErrors?: number;
+  workerLastTickAgeMs?: number;
+  env?: Record<string, string | undefined>;
+}
+
+export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert[] {
+  const env = input.env ?? process.env;
+  const nowIso = new Date().toISOString();
+  const alerts: OpsAlert[] = [];
+
+  const elWarnMs = Number(env.ALERT_EVENTLOOP_LAG_WARN_MS ?? 100);
+  const elCritMs = Number(env.ALERT_EVENTLOOP_LAG_CRIT_MS ?? 300);
+  const rssWarnMb = Number(env.ALERT_RSS_WARN_MB ?? 420);
+  const rssCritMb = Number(env.ALERT_RSS_CRIT_MB ?? 480);
+  const queueLagWarn = Number(env.ALERT_QUEUE_LAG_WARN ?? 10_000);
+  const queueLagCrit = Number(env.ALERT_QUEUE_LAG_CRIT ?? 50_000);
+  const pelWarn = Number(env.ALERT_PEL_WARN ?? 500);
+  const chPartsWarn = Number(env.ALERT_CH_PARTS_WARN ?? 120);
+  const chPartsCrit = Number(env.ALERT_CH_PARTS_CRIT ?? 220);
+  const chDictWarnMb = Number(env.ALERT_CH_DICT_WARN_MB ?? 512);
+
+  // 1. Dependency failures
+  for (const [dep, status] of Object.entries(input.dependencies)) {
+    if (!status.ok) {
+      alerts.push({
+        code: 'DEPENDENCY_UNHEALTHY',
+        fingerprint: `DEPENDENCY_UNHEALTHY:${dep}`,
+        severity: 'critical',
+        service: input.service,
+        title: `依赖组件异常: ${dep}`,
+        message: `${dep} 探活失败 (${status.latency_ms}ms): ${status.error || 'unreachable'}`,
+        metric_value: status.latency_ms,
+        threshold: 'healthy',
+        hint: `检查 ${dep} 实例状态、网络连通性与连接池/鉴权配置`,
+        detected_at: nowIso,
+      });
+    }
+  }
+
+  // 2. Node.js Event Loop Lag
+  if (input.runtime.eventLoopLagP99Ms >= elCritMs) {
+    alerts.push({
+      code: 'EVENT_LOOP_LAG_HIGH',
+      fingerprint: `EVENT_LOOP_LAG_HIGH:${input.service}`,
+      severity: 'critical',
+      service: input.service,
+      title: 'Node.js 主线程事件循环严重阻塞',
+      message: `${input.service} Event Loop P99 延迟达到 ${input.runtime.eventLoopLagP99Ms}ms`,
+      metric_value: input.runtime.eventLoopLagP99Ms,
+      threshold: elCritMs,
+      hint: '检查是否存在大批量 JSON 序列化/反序列化、超大分析查询或 CPU 饱和，考虑扩容副本',
+      detected_at: nowIso,
+    });
+  } else if (input.runtime.eventLoopLagP99Ms >= elWarnMs) {
+    alerts.push({
+      code: 'EVENT_LOOP_LAG_HIGH',
+      fingerprint: `EVENT_LOOP_LAG_HIGH:${input.service}`,
+      severity: 'warning',
+      service: input.service,
+      title: 'Node.js 事件循环延迟偏高',
+      message: `${input.service} Event Loop P99 延迟达到 ${input.runtime.eventLoopLagP99Ms}ms`,
+      metric_value: input.runtime.eventLoopLagP99Ms,
+      threshold: elWarnMs,
+      hint: '关注当前高流量项目与慢查询指标，确认是否接近单核 CPU 瓶颈',
+      detected_at: nowIso,
+    });
+  }
+
+  // 3. Process RSS memory pressure
+  const rssMb = Math.round(input.runtime.rssBytes / (1024 * 1024));
+  if (rssMb >= rssCritMb) {
+    alerts.push({
+      code: 'MEMORY_PRESSURE_HIGH',
+      fingerprint: `MEMORY_PRESSURE_HIGH:${input.service}`,
+      severity: 'critical',
+      service: input.service,
+      title: '进程内存逼近 OOM 阈值',
+      message: `${input.service} RSS 内存达到 ${rssMb}MB（Heap Used: ${Math.round(input.runtime.heapUsedBytes / (1024 * 1024))}MB）`,
+      metric_value: rssMb,
+      threshold: rssCritMb,
+      hint: '检查是否同时存在多个大时间窗分析查询或录像流拉取，考虑提升容器内存限额或缩窄查询窗口',
+      detected_at: nowIso,
+    });
+  } else if (rssMb >= rssWarnMb) {
+    alerts.push({
+      code: 'MEMORY_PRESSURE_HIGH',
+      fingerprint: `MEMORY_PRESSURE_HIGH:${input.service}`,
+      severity: 'warning',
+      service: input.service,
+      title: '进程内存占用偏高',
+      message: `${input.service} RSS 内存达到 ${rssMb}MB`,
+      metric_value: rssMb,
+      threshold: rssWarnMb,
+      hint: '持续观察内存走势与 GC 回收情况',
+      detected_at: nowIso,
+    });
+  }
+
+  // 4. PostgreSQL Pool saturation
+  if (input.pgPool) {
+    const active = Math.max(0, input.pgPool.total - input.pgPool.idle);
+    const utilization = input.pgPool.max > 0 ? active / input.pgPool.max : 0;
+    if (input.pgPool.waiting > 0 || utilization >= 0.85) {
+      alerts.push({
+        code: 'PG_POOL_SATURATED',
+        fingerprint: `PG_POOL_SATURATED:${input.service}`,
+        severity: input.pgPool.waiting >= 5 ? 'critical' : 'warning',
+        service: input.service,
+        title: 'PostgreSQL 控制面连接池饱和',
+        message: `PG 连接池 active=${active}/${input.pgPool.max}, waiting=${input.pgPool.waiting}`,
+        metric_value: input.pgPool.waiting > 0 ? input.pgPool.waiting : Number((utilization * 100).toFixed(1)),
+        threshold: input.pgPool.waiting > 0 ? 1 : 85,
+        hint: '排查是否存在无效 api_key 穿透、Schema 高频写入或长事务，适当调大 PG_POOL_MAX',
+        detected_at: nowIso,
+      });
+    }
+  }
+
+  // 5. Redis Stream queue lag / PEL / DLQ
+  if (input.queue && input.queue.mode === 'redis_stream') {
+    const lag = input.queue.consumer_group_lag ?? input.queue.stream_length ?? 0;
+    if (lag >= queueLagCrit) {
+      alerts.push({
+        code: 'REDIS_QUEUE_LAG_HIGH',
+        fingerprint: 'REDIS_QUEUE_LAG_HIGH:global',
+        severity: 'critical',
+        service: input.service,
+        title: 'Redis 采集队列严重积压',
+        message: `Redis Stream 消费积压达到 ${lag} 条（stream_len=${input.queue.stream_length ?? 0}）`,
+        metric_value: lag,
+        threshold: queueLagCrit,
+        hint: '立即检查 ingest-worker 副本数与 ClickHouse 写入延迟，防止触发 MAXLEN 淘汰丢数',
+        detected_at: nowIso,
+      });
+    } else if (lag >= queueLagWarn) {
+      alerts.push({
+        code: 'REDIS_QUEUE_LAG_HIGH',
+        fingerprint: 'REDIS_QUEUE_LAG_HIGH:global',
+        severity: 'warning',
+        service: input.service,
+        title: 'Redis 采集队列出现积压',
+        message: `Redis Stream 消费积压达到 ${lag} 条`,
+        metric_value: lag,
+        threshold: queueLagWarn,
+        hint: '观察 Worker 吞吐与 ClickHouse 写入耗时，必要时扩容 ingest-worker',
+        detected_at: nowIso,
+      });
+    }
+
+    if ((input.queue.pending_count ?? 0) >= pelWarn) {
+      alerts.push({
+        code: 'REDIS_PEL_STUCK',
+        fingerprint: 'REDIS_PEL_STUCK:global',
+        severity: 'warning',
+        service: input.service,
+        title: 'Redis Pending (PEL) 未确认消息偏多',
+        message: `当前有 ${input.queue.pending_count} 条消息处于 PEL 未 ACK 状态`,
+        metric_value: input.queue.pending_count ?? 0,
+        threshold: pelWarn,
+        hint: '检查 Worker 是否频繁重试/重启或 ClickHouse/PG 写入超时',
+        detected_at: nowIso,
+      });
+    }
+
+    if ((input.queue.dlq_length ?? 0) > 0) {
+      alerts.push({
+        code: 'REDIS_DLQ_NON_EMPTY',
+        fingerprint: 'REDIS_DLQ_NON_EMPTY:global',
+        severity: 'warning',
+        service: input.service,
+        title: '采集死信队列 (DLQ) 存在异常消息',
+        message: `死信队列当前存在 ${input.queue.dlq_length} 条多次写入失败或格式损坏的批次`,
+        metric_value: input.queue.dlq_length ?? 0,
+        threshold: 0,
+        hint: '检查 Redis DLQ Stream 中的 error_reason 并定位对应项目上报数据',
+        detected_at: nowIso,
+      });
+    }
+  }
+
+  // 6. Worker health
+  if ((input.workerConsecutiveErrors ?? 0) >= 3) {
+    alerts.push({
+      code: 'WORKER_FLUSH_ERRORS',
+      fingerprint: `WORKER_FLUSH_ERRORS:${input.service}`,
+      severity: (input.workerConsecutiveErrors ?? 0) >= 10 ? 'critical' : 'warning',
+      service: input.service,
+      title: 'Ingest Worker 连续写库失败',
+      message: `Worker 已连续 ${input.workerConsecutiveErrors} 次消费批次报错`,
+      metric_value: input.workerConsecutiveErrors ?? 0,
+      threshold: 3,
+      hint: '查看 Worker 错误日志中的 stage (clickhouse_events / pg_schemas / redis_ack)',
+      detected_at: nowIso,
+    });
+  }
+
+  if ((input.workerLastTickAgeMs ?? 0) > 30_000) {
+    alerts.push({
+      code: 'WORKER_LOOP_STALLED',
+      fingerprint: `WORKER_LOOP_STALLED:${input.service}`,
+      severity: 'critical',
+      service: input.service,
+      title: 'Ingest Worker 消费循环疑似停摆',
+      message: `距上次消费心跳已超过 ${Math.round((input.workerLastTickAgeMs ?? 0) / 1000)}s`,
+      metric_value: input.workerLastTickAgeMs ?? 0,
+      threshold: 30_000,
+      hint: '排查 Worker 是否卡死在下游 IO 请求或被 CPU 限流',
+      detected_at: nowIso,
+    });
+  }
+
+  // 7. ClickHouse engine diagnostics
+  if (input.engine?.clickhouse) {
+    const ch = input.engine.clickhouse;
+    if (ch.max_parts_per_partition >= chPartsCrit) {
+      alerts.push({
+        code: 'CLICKHOUSE_PARTS_HIGH',
+        fingerprint: 'CLICKHOUSE_PARTS_HIGH:global',
+        severity: 'critical',
+        service: input.service,
+        title: 'ClickHouse 单分区 Parts 数量逼近写入拒绝红线',
+        message: `ClickHouse 单分区最大活跃 Parts=${ch.max_parts_per_partition}（总活跃=${ch.total_active_parts}）`,
+        metric_value: ch.max_parts_per_partition,
+        threshold: chPartsCrit,
+        hint: '检查是否关闭了 async_insert 或批次过小导致小 part 激增，避免触发 Too many parts (300)',
+        detected_at: nowIso,
+      });
+    } else if (ch.max_parts_per_partition >= chPartsWarn) {
+      alerts.push({
+        code: 'CLICKHOUSE_PARTS_HIGH',
+        fingerprint: 'CLICKHOUSE_PARTS_HIGH:global',
+        severity: 'warning',
+        service: input.service,
+        title: 'ClickHouse 分区 Parts 数量偏高',
+        message: `ClickHouse 单分区最大活跃 Parts=${ch.max_parts_per_partition}`,
+        metric_value: ch.max_parts_per_partition,
+        threshold: chPartsWarn,
+        hint: '关注 ClickHouse Merge 速度与写入批大小配置',
+        detected_at: nowIso,
+      });
+    }
+
+    if (ch.failed_mutations > 0 || ch.unfinished_mutations >= 5) {
+      alerts.push({
+        code: 'CLICKHOUSE_MUTATIONS_STUCK',
+        fingerprint: 'CLICKHOUSE_MUTATIONS_STUCK:global',
+        severity: ch.failed_mutations > 0 ? 'critical' : 'warning',
+        service: input.service,
+        title: 'ClickHouse Mutations 存在积压或失败',
+        message: `unfinished=${ch.unfinished_mutations}, failed=${ch.failed_mutations}`,
+        metric_value: ch.failed_mutations > 0 ? ch.failed_mutations : ch.unfinished_mutations,
+        threshold: ch.failed_mutations > 0 ? 0 : 5,
+        hint: '检查 system.mutations 中的 latest_fail_reason，避免频繁执行 ALTER DELETE',
+        detected_at: nowIso,
+      });
+    }
+
+    if (ch.identity_dict_status && ch.identity_dict_status !== 'LOADED') {
+      alerts.push({
+        code: 'CLICKHOUSE_DICT_ERROR',
+        fingerprint: 'CLICKHOUSE_DICT_ERROR:identity_dict',
+        severity: 'critical',
+        service: input.service,
+        title: 'ClickHouse identity_dict 字典状态异常',
+        message: `identity_dict 当前状态为 ${ch.identity_dict_status}`,
+        metric_value: ch.identity_dict_status,
+        threshold: 'LOADED',
+        hint: '检查 ClickHouse system.dictionaries last_exception，用户匿名转实名归并可能失效',
+        detected_at: nowIso,
+      });
+    } else if (ch.identity_dict_bytes && ch.identity_dict_bytes / (1024 * 1024) >= chDictWarnMb) {
+      const dictMb = Math.round(ch.identity_dict_bytes / (1024 * 1024));
+      alerts.push({
+        code: 'CLICKHOUSE_DICT_MEMORY_HIGH',
+        fingerprint: 'CLICKHOUSE_DICT_MEMORY_HIGH:identity_dict',
+        severity: 'warning',
+        service: input.service,
+        title: 'ClickHouse identity_dict 内存占用偏高',
+        message: `identity_dict 占用 ${dictMb}MB（元素数 ${ch.identity_dict_elements ?? 0}）`,
+        metric_value: dictMb,
+        threshold: chDictWarnMb,
+        hint: '考虑为 identity_mappings 增加 TTL 或将字典切换为 COMPLEX_KEY_CACHE',
+        detected_at: nowIso,
+      });
+    }
+
+    if (ch.slow_queries_1h.length >= 5) {
+      alerts.push({
+        code: 'CLICKHOUSE_SLOW_QUERIES',
+        fingerprint: 'CLICKHOUSE_SLOW_QUERIES:global',
+        severity: 'warning',
+        service: input.service,
+        title: 'ClickHouse 近 1 小时出现多条慢查询',
+        message: `近 1 小时检测到 ${ch.slow_queries_1h.length} 条耗时 > 2s 的查询（最慢 ${ch.slow_queries_1h[0].duration_ms}ms）`,
+        metric_value: ch.slow_queries_1h.length,
+        threshold: 5,
+        hint: '结合 log_comment 定位归属 project_id 与接口，检查是否触发大时间窗全表扫描',
+        detected_at: nowIso,
+      });
+    }
+  }
+
+  // 8. Per-project noisy-neighbor & cardinality alerts
+  for (const sig of input.projectSignals ?? []) {
+    if (sig.schema_names_limit && sig.schema_names_count !== undefined) {
+      const ratio = sig.schema_names_count / sig.schema_names_limit;
+      if (ratio >= 0.8) {
+        alerts.push({
+          code: 'PROJECT_SCHEMA_CARDINALITY_HIGH',
+          fingerprint: `PROJECT_SCHEMA_CARDINALITY_HIGH:${sig.project_id}`,
+          severity: ratio >= 0.95 ? 'critical' : 'warning',
+          service: input.service,
+          project_id: sig.project_id,
+          title: `项目事件名基数逼近上限: ${sig.project_id}`,
+          message: `项目 ${sig.project_id} 已登记 ${sig.schema_names_count}/${sig.schema_names_limit} 个自定义事件名 (${Math.round(ratio * 100)}%)`,
+          metric_value: sig.schema_names_count,
+          threshold: Math.round(sig.schema_names_limit * 0.8),
+          hint: '排查业务方是否把动态 ID 拼进了 event_name，超限后新事件将被折叠为 $overflow_event',
+          detected_at: nowIso,
+        });
+      }
+    }
+
+    if (sig.overflow_total > 0) {
+      alerts.push({
+        code: 'PROJECT_OVERFLOW_EVENTS',
+        fingerprint: `PROJECT_OVERFLOW_EVENTS:${sig.project_id}`,
+        severity: 'warning',
+        service: input.service,
+        project_id: sig.project_id,
+        title: `项目触发基数溢出保护: ${sig.project_id}`,
+        message: `项目 ${sig.project_id} 已有 ${sig.overflow_total} 条自定义事件被重映射为 $overflow_event`,
+        metric_value: sig.overflow_total,
+        threshold: 0,
+        hint: '联系项目负责人规范事件命名，避免动态字符串进入 event_name',
+        detected_at: nowIso,
+      });
+    }
+
+    if (sig.rate_limited_total >= 50) {
+      alerts.push({
+        code: 'PROJECT_RATE_LIMITED',
+        fingerprint: `PROJECT_RATE_LIMITED:${sig.project_id}`,
+        severity: sig.rate_limited_total >= 500 ? 'critical' : 'warning',
+        service: input.service,
+        project_id: sig.project_id,
+        title: `项目频繁触发写入限流 (429): ${sig.project_id}`,
+        message: `项目 ${sig.project_id} 累计触发 ${sig.rate_limited_total} 次限流拒收`,
+        metric_value: sig.rate_limited_total,
+        threshold: 50,
+        hint: '确认是业务正常增长（需调高 rate_limit_qps）还是前端死循环异常上报',
+        detected_at: nowIso,
+      });
+    }
+
+    if ((sig.truncated_queries_total ?? 0) > 0) {
+      alerts.push({
+        code: 'ANALYTICS_QUERY_TRUNCATED',
+        fingerprint: `ANALYTICS_QUERY_TRUNCATED:${sig.project_id}`,
+        severity: 'warning',
+        service: input.service,
+        project_id: sig.project_id,
+        title: `项目分析查询触发行数截断保护: ${sig.project_id}`,
+        message: `项目 ${sig.project_id} 已有 ${sig.truncated_queries_total} 次查询触及分析行上限`,
+        metric_value: sig.truncated_queries_total ?? 0,
+        threshold: 0,
+        hint: '该项目的原始事件量已进入中大型体量，建议缩小默认查询窗口或使用预聚合查询',
+        detected_at: nowIso,
+      });
+    }
+  }
+
+  return alerts;
+}
+
+export interface AlertDispatcherOptions {
+  logger: StructuredLogger;
+  feishuWebhookUrl?: string;
+  feishuWebhookSecret?: string;
+  cooldownMs?: number;
+  fetcher?: typeof fetch;
+}
+
+/**
+ * Deduplicating alert dispatcher that always logs structured alert transitions
+ * and optionally sends signed Feishu Bot webhook notifications.
+ */
+export class AlertDispatcher {
+  private readonly logger: StructuredLogger;
+  private readonly feishuWebhookUrl?: string;
+  private readonly feishuWebhookSecret?: string;
+  private readonly cooldownMs: number;
+  private readonly fetcher: typeof fetch;
+  private readonly lastSentAt = new Map<string, number>();
+  private readonly activeFingerprints = new Map<string, OpsAlert>();
+
+  constructor(options: AlertDispatcherOptions) {
+    this.logger = options.logger;
+    this.feishuWebhookUrl = options.feishuWebhookUrl?.trim() || undefined;
+    this.feishuWebhookSecret = options.feishuWebhookSecret?.trim() || undefined;
+    this.cooldownMs = options.cooldownMs ?? 5 * 60_000;
+    this.fetcher = options.fetcher ?? fetch;
+  }
+
+  isWebhookConfigured(): boolean {
+    return Boolean(this.feishuWebhookUrl);
+  }
+
+  getActiveAlerts(): OpsAlert[] {
+    return Array.from(this.activeFingerprints.values());
+  }
+
+  async notify(alerts: OpsAlert[]): Promise<{ sent: number; resolved: number }> {
+    const now = Date.now();
+    const currentSet = new Set<string>();
+    const toSend: OpsAlert[] = [];
+
+    for (const alert of alerts) {
+      currentSet.add(alert.fingerprint);
+      const prev = this.activeFingerprints.get(alert.fingerprint);
+      const lastSent = this.lastSentAt.get(alert.fingerprint) ?? 0;
+      const severityEscalated = prev?.severity === 'warning' && alert.severity === 'critical';
+
+      this.activeFingerprints.set(alert.fingerprint, alert);
+
+      if (!prev || severityEscalated || now - lastSent >= this.cooldownMs) {
+        this.lastSentAt.set(alert.fingerprint, now);
+        toSend.push(alert);
+        const logFields = {
+          alert_code: alert.code,
+          alert_fingerprint: alert.fingerprint,
+          alert_severity: alert.severity,
+          project_id: alert.project_id,
+          metric_value: alert.metric_value,
+          threshold: alert.threshold,
+          hint: alert.hint,
+        };
+        if (alert.severity === 'critical') {
+          this.logger.error(`ALERT_FIRING: ${alert.title} — ${alert.message}`, logFields);
+        } else {
+          this.logger.warn(`ALERT_FIRING: ${alert.title} — ${alert.message}`, logFields);
+        }
+      }
+    }
+
+    const resolvedAlerts: OpsAlert[] = [];
+    for (const [fp, prev] of Array.from(this.activeFingerprints.entries())) {
+      if (!currentSet.has(fp)) {
+        this.activeFingerprints.delete(fp);
+        resolvedAlerts.push(prev);
+        this.logger.info(`ALERT_RESOLVED: ${prev.title}`, {
+          alert_code: prev.code,
+          alert_fingerprint: fp,
+          project_id: prev.project_id,
+        });
+      }
+    }
+
+    if (this.feishuWebhookUrl && (toSend.length > 0 || resolvedAlerts.length > 0)) {
+      await this.sendFeishuNotification(toSend, resolvedAlerts);
+    }
+
+    return { sent: toSend.length, resolved: resolvedAlerts.length };
+  }
+
+  async emitImmediate(alert: Omit<OpsAlert, 'detected_at'>): Promise<void> {
+    const full: OpsAlert = { ...alert, detected_at: new Date().toISOString() };
+    const now = Date.now();
+    const lastSent = this.lastSentAt.get(full.fingerprint) ?? 0;
+    if (now - lastSent < this.cooldownMs) return;
+
+    this.lastSentAt.set(full.fingerprint, now);
+    this.activeFingerprints.set(full.fingerprint, full);
+
+    const logFields = {
+      alert_code: full.code,
+      alert_fingerprint: full.fingerprint,
+      alert_severity: full.severity,
+      project_id: full.project_id,
+      metric_value: full.metric_value,
+      threshold: full.threshold,
+      hint: full.hint,
+    };
+    if (full.severity === 'critical') {
+      this.logger.error(`ALERT_FIRING: ${full.title} — ${full.message}`, logFields);
+    } else {
+      this.logger.warn(`ALERT_FIRING: ${full.title} — ${full.message}`, logFields);
+    }
+
+    if (this.feishuWebhookUrl) {
+      await this.sendFeishuNotification([full], []);
+    }
+  }
+
+  private buildFeishuSign(timestampSec: string): string | undefined {
+    if (!this.feishuWebhookSecret) return undefined;
+    const stringToSign = `${timestampSec}\n${this.feishuWebhookSecret}`;
+    return crypto.createHmac('sha256', stringToSign).update('').digest('base64');
+  }
+
+  private async sendFeishuNotification(firing: OpsAlert[], resolved: OpsAlert[]): Promise<void> {
+    if (!this.feishuWebhookUrl) return;
+
+    const lines: string[] = [];
+    for (const a of firing) {
+      const icon = a.severity === 'critical' ? '[CRITICAL]' : '[WARN]';
+      const scope = a.project_id ? ` project=${a.project_id}` : '';
+      lines.push(`${icon} ${a.title}${scope}\n• 详情: ${a.message}\n• 建议: ${a.hint}`);
+    }
+    for (const r of resolved) {
+      const scope = r.project_id ? ` project=${r.project_id}` : '';
+      lines.push(`[RESOLVED] ${r.title}${scope}`);
+    }
+
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const sign = this.buildFeishuSign(timestamp);
+    const body: Record<string, unknown> = {
+      msg_type: 'text',
+      content: {
+        text: `ProofTrace 运维告警通知\n${lines.join('\n\n')}`,
+      },
+      ...(sign ? { timestamp, sign } : {}),
+    };
+
+    try {
+      const res = await this.fetcher(this.feishuWebhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!res.ok) {
+        this.logger.warn('Feishu alert webhook returned non-2xx status', { status: res.status });
+      }
+    } catch (err) {
+      this.logger.warn('Failed to send Feishu alert webhook', { err });
+    }
+  }
+}
