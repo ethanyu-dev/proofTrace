@@ -2,27 +2,80 @@ import crypto from 'node:crypto';
 import { Hono } from 'hono';
 import { gunzipSync } from 'fflate';
 import { z } from 'zod';
-import { EventTypeSchema, ProjectSemanticCatalogInputSchema } from '@prooftrace/protocol';
+import {
+  ApiTokenScopeSchema,
+  EventTypeSchema,
+  ProjectEnvironmentSchema,
+  ProjectMemberRoleSchema,
+  ProjectSemanticCatalogInputSchema,
+  ProjectVisibilitySchema,
+  UserRoleSchema,
+} from '@prooftrace/protocol';
 import { SqlGuardError, type StorageRuntime } from '@prooftrace/storage';
+import {
+  AuthHttpError,
+  AuthService,
+  randomToken,
+  sha256Hex,
+  type AuthServiceOptions,
+} from './auth.js';
 import { buildMergedSemanticCatalog } from './catalog.js';
 import {
   handleMcpJsonRpc,
   MCP_TOOL_DEFINITIONS,
   type JsonRpcRequest,
+  type McpAccessContext,
 } from './mcp.js';
 
 export interface ConsoleApiOptions {
   storage: StorageRuntime;
   enableDemoApi?: boolean;
+  auth?: AuthServiceOptions;
+  /** Optional hook to immediately evict stale project API keys/origins in unified ingest-gateway */
+  onProjectMutated?: (apiKey?: string) => void;
 }
 
 const CreateProjectSchema = z.object({
-  name: z.string().min(1).max(128),
-  allowed_origins: z.array(z.string()).optional(),
+  name: z.string().trim().min(1).max(128),
+  environment: ProjectEnvironmentSchema.default('prod'),
+  visibility: ProjectVisibilitySchema.default('private'),
+  allowed_origins: z.array(z.string().trim().min(1).max(256)).max(64).optional(),
   replay_mode: z.enum(['off', 'sample', 'on_error', 'always']).optional(),
   replay_sample_rate: z.number().min(0).max(1).optional(),
   rate_limit_qps: z.number().int().min(10).max(100_000).optional(),
   retention_days: z.number().int().min(1).max(3650).optional(),
+});
+
+const UpdateProjectSchema = z.object({
+  name: z.string().trim().min(1).max(128).optional(),
+  environment: ProjectEnvironmentSchema.optional(),
+  visibility: ProjectVisibilitySchema.optional(),
+  allowed_origins: z.array(z.string().trim().min(1).max(256)).max(64).optional(),
+  replay_mode: z.enum(['off', 'sample', 'on_error', 'always']).optional(),
+  replay_sample_rate: z.number().min(0).max(1).optional(),
+  rate_limit_qps: z.number().int().min(10).max(100_000).optional(),
+  retention_days: z.number().int().min(1).max(3650).optional(),
+});
+
+const CreateApiTokenSchema = z.object({
+  name: z.string().trim().min(1).max(128),
+  scopes: z.array(ApiTokenScopeSchema).min(1).max(3).default(['read', 'write']),
+  expires_in_days: z.number().int().min(1).max(365).optional(),
+});
+
+const AddProjectMemberSchema = z.object({
+  user_id: z.string().trim().min(1).max(64),
+  role: ProjectMemberRoleSchema.default('viewer'),
+});
+
+const CreateProjectInviteSchema = z.object({
+  role: ProjectMemberRoleSchema.default('viewer'),
+  expires_in_hours: z.number().int().min(1).max(24 * 30).default(72),
+  max_uses: z.number().int().min(1).max(100).default(10),
+});
+
+const RedeemInviteSchema = z.object({
+  token: z.string().trim().min(8).max(256),
 });
 
 const FunnelRequestSchema = z.object({
@@ -69,17 +122,33 @@ const AgentSqlRequestSchema = z.object({
 });
 
 export function createConsoleApiApp(options: ConsoleApiOptions) {
-  const { storage } = options;
+  const { storage, onProjectMutated } = options;
+  const auth = new AuthService(storage, options.auth);
   const app = new Hono();
+
+  app.onError((err, c) => {
+    if (err instanceof AuthHttpError) {
+      return c.json({ error: err.message, code: err.code }, err.status);
+    }
+    return c.json(
+      { error: err instanceof Error ? err.message : 'Internal server error' },
+      500
+    );
+  });
 
   app.use('*', async (c, next) => {
     const origin = c.req.header('origin');
-    c.header('Access-Control-Allow-Origin', origin || '*');
-    c.header('Vary', 'Origin');
-    c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    if (origin && auth.isAllowedCorsOrigin(c, origin)) {
+      c.header('Access-Control-Allow-Origin', origin);
+      c.header('Access-Control-Allow-Credentials', 'true');
+      c.header('Vary', 'Origin');
+    } else if (!origin && !auth.isAuthRequired()) {
+      c.header('Access-Control-Allow-Origin', '*');
+    }
+    c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     c.header(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Request-Id, traceparent, Mcp-Session-Id, Accept'
+      'Content-Type, Authorization, X-CSRF-Token, X-Request-Id, traceparent, Mcp-Session-Id, Accept'
     );
     c.header('Access-Control-Expose-Headers', 'x-request-id, traceparent, x-trace-id');
     if (c.req.method === 'OPTIONS') return c.body(null, 204);
@@ -90,28 +159,432 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     c.json({
       status: 'ok',
       service: 'console-api',
+      auth_required: auth.isAuthRequired(),
       timestamp: new Date().toISOString(),
     })
   );
 
-  // ==================== Projects & Schema Control Plane ====================
+  // ==================== Auth: Feishu OAuth SSO, Local Login, Sessions & Personal Tokens ====================
+  app.get('/api/auth/config', (c) => {
+    c.header('Cache-Control', 'no-store');
+    return c.json(auth.getAuthConfig());
+  });
+
+  app.get('/api/auth/feishu', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const url = await auth.startFeishuLogin(c, c.req.query('returnTo'));
+    return c.redirect(url, 302);
+  });
+
+  app.get('/api/auth/feishu/callback', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    try {
+      const target = await auth.completeFeishuLogin(c);
+      return c.redirect(target, 302);
+    } catch {
+      return c.redirect('/?auth_error=login_failed', 302);
+    }
+  });
+
+  app.post('/api/auth/local', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const body = (await c.req.json().catch(() => null)) as { token?: string } | null;
+    const user = await auth.loginLocal(c, String(body?.token ?? ''));
+    return c.json({ ok: true, user });
+  });
+
+  app.get('/api/auth/me', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
+    if (!auth.isAuthRequired()) {
+      return c.json({ auth_required: false, user: null });
+    }
+    const principal = await auth.authenticateRequest(c, { requireSessionOnly: true });
+    return c.json({ auth_required: true, user: auth.toCurrentUser(principal) });
+  });
+
+  app.post('/api/auth/logout', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    await auth.logout(c);
+    return c.json({ ok: true });
+  });
+
+  app.get('/api/auth/tokens', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    auth.assertScope(principal, 'read');
+    if (principal.kind === 'open_local') {
+      return c.json({ tokens: [], auth_required: false });
+    }
+    const tokens = await storage.controlPlane.listUserApiTokens(principal.user.id);
+    return c.json({ tokens, auth_required: true });
+  });
+
+  app.post('/api/auth/tokens', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c, { requireSessionOnly: true });
+    if (principal.kind === 'open_local') {
+      return c.json(
+        { error: 'Personal API tokens are only needed when Feishu/local auth is enabled' },
+        400
+      );
+    }
+    const body = await c.req.json().catch(() => null);
+    const parsed = CreateApiTokenSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid token payload', details: parsed.error.issues }, 400);
+    }
+    if (parsed.data.scopes.includes('admin') && principal.user.role !== 'admin') {
+      return c.json({ error: 'Only admins can create tokens with admin scope' }, 403);
+    }
+    const plaintext = `pt_pat_${randomToken(28)}`;
+    const prefix = plaintext.slice(0, 14);
+    const expiresAt = parsed.data.expires_in_days
+      ? new Date(Date.now() + parsed.data.expires_in_days * 86_400_000).toISOString()
+      : null;
+
+    const record = await storage.controlPlane.createUserApiToken({
+      id: `tok_${crypto.randomBytes(6).toString('hex')}`,
+      user_id: principal.user.id,
+      name: parsed.data.name,
+      prefix,
+      token_digest: sha256Hex(plaintext),
+      scopes: Array.from(new Set(parsed.data.scopes)),
+      expires_at: expiresAt,
+    });
+    return c.json({ token: record, plaintext_token: plaintext }, 201);
+  });
+
+  app.post('/api/auth/tokens/:tokenId/revoke', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c, { requireSessionOnly: true });
+    if (principal.kind === 'open_local') {
+      return c.json({ revoked: false });
+    }
+    const tokenId = c.req.param('tokenId');
+    const revoked = await storage.controlPlane.revokeUserApiToken(
+      tokenId,
+      principal.user.role === 'admin' ? undefined : principal.user.id
+    );
+    if (!revoked) return c.json({ error: 'Token not found or already revoked' }, 404);
+    return c.json({ revoked: true, id: tokenId });
+  });
+
+  // Enterprise teammate directory (for adding project members)
+  app.get('/api/users/directory', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    auth.assertScope(principal, 'read');
+    const q = (c.req.query('q') || '').trim().toLowerCase();
+    const allUsers = await storage.controlPlane.listUsers();
+    const users = allUsers
+      .filter((u) => auth.isActiveTenantUser(u))
+      .filter((u) => !q || u.name.toLowerCase().includes(q) || u.subject.toLowerCase().includes(q))
+      .slice(0, 50)
+      .map((u) => ({
+        id: u.id,
+        name: u.name,
+        avatar_url: u.avatar_url,
+        role: u.role,
+      }));
+    return c.json({ users });
+  });
+
+  // Admin-only user management
+  app.get('/api/admin/users', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    auth.assertAdmin(principal);
+    const users = await storage.controlPlane.listUsers();
+    return c.json({ users });
+  });
+
+  app.post('/api/admin/users/:userId/role', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    auth.assertAdmin(principal);
+    const userId = c.req.param('userId');
+    const body = (await c.req.json().catch(() => null)) as { role?: unknown } | null;
+    const parsedRole = UserRoleSchema.safeParse(body?.role);
+    if (!parsedRole.success) {
+      return c.json({ error: 'role must be member or admin' }, 400);
+    }
+    if (principal.kind !== 'open_local' && principal.user.id === userId) {
+      return c.json({ error: 'Cannot change your own role' }, 400);
+    }
+    const target = await storage.controlPlane.getUserById(userId);
+    if (!target) return c.json({ error: 'User not found' }, 404);
+    if (target.role === 'admin' && target.enabled && parsedRole.data !== 'admin') {
+      const all = await storage.controlPlane.listUsers();
+      const activeAdmins = all.filter(
+        (u) => u.provider === target.provider && u.role === 'admin' && u.enabled
+      );
+      if (activeAdmins.length <= 1) {
+        return c.json({ error: 'At least one active admin must remain' }, 409);
+      }
+    }
+    const updated = await storage.controlPlane.updateUserRole(userId, parsedRole.data);
+    return c.json({ user: updated });
+  });
+
+  app.post('/api/admin/users/:userId/status', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    auth.assertAdmin(principal);
+    const userId = c.req.param('userId');
+    const body = (await c.req.json().catch(() => null)) as { enabled?: unknown } | null;
+    if (typeof body?.enabled !== 'boolean') {
+      return c.json({ error: 'enabled must be a boolean' }, 400);
+    }
+    if (principal.kind !== 'open_local' && principal.user.id === userId) {
+      return c.json({ error: 'Cannot change your own status' }, 400);
+    }
+    const target = await storage.controlPlane.getUserById(userId);
+    if (!target) return c.json({ error: 'User not found' }, 404);
+    if (!body.enabled && target.role === 'admin' && target.enabled) {
+      const all = await storage.controlPlane.listUsers();
+      const activeAdmins = all.filter(
+        (u) => u.provider === target.provider && u.role === 'admin' && u.enabled
+      );
+      if (activeAdmins.length <= 1) {
+        return c.json({ error: 'Cannot disable the last active admin' }, 409);
+      }
+    }
+    const updated = await storage.controlPlane.updateUserEnabled(userId, body.enabled);
+    return c.json({ user: updated });
+  });
+
+  // ==================== Projects, Ingest Keys, Members & Invite Links ====================
   app.get('/api/projects', async (c) => {
-    const projects = await storage.controlPlane.listProjects();
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projects = await auth.listAccessibleProjects(principal);
     return c.json({ projects });
   });
 
   app.post('/api/projects', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    if (!principal.scopes.includes('write') && !principal.scopes.includes('admin')) {
+      return c.json({ error: 'API token lacks required "write" scope' }, 403);
+    }
     const body = await c.req.json().catch(() => null);
     const parsed = CreateProjectSchema.safeParse(body);
     if (!parsed.success) {
       return c.json({ error: 'Invalid project payload', details: parsed.error.issues }, 400);
     }
-    const project = await storage.controlPlane.createProject(parsed.data);
-    return c.json({ project }, 201);
+    const ownerUserId = principal.kind === 'open_local' ? '' : principal.user.id;
+    const ownerName = principal.kind === 'open_local' ? 'Local' : principal.user.name;
+
+    const project = await storage.controlPlane.createProject({
+      ...parsed.data,
+      owner_user_id: ownerUserId,
+      owner_name: ownerName,
+    });
+    return c.json(
+      {
+        project: {
+          ...project,
+          effective_role: principal.kind === 'open_local' ? 'admin' : 'owner',
+        },
+      },
+      201
+    );
   });
 
+  app.patch('/api/projects/:projectId', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    const { effectiveRole } = await auth.assertProjectAccess(principal, projectId, 'edit');
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = UpdateProjectSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid project update payload', details: parsed.error.issues }, 400);
+    }
+    const updated = await storage.controlPlane.updateProject(projectId, parsed.data);
+    if (!updated) return c.json({ error: 'Project not found' }, 404);
+    onProjectMutated?.(updated.public_api_key);
+    return c.json({ project: { ...updated, effective_role: effectiveRole } });
+  });
+
+  app.post('/api/projects/:projectId/rotate-key', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    const { effectiveRole } = await auth.assertProjectAccess(principal, projectId, 'edit');
+
+    const rotated = await storage.controlPlane.rotateProjectApiKey(projectId);
+    if (!rotated) return c.json({ error: 'Project not found' }, 404);
+    onProjectMutated?.(rotated.previous_api_key);
+    return c.json({
+      project: { ...rotated.project, effective_role: effectiveRole },
+      rotated: true,
+    });
+  });
+
+  app.delete('/api/projects/:projectId', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    const { project } = await auth.assertProjectAccess(principal, projectId, 'delete');
+
+    const { deletedObjectKeys } = await storage.analytics.deleteProjectData(projectId);
+    if (deletedObjectKeys.length > 0) {
+      await storage.blobs.deleteChunks(deletedObjectKeys);
+    }
+    await storage.controlPlane.deleteProject(projectId);
+    onProjectMutated?.(project.public_api_key);
+    return c.json({
+      deleted: true,
+      project_id: projectId,
+      purged_replay_chunks: deletedObjectKeys.length,
+    });
+  });
+
+  app.get('/api/projects/:projectId/members', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    const { project } = await auth.assertProjectAccess(principal, projectId, 'read');
+    const members = await storage.controlPlane.listProjectMembers(projectId);
+    return c.json({
+      project_id: projectId,
+      owner_user_id: project.owner_user_id,
+      owner_name: project.owner_name,
+      members,
+    });
+  });
+
+  app.post('/api/projects/:projectId/members', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    const { project } = await auth.assertProjectAccess(principal, projectId, 'edit');
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = AddProjectMemberSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid member payload', details: parsed.error.issues }, 400);
+    }
+    if (parsed.data.user_id === project.owner_user_id) {
+      return c.json({ error: 'Project owner already has full access' }, 400);
+    }
+    const targetUser = await storage.controlPlane.getUserById(parsed.data.user_id);
+    if (!targetUser || !auth.isActiveTenantUser(targetUser)) {
+      return c.json({ error: 'Target user not found or disabled' }, 404);
+    }
+    const member = await storage.controlPlane.upsertProjectMember({
+      project_id: projectId,
+      user_id: targetUser.id,
+      role: parsed.data.role,
+      added_by: principal.userId || 'local',
+    });
+    return c.json({ member }, 201);
+  });
+
+  app.delete('/api/projects/:projectId/members/:userId', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    const userId = c.req.param('userId');
+    await auth.assertProjectAccess(principal, projectId, 'edit');
+    const removed = await storage.controlPlane.removeProjectMember(projectId, userId);
+    if (!removed) return c.json({ error: 'Member not found' }, 404);
+    return c.json({ removed: true, project_id: projectId, user_id: userId });
+  });
+
+  app.get('/api/projects/:projectId/invites', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    await auth.assertProjectAccess(principal, projectId, 'edit');
+    const invites = await storage.controlPlane.listProjectInvites(projectId);
+    return c.json({ project_id: projectId, invites });
+  });
+
+  app.post('/api/projects/:projectId/invites', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    await auth.assertProjectAccess(principal, projectId, 'edit');
+
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = CreateProjectInviteSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid invite payload', details: parsed.error.issues }, 400);
+    }
+
+    const rawToken = `inv_${randomToken(24)}`;
+    const expiresAt = new Date(
+      Date.now() + parsed.data.expires_in_hours * 3_600_000
+    ).toISOString();
+    const invite = await storage.controlPlane.createProjectInvite({
+      id: `pinv_${crypto.randomBytes(6).toString('hex')}`,
+      project_id: projectId,
+      token_digest: sha256Hex(rawToken),
+      role: parsed.data.role,
+      created_by: principal.userId || 'local',
+      created_by_name: principal.kind === 'open_local' ? 'Local' : principal.user.name,
+      max_uses: parsed.data.max_uses,
+      expires_at: expiresAt,
+    });
+    const origin = auth.resolvePublicOrigin(c);
+    return c.json(
+      {
+        invite,
+        invite_token: rawToken,
+        invite_url: `${origin}/?invite=${encodeURIComponent(rawToken)}`,
+      },
+      201
+    );
+  });
+
+  app.delete('/api/projects/:projectId/invites/:inviteId', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    const inviteId = c.req.param('inviteId');
+    await auth.assertProjectAccess(principal, projectId, 'edit');
+    const revoked = await storage.controlPlane.revokeProjectInvite(projectId, inviteId);
+    if (!revoked) return c.json({ error: 'Invite not found or already revoked' }, 404);
+    return c.json({ revoked: true, id: inviteId });
+  });
+
+  app.post('/api/invites/redeem', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    auth.assertScope(principal, 'write');
+    if (principal.kind === 'open_local') {
+      return c.json({ error: 'Invites require Feishu/local authentication to be enabled' }, 400);
+    }
+    const body = await c.req.json().catch(() => null);
+    const parsed = RedeemInviteSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid invite token' }, 400);
+    }
+    const redeemed = await storage.controlPlane.redeemProjectInvite(
+      sha256Hex(parsed.data.token),
+      principal.user.id
+    );
+    if (!redeemed) {
+      return c.json({ error: 'Invite link is invalid, expired, revoked, or exhausted' }, 404);
+    }
+    const project = await storage.controlPlane.getProjectById(redeemed.project_id);
+    return c.json({
+      joined: true,
+      project_id: redeemed.project_id,
+      project_name: project?.name ?? redeemed.project_id,
+      role: redeemed.role,
+    });
+  });
+
+  // ==================== Schema, Overview, Sessions & Replays (Project-Scoped) ====================
   app.get('/api/schema', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
+    await auth.assertProjectAccess(principal, projectId, 'read');
     const entries = await storage.controlPlane.listEventSchemas(projectId);
     const grouped: Record<string, Array<{ prop_key: string; value_type: string }>> = {};
     for (const e of entries) {
@@ -129,9 +602,10 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     });
   });
 
-  // ==================== Overview KPI & Trends ====================
   app.get('/api/overview', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
+    await auth.assertProjectAccess(principal, projectId, 'read');
     const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24)));
     const toTsMs = Date.now() + 60_000;
     const fromTsMs = Date.now() - hours * 3_600_000;
@@ -139,9 +613,10 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     return c.json(metrics);
   });
 
-  // ==================== Sessions Explorer ====================
   app.get('/api/sessions', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
+    await auth.assertProjectAccess(principal, projectId, 'read');
     const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24 * 7)));
     const eventName = c.req.query('eventName') || undefined;
     const hasErrors = c.req.query('hasErrors') === '1' || c.req.query('hasErrors') === 'true';
@@ -162,9 +637,10 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     return c.json({ sessions });
   });
 
-  // ==================== Session & Cross-Session User Timelines ====================
   app.get('/api/sessions/:sessionId/timeline', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
+    await auth.assertProjectAccess(principal, projectId, 'read');
     const sessionId = c.req.param('sessionId');
     const [events, replayChunks] = await Promise.all([
       storage.analytics.getSessionTimeline(projectId, sessionId),
@@ -178,7 +654,9 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
   });
 
   app.get('/api/users/:actorId/timeline', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
+    await auth.assertProjectAccess(principal, projectId, 'read');
     const actorId = decodeURIComponent(c.req.param('actorId'));
     const days = Math.min(180, Math.max(1, Number(c.req.query('days') || 30)));
     const events = await storage.analytics.getActorTimeline(
@@ -196,13 +674,14 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     });
   });
 
-  // ==================== Custom Event Funnel + Drop-off Error Attribution ====================
   app.post('/api/funnel', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const body = await c.req.json().catch(() => null);
     const parsed = FunnelRequestSchema.safeParse(body);
     if (!parsed.success) {
       return c.json({ error: 'Invalid funnel query', details: parsed.error.issues }, 400);
     }
+    await auth.assertProjectAccess(principal, parsed.data.project_id, 'read');
     const now = Date.now();
     const res = await storage.analytics.runFunnel({
       project_id: parsed.data.project_id,
@@ -214,9 +693,10 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     return c.json(res);
   });
 
-  // ==================== rrweb Replay Chunk Index & HLS-like Keyframe Stream ====================
   app.get('/api/replays/:sessionId/chunks', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
+    await auth.assertProjectAccess(principal, projectId, 'read');
     const sessionId = c.req.param('sessionId');
     const tabId = c.req.query('tabId') || undefined;
     const chunks = await storage.analytics.listReplayChunks(projectId, sessionId, tabId);
@@ -224,7 +704,9 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
   });
 
   app.get('/api/replays/:sessionId/stream', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
+    await auth.assertProjectAccess(principal, projectId, 'read');
     const sessionId = c.req.param('sessionId');
     const requestedTab = c.req.query('tabId') || undefined;
     const fromTs = c.req.query('fromTs') ? Number(c.req.query('fromTs')) : undefined;
@@ -234,7 +716,6 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       return c.json({ error: 'No replay found for session' }, 404);
     }
 
-    // Group available tabs so UI can offer tab switcher without corrupting DOM diff trees
     const tabCounts = new Map<string, number>();
     for (const ch of allChunks) {
       tabCounts.set(ch.tab_id, (tabCounts.get(ch.tab_id) ?? 0) + 1);
@@ -250,7 +731,6 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       .filter((ch) => ch.tab_id === activeTab)
       .sort((a, b) => a.chunk_index - b.chunk_index);
 
-    // HLS-like keyframe seek: if `fromTs` is provided, start from nearest preceding FullSnapshot chunk K
     let startIdx = 0;
     if (fromTs && Number.isFinite(fromTs)) {
       let targetChunkIdx = tabChunks.findIndex((ch) => ch.end_client_ts >= fromTs);
@@ -301,9 +781,10 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     });
   });
 
-  // ==================== GDPR / PIPL Right-to-be-Forgotten Endpoint ====================
   app.delete('/api/privacy/actor/:actorId', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
+    await auth.assertProjectAccess(principal, projectId, 'delete');
     const actorId = decodeURIComponent(c.req.param('actorId'));
     const { deletedObjectKeys } = await storage.analytics.deleteActorData(projectId, actorId);
     if (deletedObjectKeys.length > 0) {
@@ -318,7 +799,9 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
 
   // ==================== Phase 1: User Dwell & Module Usage Analytics ====================
   app.get('/api/analytics/users', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
+    await auth.assertProjectAccess(principal, projectId, 'read');
     const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24 * 7)));
     const brand = c.req.query('brand') || undefined;
     const runtimeMode = c.req.query('runtimeMode') || undefined;
@@ -339,7 +822,9 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
   });
 
   app.get('/api/analytics/users/:actorId/summary', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
+    await auth.assertProjectAccess(principal, projectId, 'read');
     const actorId = decodeURIComponent(c.req.param('actorId'));
     const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24 * 30)));
     const brand = c.req.query('brand') || undefined;
@@ -364,7 +849,9 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
   });
 
   app.get('/api/analytics/modules', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
+    await auth.assertProjectAccess(principal, projectId, 'read');
     const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24 * 7)));
     const actorId = c.req.query('actorId') || undefined;
     const brand = c.req.query('brand') || undefined;
@@ -392,11 +879,13 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
   });
 
   app.post('/api/analytics/compare', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const body = await c.req.json().catch(() => null);
     const parsed = CohortCompareRequestSchema.safeParse(body);
     if (!parsed.success) {
       return c.json({ error: 'Invalid cohort compare payload', details: parsed.error.issues }, 400);
     }
+    await auth.assertProjectAccess(principal, parsed.data.project_id, 'read');
     const now = Date.now();
     const hours = parsed.data.hours ?? 24 * 7;
     const result = await storage.analytics.compareCohorts({
@@ -414,17 +903,17 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
 
   // ==================== Phase 3: Semantic Catalog, Agent Query API & MCP Server ====================
   app.get('/api/agent/catalog', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
+    await auth.assertProjectAccess(principal, projectId, 'read');
     const catalog = await buildMergedSemanticCatalog(storage, projectId);
     return c.json(catalog);
   });
 
   app.put('/api/projects/:projectId/catalog', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const projectId = c.req.param('projectId');
-    const project = await storage.controlPlane.getProjectById(projectId);
-    if (!project) {
-      return c.json({ error: `Project not found: ${projectId}` }, 404);
-    }
+    await auth.assertProjectAccess(principal, projectId, 'edit');
     const body = await c.req.json().catch(() => null);
     const parsed = ProjectSemanticCatalogInputSchema.safeParse(body);
     if (!parsed.success) {
@@ -443,7 +932,9 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
   });
 
   app.get('/api/agent/narrative', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
+    await auth.assertProjectAccess(principal, projectId, 'read');
     const sessionId = c.req.query('sessionId') || undefined;
     const actorId = c.req.query('actorId') || undefined;
     if (!sessionId && !actorId) {
@@ -463,11 +954,13 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
   });
 
   app.post('/api/agent/query', async (c) => {
+    const principal = await auth.authenticateRequest(c);
     const body = await c.req.json().catch(() => null);
     const parsed = AgentSqlRequestSchema.safeParse(body);
     if (!parsed.success) {
       return c.json({ error: 'Invalid SQL query payload', details: parsed.error.issues }, 400);
     }
+    await auth.assertProjectAccess(principal, parsed.data.project_id, 'read');
     try {
       const result = await storage.analytics.runReadonlySql(
         parsed.data.project_id,
@@ -486,16 +979,27 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     }
   });
 
-  app.get('/api/agent/tools', (c) =>
-    c.json({
+  app.get('/api/agent/tools', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    auth.assertScope(principal, 'read');
+    return c.json({
       mcp_endpoint: '/mcp',
       protocol: 'JSON-RPC 2.0 (Model Context Protocol)',
+      auth_required: auth.isAuthRequired(),
       tools: MCP_TOOL_DEFINITIONS,
-    })
-  );
+    });
+  });
 
-  // Streamable HTTP MCP JSON-RPC 2.0 Endpoint
+  // Streamable HTTP MCP JSON-RPC 2.0 Endpoint (accepts Session Cookie or Bearer Personal API Token)
   app.post('/mcp', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const accessCtx: McpAccessContext = {
+      assertProjectRead: async (projectId: string) => {
+        await auth.assertProjectAccess(principal, projectId, 'read');
+      },
+      listAccessibleProjects: () => auth.listAccessibleProjects(principal),
+    };
+
     const body = await c.req.json().catch(() => null);
     if (!body || typeof body !== 'object') {
       return c.json(
@@ -506,13 +1010,15 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
 
     if (Array.isArray(body)) {
       const responses = (
-        await Promise.all(body.map((item) => handleMcpJsonRpc(storage, item as JsonRpcRequest)))
+        await Promise.all(
+          body.map((item) => handleMcpJsonRpc(storage, item as JsonRpcRequest, accessCtx))
+        )
       ).filter(Boolean);
       if (responses.length === 0) return c.body(null, 202);
       return c.json(responses);
     }
 
-    const res = await handleMcpJsonRpc(storage, body as JsonRpcRequest);
+    const res = await handleMcpJsonRpc(storage, body as JsonRpcRequest, accessCtx);
     if (!res) return c.body(null, 202);
     return c.json(res);
   });

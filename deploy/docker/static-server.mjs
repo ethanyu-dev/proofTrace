@@ -48,6 +48,12 @@ async function proxyRequest(req, res, targetBase) {
     if (Array.isArray(v)) headers.set(k, v.join(', '));
     else if (v !== undefined) headers.set(k, v);
   }
+  if (!headers.has('x-forwarded-host') && req.headers.host) {
+    headers.set('x-forwarded-host', String(req.headers.host));
+  }
+  if (!headers.has('x-forwarded-proto')) {
+    headers.set('x-forwarded-proto', 'http');
+  }
 
   const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
   const body = hasBody ? await readBody(req) : undefined;
@@ -63,11 +69,23 @@ async function proxyRequest(req, res, targetBase) {
     const outHeaders = {};
     upstream.headers.forEach((val, key) => {
       const lower = key.toLowerCase();
-      if (lower === 'transfer-encoding' || lower === 'content-encoding' || lower === 'content-length') {
+      if (
+        lower === 'transfer-encoding' ||
+        lower === 'content-encoding' ||
+        lower === 'content-length' ||
+        lower === 'set-cookie'
+      ) {
         return;
       }
       outHeaders[key] = val;
     });
+    const setCookies =
+      typeof upstream.headers.getSetCookie === 'function'
+        ? upstream.headers.getSetCookie()
+        : [];
+    if (setCookies.length > 0) {
+      outHeaders['set-cookie'] = setCookies;
+    }
 
     const buf = Buffer.from(await upstream.arrayBuffer());
     outHeaders['content-length'] = String(buf.byteLength);

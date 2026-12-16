@@ -1,30 +1,74 @@
 import type {
+  ApiTokenScope,
+  AuthConfig,
   CohortCompareRequest,
   CohortCompareResult,
+  CurrentUser,
+  DirectoryUser,
   FunnelRequest,
   FunnelResult,
   ModuleUsageReport,
   OverviewMetrics,
   ProjectConfig,
+  ProjectEnvironment,
+  ProjectInviteRecord,
+  ProjectMemberRecord,
+  ProjectMemberRole,
   ProjectSemanticCatalog,
+  ProjectVisibility,
   ReadonlyQueryResult,
   ReplayChunkMeta,
+  ReplayMode,
   SessionNarrativeResult,
   SessionSummary,
   TimelineEvent,
   UserActivitySummary,
+  UserApiTokenRecord,
 } from '@prooftrace/protocol';
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || '';
 
+let currentCsrfToken = '';
+
+export function setApiCsrfToken(token: string): void {
+  currentCsrfToken = token;
+}
+
+export class ApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method || 'GET').toUpperCase();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (currentCsrfToken && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    headers['X-CSRF-Token'] = currentCsrfToken;
+  }
+
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    credentials: 'include',
     ...init,
+    headers,
   });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    throw new Error(`API ${res.status}: ${text.slice(0, 200)}`);
+    let msg = text.slice(0, 200);
+    try {
+      const parsed = JSON.parse(text) as { error?: string };
+      if (parsed?.error) msg = parsed.error;
+    } catch {
+      // keep raw text
+    }
+    throw new ApiError(res.status, msg || `API ${res.status}`);
   }
   return res.json() as Promise<T>;
 }
@@ -67,6 +111,7 @@ export interface AgentCatalogResponse extends ProjectSemanticCatalog {
 export interface AgentToolsResponse {
   mcp_endpoint: string;
   protocol: string;
+  auth_required?: boolean;
   tools: Array<{
     name: string;
     description: string;
@@ -75,7 +120,133 @@ export interface AgentToolsResponse {
 }
 
 export const consoleApi = {
+  // Auth & Sessions
+  getAuthConfig: () => requestJson<AuthConfig>('/api/auth/config'),
+  getMe: () => requestJson<{ auth_required: boolean; user: CurrentUser | null }>('/api/auth/me'),
+  loginLocal: (token: string) =>
+    requestJson<{ ok: boolean; user: CurrentUser }>('/api/auth/local', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
+  logout: () =>
+    requestJson<{ ok: boolean }>('/api/auth/logout', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  // Personal API / MCP Tokens
+  listTokens: () =>
+    requestJson<{ tokens: UserApiTokenRecord[]; auth_required: boolean }>('/api/auth/tokens'),
+  createToken: (payload: {
+    name: string;
+    scopes: ApiTokenScope[];
+    expires_in_days?: number;
+  }) =>
+    requestJson<{ token: UserApiTokenRecord; plaintext_token: string }>('/api/auth/tokens', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  revokeToken: (tokenId: string) =>
+    requestJson<{ revoked: boolean; id: string }>(
+      `/api/auth/tokens/${encodeURIComponent(tokenId)}/revoke`,
+      { method: 'POST', body: JSON.stringify({}) }
+    ),
+
+  // Enterprise Teammate Directory
+  searchDirectory: (q = '') =>
+    requestJson<{ users: DirectoryUser[] }>(
+      `/api/users/directory?q=${encodeURIComponent(q)}`
+    ),
+
+  // Projects, Ingest Keys, Members & Invite Links
   listProjects: () => requestJson<{ projects: ProjectConfig[] }>('/api/projects'),
+  createProject: (payload: {
+    name: string;
+    environment: ProjectEnvironment;
+    visibility: ProjectVisibility;
+    allowed_origins?: string[];
+    replay_mode?: ReplayMode;
+    replay_sample_rate?: number;
+    rate_limit_qps?: number;
+    retention_days?: number;
+  }) =>
+    requestJson<{ project: ProjectConfig }>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateProject: (
+    projectId: string,
+    payload: {
+      name?: string;
+      environment?: ProjectEnvironment;
+      visibility?: ProjectVisibility;
+      allowed_origins?: string[];
+      replay_mode?: ReplayMode;
+      replay_sample_rate?: number;
+      rate_limit_qps?: number;
+      retention_days?: number;
+    }
+  ) =>
+    requestJson<{ project: ProjectConfig }>(`/api/projects/${encodeURIComponent(projectId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  rotateProjectKey: (projectId: string) =>
+    requestJson<{ project: ProjectConfig; rotated: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/rotate-key`,
+      { method: 'POST', body: JSON.stringify({}) }
+    ),
+  deleteProject: (projectId: string) =>
+    requestJson<{ deleted: boolean; project_id: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}`,
+      { method: 'DELETE' }
+    ),
+  listProjectMembers: (projectId: string) =>
+    requestJson<{
+      project_id: string;
+      owner_user_id: string;
+      owner_name: string;
+      members: ProjectMemberRecord[];
+    }>(`/api/projects/${encodeURIComponent(projectId)}/members`),
+  addProjectMember: (projectId: string, payload: { user_id: string; role: ProjectMemberRole }) =>
+    requestJson<{ member: ProjectMemberRecord }>(
+      `/api/projects/${encodeURIComponent(projectId)}/members`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  removeProjectMember: (projectId: string, userId: string) =>
+    requestJson<{ removed: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(userId)}`,
+      { method: 'DELETE' }
+    ),
+  listProjectInvites: (projectId: string) =>
+    requestJson<{ project_id: string; invites: ProjectInviteRecord[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/invites`
+    ),
+  createProjectInvite: (
+    projectId: string,
+    payload: { role: ProjectMemberRole; expires_in_hours?: number; max_uses?: number }
+  ) =>
+    requestJson<{ invite: ProjectInviteRecord; invite_token: string; invite_url: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/invites`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  revokeProjectInvite: (projectId: string, inviteId: string) =>
+    requestJson<{ revoked: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/invites/${encodeURIComponent(inviteId)}`,
+      { method: 'DELETE' }
+    ),
+  redeemInvite: (token: string) =>
+    requestJson<{
+      joined: boolean;
+      project_id: string;
+      project_name: string;
+      role: ProjectMemberRole;
+    }>('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
+
+  // Core Observability APIs
   getOverview: (projectId: string, hours = 24) =>
     requestJson<OverviewMetrics>(
       `/api/overview?projectId=${encodeURIComponent(projectId)}&hours=${hours}`

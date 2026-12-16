@@ -1061,6 +1061,32 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     return { deletedObjectKeys };
   }
 
+  async deleteProjectData(projectId: string): Promise<{ deletedObjectKeys: string[] }> {
+    const chunksRes = await this.client.query({
+      query: `SELECT object_key FROM replay_chunks_meta WHERE project_id = {projectId:String}`,
+      query_params: { projectId },
+      format: 'JSONEachRow',
+    });
+    const deletedObjectKeys = (await chunksRes.json<{ object_key: string }>()).map(
+      (c) => c.object_key
+    );
+
+    await this.client.command({
+      query: `ALTER TABLE replay_chunks_meta DELETE WHERE project_id = {projectId:String}`,
+      query_params: { projectId },
+    });
+    await this.client.command({
+      query: `ALTER TABLE identity_mappings DELETE WHERE project_id = {projectId:String}`,
+      query_params: { projectId },
+    });
+    await this.client.command({
+      query: `ALTER TABLE events DELETE WHERE project_id = {projectId:String}`,
+      query_params: { projectId },
+    });
+
+    return { deletedObjectKeys };
+  }
+
   async close(): Promise<void> {
     await this.client.close();
   }

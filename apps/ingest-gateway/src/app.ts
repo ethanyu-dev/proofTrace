@@ -94,8 +94,9 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
 
   const app = new Hono();
 
-  // Dynamic CORS handling supporting sendBeacon (text/plain), JSON, gzip, and custom Replay headers
-  app.use('*', async (c, next) => {
+  // Dynamic CORS handling for ingest endpoints only (/v1/*), so unified deployments
+  // mounting console-api alongside ingest-gateway do not leak wildcard CORS onto /api/* routes.
+  app.use('/v1/*', async (c, next) => {
     const origin = c.req.header('origin');
     if (origin) {
       c.header('Access-Control-Allow-Origin', origin);
@@ -475,5 +476,13 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
     }
   });
 
-  return { app, metrics };
+  function invalidateProjectCache(apiKey?: string): void {
+    if (apiKey) {
+      projectCache.delete(apiKey);
+    } else {
+      projectCache.clear();
+    }
+  }
+
+  return { app, metrics, invalidateProjectCache };
 }

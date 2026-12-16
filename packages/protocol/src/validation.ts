@@ -176,6 +176,12 @@ export const MetricGlossaryItemSchema = z.object({
   caveats: z.string().max(1024).optional(),
 });
 
+export const ProjectEnvironmentSchema = z.enum(['dev', 'test', 'staging', 'prod']);
+export const ProjectVisibilitySchema = z.enum(['private', 'team']);
+export const ProjectMemberRoleSchema = z.enum(['viewer', 'editor']);
+export const UserRoleSchema = z.enum(['member', 'admin']);
+export const ApiTokenScopeSchema = z.enum(['read', 'write', 'admin']);
+
 export const ProjectSemanticCatalogInputSchema = z.object({
   app_name: z.string().max(128).optional(),
   modules: z.array(ModuleCatalogItemSchema).max(500).default([]),

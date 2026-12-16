@@ -18,6 +18,7 @@
 - **异常与网络上下文自动挂载**：自动捕获 JS 异常/资源加载失败/Promise Rejection（带指纹限流与最近 10 条面包屑）、拦截 Fetch/XHR 慢请求与 4xx/5xx 故障并提取 W3C `traceparent` / `x-request-id` 打通后端链路。
 - **`rrweb` 视觉级会话回放与时间轴联动**：结构化事件入 ClickHouse、Gzip 压缩录像切片入 S3/R2/MinIO；支持全量/比例录制与省 85%+ 成本的 **`on_error` 60 秒环形缓冲回溯录制**；点击时间轴任意事件自动跳至事故发生前 2 秒回放。
 - **自定义转化漏斗与流失归因**：基于 ClickHouse `windowFunnel` 计算多步转化，并定位每步流失用户遭遇的报错与失败接口。
+- **企业飞书 SSO、多环境 Project 与团队协作**：支持接入企业飞书 OAuth 登录（租户隔离 + 单次 State 防重放 + HttpOnly Cookie + CSRF 校验）；任何成员均可自助创建 `dev / test / staging / prod` 多环境 Project 与上报 API Key（支持一键轮换并即时失效网关缓存）、通过成员管理或可过期飞书邀请链接协作，以及签发个人 MCP/API Bearer Token（`pt_pat_*`）供 AI Agent 安全调用。
 - **明暗双主题 Geist 控制台**：抽离 `@prooftrace/design-tokens`，提供纯无彩 Dark / Light 双主题与自适应平台 Logo / Favicon。
 
 ## 技术栈
@@ -89,6 +90,28 @@ await tracker.reset();
   ```bash
   helm upgrade --install prooftrace deploy/k8s/chart -f deploy/k8s/chart/values.yaml
   ```
+
+### 4. 企业飞书登录与多用户 Project 管理
+
+默认不配置任何鉴权环境变量时，控制台以零配置开放模式运行（方便本地 `pnpm dev`）。在生产环境配置以下环境变量后自动开启企业飞书登录门禁与按项目隔离的权限模型：
+
+```bash
+PROOFTRACE_PUBLIC_URL=https://your-prooftrace-domain.example.com
+PROOFTRACE_FEISHU_APP_ID=cli_xxxxxxxxxxxxxxxx
+PROOFTRACE_FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxx
+PROOFTRACE_FEISHU_TENANT_KEY=xxxxxxxxxxxxxxxx   # 强制锁定允许登录的企业租户
+PROOFTRACE_ADMIN_OPEN_IDS=ou_xxx,ou_yyy         # 管理员 open_id / union_id（逗号分隔）
+# 可选：本地开发应急管理员令牌
+# PROOFTRACE_LOCAL_ADMIN_TOKEN=dev-secret-token
+```
+
+在飞书开放平台「安全设置 → 重定向 URL」中登记回调地址：
+`https://<your-prooftrace-domain>/api/auth/feishu/callback`
+
+登录后，任意企业成员均可在控制台「项目管理与密钥」中：
+1. 自助创建 `dev / test / staging / prod` 多环境 Project，自动生成对应环境前缀的上报 Key（`pk_test_*` / `pk_live_*`），并可一键复制 SDK 接入代码或轮换 Key；
+2. 默认 `private` 私有可见，也可切换为 `team` 全员只读；支持直接添加已登录同事或生成可过期的分享邀请链接（`/?invite=inv_...`）发至飞书群，同事登录后自动入组；
+3. 签发个人 MCP / API Bearer Token（`pt_pat_*`），供 Cursor / Claude / Antigravity 等外部 AI Agent 安全调用 `/mcp`（权限与签发者可访问的 Project 自动对齐）。
 
 ## CI/CD 流水线
 

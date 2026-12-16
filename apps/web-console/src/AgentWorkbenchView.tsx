@@ -45,11 +45,13 @@ ORDER BY client_ts DESC`,
 interface AgentWorkbenchViewProps {
   projectId: string;
   initialNarrativeActorId?: string;
+  onNavigateProjects?: () => void;
 }
 
 export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
   projectId,
   initialNarrativeActorId = '',
+  onNavigateProjects,
 }) => {
   const [catalog, setCatalog] = useState<AgentCatalogResponse | null>(null);
   const [toolsInfo, setToolsInfo] = useState<AgentToolsResponse | null>(null);
@@ -123,9 +125,16 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
   const mcpConfigJson = JSON.stringify(
     {
       mcpServers: {
-        prooftrace: {
-          url: `${mcpOrigin.replace(/\/$/, '')}/mcp`,
-        },
+        prooftrace: toolsInfo?.auth_required
+          ? {
+              url: `${mcpOrigin.replace(/\/$/, '')}/mcp`,
+              headers: {
+                Authorization: 'Bearer pt_pat_<YOUR_PERSONAL_TOKEN>',
+              },
+            }
+          : {
+              url: `${mcpOrigin.replace(/\/$/, '')}/mcp`,
+            },
       },
     },
     null,
@@ -147,10 +156,17 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
             面向 AI Agent 的语义目录、Streamable HTTP MCP 工具集、受控只读 SQL 沙箱与会话叙事压缩
           </p>
         </div>
-        <button type="button" className="g-btn g-btn-primary" onClick={handleCopyMcp}>
-          {copiedMcp ? <Check size={13} /> : <Copy size={13} />}
-          {copiedMcp ? '已复制 MCP 配置' : '复制 MCP 配置 JSON'}
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {toolsInfo?.auth_required && onNavigateProjects && (
+            <button type="button" className="g-btn" onClick={onNavigateProjects}>
+              前往签发个人 MCP Token
+            </button>
+          )}
+          <button type="button" className="g-btn g-btn-primary" onClick={handleCopyMcp}>
+            {copiedMcp ? <Check size={13} /> : <Copy size={13} />}
+            {copiedMcp ? '已复制 MCP 配置' : '复制 MCP 配置 JSON'}
+          </button>
+        </div>
       </div>
 
       {/* MCP Tools Inventory */}

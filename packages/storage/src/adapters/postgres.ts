@@ -1,12 +1,33 @@
 import crypto from 'node:crypto';
 import { Pool } from 'pg';
 import type {
+  ApiTokenScope,
+  ConsoleUser,
   EventSchemaEntry,
   ProjectConfig,
+  ProjectEnvironment,
+  ProjectInviteRecord,
+  ProjectMemberRecord,
+  ProjectMemberRole,
   ProjectSemanticCatalog,
+  ProjectVisibility,
   ReplayMode,
+  UserApiTokenRecord,
+  UserRole,
 } from '@prooftrace/protocol';
-import type { ControlPlaneStore, CreateProjectInput } from '../interfaces.js';
+import type {
+  ControlPlaneStore,
+  CreateLoginStateInput,
+  CreateProjectInput,
+  CreateProjectInviteInput,
+  CreateSessionInput,
+  CreateUserApiTokenInput,
+  RedeemInviteResult,
+  SessionWithUser,
+  UpdateProjectInput,
+  UpsertUserInput,
+  UserApiTokenWithUser,
+} from '../interfaces.js';
 import { DEFAULT_DEMO_API_KEY, DEFAULT_DEMO_PROJECT_ID } from './sqlite-store.js';
 
 export class PostgresControlPlaneStore implements ControlPlaneStore {
@@ -23,6 +44,10 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       CREATE TABLE IF NOT EXISTS projects (
         id                 VARCHAR(64) PRIMARY KEY,
         name               VARCHAR(128) NOT NULL,
+        environment        VARCHAR(16) NOT NULL DEFAULT 'prod',
+        visibility         VARCHAR(16) NOT NULL DEFAULT 'private',
+        owner_user_id      VARCHAR(64) NOT NULL DEFAULT '',
+        owner_name         VARCHAR(128) NOT NULL DEFAULT '',
         public_api_key     VARCHAR(64) UNIQUE NOT NULL,
         allowed_origins    TEXT[] NOT NULL DEFAULT ARRAY['*'],
         replay_mode        VARCHAR(32) NOT NULL DEFAULT 'always',
@@ -32,6 +57,20 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
       );
     `);
+
+    // Zero-touch backward-compatible schema upgrades on existing production Postgres DBs
+    await this.pool.query(
+      `ALTER TABLE projects ADD COLUMN IF NOT EXISTS environment VARCHAR(16) NOT NULL DEFAULT 'prod';`
+    );
+    await this.pool.query(
+      `ALTER TABLE projects ADD COLUMN IF NOT EXISTS visibility VARCHAR(16) NOT NULL DEFAULT 'private';`
+    );
+    await this.pool.query(
+      `ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR(64) NOT NULL DEFAULT '';`
+    );
+    await this.pool.query(
+      `ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner_name VARCHAR(128) NOT NULL DEFAULT '';`
+    );
 
     await this.pool.query(`
       CREATE TABLE IF NOT EXISTS event_schema_registry (
@@ -57,16 +96,117 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       );
     `);
 
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id                 VARCHAR(64) PRIMARY KEY,
+        provider           VARCHAR(128) NOT NULL,
+        subject            VARCHAR(128) NOT NULL,
+        tenant_key         VARCHAR(128) NOT NULL,
+        name               VARCHAR(128) NOT NULL,
+        avatar_url         TEXT NOT NULL DEFAULT '',
+        role               VARCHAR(16) NOT NULL DEFAULT 'member' CHECK (role IN ('member', 'admin')),
+        enabled            BOOLEAN NOT NULL DEFAULT true,
+        last_login_at      TIMESTAMPTZ,
+        created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (provider, subject, tenant_key)
+      );
+    `);
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        digest             VARCHAR(64) PRIMARY KEY,
+        user_id            VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        csrf_token         VARCHAR(128) NOT NULL,
+        expires_at         TIMESTAMPTZ NOT NULL,
+        created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+    `);
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions (user_id);`
+    );
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions (expires_at);`
+    );
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS login_states (
+        digest             VARCHAR(64) PRIMARY KEY,
+        browser_digest     VARCHAR(64) NOT NULL,
+        return_to          TEXT,
+        expires_at         TIMESTAMPTZ NOT NULL
+      );
+    `);
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_login_states_expires ON login_states (expires_at);`
+    );
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS user_api_tokens (
+        id                 VARCHAR(64) PRIMARY KEY,
+        user_id            VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name               VARCHAR(128) NOT NULL,
+        prefix             VARCHAR(32) NOT NULL,
+        token_digest       VARCHAR(64) UNIQUE NOT NULL,
+        scopes             TEXT[] NOT NULL DEFAULT ARRAY['read', 'write'],
+        created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+        last_used_at       TIMESTAMPTZ,
+        expires_at         TIMESTAMPTZ,
+        revoked_at         TIMESTAMPTZ
+      );
+    `);
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_user_api_tokens_user ON user_api_tokens (user_id);`
+    );
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS project_members (
+        project_id         VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        user_id            VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role               VARCHAR(16) NOT NULL DEFAULT 'viewer' CHECK (role IN ('viewer', 'editor')),
+        added_by           VARCHAR(64) NOT NULL DEFAULT '',
+        created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (project_id, user_id)
+      );
+    `);
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_project_members_user ON project_members (user_id);`
+    );
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS project_invites (
+        id                 VARCHAR(64) PRIMARY KEY,
+        project_id         VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        token_digest       VARCHAR(64) UNIQUE NOT NULL,
+        role               VARCHAR(16) NOT NULL DEFAULT 'viewer' CHECK (role IN ('viewer', 'editor')),
+        created_by         VARCHAR(64) NOT NULL DEFAULT '',
+        created_by_name    VARCHAR(128) NOT NULL DEFAULT '',
+        max_uses           INT NOT NULL DEFAULT 10,
+        use_count          INT NOT NULL DEFAULT 0,
+        expires_at         TIMESTAMPTZ NOT NULL,
+        revoked_at         TIMESTAMPTZ,
+        created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+    `);
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_project_invites_project ON project_invites (project_id);`
+    );
+
     if (this.seedDemoProject) {
       await this.pool.query(
         `INSERT INTO projects (
-          id, name, public_api_key, allowed_origins, replay_mode,
+          id, name, environment, visibility, owner_user_id, owner_name,
+          public_api_key, allowed_origins, replay_mode,
           replay_sample_rate, rate_limit_qps, retention_days
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         ON CONFLICT (id) DO NOTHING`,
         [
           DEFAULT_DEMO_PROJECT_ID,
           'Demo SaaS Storefront',
+          'dev',
+          'team',
+          '',
+          'System',
           DEFAULT_DEMO_API_KEY,
           ['*'],
           'always',
@@ -77,6 +217,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       );
     }
   }
+
+  // ==================== Projects ====================
 
   async getProjectByApiKey(apiKey: string): Promise<ProjectConfig | null> {
     const res = await this.pool.query(
@@ -98,17 +240,24 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
   async createProject(input: CreateProjectInput): Promise<ProjectConfig> {
     const id = input.id ?? `proj_${crypto.randomBytes(6).toString('hex')}`;
-    const apiKey =
-      input.public_api_key ?? `pk_live_${crypto.randomBytes(12).toString('hex')}`;
+    const environment: ProjectEnvironment = input.environment ?? 'prod';
+    const visibility: ProjectVisibility = input.visibility ?? 'private';
+    const prefix = environment === 'prod' ? 'pk_live_' : 'pk_test_';
+    const apiKey = input.public_api_key ?? `${prefix}${crypto.randomBytes(12).toString('hex')}`;
     const res = await this.pool.query(
       `INSERT INTO projects (
-        id, name, public_api_key, allowed_origins, replay_mode,
+        id, name, environment, visibility, owner_user_id, owner_name,
+        public_api_key, allowed_origins, replay_mode,
         replay_sample_rate, rate_limit_qps, retention_days
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
       RETURNING *`,
       [
         id,
         input.name,
+        environment,
+        visibility,
+        input.owner_user_id ?? '',
+        input.owner_name ?? '',
         apiKey,
         input.allowed_origins ?? ['*'],
         input.replay_mode ?? 'on_error',
@@ -119,6 +268,58 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     );
     return this.mapProject(res.rows[0]);
   }
+
+  async updateProject(
+    projectId: string,
+    patch: UpdateProjectInput
+  ): Promise<ProjectConfig | null> {
+    const existing = await this.getProjectById(projectId);
+    if (!existing) return null;
+    const res = await this.pool.query(
+      `UPDATE projects
+       SET name = $2, environment = $3, visibility = $4, allowed_origins = $5,
+           replay_mode = $6, replay_sample_rate = $7, rate_limit_qps = $8, retention_days = $9
+       WHERE id = $1
+       RETURNING *`,
+      [
+        projectId,
+        patch.name ?? existing.name,
+        patch.environment ?? existing.environment,
+        patch.visibility ?? existing.visibility,
+        patch.allowed_origins ?? existing.allowed_origins,
+        patch.replay_mode ?? existing.replay_mode,
+        patch.replay_sample_rate ?? existing.replay_sample_rate,
+        patch.rate_limit_qps ?? existing.rate_limit_qps,
+        patch.retention_days ?? existing.retention_days,
+      ]
+    );
+    return res.rows[0] ? this.mapProject(res.rows[0]) : null;
+  }
+
+  async rotateProjectApiKey(
+    projectId: string
+  ): Promise<{ project: ProjectConfig; previous_api_key: string } | null> {
+    const existing = await this.getProjectById(projectId);
+    if (!existing) return null;
+    const prefix = existing.environment === 'prod' ? 'pk_live_' : 'pk_test_';
+    const nextKey = `${prefix}${crypto.randomBytes(12).toString('hex')}`;
+    const res = await this.pool.query(
+      'UPDATE projects SET public_api_key = $2 WHERE id = $1 RETURNING *',
+      [projectId, nextKey]
+    );
+    if (!res.rows[0]) return null;
+    return {
+      project: this.mapProject(res.rows[0]),
+      previous_api_key: existing.public_api_key,
+    };
+  }
+
+  async deleteProject(projectId: string): Promise<boolean> {
+    const res = await this.pool.query('DELETE FROM projects WHERE id = $1', [projectId]);
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  // ==================== Schemas & Semantic Catalog ====================
 
   async upsertEventSchemas(entries: EventSchemaEntry[]): Promise<void> {
     if (entries.length === 0) return;
@@ -197,6 +398,404 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     return normalized;
   }
 
+  // ==================== Users, Sessions, Tokens, Members & Invites ====================
+
+  async upsertUser(input: UpsertUserInput): Promise<ConsoleUser> {
+    const id = `usr_${crypto.randomBytes(8).toString('hex')}`;
+    const role: UserRole = input.promote_to_admin ? 'admin' : input.initial_role;
+    const res = await this.pool.query(
+      `INSERT INTO users (
+        id, provider, subject, tenant_key, name, avatar_url, role, enabled, last_login_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, true, now())
+      ON CONFLICT (provider, subject, tenant_key)
+      DO UPDATE SET
+        name = EXCLUDED.name,
+        avatar_url = CASE WHEN EXCLUDED.avatar_url <> '' THEN EXCLUDED.avatar_url ELSE users.avatar_url END,
+        role = CASE WHEN $8 THEN 'admin' ELSE users.role END,
+        last_login_at = now(),
+        updated_at = now()
+      RETURNING *`,
+      [
+        id,
+        input.provider,
+        input.subject,
+        input.tenant_key,
+        input.name,
+        input.avatar_url ?? '',
+        role,
+        Boolean(input.promote_to_admin),
+      ]
+    );
+    return this.mapUser(res.rows[0]);
+  }
+
+  async getUserById(userId: string): Promise<ConsoleUser | null> {
+    const res = await this.pool.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [userId]);
+    return res.rows[0] ? this.mapUser(res.rows[0]) : null;
+  }
+
+  async listUsers(): Promise<ConsoleUser[]> {
+    const res = await this.pool.query(
+      'SELECT * FROM users ORDER BY created_at ASC, id ASC LIMIT 500'
+    );
+    return res.rows.map((r) => this.mapUser(r));
+  }
+
+  async updateUserRole(userId: string, role: UserRole): Promise<ConsoleUser | null> {
+    const res = await this.pool.query(
+      'UPDATE users SET role = $2, updated_at = now() WHERE id = $1 RETURNING *',
+      [userId, role]
+    );
+    return res.rows[0] ? this.mapUser(res.rows[0]) : null;
+  }
+
+  async updateUserEnabled(userId: string, enabled: boolean): Promise<ConsoleUser | null> {
+    const res = await this.pool.query(
+      'UPDATE users SET enabled = $2, updated_at = now() WHERE id = $1 RETURNING *',
+      [userId, enabled]
+    );
+    if (!res.rows[0]) return null;
+    if (!enabled) {
+      await this.deleteSessionsByUserId(userId);
+    }
+    return this.mapUser(res.rows[0]);
+  }
+
+  async createSession(input: CreateSessionInput): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO user_sessions (digest, user_id, csrf_token, expires_at)
+       VALUES ($1, $2, $3, $4)`,
+      [input.digest, input.user_id, input.csrf_token, input.expires_at]
+    );
+  }
+
+  async getSessionByDigest(digest: string): Promise<SessionWithUser | null> {
+    const res = await this.pool.query(
+      `SELECT s.digest, s.csrf_token, s.expires_at,
+              u.id AS u_id, u.provider AS u_provider, u.subject AS u_subject,
+              u.tenant_key AS u_tenant_key, u.name AS u_name, u.avatar_url AS u_avatar_url,
+              u.role AS u_role, u.enabled AS u_enabled, u.last_login_at AS u_last_login_at,
+              u.created_at AS u_created_at
+       FROM user_sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.digest = $1 AND s.expires_at > now() AND u.enabled = true
+       LIMIT 1`,
+      [digest]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      digest: String(row.digest),
+      csrf_token: String(row.csrf_token),
+      expires_at: new Date(String(row.expires_at)).toISOString(),
+      user: {
+        id: String(row.u_id),
+        provider: String(row.u_provider),
+        subject: String(row.u_subject),
+        tenant_key: String(row.u_tenant_key),
+        name: String(row.u_name),
+        avatar_url: String(row.u_avatar_url ?? ''),
+        role: String(row.u_role) as UserRole,
+        enabled: Boolean(row.u_enabled),
+        last_login_at: row.u_last_login_at
+          ? new Date(String(row.u_last_login_at)).toISOString()
+          : null,
+        created_at: new Date(String(row.u_created_at)).toISOString(),
+      },
+    };
+  }
+
+  async deleteSessionByDigest(digest: string): Promise<void> {
+    await this.pool.query('DELETE FROM user_sessions WHERE digest = $1', [digest]);
+  }
+
+  async deleteSessionsByUserId(userId: string): Promise<void> {
+    await this.pool.query('DELETE FROM user_sessions WHERE user_id = $1', [userId]);
+  }
+
+  async createLoginState(input: CreateLoginStateInput): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO login_states (digest, browser_digest, return_to, expires_at)
+       VALUES ($1, $2, $3, $4)`,
+      [input.digest, input.browser_digest, input.return_to, input.expires_at]
+    );
+  }
+
+  async consumeLoginState(
+    digest: string,
+    browserDigest: string
+  ): Promise<{ return_to: string | null } | null> {
+    const res = await this.pool.query(
+      `DELETE FROM login_states
+       WHERE digest = $1 AND browser_digest = $2 AND expires_at > now()
+       RETURNING return_to`,
+      [digest, browserDigest]
+    );
+    if (!res.rows[0]) return null;
+    return { return_to: (res.rows[0].return_to as string | null) ?? null };
+  }
+
+  async purgeExpiredAuthRecords(): Promise<void> {
+    await this.pool.query('DELETE FROM user_sessions WHERE expires_at <= now()');
+    await this.pool.query('DELETE FROM login_states WHERE expires_at <= now()');
+  }
+
+  async createUserApiToken(input: CreateUserApiTokenInput): Promise<UserApiTokenRecord> {
+    const res = await this.pool.query(
+      `INSERT INTO user_api_tokens (
+        id, user_id, name, prefix, token_digest, scopes, expires_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+      RETURNING *`,
+      [
+        input.id,
+        input.user_id,
+        input.name,
+        input.prefix,
+        input.token_digest,
+        input.scopes,
+        input.expires_at,
+      ]
+    );
+    return this.mapApiToken(res.rows[0]);
+  }
+
+  async listUserApiTokens(userId: string): Promise<UserApiTokenRecord[]> {
+    const res = await this.pool.query(
+      'SELECT * FROM user_api_tokens WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100',
+      [userId]
+    );
+    return res.rows.map((r) => this.mapApiToken(r));
+  }
+
+  async getUserApiTokenByDigest(digest: string): Promise<UserApiTokenWithUser | null> {
+    const res = await this.pool.query(
+      `SELECT t.*,
+              u.id AS u_id, u.provider AS u_provider, u.subject AS u_subject,
+              u.tenant_key AS u_tenant_key, u.name AS u_name, u.avatar_url AS u_avatar_url,
+              u.role AS u_role, u.enabled AS u_enabled, u.last_login_at AS u_last_login_at,
+              u.created_at AS u_created_at
+       FROM user_api_tokens t
+       JOIN users u ON u.id = t.user_id
+       WHERE t.token_digest = $1
+         AND t.revoked_at IS NULL
+         AND (t.expires_at IS NULL OR t.expires_at > now())
+         AND u.enabled = true
+       LIMIT 1`,
+      [digest]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      token: this.mapApiToken(row),
+      user: {
+        id: String(row.u_id),
+        provider: String(row.u_provider),
+        subject: String(row.u_subject),
+        tenant_key: String(row.u_tenant_key),
+        name: String(row.u_name),
+        avatar_url: String(row.u_avatar_url ?? ''),
+        role: String(row.u_role) as UserRole,
+        enabled: Boolean(row.u_enabled),
+        last_login_at: row.u_last_login_at
+          ? new Date(String(row.u_last_login_at)).toISOString()
+          : null,
+        created_at: new Date(String(row.u_created_at)).toISOString(),
+      },
+    };
+  }
+
+  async touchUserApiToken(tokenId: string): Promise<void> {
+    await this.pool.query('UPDATE user_api_tokens SET last_used_at = now() WHERE id = $1', [
+      tokenId,
+    ]);
+  }
+
+  async revokeUserApiToken(tokenId: string, userId?: string): Promise<boolean> {
+    const res = userId
+      ? await this.pool.query(
+          'UPDATE user_api_tokens SET revoked_at = now() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL',
+          [tokenId, userId]
+        )
+      : await this.pool.query(
+          'UPDATE user_api_tokens SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL',
+          [tokenId]
+        );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async listProjectMembers(projectId: string): Promise<ProjectMemberRecord[]> {
+    const res = await this.pool.query(
+      `SELECT pm.*, u.name AS user_name, u.avatar_url AS user_avatar_url
+       FROM project_members pm
+       JOIN users u ON u.id = pm.user_id
+       WHERE pm.project_id = $1
+       ORDER BY pm.created_at ASC`,
+      [projectId]
+    );
+    return res.rows.map((r) => ({
+      project_id: String(r.project_id),
+      user_id: String(r.user_id),
+      user_name: String(r.user_name ?? ''),
+      user_avatar_url: String(r.user_avatar_url ?? ''),
+      role: String(r.role) as ProjectMemberRole,
+      added_by: String(r.added_by ?? ''),
+      created_at: new Date(String(r.created_at)).toISOString(),
+    }));
+  }
+
+  async listMembershipsForUser(
+    userId: string
+  ): Promise<Array<{ project_id: string; role: ProjectMemberRole }>> {
+    const res = await this.pool.query(
+      'SELECT project_id, role FROM project_members WHERE user_id = $1',
+      [userId]
+    );
+    return res.rows.map((r) => ({
+      project_id: String(r.project_id),
+      role: String(r.role) as ProjectMemberRole,
+    }));
+  }
+
+  async upsertProjectMember(input: {
+    project_id: string;
+    user_id: string;
+    role: ProjectMemberRole;
+    added_by: string;
+  }): Promise<ProjectMemberRecord> {
+    const res = await this.pool.query(
+      `INSERT INTO project_members (project_id, user_id, role, added_by)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (project_id, user_id)
+       DO UPDATE SET role = EXCLUDED.role, added_by = EXCLUDED.added_by
+       RETURNING *`,
+      [input.project_id, input.user_id, input.role, input.added_by]
+    );
+    const user = await this.getUserById(input.user_id);
+    return {
+      project_id: input.project_id,
+      user_id: input.user_id,
+      user_name: user?.name ?? input.user_id,
+      user_avatar_url: user?.avatar_url ?? '',
+      role: input.role,
+      added_by: input.added_by,
+      created_at: new Date(String(res.rows[0].created_at)).toISOString(),
+    };
+  }
+
+  async removeProjectMember(projectId: string, userId: string): Promise<boolean> {
+    const res = await this.pool.query(
+      'DELETE FROM project_members WHERE project_id = $1 AND user_id = $2',
+      [projectId, userId]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async createProjectInvite(input: CreateProjectInviteInput): Promise<ProjectInviteRecord> {
+    const res = await this.pool.query(
+      `INSERT INTO project_invites (
+        id, project_id, token_digest, role, created_by, created_by_name,
+        max_uses, use_count, expires_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
+      RETURNING *`,
+      [
+        input.id,
+        input.project_id,
+        input.token_digest,
+        input.role,
+        input.created_by,
+        input.created_by_name,
+        input.max_uses,
+        input.expires_at,
+      ]
+    );
+    return this.mapInvite(res.rows[0]);
+  }
+
+  async listProjectInvites(projectId: string): Promise<ProjectInviteRecord[]> {
+    const res = await this.pool.query(
+      'SELECT * FROM project_invites WHERE project_id = $1 ORDER BY created_at DESC LIMIT 50',
+      [projectId]
+    );
+    return res.rows.map((r) => this.mapInvite(r));
+  }
+
+  async revokeProjectInvite(projectId: string, inviteId: string): Promise<boolean> {
+    const res = await this.pool.query(
+      'UPDATE project_invites SET revoked_at = now() WHERE id = $1 AND project_id = $2 AND revoked_at IS NULL',
+      [inviteId, projectId]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async redeemProjectInvite(
+    tokenDigest: string,
+    userId: string
+  ): Promise<RedeemInviteResult | null> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const invRes = await client.query(
+        `SELECT * FROM project_invites
+         WHERE token_digest = $1
+           AND revoked_at IS NULL
+           AND expires_at > now()
+           AND use_count < max_uses
+         FOR UPDATE`,
+        [tokenDigest]
+      );
+      const invite = invRes.rows[0];
+      if (!invite) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+
+      const projectId = String(invite.project_id);
+      const inviteRole = String(invite.role) as ProjectMemberRole;
+      const inviteId = String(invite.id);
+
+      // Project owner already has full access: do not pollute project_members or burn a use
+      const projRes = await client.query('SELECT owner_user_id FROM projects WHERE id = $1 LIMIT 1', [
+        projectId,
+      ]);
+      if (projRes.rows[0]?.owner_user_id && String(projRes.rows[0].owner_user_id) === userId) {
+        await client.query('COMMIT');
+        return { project_id: projectId, role: 'editor', invite_id: inviteId };
+      }
+
+      const memRes = await client.query(
+        'SELECT role FROM project_members WHERE project_id = $1 AND user_id = $2 LIMIT 1',
+        [projectId, userId]
+      );
+      const effectiveRole: ProjectMemberRole =
+        memRes.rows[0]?.role === 'editor' || inviteRole === 'editor' ? 'editor' : 'viewer';
+
+      if (memRes.rows[0]?.role === effectiveRole) {
+        await client.query('COMMIT');
+        return { project_id: projectId, role: effectiveRole, invite_id: inviteId };
+      }
+
+      await client.query(
+        `INSERT INTO project_members (project_id, user_id, role, added_by)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (project_id, user_id)
+         DO UPDATE SET role = EXCLUDED.role`,
+        [projectId, userId, effectiveRole, String(invite.created_by ?? '')]
+      );
+
+      await client.query('UPDATE project_invites SET use_count = use_count + 1 WHERE id = $1', [
+        inviteId,
+      ]);
+
+      await client.query('COMMIT');
+      return { project_id: projectId, role: effectiveRole, invite_id: inviteId };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
   async close(): Promise<void> {
     await this.pool.end();
   }
@@ -205,6 +804,10 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     return {
       id: String(row.id),
       name: String(row.name),
+      environment: String(row.environment || 'prod') as ProjectEnvironment,
+      visibility: String(row.visibility || 'private') as ProjectVisibility,
+      owner_user_id: String(row.owner_user_id ?? ''),
+      owner_name: String(row.owner_name ?? ''),
       public_api_key: String(row.public_api_key),
       allowed_origins: Array.isArray(row.allowed_origins)
         ? row.allowed_origins.map(String)
@@ -213,6 +816,52 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       replay_sample_rate: Number(row.replay_sample_rate),
       rate_limit_qps: Number(row.rate_limit_qps),
       retention_days: Number(row.retention_days),
+      created_at: new Date(String(row.created_at)).toISOString(),
+    };
+  }
+
+  private mapUser(row: Record<string, unknown>): ConsoleUser {
+    return {
+      id: String(row.id),
+      provider: String(row.provider),
+      subject: String(row.subject),
+      tenant_key: String(row.tenant_key),
+      name: String(row.name),
+      avatar_url: String(row.avatar_url ?? ''),
+      role: String(row.role) as UserRole,
+      enabled: Boolean(row.enabled),
+      last_login_at: row.last_login_at ? new Date(String(row.last_login_at)).toISOString() : null,
+      created_at: new Date(String(row.created_at)).toISOString(),
+    };
+  }
+
+  private mapApiToken(row: Record<string, unknown>): UserApiTokenRecord {
+    return {
+      id: String(row.id),
+      user_id: String(row.user_id),
+      name: String(row.name),
+      prefix: String(row.prefix),
+      scopes: Array.isArray(row.scopes)
+        ? (row.scopes.map(String) as ApiTokenScope[])
+        : ['read', 'write'],
+      created_at: new Date(String(row.created_at)).toISOString(),
+      last_used_at: row.last_used_at ? new Date(String(row.last_used_at)).toISOString() : null,
+      expires_at: row.expires_at ? new Date(String(row.expires_at)).toISOString() : null,
+      revoked_at: row.revoked_at ? new Date(String(row.revoked_at)).toISOString() : null,
+    };
+  }
+
+  private mapInvite(row: Record<string, unknown>): ProjectInviteRecord {
+    return {
+      id: String(row.id),
+      project_id: String(row.project_id),
+      role: String(row.role) as ProjectMemberRole,
+      created_by: String(row.created_by ?? ''),
+      created_by_name: String(row.created_by_name ?? ''),
+      max_uses: Number(row.max_uses),
+      use_count: Number(row.use_count),
+      expires_at: new Date(String(row.expires_at)).toISOString(),
+      revoked_at: row.revoked_at ? new Date(String(row.revoked_at)).toISOString() : null,
       created_at: new Date(String(row.created_at)).toISOString(),
     };
   }

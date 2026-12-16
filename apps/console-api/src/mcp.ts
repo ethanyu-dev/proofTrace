@@ -1,6 +1,11 @@
 import { SqlGuardError, type StorageRuntime } from '@prooftrace/storage';
-import type { CohortDimension } from '@prooftrace/protocol';
+import type { CohortDimension, ProjectConfig } from '@prooftrace/protocol';
 import { buildMergedSemanticCatalog, buildMetricsGuideMarkdown } from './catalog.js';
+
+export interface McpAccessContext {
+  assertProjectRead: (projectId: string) => Promise<void>;
+  listAccessibleProjects: () => Promise<ProjectConfig[]>;
+}
 
 export interface McpToolDefinition {
   name: string;
@@ -161,11 +166,15 @@ function resolveTimeWindow(hoursRaw: unknown, defaultHours = 24 * 7): { fromTsMs
 export async function executeMcpTool(
   storage: StorageRuntime,
   toolName: string,
-  args: Record<string, unknown> = {}
+  args: Record<string, unknown> = {},
+  access?: McpAccessContext
 ): Promise<{ data: unknown; isError?: boolean }> {
   const projectId = String(args.project_id || args.projectId || 'proj_demo');
 
   try {
+    if (access) {
+      await access.assertProjectRead(projectId);
+    }
     switch (toolName) {
       case 'get_semantic_catalog': {
         const catalog = await buildMergedSemanticCatalog(storage, projectId);
@@ -284,7 +293,8 @@ export async function executeMcpTool(
 
 export async function handleMcpJsonRpc(
   storage: StorageRuntime,
-  req: JsonRpcRequest
+  req: JsonRpcRequest,
+  access?: McpAccessContext
 ): Promise<JsonRpcResponse | null> {
   const id = req.id ?? null;
   const method = req.method;
@@ -332,7 +342,7 @@ export async function handleMcpJsonRpc(
   if (method === 'tools/call') {
     const toolName = String(params.name || '');
     const toolArgs = (params.arguments as Record<string, unknown>) ?? {};
-    const outcome = await executeMcpTool(storage, toolName, toolArgs);
+    const outcome = await executeMcpTool(storage, toolName, toolArgs, access);
     return {
       jsonrpc: '2.0',
       id,
@@ -350,7 +360,21 @@ export async function handleMcpJsonRpc(
   }
 
   if (method === 'resources/list') {
-    const projects = await storage.controlPlane.listProjects();
+    let projects: ProjectConfig[];
+    try {
+      projects = access
+        ? await access.listAccessibleProjects()
+        : await storage.controlPlane.listProjects();
+    } catch (err) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32003,
+          message: err instanceof Error ? err.message : 'Forbidden',
+        },
+      };
+    }
     const resources = projects.flatMap((p) => [
       {
         uri: `prooftrace://projects/${p.id}/catalog`,
@@ -379,6 +403,20 @@ export async function handleMcpJsonRpc(
       };
     }
     const [, projectId, kind] = match;
+    if (access) {
+      try {
+        await access.assertProjectRead(projectId);
+      } catch (err) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32003,
+            message: err instanceof Error ? err.message : 'Forbidden',
+          },
+        };
+      }
+    }
     if (kind === 'catalog') {
       const catalog = await buildMergedSemanticCatalog(storage, projectId);
       return {
