@@ -3,12 +3,12 @@ import type {
   EventSchemaEntry,
   IdentityMapping,
   NormalizedEvent,
-} from '@behavior-infra/protocol';
+} from '@prooftrace/protocol';
 import type {
   AnalyticsStore,
   ControlPlaneStore,
   RedisStreamQueueAdapter,
-} from '@behavior-infra/storage';
+} from '@prooftrace/storage';
 
 export interface IngestWorkerOptions {
   redisQueue: RedisStreamQueueAdapter;

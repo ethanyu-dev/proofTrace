@@ -29,18 +29,18 @@ importers:
 
   apps/console-api:
     dependencies:
-      '@behavior-infra/ingest-gateway':
-        specifier: workspace:*
-        version: link:../ingest-gateway
-      '@behavior-infra/protocol':
-        specifier: workspace:*
-        version: link:../../packages/protocol
-      '@behavior-infra/storage':
-        specifier: workspace:*
-        version: link:../../packages/storage
       '@hono/node-server':
         specifier: ^2.1.13
         version: 2.1.13(hono@5.0.3)
+      '@prooftrace/ingest-gateway':
+        specifier: workspace:*
+        version: link:../ingest-gateway
+      '@prooftrace/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@prooftrace/storage':
+        specifier: workspace:*
+        version: link:../../packages/storage
       fflate:
         specifier: ^0.8.4
         version: 0.8.4
@@ -53,10 +53,10 @@ importers:
 
   apps/demo-site:
     dependencies:
-      '@behavior-infra/design-tokens':
+      '@prooftrace/design-tokens':
         specifier: workspace:*
         version: link:../../packages/design-tokens
-      '@behavior-infra/sdk-web':
+      '@prooftrace/sdk-web':
         specifier: workspace:*
         version: link:../../packages/sdk-web
       react:
@@ -81,15 +81,15 @@ importers:
 
   apps/ingest-gateway:
     dependencies:
-      '@behavior-infra/protocol':
-        specifier: workspace:*
-        version: link:../../packages/protocol
-      '@behavior-infra/storage':
-        specifier: workspace:*
-        version: link:../../packages/storage
       '@hono/node-server':
         specifier: ^2.1.13
         version: 2.1.13(hono@5.0.3)
+      '@prooftrace/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@prooftrace/storage':
+        specifier: workspace:*
+        version: link:../../packages/storage
       fflate:
         specifier: ^0.8.4
         version: 0.8.4
@@ -99,19 +99,19 @@ importers:
 
   apps/ingest-worker:
     dependencies:
-      '@behavior-infra/protocol':
+      '@prooftrace/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
-      '@behavior-infra/storage':
+      '@prooftrace/storage':
         specifier: workspace:*
         version: link:../../packages/storage
 
   apps/web-console:
     dependencies:
-      '@behavior-infra/design-tokens':
+      '@prooftrace/design-tokens':
         specifier: workspace:*
         version: link:../../packages/design-tokens
-      '@behavior-infra/protocol':
+      '@prooftrace/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
       lucide-react:
@@ -150,7 +150,7 @@ importers:
 
   packages/sdk-web:
     dependencies:
-      '@behavior-infra/protocol':
+      '@prooftrace/protocol':
         specifier: workspace:*
         version: link:../protocol
       fflate:
@@ -162,12 +162,12 @@ importers:
 
   packages/storage:
     dependencies:
-      '@behavior-infra/protocol':
-        specifier: workspace:*
-        version: link:../protocol
       '@clickhouse/client-web':
         specifier: ^1.26.0
         version: 1.26.0
+      '@prooftrace/protocol':
+        specifier: workspace:*
+        version: link:../protocol
       aws4fetch:
         specifier: ^1.0.20
         version: 1.0.20

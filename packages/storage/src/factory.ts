@@ -64,7 +64,7 @@ export async function createStorageFromEnv(
     }
   } else {
     sharedSqlite = new SqliteUnifiedStore({
-      dbPath: env.SQLITE_PATH ?? path.join(dataDir, 'behavior.sqlite'),
+      dbPath: env.SQLITE_PATH ?? path.join(dataDir, 'prooftrace.sqlite'),
       seedDemoProject: env.SEED_DEMO_PROJECT !== '0',
     });
     analytics = sharedSqlite;
@@ -97,8 +97,8 @@ export async function createStorageFromEnv(
     if (!env.REDIS_URL) throw new Error('REDIS_URL is required when QUEUE_DRIVER=redis');
     redisQueue = new RedisStreamQueueAdapter({
       redisUrl: env.REDIS_URL,
-      streamKey: env.REDIS_STREAM_KEY ?? 'behavior:ingest:events',
-      consumerGroup: env.REDIS_CONSUMER_GROUP ?? 'behavior-workers',
+      streamKey: env.REDIS_STREAM_KEY ?? 'prooftrace:ingest:events',
+      consumerGroup: env.REDIS_CONSUMER_GROUP ?? 'prooftrace-workers',
     });
     queue = redisQueue;
   } else {

@@ -1,5 +1,5 @@
 {
-  "name": "@behavior-infra/storage",
+  "name": "@prooftrace/storage",
   "version": "1.0.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -15,7 +15,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@behavior-infra/protocol": "workspace:*",
+    "@prooftrace/protocol": "workspace:*",
     "@clickhouse/client-web": "^1.26.0",
     "aws4fetch": "^1.0.20",
     "ioredis": "^6.2.0",

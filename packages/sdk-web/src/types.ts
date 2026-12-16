@@ -3,7 +3,7 @@ import type {
   EventType,
   RawTelemetryEvent,
   ReplayMode,
-} from '@behavior-infra/protocol';
+} from '@prooftrace/protocol';
 
 export interface Breadcrumb {
   ts: number;

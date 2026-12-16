@@ -1,4 +1,4 @@
-import { sanitizeUrl } from '@behavior-infra/protocol';
+import { sanitizeUrl } from '@prooftrace/protocol';
 import type { LifecyclePluginConfig, TrackerKernel, TrackerPlugin } from '../types.js';
 
 export class LifecyclePlugin implements TrackerPlugin {

@@ -1,5 +1,5 @@
 {
-  "name": "@behavior-infra/ingest-gateway",
+  "name": "@prooftrace/ingest-gateway",
   "version": "1.0.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -17,8 +17,8 @@
     "start": "node dist/server.js"
   },
   "dependencies": {
-    "@behavior-infra/protocol": "workspace:*",
-    "@behavior-infra/storage": "workspace:*",
+    "@prooftrace/protocol": "workspace:*",
+    "@prooftrace/storage": "workspace:*",
     "@hono/node-server": "^2.1.13",
     "fflate": "^0.8.4",
     "hono": "^5.0.3"

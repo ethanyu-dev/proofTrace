@@ -1,5 +1,5 @@
 {
-  "name": "@behavior-infra/ingest-worker",
+  "name": "@prooftrace/ingest-worker",
   "version": "1.0.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -11,7 +11,7 @@
     "start": "node dist/index.js"
   },
   "dependencies": {
-    "@behavior-infra/protocol": "workspace:*",
-    "@behavior-infra/storage": "workspace:*"
+    "@prooftrace/protocol": "workspace:*",
+    "@prooftrace/storage": "workspace:*"
   }
 }

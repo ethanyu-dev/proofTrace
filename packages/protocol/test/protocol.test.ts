@@ -9,7 +9,7 @@ import {
   sanitizeUrl,
 } from '../src/index.js';
 
-describe('@behavior-infra/protocol', () => {
+describe('@prooftrace/protocol', () => {
   it('calibrates skewed client clocks while preserving accurate clocks', () => {
     const serverRecvTs = 1_765_856_215_000;
 

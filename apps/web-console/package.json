@@ -1,5 +1,5 @@
 {
-  "name": "@behavior-infra/web-console",
+  "name": "@prooftrace/web-console",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -10,8 +10,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@behavior-infra/design-tokens": "workspace:*",
-    "@behavior-infra/protocol": "workspace:*",
+    "@prooftrace/design-tokens": "workspace:*",
+    "@prooftrace/protocol": "workspace:*",
     "lucide-react": "^1.92.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

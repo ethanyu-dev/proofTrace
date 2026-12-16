@@ -1,4 +1,4 @@
-import { createStorageFromEnv } from '@behavior-infra/storage';
+import { createStorageFromEnv } from '@prooftrace/storage';
 import { RedisIngestWorker } from './worker.js';
 
 async function main() {

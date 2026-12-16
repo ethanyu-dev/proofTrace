@@ -29,8 +29,8 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
       maxRetriesPerRequest: 3,
       enableReadyCheck: true,
     });
-    this.streamKey = config.streamKey ?? 'behavior:ingest:events';
-    this.consumerGroup = config.consumerGroup ?? 'behavior-workers';
+    this.streamKey = config.streamKey ?? 'prooftrace:ingest:events';
+    this.consumerGroup = config.consumerGroup ?? 'prooftrace-workers';
     this.maxStreamLen = config.maxStreamLen ?? 1_000_000;
   }
 

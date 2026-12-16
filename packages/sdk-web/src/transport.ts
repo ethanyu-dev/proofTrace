@@ -1,7 +1,7 @@
 import { gzipSync, strToU8 } from 'fflate';
-import type { BatchEnvelope, RawTelemetryEvent } from '@behavior-infra/protocol';
+import type { BatchEnvelope, RawTelemetryEvent } from '@prooftrace/protocol';
 
-const IDB_NAME = 'behavior_infra_offline_v1';
+const IDB_NAME = 'prooftrace_offline_v1';
 const IDB_STORE = 'pending_batches';
 const MAX_OFFLINE_BATCHES = 50;
 const BEACON_MAX_BYTES = 60 * 1024; // Safe ceiling under 64KB browser limit

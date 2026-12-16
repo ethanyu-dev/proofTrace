@@ -5,7 +5,7 @@ interface BrandLogoProps {
 }
 
 /**
- * PulseTrack adaptive geometric logo mark.
+ * ProofTrace adaptive geometric logo mark.
  * Automatically responds to `[data-theme="dark"]` and `[data-theme="light"]` via Geist CSS tokens.
  */
 export const BrandLogo: React.FC<BrandLogoProps> = ({ size = 24 }) => (
@@ -15,7 +15,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({ size = 24 }) => (
     viewBox="0 0 32 32"
     fill="none"
     role="img"
-    aria-label="PulseTrack"
+    aria-label="ProofTrace"
   >
     <path
       d="M25 11.2V9.5C25 7.01472 22.9853 5 20.5 5H9.5C7.01472 5 5 7.01472 5 9.5V22.5C5 24.9853 7.01472 27 9.5 27H20.5C22.9853 27 25 24.9853 25 22.5V20.8"

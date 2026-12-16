@@ -8,17 +8,17 @@ import {
   createStorageFromEnv,
   DEFAULT_DEMO_API_KEY,
   type StorageRuntime,
-} from '@behavior-infra/storage';
-import { createIngestGatewayApp } from '@behavior-infra/ingest-gateway';
+} from '@prooftrace/storage';
+import { createIngestGatewayApp } from '@prooftrace/ingest-gateway';
 import { createConsoleApiApp } from '../src/app.js';
 
-describe('@behavior-infra/console-api end-to-end HTTP lifecycle', () => {
+describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
   let tmpDir: string;
   let storage: StorageRuntime;
   let app: Hono;
 
   beforeAll(async () => {
-    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'behavior-console-test-'));
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'prooftrace-console-test-'));
     storage = await createStorageFromEnv({
       STORAGE_DRIVER: 'sqlite',
       BLOB_DRIVER: 'local',

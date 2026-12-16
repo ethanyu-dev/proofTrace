@@ -1,4 +1,4 @@
-import { sanitizeUrl, truncateString } from '@behavior-infra/protocol';
+import { sanitizeUrl, truncateString } from '@prooftrace/protocol';
 import type { ErrorPluginConfig, TrackerKernel, TrackerPlugin } from '../types.js';
 
 function fnv1aHex(input: string): string {

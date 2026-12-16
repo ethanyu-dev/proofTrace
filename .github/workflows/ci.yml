@@ -74,7 +74,7 @@ jobs:
       - name: Lint and render Kubernetes Helm Chart
         run: |
           helm lint deploy/k8s/chart
-          helm template behavior-infra deploy/k8s/chart > /dev/null
+          helm template prooftrace deploy/k8s/chart > /dev/null
 
       - name: Validate Docker Compose syntax
         run: docker compose -f deploy/docker/docker-compose.yml config -q

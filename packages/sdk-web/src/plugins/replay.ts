@@ -1,5 +1,5 @@
 import { record } from 'rrweb';
-import type { ReplayMode } from '@behavior-infra/protocol';
+import type { ReplayMode } from '@prooftrace/protocol';
 import { compressGzipAsync } from '../transport.js';
 import type { ReplayPluginConfig, TrackerKernel, TrackerPlugin } from '../types.js';
 

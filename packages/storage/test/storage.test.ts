@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { gzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { NormalizedEvent } from '@behavior-infra/protocol';
+import type { NormalizedEvent } from '@prooftrace/protocol';
 import {
   LocalFsReplayBlobStore,
   RedisStreamQueueAdapter,
@@ -53,13 +53,13 @@ function makeEvent(overrides: Partial<NormalizedEvent>): NormalizedEvent {
   };
 }
 
-describe('@behavior-infra/storage', () => {
+describe('@prooftrace/storage', () => {
   let tmpDir: string;
   let store: SqliteUnifiedStore;
   let blobs: LocalFsReplayBlobStore;
 
   beforeAll(async () => {
-    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'behavior-storage-test-'));
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'prooftrace-storage-test-'));
     store = new SqliteUnifiedStore({ dbPath: ':memory:', seedDemoProject: true });
     blobs = new LocalFsReplayBlobStore(path.join(tmpDir, 'replays'));
     await store.init();
@@ -218,7 +218,7 @@ describe('@behavior-infra/storage', () => {
     const captured: Array<{ url: string; method: string; auth: string | null }> = [];
     const s3 = new S3ReplayBlobStore({
       endpoint: 'https://r2.example.cloudflarestorage.com',
-      bucket: 'behavior-replays',
+      bucket: 'prooftrace-replays',
       region: 'auto',
       accessKeyId: 'AKIAEXAMPLE',
       secretAccessKey: 'SECRETEXAMPLE',
@@ -243,7 +243,7 @@ describe('@behavior-infra/storage', () => {
     expect(loaded?.byteLength).toBe(4);
     expect(captured.length).toBe(3);
     for (const c of captured) {
-      expect(c.url).toBe('https://r2.example.cloudflarestorage.com/behavior-replays/replays/p1/s1/0.json.gz');
+      expect(c.url).toBe('https://r2.example.cloudflarestorage.com/prooftrace-replays/replays/p1/s1/0.json.gz');
       expect(c.auth).toContain('AWS4-HMAC-SHA256');
     }
   });

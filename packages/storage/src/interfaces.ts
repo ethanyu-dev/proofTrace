@@ -10,7 +10,7 @@ import type {
   ReplayMode,
   SessionSummary,
   TimelineEvent,
-} from '@behavior-infra/protocol';
+} from '@prooftrace/protocol';
 
 export interface SessionFilter {
   projectId: string;

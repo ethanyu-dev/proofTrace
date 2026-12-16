@@ -24,7 +24,7 @@ import {
   type ReplayMode,
   type SessionSummary,
   type TimelineEvent,
-} from '@behavior-infra/protocol';
+} from '@prooftrace/protocol';
 import type {
   AnalyticsStore,
   ControlPlaneStore,
@@ -33,10 +33,10 @@ import type {
 } from '../interfaces.js';
 
 export const DEFAULT_DEMO_PROJECT_ID = 'proj_demo';
-export const DEFAULT_DEMO_API_KEY = 'pk_demo_behavior_infra_2026';
+export const DEFAULT_DEMO_API_KEY = 'pk_demo_prooftrace_2026';
 
 export interface SqliteStoreConfig {
-  dbPath: string; // e.g. '.data/behavior.sqlite' or ':memory:'
+  dbPath: string; // e.g. '.data/prooftrace.sqlite' or ':memory:'
   seedDemoProject?: boolean;
 }
 

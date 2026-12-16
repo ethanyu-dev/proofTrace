@@ -7,15 +7,15 @@ import {
   createStorageFromEnv,
   DEFAULT_DEMO_API_KEY,
   type StorageRuntime,
-} from '@behavior-infra/storage';
+} from '@prooftrace/storage';
 import { createIngestGatewayApp } from '../src/app.js';
 
-describe('@behavior-infra/ingest-gateway', () => {
+describe('@prooftrace/ingest-gateway', () => {
   let tmpDir: string;
   let storage: StorageRuntime;
 
   beforeAll(async () => {
-    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'behavior-gw-test-'));
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'prooftrace-gw-test-'));
     storage = await createStorageFromEnv({
       STORAGE_DRIVER: 'sqlite',
       BLOB_DRIVER: 'local',
@@ -129,8 +129,8 @@ describe('@behavior-infra/ingest-gateway', () => {
     // 4. Prometheus metrics reflect ingested counts
     const metricsRes = await app.request('/metrics');
     const metricsText = await metricsRes.text();
-    expect(metricsText).toContain('behavior_ingest_events_accepted_total 3');
-    expect(metricsText).toContain('behavior_ingest_overflow_events_total 1');
-    expect(metricsText).toContain('behavior_ingest_replay_chunks_total 1');
+    expect(metricsText).toContain('prooftrace_ingest_events_accepted_total 3');
+    expect(metricsText).toContain('prooftrace_ingest_overflow_events_total 1');
+    expect(metricsText).toContain('prooftrace_ingest_replay_chunks_total 1');
   });
 });

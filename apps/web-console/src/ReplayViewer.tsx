@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import rrwebPlayer from 'rrweb-player';
-import type { TimelineEvent } from '@behavior-infra/protocol';
+import type { TimelineEvent } from '@prooftrace/protocol';
 import type { ReplayStreamResponse } from './api';
 
 interface ReplayViewerProps {

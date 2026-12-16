@@ -1,5 +1,5 @@
 {
-  "name": "@behavior-infra/design-tokens",
+  "name": "@prooftrace/design-tokens",
   "version": "1.0.0",
   "private": true,
   "type": "module",

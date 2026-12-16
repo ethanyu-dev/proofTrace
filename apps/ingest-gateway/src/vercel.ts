@@ -1,4 +1,4 @@
-import { createStorageFromEnv } from '@behavior-infra/storage';
+import { createStorageFromEnv } from '@prooftrace/storage';
 import { createIngestGatewayApp } from './app.js';
 import type { Hono } from 'hono';
 

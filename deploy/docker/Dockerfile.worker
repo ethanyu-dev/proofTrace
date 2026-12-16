@@ -14,15 +14,15 @@ COPY apps/console-api/package.json apps/console-api/
 COPY apps/web-console/package.json apps/web-console/
 COPY apps/demo-site/package.json apps/demo-site/
 
-RUN pnpm install --frozen-lockfile --filter . --filter @behavior-infra/ingest-worker...
+RUN pnpm install --frozen-lockfile --filter . --filter @prooftrace/ingest-worker...
 
 COPY packages/protocol packages/protocol
 COPY packages/storage packages/storage
 COPY apps/ingest-worker apps/ingest-worker
 
-RUN pnpm --filter @behavior-infra/protocol build \
- && pnpm --filter @behavior-infra/storage build \
- && pnpm --filter @behavior-infra/ingest-worker build
+RUN pnpm --filter @prooftrace/protocol build \
+ && pnpm --filter @prooftrace/storage build \
+ && pnpm --filter @prooftrace/ingest-worker build
 
 FROM node:26-alpine AS runner
 WORKDIR /app

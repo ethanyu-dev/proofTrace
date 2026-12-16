@@ -16,8 +16,8 @@ import {
   type IdentityMapping,
   type NormalizedEvent,
   type ProjectConfig,
-} from '@behavior-infra/protocol';
-import type { StorageRuntime } from '@behavior-infra/storage';
+} from '@prooftrace/protocol';
+import type { StorageRuntime } from '@prooftrace/storage';
 import { IngestMetrics } from './metrics.js';
 import { TokenBucketLimiter } from './rate-limit.js';
 import { extractGeoFromHeaders, parseUserAgent } from './ua.js';

@@ -14,14 +14,14 @@ COPY apps/console-api/package.json apps/console-api/
 COPY apps/web-console/package.json apps/web-console/
 COPY apps/demo-site/package.json apps/demo-site/
 
-RUN pnpm install --frozen-lockfile --filter . --filter @behavior-infra/web-console...
+RUN pnpm install --frozen-lockfile --filter . --filter @prooftrace/web-console...
 
 COPY packages/design-tokens packages/design-tokens
 COPY packages/protocol packages/protocol
 COPY apps/web-console apps/web-console
 
-RUN pnpm --filter @behavior-infra/protocol build \
- && pnpm --filter @behavior-infra/web-console build
+RUN pnpm --filter @prooftrace/protocol build \
+ && pnpm --filter @prooftrace/web-console build
 
 FROM nginx:stable-alpine AS runner
 COPY --from=builder /app/apps/web-console/dist /usr/share/nginx/html

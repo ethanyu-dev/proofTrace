@@ -4,12 +4,12 @@ import {
   type BehaviorTracker,
   type ReplayMode,
   type TrackerStateSnapshot,
-} from '@behavior-infra/sdk-web';
+} from '@prooftrace/sdk-web';
 
 const INGEST_ENDPOINT =
   (import.meta.env.VITE_INGEST_ENDPOINT as string | undefined) || 'http://localhost:4000';
 const API_KEY =
-  (import.meta.env.VITE_TRACKER_API_KEY as string | undefined) || 'pk_demo_behavior_infra_2026';
+  (import.meta.env.VITE_TRACKER_API_KEY as string | undefined) || 'pk_demo_prooftrace_2026';
 
 type RoutePath = '/' | '/pricing' | '/checkout' | '/profile';
 
@@ -249,7 +249,7 @@ export const App: React.FC = () => {
             <h1>体验端到端用户行为上报与现场回放</h1>
             <p>
               先以<strong>匿名游客身份</strong>浏览定价、选择套餐、触发一次 502 接口故障或 JS 异常，随后进入「账号登录」调用{' '}
-              <code className="geist-mono">identify()</code>，即可在 PulseTrack 控制台看到登录前后完整轨迹归并与{' '}
+              <code className="geist-mono">identify()</code>，即可在 ProofTrace 控制台看到登录前后完整轨迹归并与{' '}
               <code className="geist-mono">rrweb</code> 画面级回放。
             </p>
             <div style={{ display: 'flex', gap: 10, marginTop: 24, flexWrap: 'wrap' }}>

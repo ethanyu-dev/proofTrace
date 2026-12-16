@@ -11,7 +11,7 @@ import {
   type ReplayChunkMeta,
   type SessionSummary,
   type TimelineEvent,
-} from '@behavior-infra/protocol';
+} from '@prooftrace/protocol';
 import type { AnalyticsStore, SessionFilter } from '../interfaces.js';
 
 export interface ClickHouseConfig {

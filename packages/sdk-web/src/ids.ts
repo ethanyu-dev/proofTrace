@@ -1,12 +1,12 @@
-import type { UtmParams } from '@behavior-infra/protocol';
+import type { UtmParams } from '@prooftrace/protocol';
 
-const ANON_KEY = '_bi_anon_id';
-const USER_KEY = '_bi_user_id';
-const SESSION_KEY = '_bi_session_id';
-const SESSION_LAST_KEY = '_bi_session_last_ts';
-const SESSION_UTM_KEY = '_bi_session_utm';
-const TAB_KEY = '_bi_tab_id';
-const SEQ_KEY = '_bi_seq_id';
+const ANON_KEY = '_pt_anon_id';
+const USER_KEY = '_pt_user_id';
+const SESSION_KEY = '_pt_session_id';
+const SESSION_LAST_KEY = '_pt_session_last_ts';
+const SESSION_UTM_KEY = '_pt_session_utm';
+const TAB_KEY = '_pt_tab_id';
+const SEQ_KEY = '_pt_seq_id';
 
 /**
  * Generates an RFC 9562 UUIDv7 (time-ordered millisecond prefix + cryptographic randomness).

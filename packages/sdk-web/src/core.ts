@@ -3,7 +3,7 @@ import {
   type EventContext,
   type RawTelemetryEvent,
   type ReplayMode,
-} from '@behavior-infra/protocol';
+} from '@prooftrace/protocol';
 import { extractUtmParams, generateUuidV7, IdentitySessionManager } from './ids.js';
 import { EventTransport } from './transport.js';
 import { LifecyclePlugin } from './plugins/lifecycle.js';
@@ -20,7 +20,7 @@ import type {
   TrackerStateSnapshot,
 } from './types.js';
 
-const SDK_NAME = '@behavior-infra/sdk-web';
+const SDK_NAME = '@prooftrace/sdk-web';
 const SDK_VERSION = '1.0.0';
 const MAX_BREADCRUMBS = 50;
 

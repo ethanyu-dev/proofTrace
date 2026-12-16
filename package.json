@@ -1,5 +1,5 @@
 {
-  "name": "behavior-infra",
+  "name": "prooftrace",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -10,10 +10,10 @@
     "typecheck": "pnpm -r run typecheck",
     "test": "vitest run",
     "test:watch": "vitest",
-    "dev:api": "pnpm --filter @behavior-infra/console-api run dev:all",
-    "dev:console": "pnpm --filter @behavior-infra/web-console run dev",
-    "dev:demo": "pnpm --filter @behavior-infra/demo-site run dev",
-    "dev": "pnpm --parallel --filter @behavior-infra/console-api --filter @behavior-infra/web-console --filter @behavior-infra/demo-site run dev"
+    "dev:api": "pnpm --filter @prooftrace/console-api run dev:all",
+    "dev:console": "pnpm --filter @prooftrace/web-console run dev",
+    "dev:demo": "pnpm --filter @prooftrace/demo-site run dev",
+    "dev": "pnpm --parallel --filter @prooftrace/console-api --filter @prooftrace/web-console --filter @prooftrace/demo-site run dev"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

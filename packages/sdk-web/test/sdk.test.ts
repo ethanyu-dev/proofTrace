@@ -15,7 +15,7 @@ interface RecordedRequest {
   body: unknown;
 }
 
-describe('@behavior-infra/sdk-web', () => {
+describe('@prooftrace/sdk-web', () => {
   let requests: RecordedRequest[] = [];
   let origFetch: typeof window.fetch;
   let tracker: BehaviorTracker | null = null;

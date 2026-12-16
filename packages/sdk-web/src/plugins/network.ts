@@ -1,4 +1,4 @@
-import { sanitizeUrl, truncateString } from '@behavior-infra/protocol';
+import { sanitizeUrl, truncateString } from '@prooftrace/protocol';
 import type { NetworkPluginConfig, TrackerKernel, TrackerPlugin } from '../types.js';
 
 function extractTraceIdFromHeaders(getHeader: (name: string) => string | null): string {
@@ -129,7 +129,7 @@ export class NetworkPlugin implements TrackerPlugin {
     const plugin = this;
 
     interface TrackedXhr extends XMLHttpRequest {
-      __bi_meta?: { method: string; url: string; startTs: number };
+      __pt_meta?: { method: string; url: string; startTs: number };
     }
 
     XMLHttpRequest.prototype.open = function (
@@ -138,7 +138,7 @@ export class NetworkPlugin implements TrackerPlugin {
       url: string | URL,
       ...rest: unknown[]
     ) {
-      this.__bi_meta = {
+      this.__pt_meta = {
         method: String(method || 'GET').toUpperCase(),
         url: String(url),
         startTs: 0,
@@ -147,7 +147,7 @@ export class NetworkPlugin implements TrackerPlugin {
     };
 
     XMLHttpRequest.prototype.send = function (this: TrackedXhr, body?: Document | XMLHttpRequestBodyInit | null) {
-      const meta = this.__bi_meta;
+      const meta = this.__pt_meta;
       if (meta && !plugin.shouldIgnore(meta.url)) {
         meta.startTs = Date.now();
         this.addEventListener('loadend', () => {

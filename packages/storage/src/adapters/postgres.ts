@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Pool } from 'pg';
-import type { EventSchemaEntry, ProjectConfig, ReplayMode } from '@behavior-infra/protocol';
+import type { EventSchemaEntry, ProjectConfig, ReplayMode } from '@prooftrace/protocol';
 import type { ControlPlaneStore, CreateProjectInput } from '../interfaces.js';
 
 export class PostgresControlPlaneStore implements ControlPlaneStore {

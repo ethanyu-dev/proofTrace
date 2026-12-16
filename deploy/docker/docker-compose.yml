@@ -17,7 +17,7 @@ services:
     ports:
       - "5432:5432"
     environment:
-      POSTGRES_DB: behavior_infra
+      POSTGRES_DB: prooftrace
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
     volumes:
@@ -51,7 +51,7 @@ services:
     entrypoint: >
       /bin/sh -c "
       until mc alias set local http://minio:9000 minioadmin minioadmin; do sleep 2; done;
-      mc mb --ignore-existing local/behavior-replays;
+      mc mb --ignore-existing local/prooftrace-replays;
       exit 0;
       "
 
@@ -68,10 +68,10 @@ services:
       QUEUE_DRIVER: redis
       BLOB_DRIVER: s3
       CLICKHOUSE_URL: http://clickhouse:8123
-      DATABASE_URL: postgres://postgres:postgres@postgres:5432/behavior_infra
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/prooftrace
       REDIS_URL: redis://redis:6379
       S3_ENDPOINT: http://minio:9000
-      S3_BUCKET: behavior-replays
+      S3_BUCKET: prooftrace-replays
       S3_REGION: us-east-1
       S3_ACCESS_KEY_ID: minioadmin
       S3_SECRET_ACCESS_KEY: minioadmin
@@ -89,7 +89,7 @@ services:
       STORAGE_DRIVER: clickhouse
       QUEUE_DRIVER: redis
       CLICKHOUSE_URL: http://clickhouse:8123
-      DATABASE_URL: postgres://postgres:postgres@postgres:5432/behavior_infra
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/prooftrace
       REDIS_URL: redis://redis:6379
       BATCH_FLUSH_SIZE: "2000"
       BATCH_FLUSH_MS: "1500"
@@ -112,9 +112,9 @@ services:
       QUEUE_DRIVER: direct
       BLOB_DRIVER: s3
       CLICKHOUSE_URL: http://clickhouse:8123
-      DATABASE_URL: postgres://postgres:postgres@postgres:5432/behavior_infra
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/prooftrace
       S3_ENDPOINT: http://minio:9000
-      S3_BUCKET: behavior-replays
+      S3_BUCKET: prooftrace-replays
       S3_REGION: us-east-1
       S3_ACCESS_KEY_ID: minioadmin
       S3_SECRET_ACCESS_KEY: minioadmin

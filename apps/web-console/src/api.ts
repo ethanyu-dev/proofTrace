@@ -6,7 +6,7 @@ import type {
   ReplayChunkMeta,
   SessionSummary,
   TimelineEvent,
-} from '@behavior-infra/protocol';
+} from '@prooftrace/protocol';
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || '';
 

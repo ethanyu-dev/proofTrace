@@ -26,7 +26,7 @@ import type {
   ProjectConfig,
   SessionSummary,
   TimelineEvent,
-} from '@behavior-infra/protocol';
+} from '@prooftrace/protocol';
 import {
   consoleApi,
   type ActorTimelineResponse,
@@ -78,7 +78,7 @@ const DEFAULT_FUNNEL_STEPS: FunnelStepInput[] = [
 
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeMode>(() => {
-    const saved = window.localStorage.getItem('pulsetrack-theme');
+    const saved = window.localStorage.getItem('prooftrace-theme');
     return saved === 'light' ? 'light' : 'dark';
   });
   const [tab, setTab] = useState<TabKey>('overview');
@@ -116,7 +116,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
-    window.localStorage.setItem('pulsetrack-theme', theme);
+    window.localStorage.setItem('prooftrace-theme', theme);
   }, [theme]);
 
   useEffect(() => {
@@ -263,7 +263,7 @@ export const App: React.FC = () => {
             <span className="v-logo-mark" data-testid="brand-logo">
               <BrandLogo size={24} />
             </span>
-            <span className="v-brand-name">PulseTrack</span>
+            <span className="v-brand-name">ProofTrace</span>
             <span className="v-slash">/</span>
             <select
               className="v-project-select"

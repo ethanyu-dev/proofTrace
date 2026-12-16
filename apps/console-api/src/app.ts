@@ -2,8 +2,8 @@ import crypto from 'node:crypto';
 import { Hono } from 'hono';
 import { gunzipSync } from 'fflate';
 import { z } from 'zod';
-import { EventTypeSchema } from '@behavior-infra/protocol';
-import type { StorageRuntime } from '@behavior-infra/storage';
+import { EventTypeSchema } from '@prooftrace/protocol';
+import type { StorageRuntime } from '@prooftrace/storage';
 
 export interface ConsoleApiOptions {
   storage: StorageRuntime;

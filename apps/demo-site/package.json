@@ -1,5 +1,5 @@
 {
-  "name": "@behavior-infra/demo-site",
+  "name": "@prooftrace/demo-site",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -10,8 +10,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@behavior-infra/design-tokens": "workspace:*",
-    "@behavior-infra/sdk-web": "workspace:*",
+    "@prooftrace/design-tokens": "workspace:*",
+    "@prooftrace/sdk-web": "workspace:*",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

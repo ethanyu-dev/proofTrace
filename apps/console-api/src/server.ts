@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
-import { createStorageFromEnv } from '@behavior-infra/storage';
-import { createIngestGatewayApp } from '@behavior-infra/ingest-gateway';
+import { createStorageFromEnv } from '@prooftrace/storage';
+import { createIngestGatewayApp } from '@prooftrace/ingest-gateway';
 import { createConsoleApiApp } from './app.js';
 
 async function main() {

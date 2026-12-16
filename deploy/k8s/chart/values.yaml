@@ -1,5 +1,5 @@
 gateway:
-  image: ghcr.io/ethanyu-dev/behavior-infra-gateway:latest
+  image: ghcr.io/ethanyu-dev/prooftrace-gateway:latest
   replicas: 2
   port: 4001
   autoscaling:
@@ -16,7 +16,7 @@ gateway:
       memory: 512Mi
 
 worker:
-  image: ghcr.io/ethanyu-dev/behavior-infra-worker:latest
+  image: ghcr.io/ethanyu-dev/prooftrace-worker:latest
   replicas: 2
   batchFlushSize: 2000
   batchFlushMs: 1500
@@ -29,7 +29,7 @@ worker:
       memory: 512Mi
 
 console:
-  image: ghcr.io/ethanyu-dev/behavior-infra-console:latest
+  image: ghcr.io/ethanyu-dev/prooftrace-console:latest
   replicas: 2
 
 config:
@@ -39,10 +39,10 @@ config:
   clickhouseUrl: "http://clickhouse:8123"
   redisUrl: "redis://redis:6379"
   s3Endpoint: "http://minio:9000"
-  s3Bucket: "behavior-replays"
+  s3Bucket: "prooftrace-replays"
   s3Region: "us-east-1"
 
 secrets:
-  databaseUrl: "postgres://postgres:postgres@postgres:5432/behavior_infra"
+  databaseUrl: "postgres://postgres:postgres@postgres:5432/prooftrace"
   s3AccessKeyId: "minioadmin"
   s3SecretAccessKey: "minioadmin"

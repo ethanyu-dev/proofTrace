@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
-import { createStorageFromEnv } from '@behavior-infra/storage';
-import { createIngestGatewayApp } from '@behavior-infra/ingest-gateway';
+import { createStorageFromEnv } from '@prooftrace/storage';
+import { createIngestGatewayApp } from '@prooftrace/ingest-gateway';
 import { createConsoleApiApp } from './app.js';
 
 let appPromise: Promise<Hono> | null = null;
