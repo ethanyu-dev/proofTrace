@@ -1,6 +1,7 @@
 import type {
   EventContext,
   EventType,
+  ModuleResolution,
   RawTelemetryEvent,
   ReplayMode,
 } from '@prooftrace/protocol';
@@ -12,10 +13,27 @@ export interface Breadcrumb {
   data?: Record<string, unknown>;
 }
 
+export interface RouteResolverContext {
+  href: string;
+  pathname: string;
+  normalizedPath: string;
+  search: string;
+  hash: string;
+}
+
+export type RouteResolverFn = (
+  ctx: RouteResolverContext
+) => Partial<ModuleResolution> | null | undefined;
+
 export interface LifecyclePluginConfig {
   enabled?: boolean;
   idleTimeoutMs?: number; // default 60_000
   minRedirectMs?: number; // default 100
+  heartbeatIntervalMs?: number; // default 30_000; set 0 to disable periodic active slices
+  routerBasename?: string; // e.g. '/product-ops' in Wujie micro-frontend mode
+  routeResolver?: RouteResolverFn;
+  /** Optional secondary DOM root (e.g. Wujie shadowRoot) to capture scroll/interaction events */
+  interactionRoot?: EventTarget | (() => EventTarget | null | undefined);
 }
 
 export interface ErrorPluginConfig {
@@ -23,11 +41,41 @@ export interface ErrorPluginConfig {
   maxPerFingerprintPerMin?: number; // default 5
 }
 
+export interface JsonErrorInspectionResult {
+  isError: boolean;
+  code?: string | number;
+  message?: string;
+}
+
 export interface NetworkPluginConfig {
   enabled?: boolean;
   slowThresholdMs?: number; // default 2000
   captureAll?: boolean; // default false (capture errors & slow requests only)
+  /** When true, emits structured `$api_action` events for POST/PUT/PATCH/DELETE calls even on HTTP 2xx */
+  captureMutations?: boolean;
+  /** Optional inspector for APIs returning HTTP 200 with business error payloads (e.g. { code: 400, error: '...' }) */
+  inspectJsonError?: (
+    body: unknown,
+    meta: { method: string; url: string; path: string; status: number }
+  ) => JsonErrorInspectionResult | null | undefined;
   ignoreUrls?: Array<string | RegExp>;
+}
+
+export interface ApiActionInput {
+  method: string;
+  apiPath: string;
+  apiUrl?: string;
+  durationMs: number;
+  httpStatus: number;
+  bizSuccess: boolean;
+  bizErrorCode?: string | number;
+  bizErrorMessage?: string;
+  isMutation?: boolean;
+  category?: 'write' | 'ai_tool' | 'batch' | 'read';
+  entityType?: string;
+  entityId?: string;
+  traceId?: string;
+  extraProps?: Record<string, unknown>;
 }
 
 export interface ReplayPluginConfig {
@@ -88,6 +136,7 @@ export interface TrackerKernel {
   getTabId(): string;
   getAnonymousId(): string;
   getUserId(): string;
+  getCurrentModuleContext(): ModuleResolution | null;
   enqueueEvent(
     event: Omit<RawTelemetryEvent, 'event_id' | 'seq_id' | 'client_ts'> & {
       client_ts?: number;
@@ -120,4 +169,4 @@ export interface TrackerPlugin {
   onFlush?(useBeacon?: boolean): void | Promise<void>;
 }
 
-export type { EventType, RawTelemetryEvent, ReplayMode };
+export type { EventType, ModuleResolution, RawTelemetryEvent, ReplayMode };

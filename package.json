@@ -13,6 +13,7 @@
     "dev:api": "pnpm --filter @prooftrace/console-api run dev:all",
     "dev:console": "pnpm --filter @prooftrace/web-console run dev",
     "dev:demo": "pnpm --filter @prooftrace/demo-site run dev",
+    "mcp": "pnpm --filter @prooftrace/console-api run mcp",
     "dev": "pnpm --parallel --filter @prooftrace/console-api --filter @prooftrace/web-console --filter @prooftrace/demo-site run dev"
   },
   "devDependencies": {

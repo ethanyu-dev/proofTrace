@@ -1,6 +1,8 @@
 import {
   sanitizeUrl,
+  truncateString,
   type EventContext,
+  type ModuleResolution,
   type RawTelemetryEvent,
   type ReplayMode,
 } from '@prooftrace/protocol';
@@ -11,6 +13,7 @@ import { ErrorPlugin } from './plugins/error.js';
 import { NetworkPlugin } from './plugins/network.js';
 import { ReplayPlugin } from './plugins/replay.js';
 import type {
+  ApiActionInput,
   Breadcrumb,
   InternalEventListener,
   ReplayRuntimeStatus,
@@ -21,7 +24,7 @@ import type {
 } from './types.js';
 
 const SDK_NAME = '@prooftrace/sdk-web';
-const SDK_VERSION = '1.0.0';
+const SDK_VERSION = '1.1.0';
 const MAX_BREADCRUMBS = 50;
 
 export class BehaviorTracker implements TrackerKernel {
@@ -40,6 +43,7 @@ export class BehaviorTracker implements TrackerKernel {
     uploadedChunks: 0,
   };
   private errorPlugin: ErrorPlugin | null = null;
+  private lifecyclePlugin: LifecyclePlugin | null = null;
   private replayPlugin: ReplayPlugin | null = null;
   private destroyed = false;
 
@@ -73,7 +77,8 @@ export class BehaviorTracker implements TrackerKernel {
       this.use(this.errorPlugin);
     }
     if (config.lifecycle?.enabled !== false) {
-      this.use(new LifecyclePlugin(config.lifecycle));
+      this.lifecyclePlugin = new LifecyclePlugin(config.lifecycle);
+      this.use(this.lifecyclePlugin);
     }
     if (config.replay?.enabled !== false && config.replay?.mode !== 'off') {
       this.replayPlugin = new ReplayPlugin(config.replay);
@@ -136,16 +141,29 @@ export class BehaviorTracker implements TrackerKernel {
     return this.ids.getUserId();
   }
 
+  getCurrentModuleContext(): ModuleResolution | null {
+    return this.lifecyclePlugin ? this.lifecyclePlugin.getCurrentModule() : null;
+  }
+
   setGlobalProperties(props: Record<string, unknown>): void {
     this.globalProps = { ...this.globalProps, ...props };
   }
 
   /**
-   * Reports a custom business event correlated with the current session, identity, and replay timeline.
+   * Switches the active sub-module / in-page tab on the current route, flushing the prior sub-module's
+   * active dwell slice cleanly before emitting `$subview`.
+   */
+  setSubModule(subModule: string, meta?: Record<string, unknown>): void {
+    this.lifecyclePlugin?.setSubModule(subModule, meta);
+  }
+
+  /**
+   * Reports a custom business event correlated with the current session, module, identity, and replay timeline.
    */
   track(eventName: string, props?: Record<string, unknown>): RawTelemetryEvent {
     const cleanName = eventName.trim().slice(0, 128);
     const { url, path } = sanitizeUrl(typeof location !== 'undefined' ? location.href : '');
+    const normalizedPath = this.lifecyclePlugin?.getCurrentModule().normalized_path || path;
     this.addBreadcrumb({
       category: 'custom',
       message: `track:${cleanName}`,
@@ -156,8 +174,54 @@ export class BehaviorTracker implements TrackerKernel {
       event_type: 'custom',
       event_name: cleanName,
       url,
-      path,
+      path: normalizedPath,
       props,
+    });
+  }
+
+  /**
+   * Reports a structured API write or AI tool action directly from an app's centralized HTTP wrapper
+   * (capturing HTTP-200 business errors and mutation outcomes cleanly).
+   */
+  trackApiAction(input: ApiActionInput): RawTelemetryEvent {
+    const method = input.method.toUpperCase();
+    const isMutation =
+      input.isMutation ?? ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
+    const { url, path } = sanitizeUrl(typeof location !== 'undefined' ? location.href : '');
+    const normalizedPath = this.lifecyclePlugin?.getCurrentModule().normalized_path || path;
+    const cleanApiPath = sanitizeUrl(input.apiPath).path;
+
+    return this.enqueueEvent({
+      event_type: 'custom',
+      event_name: '$api_action',
+      url,
+      path: normalizedPath,
+      http_status: input.httpStatus,
+      net_duration_ms: Math.max(0, Math.round(input.durationMs)),
+      trace_id: input.traceId,
+      error_message: !input.bizSuccess && input.bizErrorMessage
+        ? truncateString(input.bizErrorMessage, 512)
+        : undefined,
+      props: {
+        method,
+        api_path: cleanApiPath,
+        ...(input.apiUrl ? { api_url: sanitizeUrl(input.apiUrl).url } : {}),
+        is_mutation: isMutation,
+        biz_success: input.bizSuccess,
+        category: input.category ?? (isMutation ? 'write' : 'read'),
+        duration_ms: Math.max(0, Math.round(input.durationMs)),
+        status_code: input.httpStatus,
+        ...(input.bizErrorCode !== undefined
+          ? { biz_error_code: String(input.bizErrorCode) }
+          : {}),
+        ...(input.bizErrorMessage
+          ? { biz_error_message: truncateString(input.bizErrorMessage, 512) }
+          : {}),
+        ...(input.entityType ? { entity_type: input.entityType } : {}),
+        ...(input.entityId ? { entity_id: input.entityId } : {}),
+        ...(input.traceId ? { trace_id: input.traceId } : {}),
+        ...(input.extraProps ?? {}),
+      },
     });
   }
 
@@ -169,12 +233,13 @@ export class BehaviorTracker implements TrackerKernel {
     const cleanId = userId.trim();
     this.ids.identify(cleanId);
     const { url, path } = sanitizeUrl(typeof location !== 'undefined' ? location.href : '');
+    const normalizedPath = this.lifecyclePlugin?.getCurrentModule().normalized_path || path;
 
     const ev = this.enqueueEvent({
       event_type: '$identify',
       event_name: '$identify',
       url,
-      path,
+      path: normalizedPath,
       props: {
         identified_user_id: cleanId,
         ...traits,
@@ -195,6 +260,17 @@ export class BehaviorTracker implements TrackerKernel {
     for (const p of this.plugins) {
       p.onReset?.();
     }
+  }
+
+  /**
+   * Cleanly records the final `$pageleave`, flushes pending batches via beacon/keepalive,
+   * and destroys timers/listeners. Designed for micro-frontend unmount lifecycles (e.g. Wujie).
+   */
+  async unmount(reason = 'unmount'): Promise<void> {
+    if (this.destroyed) return;
+    this.lifecyclePlugin?.flushPageLeave(reason);
+    await this.flush(true);
+    this.destroy();
   }
 
   /**
@@ -220,9 +296,22 @@ export class BehaviorTracker implements TrackerKernel {
     const now = input.client_ts ?? Date.now();
     const { seqId } = this.ids.touchAndNextSeq(now);
 
+    const mod = this.lifecyclePlugin?.getCurrentModule();
+    const autoModuleProps: Record<string, unknown> = mod
+      ? {
+          normalized_path: mod.normalized_path,
+          module_group: mod.module_group,
+          module_key: mod.module_key,
+          ...(mod.module_label ? { module_label: mod.module_label } : {}),
+          ...(mod.sub_module ? { sub_module: mod.sub_module } : {}),
+        }
+      : {};
+
     const mergedProps =
-      Object.keys(this.globalProps).length > 0 || input.props
-        ? { ...this.globalProps, ...input.props }
+      Object.keys(this.globalProps).length > 0 ||
+      Object.keys(autoModuleProps).length > 0 ||
+      input.props
+        ? { ...this.globalProps, ...autoModuleProps, ...input.props }
         : undefined;
 
     const event: RawTelemetryEvent = {
@@ -317,6 +406,9 @@ export class BehaviorTracker implements TrackerKernel {
       p.teardown?.();
     }
     this.plugins.length = 0;
+    this.lifecyclePlugin = null;
+    this.errorPlugin = null;
+    this.replayPlugin = null;
     this.eventListeners.clear();
   }
 }

@@ -2,11 +2,15 @@ import { describe, expect, it } from 'vitest';
 import {
   BatchEnvelopeSchema,
   calibrateEventTimestamp,
+  computePercentile,
   computeReplaySeekOffsetMs,
+  deriveDefaultModuleFromPath,
   maskIpAddress,
   MAX_PROPS_KEYS,
+  mergeActiveIntervals,
   sanitizeProperties,
   sanitizeUrl,
+  stripRouterBasename,
 } from '../src/index.js';
 
 describe('@prooftrace/protocol', () => {
@@ -107,5 +111,31 @@ describe('@prooftrace/protocol', () => {
       ],
     });
     expect(ok.success).toBe(true);
+  });
+
+  it('merges overlapping active intervals cleanly for multi-tab deduplication', () => {
+    // Tab A: [1000, 5000] (4s), Tab B overlaps: [3000, 8000] (5s), Tab A later: [10000, 12000] (2s)
+    // Merged union = [1000, 8000] (7s) + [10000, 12000] (2s) = 9000ms
+    const merged = mergeActiveIntervals([
+      { start: 10_000, end: 12_000 },
+      { start: 1_000, end: 5_000 },
+      { start: 3_000, end: 8_000 },
+      { start: 9_000, end: 9_000 }, // zero-length ignored
+      { start: 6_000, end: 4_000 }, // inverted ignored
+    ]);
+    expect(merged).toBe(9_000);
+    expect(computePercentile([100, 200, 300, 400, 500, 600, 700, 800, 900, 1000], 50)).toBe(500);
+    expect(computePercentile([100, 200, 300, 400, 500, 600, 700, 800, 900, 1000], 90)).toBe(900);
+  });
+
+  it('strips micro-frontend router basename and derives default module keys', () => {
+    expect(stripRouterBasename('/product-ops/llm/product/', '/product-ops')).toBe('/llm/product');
+    expect(stripRouterBasename('/product-ops', '/product-ops')).toBe('/');
+    expect(stripRouterBasename('/llm/product', '/product-ops')).toBe('/llm/product');
+
+    const resolved = deriveDefaultModuleFromPath('/product-ops/pricing/discount', '/product-ops');
+    expect(resolved.normalized_path).toBe('/pricing/discount');
+    expect(resolved.module_group).toBe('pricing');
+    expect(resolved.module_key).toBe('pricing-discount');
   });
 });

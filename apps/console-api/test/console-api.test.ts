@@ -126,4 +126,277 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
     const afterDelStream = await app.request('/api/replays/sess_e2e_1/stream?projectId=proj_demo');
     expect(afterDelStream.status).toBe(404);
   });
+
+  it('serves Phase 1 user/module analytics, Phase 3 Semantic Catalog, narrative compression, guarded SQL, and MCP JSON-RPC 2.0', async () => {
+    const t0 = Date.now() - 90_000;
+
+    // 1. Register project semantic catalog (simulating admin-cloudplatform route + Spec sync)
+    const putCatalogRes = await app.request('/api/projects/proj_demo/catalog', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        app_name: 'admin-cloudplatform',
+        modules: [
+          {
+            module_group: 'api-product',
+            module_key: 'api-product-multimodal',
+            label: '多模态产品',
+            path: '/api-product/multimodal',
+            sub_modules: ['config', 'product'],
+            spec_summary: 'Configure multimodal OpenAPI schemas, pricing JSON, and AI-assisted examples.',
+          },
+          {
+            module_group: 'pricing',
+            module_key: 'pricing-discount',
+            label: '折扣管理',
+            path: '/pricing/discount',
+            spec_summary: 'Single and batch serial discount edits with redline verification.',
+          },
+        ],
+        events: [
+          {
+            event_name: '$api_action',
+            event_type: 'custom',
+            description: 'Admin platform API write or AI tool invocation.',
+          },
+        ],
+      }),
+    });
+    expect(putCatalogRes.status).toBe(200);
+
+    // 2. Ingest realistic admin ops telemetry across 2 tabs with overlapping active intervals
+    const ingestRes = await app.request('/v1/e', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        api_key: DEFAULT_DEMO_API_KEY,
+        sent_at: t0 + 60_000,
+        context: {
+          anonymous_id: 'anon_ops_1',
+          user_id: 'ops_zhangsan',
+          session_id: 'sess_ops_1',
+          tab_id: 'tab_a',
+        },
+        events: [
+          {
+            event_id: '0193ce92-0200-7000-b001-000000000001',
+            seq_id: 1,
+            event_type: '$pageview',
+            event_name: '$pageview',
+            client_ts: t0,
+            url: 'https://console.novita.test/api-product/multimodal',
+            path: '/api-product/multimodal',
+            props: {
+              brand: 'novita',
+              runtime_mode: 'standalone',
+              module_group: 'api-product',
+              module_key: 'api-product-multimodal',
+              module_label: '多模态产品',
+              sub_module: 'config',
+              display_name: '张三',
+            },
+          },
+          {
+            event_id: '0193ce92-0200-7000-b001-000000000002',
+            seq_id: 2,
+            event_type: '$heartbeat',
+            event_name: '$heartbeat',
+            client_ts: t0 + 30_000,
+            url: 'https://console.novita.test/api-product/multimodal',
+            path: '/api-product/multimodal',
+            active_duration_ms: 30_000,
+            props: {
+              brand: 'novita',
+              runtime_mode: 'standalone',
+              module_group: 'api-product',
+              module_key: 'api-product-multimodal',
+              module_label: '多模态产品',
+              sub_module: 'config',
+              active_start_ts: t0,
+              active_end_ts: t0 + 30_000,
+              wall_duration_ms: 30_000,
+              slice_reason: 'heartbeat',
+            },
+          },
+          {
+            event_id: '0193ce92-0200-7000-b001-000000000003',
+            seq_id: 3,
+            event_type: '$subview',
+            event_name: '$subview',
+            client_ts: t0 + 30_500,
+            url: 'https://console.novita.test/api-product/multimodal',
+            path: '/api-product/multimodal',
+            props: {
+              brand: 'novita',
+              runtime_mode: 'standalone',
+              module_group: 'api-product',
+              module_key: 'api-product-multimodal',
+              module_label: '多模态产品',
+              sub_module: 'product',
+              prev_sub_module: 'config',
+            },
+          },
+          {
+            event_id: '0193ce92-0200-7000-b001-000000000004',
+            seq_id: 4,
+            event_type: 'custom',
+            event_name: '$api_action',
+            client_ts: t0 + 40_000,
+            url: 'https://console.novita.test/api-product/multimodal',
+            path: '/api-product/multimodal',
+            http_status: 200,
+            net_duration_ms: 320,
+            props: {
+              brand: 'novita',
+              runtime_mode: 'standalone',
+              module_group: 'api-product',
+              module_key: 'api-product-multimodal',
+              module_label: '多模态产品',
+              sub_module: 'product',
+              method: 'POST',
+              api_path: '/v1/admin/fusion/create',
+              is_mutation: true,
+              biz_success: true,
+              category: 'write',
+              duration_ms: 320,
+            },
+          },
+          {
+            event_id: '0193ce92-0200-7000-b001-000000000005',
+            seq_id: 5,
+            event_type: '$pageleave',
+            event_name: '$pageleave',
+            client_ts: t0 + 45_000,
+            url: 'https://console.novita.test/api-product/multimodal',
+            path: '/api-product/multimodal',
+            active_duration_ms: 15_000,
+            props: {
+              brand: 'novita',
+              runtime_mode: 'standalone',
+              module_group: 'api-product',
+              module_key: 'api-product-multimodal',
+              module_label: '多模态产品',
+              sub_module: 'product',
+              active_start_ts: t0 + 30_000,
+              active_end_ts: t0 + 45_000,
+              wall_duration_ms: 15_000,
+              leave_reason: 'spa_navigation',
+            },
+          },
+        ],
+      }),
+    });
+    expect(ingestRes.status).toBe(202);
+
+    // 3. Query REST Analytics Endpoints
+    const usersRes = await app.request('/api/analytics/users?projectId=proj_demo&hours=24');
+    expect(usersRes.status).toBe(200);
+    const usersJson = (await usersRes.json()) as {
+      users: Array<{ actor_id: string; deduped_active_ms: number; write_action_count: number }>;
+    };
+    const zhangsan = usersJson.users.find((u) => u.actor_id === 'ops_zhangsan')!;
+    expect(zhangsan.deduped_active_ms).toBe(45_000);
+    expect(zhangsan.write_action_count).toBe(1);
+
+    const modRes = await app.request(
+      '/api/analytics/modules?projectId=proj_demo&hours=24&groupBy=sub_module'
+    );
+    expect(modRes.status).toBe(200);
+    const modJson = (await modRes.json()) as {
+      rows: Array<{ module_key: string; sub_module: string; total_active_ms: number }>;
+    };
+    expect(
+      modJson.rows.find((r) => r.sub_module === 'config')?.total_active_ms
+    ).toBe(30_000);
+    expect(
+      modJson.rows.find((r) => r.sub_module === 'product')?.total_active_ms
+    ).toBe(15_000);
+
+    // 4. Query Agent Catalog & Narrative & Guarded SQL
+    const catRes = await app.request('/api/agent/catalog?projectId=proj_demo');
+    const catJson = (await catRes.json()) as {
+      app_name: string;
+      modules: unknown[];
+      metrics_glossary: unknown[];
+    };
+    expect(catJson.app_name).toBe('admin-cloudplatform');
+    expect(catJson.modules.length).toBe(2);
+    expect(catJson.metrics_glossary.length).toBeGreaterThanOrEqual(6);
+
+    const sqlOkRes = await app.request('/api/agent/query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        project_id: 'proj_demo',
+        sql: 'SELECT user_id, SUM(active_duration_ms) AS active_ms FROM events GROUP BY user_id',
+      }),
+    });
+    expect(sqlOkRes.status).toBe(200);
+    const sqlOkJson = (await sqlOkRes.json()) as { row_count: number; rows: Array<Record<string, unknown>> };
+    expect(sqlOkJson.rows.some((r) => r.user_id === 'ops_zhangsan' && Number(r.active_ms) === 45_000)).toBe(true);
+
+    const sqlBadRes = await app.request('/api/agent/query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        project_id: 'proj_demo',
+        sql: 'SELECT * FROM projects',
+      }),
+    });
+    expect(sqlBadRes.status).toBe(400);
+
+    // 5. Exercise Streamable HTTP MCP JSON-RPC 2.0 endpoint
+    const mcpInit = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+    });
+    expect(mcpInit.status).toBe(200);
+    const mcpInitJson = (await mcpInit.json()) as { result: { serverInfo: { name: string } } };
+    expect(mcpInitJson.result.serverInfo.name).toBe('prooftrace-analytics-mcp');
+
+    const mcpTools = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+    });
+    const mcpToolsJson = (await mcpTools.json()) as { result: { tools: Array<{ name: string }> } };
+    expect(mcpToolsJson.result.tools.map((t) => t.name)).toContain('get_user_activity_summary');
+    expect(mcpToolsJson.result.tools.map((t) => t.name)).toContain('run_readonly_sql');
+
+    const mcpCall = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'get_behavior_narrative',
+          arguments: { project_id: 'proj_demo', session_id: 'sess_ops_1' },
+        },
+      }),
+    });
+    const mcpCallJson = (await mcpCall.json()) as {
+      result: { isError: boolean; structuredContent: { summary_text: string; deduped_active_ms: number } };
+    };
+    expect(mcpCallJson.result.isError).toBe(false);
+    expect(mcpCallJson.result.structuredContent.deduped_active_ms).toBe(45_000);
+    expect(mcpCallJson.result.structuredContent.summary_text).toContain('ops_zhangsan');
+
+    const mcpResRead = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'resources/read',
+        params: { uri: 'prooftrace://projects/proj_demo/metrics-guide' },
+      }),
+    });
+    const mcpResJson = (await mcpResRead.json()) as {
+      result: { contents: Array<{ text: string }> };
+    };
+    expect(mcpResJson.result.contents[0].text).toContain('deduped_active_ms');
+  });
 });

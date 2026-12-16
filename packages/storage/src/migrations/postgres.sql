@@ -23,3 +23,9 @@ CREATE TABLE IF NOT EXISTS event_schema_registry (
 
 CREATE INDEX IF NOT EXISTS idx_event_schema_project_event
     ON event_schema_registry (project_id, event_name);
+
+CREATE TABLE IF NOT EXISTS project_semantic_catalogs (
+    project_id         VARCHAR(64) PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    catalog_json       JSONB NOT NULL,
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);

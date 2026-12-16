@@ -30,6 +30,7 @@ const fetchHandler = async (req: Request): Promise<Response> => {
 
 export const GET = fetchHandler;
 export const POST = fetchHandler;
+export const PUT = fetchHandler;
 export const DELETE = fetchHandler;
 export const OPTIONS = fetchHandler;
 

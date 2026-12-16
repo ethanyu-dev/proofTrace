@@ -1,17 +1,33 @@
 import { createClient, type ClickHouseClient } from '@clickhouse/client-web';
 import {
   computeReplaySeekOffsetMs,
+  type CohortCompareRequest,
+  type CohortCompareResult,
   type FunnelDropoffError,
   type FunnelRequest,
   type FunnelResult,
   type FunnelStepResult,
   type IdentityMapping,
+  type ModuleUsageReport,
   type NormalizedEvent,
   type OverviewMetrics,
+  type ReadonlyQueryResult,
   type ReplayChunkMeta,
+  type SessionNarrativeResult,
   type SessionSummary,
   type TimelineEvent,
+  type UserActivitySummary,
 } from '@prooftrace/protocol';
+import {
+  buildSessionNarrative,
+  computeCohortComparison,
+  computeModuleUsageReport,
+  computeUserActivitySummaries,
+  type AnalyticsEventRow,
+  type ModuleUsageQueryFilter,
+  type UserActivityQueryFilter,
+} from '../analytics-compute.js';
+import { prepareSafeReadonlySql } from '../safe-sql.js';
 import type { AnalyticsStore, SessionFilter } from '../interfaces.js';
 
 export interface ClickHouseConfig {
@@ -200,6 +216,41 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       PARTITION BY toYYYYMM(created_at)
       ORDER BY (project_id, session_id, tab_id, chunk_index, start_client_ts)
       TTL toDateTime(created_at) + INTERVAL 30 DAY`,
+
+      `CREATE TABLE IF NOT EXISTS module_hourly_agg (
+        project_id         LowCardinality(String),
+        hour_bucket        DateTime('UTC'),
+        brand              LowCardinality(String),
+        module_group       LowCardinality(String),
+        module_key         LowCardinality(String),
+        sub_module         LowCardinality(String),
+        visit_count        SimpleAggregateFunction(sum, UInt64),
+        total_active_ms    SimpleAggregateFunction(sum, UInt64),
+        write_action_count SimpleAggregateFunction(sum, UInt64),
+        write_error_count  SimpleAggregateFunction(sum, UInt64),
+        ai_tool_call_count SimpleAggregateFunction(sum, UInt64),
+        error_count        SimpleAggregateFunction(sum, UInt64)
+      )
+      ENGINE = AggregatingMergeTree
+      PARTITION BY toYYYYMM(hour_bucket)
+      ORDER BY (project_id, hour_bucket, brand, module_group, module_key, sub_module)`,
+
+      `CREATE MATERIALIZED VIEW IF NOT EXISTS module_hourly_agg_mv TO module_hourly_agg AS
+      SELECT
+        project_id,
+        toStartOfHour(event_time) AS hour_bucket,
+        props_str['brand'] AS brand,
+        if(props_str['module_group'] != '', props_str['module_group'], 'root') AS module_group,
+        if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) AS module_key,
+        props_str['sub_module'] AS sub_module,
+        sum(toUInt64(event_type = '$pageview')) AS visit_count,
+        sum(toUInt64(active_duration_ms)) AS total_active_ms,
+        sum(toUInt64(event_name = '$api_action' AND props_str['is_mutation'] = 'true')) AS write_action_count,
+        sum(toUInt64(event_name = '$api_action' AND props_str['is_mutation'] = 'true' AND props_str['biz_success'] = 'false')) AS write_error_count,
+        sum(toUInt64(event_name = '$api_action' AND props_str['category'] = 'ai_tool')) AS ai_tool_call_count,
+        sum(toUInt64(event_type = '$error' OR (event_type = '$network' AND http_status >= 400))) AS error_count
+      FROM events
+      GROUP BY project_id, hour_bucket, brand, module_group, module_key, sub_module`,
     ];
 
     for (const query of ddls) {
@@ -744,6 +795,204 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       object_key: String(r.object_key),
       created_at: parseClickHouseUtcIso(r.created_at),
     }));
+  }
+
+  private async queryAnalyticsRows(
+    projectId: string,
+    fromTsMs: number,
+    toTsMs: number,
+    actorId?: string
+  ): Promise<AnalyticsEventRow[]> {
+    const fromIso = toClickHouseDateTime(new Date(fromTsMs).toISOString());
+    const toIso = toClickHouseDateTime(new Date(toTsMs).toISOString());
+    const actorFilter = actorId
+      ? `AND if(user_id != '', user_id, dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), anonymous_id)) = {actorId:String}`
+      : '';
+
+    const res = await this.client.query({
+      query: `
+        SELECT
+          event_id,
+          seq_id,
+          event_time,
+          client_ts,
+          event_type,
+          event_name,
+          session_id,
+          tab_id,
+          anonymous_id,
+          user_id,
+          if(user_id != '', user_id, dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), anonymous_id)) AS resolved_actor_id,
+          url,
+          url_path,
+          release_version,
+          active_duration_ms,
+          max_scroll_pct,
+          http_status,
+          net_duration_ms,
+          trace_id,
+          error_fingerprint,
+          error_message,
+          props_str,
+          props_num
+        FROM events
+        WHERE project_id = {projectId:String}
+          AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+          AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+          ${actorFilter}
+        ORDER BY client_ts ASC, seq_id ASC
+        LIMIT 200000
+      `,
+      query_params: { projectId, fromIso, toIso, ...(actorId ? { actorId } : {}) },
+      format: 'JSONEachRow',
+    });
+
+    const rows = await res.json<Record<string, unknown>>();
+    return rows.map((r) => {
+      const eventTimeIso = parseClickHouseUtcIso(r.event_time);
+      return {
+        event_id: String(r.event_id),
+        seq_id: Number(r.seq_id),
+        event_time: eventTimeIso,
+        event_time_ms: Date.parse(eventTimeIso),
+        client_ts: Number(r.client_ts),
+        event_type: String(r.event_type),
+        event_name: String(r.event_name),
+        session_id: String(r.session_id),
+        tab_id: String(r.tab_id),
+        anonymous_id: String(r.anonymous_id),
+        user_id: String(r.user_id ?? ''),
+        resolved_actor_id: String(r.resolved_actor_id),
+        url: String(r.url ?? ''),
+        url_path: String(r.url_path ?? '/'),
+        release_version: String(r.release_version ?? ''),
+        active_duration_ms: Number(r.active_duration_ms ?? 0),
+        max_scroll_pct: Number(r.max_scroll_pct ?? 0),
+        http_status: Number(r.http_status ?? 0),
+        net_duration_ms: Number(r.net_duration_ms ?? 0),
+        trace_id: String(r.trace_id ?? ''),
+        error_fingerprint: String(r.error_fingerprint ?? ''),
+        error_message: String(r.error_message ?? ''),
+        props_str: (r.props_str as Record<string, string>) ?? {},
+        props_num: (r.props_num as Record<string, number>) ?? {},
+      };
+    });
+  }
+
+  async getUserActivitySummaries(filter: UserActivityQueryFilter): Promise<UserActivitySummary[]> {
+    const rows = await this.queryAnalyticsRows(
+      filter.projectId,
+      filter.fromTsMs,
+      filter.toTsMs,
+      filter.actorId
+    );
+    return computeUserActivitySummaries(filter.projectId, rows, filter);
+  }
+
+  async getModuleUsageReport(filter: ModuleUsageQueryFilter): Promise<ModuleUsageReport> {
+    const rows = await this.queryAnalyticsRows(
+      filter.projectId,
+      filter.fromTsMs,
+      filter.toTsMs,
+      filter.actorId
+    );
+    return computeModuleUsageReport(filter.projectId, rows, filter);
+  }
+
+  async compareCohorts(req: CohortCompareRequest): Promise<CohortCompareResult> {
+    const minFrom = Math.min(
+      req.from_ts_ms,
+      req.left.from_ts_ms ?? req.from_ts_ms,
+      req.right.from_ts_ms ?? req.from_ts_ms
+    );
+    const maxTo = Math.max(
+      req.to_ts_ms,
+      req.left.to_ts_ms ?? req.to_ts_ms,
+      req.right.to_ts_ms ?? req.to_ts_ms
+    );
+    const rows = await this.queryAnalyticsRows(req.project_id, minFrom, maxTo);
+    return computeCohortComparison(rows, req);
+  }
+
+  async getSessionNarrative(
+    projectId: string,
+    opts: {
+      sessionId?: string;
+      actorId?: string;
+      fromTsMs?: number;
+      toTsMs?: number;
+      maxSteps?: number;
+    }
+  ): Promise<SessionNarrativeResult> {
+    if (opts.sessionId) {
+      const [events, chunks] = await Promise.all([
+        this.getSessionTimeline(projectId, opts.sessionId),
+        this.listReplayChunks(projectId, opts.sessionId),
+      ]);
+      return buildSessionNarrative({
+        projectId,
+        scope: 'session',
+        targetId: opts.sessionId,
+        events,
+        replayChunks: chunks,
+        maxSteps: opts.maxSteps,
+      });
+    }
+
+    const actorId = opts.actorId || '';
+    const fromMs = opts.fromTsMs ?? Date.now() - 30 * 86_400_000;
+    const toMs = opts.toTsMs ?? Date.now() + 60_000;
+    const allEvents = (await this.getActorTimeline(projectId, actorId, fromMs)).filter(
+      (e) => e.event_time_ms <= toMs
+    );
+    const sessionIds = Array.from(new Set(allEvents.map((e) => e.session_id)));
+    const chunks = (
+      await Promise.all(sessionIds.map((sid) => this.listReplayChunks(projectId, sid)))
+    ).flat();
+
+    return buildSessionNarrative({
+      projectId,
+      scope: 'actor',
+      targetId: actorId,
+      events: allEvents,
+      replayChunks: chunks,
+      maxSteps: opts.maxSteps,
+    });
+  }
+
+  async runReadonlySql(
+    projectId: string,
+    sql: string,
+    options?: { limit?: number }
+  ): Promise<ReadonlyQueryResult> {
+    const start = performance.now();
+    const { wrappedSql, limit } = prepareSafeReadonlySql({
+      sql,
+      projectId,
+      maxRows: options?.limit,
+    });
+
+    const res = await this.client.query({
+      query: wrappedSql,
+      format: 'JSONEachRow',
+      clickhouse_settings: {
+        readonly: '1',
+        max_execution_time: 10,
+        max_rows_to_read: '5000000',
+      },
+    });
+    const rawRows = await res.json<Record<string, unknown>>();
+    const truncated = rawRows.length > limit;
+    const sliced = truncated ? rawRows.slice(0, limit) : rawRows;
+    const columns = sliced.length > 0 ? Object.keys(sliced[0]) : [];
+    return {
+      columns,
+      rows: sliced,
+      row_count: sliced.length,
+      truncated,
+      engine: 'clickhouse',
+      elapsed_ms: Number((performance.now() - start).toFixed(2)),
+    };
   }
 
   async deleteActorData(

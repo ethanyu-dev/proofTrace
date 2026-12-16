@@ -135,3 +135,38 @@ ENGINE = ReplacingMergeTree(created_at)
 PARTITION BY toYYYYMM(created_at)
 ORDER BY (project_id, session_id, tab_id, chunk_index, start_client_ts)
 TTL toDateTime(created_at) + INTERVAL 30 DAY;
+
+CREATE TABLE IF NOT EXISTS module_hourly_agg (
+    project_id         LowCardinality(String),
+    hour_bucket        DateTime('UTC'),
+    brand              LowCardinality(String),
+    module_group       LowCardinality(String),
+    module_key         LowCardinality(String),
+    sub_module         LowCardinality(String),
+    visit_count        SimpleAggregateFunction(sum, UInt64),
+    total_active_ms    SimpleAggregateFunction(sum, UInt64),
+    write_action_count SimpleAggregateFunction(sum, UInt64),
+    write_error_count  SimpleAggregateFunction(sum, UInt64),
+    ai_tool_call_count SimpleAggregateFunction(sum, UInt64),
+    error_count        SimpleAggregateFunction(sum, UInt64)
+)
+ENGINE = AggregatingMergeTree
+PARTITION BY toYYYYMM(hour_bucket)
+ORDER BY (project_id, hour_bucket, brand, module_group, module_key, sub_module);
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS module_hourly_agg_mv TO module_hourly_agg AS
+SELECT
+    project_id,
+    toStartOfHour(event_time) AS hour_bucket,
+    props_str['brand'] AS brand,
+    if(props_str['module_group'] != '', props_str['module_group'], 'root') AS module_group,
+    if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) AS module_key,
+    props_str['sub_module'] AS sub_module,
+    sum(toUInt64(event_type = '$pageview')) AS visit_count,
+    sum(toUInt64(active_duration_ms)) AS total_active_ms,
+    sum(toUInt64(event_name = '$api_action' AND props_str['is_mutation'] = 'true')) AS write_action_count,
+    sum(toUInt64(event_name = '$api_action' AND props_str['is_mutation'] = 'true' AND props_str['biz_success'] = 'false')) AS write_error_count,
+    sum(toUInt64(event_name = '$api_action' AND props_str['category'] = 'ai_tool')) AS ai_tool_call_count,
+    sum(toUInt64(event_type = '$error' OR (event_type = '$network' AND http_status >= 400))) AS error_count
+FROM events
+GROUP BY project_id, hour_bucket, brand, module_group, module_key, sub_module;

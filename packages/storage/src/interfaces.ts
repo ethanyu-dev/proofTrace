@@ -1,16 +1,24 @@
 import type {
+  CohortCompareRequest,
+  CohortCompareResult,
   EventSchemaEntry,
   FunnelRequest,
   FunnelResult,
   IdentityMapping,
+  ModuleUsageReport,
   NormalizedEvent,
   OverviewMetrics,
   ProjectConfig,
+  ProjectSemanticCatalog,
+  ReadonlyQueryResult,
   ReplayChunkMeta,
   ReplayMode,
+  SessionNarrativeResult,
   SessionSummary,
   TimelineEvent,
+  UserActivitySummary,
 } from '@prooftrace/protocol';
+import type { ModuleUsageQueryFilter, UserActivityQueryFilter } from './analytics-compute.js';
 
 export interface SessionFilter {
   projectId: string;
@@ -47,6 +55,26 @@ export interface AnalyticsStore {
   runFunnel(req: FunnelRequest): Promise<FunnelResult>;
   listReplayChunks(projectId: string, sessionId: string, tabId?: string): Promise<ReplayChunkMeta[]>;
 
+  // Phase 1 & Phase 3 Analytics & Agent Query Capabilities
+  getUserActivitySummaries(filter: UserActivityQueryFilter): Promise<UserActivitySummary[]>;
+  getModuleUsageReport(filter: ModuleUsageQueryFilter): Promise<ModuleUsageReport>;
+  compareCohorts(req: CohortCompareRequest): Promise<CohortCompareResult>;
+  getSessionNarrative(
+    projectId: string,
+    opts: {
+      sessionId?: string;
+      actorId?: string;
+      fromTsMs?: number;
+      toTsMs?: number;
+      maxSteps?: number;
+    }
+  ): Promise<SessionNarrativeResult>;
+  runReadonlySql(
+    projectId: string,
+    sql: string,
+    options?: { limit?: number }
+  ): Promise<ReadonlyQueryResult>;
+
   /** GDPR / PIPL Right-to-be-Forgotten deletion; returns object keys to purge from blob storage. */
   deleteActorData(projectId: string, actorId: string): Promise<{ deletedObjectKeys: string[] }>;
   close(): Promise<void>;
@@ -61,6 +89,11 @@ export interface ControlPlaneStore {
   upsertEventSchemas(entries: EventSchemaEntry[]): Promise<void>;
   listEventSchemas(projectId: string): Promise<EventSchemaEntry[]>;
   countDistinctEventNames(projectId: string): Promise<number>;
+  getProjectSemanticCatalog(projectId: string): Promise<ProjectSemanticCatalog | null>;
+  upsertProjectSemanticCatalog(
+    projectId: string,
+    catalog: ProjectSemanticCatalog
+  ): Promise<ProjectSemanticCatalog>;
   close(): Promise<void>;
 }
 

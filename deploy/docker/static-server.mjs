@@ -115,7 +115,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (urlPath.startsWith('/api/') || urlPath.startsWith('/demo-api/')) {
+  if (urlPath.startsWith('/api/') || urlPath.startsWith('/demo-api/') || urlPath === '/mcp') {
     await proxyRequest(req, res, CONSOLE_API_URL);
     return;
   }

@@ -9,6 +9,7 @@ import {
   LocalFsReplayBlobStore,
   RedisStreamQueueAdapter,
   S3ReplayBlobStore,
+  SqlGuardError,
   SqliteUnifiedStore,
 } from '../src/index.js';
 import { RedisIngestWorker } from '../../../apps/ingest-worker/src/worker.js';
@@ -16,7 +17,7 @@ import { RedisIngestWorker } from '../../../apps/ingest-worker/src/worker.js';
 function makeEvent(overrides: Partial<NormalizedEvent>): NormalizedEvent {
   const ts = overrides.event_time_ms ?? Date.now();
   return {
-    project_id: 'proj_demo',
+    project_id: overrides.project_id ?? 'proj_demo',
     event_time: new Date(ts).toISOString(),
     event_time_ms: ts,
     client_ts: overrides.client_ts ?? ts,
@@ -332,6 +333,374 @@ describe('@prooftrace/storage', () => {
       await queue.close();
       await workerStore.close();
       redisProc?.kill('SIGTERM');
+    }
+  });
+
+  it('computes deduped user dwell, per-module/sub-module metrics, cohort comparison, narrative compression, semantic catalog, and guarded read-only SQL', async () => {
+    const isoStore = new SqliteUnifiedStore({ dbPath: ':memory:', seedDemoProject: true });
+    await isoStore.init();
+
+    try {
+      await isoStore.createProject({ id: 'proj_secret', name: 'Other Secret Project' });
+      const base = Date.now() - 120_000;
+
+      // Seed secret project event to verify cross-tenant SQL isolation
+      await isoStore.insertEvents([
+        makeEvent({
+          project_id: 'proj_secret',
+          event_id: 'sec_1',
+          user_id: 'secret_ceo',
+          event_type: '$pageview',
+          event_name: '$pageview',
+          event_time_ms: base,
+        }),
+      ]);
+
+      // Seed realistic admin-cloudplatform events across 2 overlapping tabs & 2 brands
+      await isoStore.insertEvents([
+        // Alice on novita: Tab 1 enters /api-product/multimodal, active [0, 30s], calls AI tool, 1 failed write, 1 success write at +25s
+        makeEvent({
+          event_id: 'a1',
+          seq_id: 1,
+          session_id: 'sess_a1',
+          tab_id: 'tab_1',
+          user_id: 'alice',
+          anonymous_id: 'anon_a',
+          event_type: '$pageview',
+          event_name: '$pageview',
+          url_path: '/api-product/multimodal',
+          event_time_ms: base,
+          client_ts: base,
+          props_str: {
+            brand: 'novita',
+            runtime_mode: 'standalone',
+            module_group: 'api-product',
+            module_key: 'api-product-multimodal',
+            module_label: '多模态产品',
+            sub_module: 'config',
+            normalized_path: '/api-product/multimodal',
+            display_name: 'Alice Ops',
+          },
+        }),
+        makeEvent({
+          event_id: 'a2',
+          seq_id: 2,
+          session_id: 'sess_a1',
+          tab_id: 'tab_1',
+          user_id: 'alice',
+          anonymous_id: 'anon_a',
+          event_type: 'custom',
+          event_name: '$api_action',
+          url_path: '/api-product/multimodal',
+          event_time_ms: base + 12_000,
+          client_ts: base + 12_000,
+          http_status: 200,
+          net_duration_ms: 4_500,
+          props_str: {
+            brand: 'novita',
+            runtime_mode: 'standalone',
+            module_group: 'api-product',
+            module_key: 'api-product-multimodal',
+            module_label: '多模态产品',
+            sub_module: 'config',
+            api_path: '/server/ai-tools/schema-create',
+            method: 'POST',
+            category: 'ai_tool',
+            is_mutation: 'false',
+            biz_success: 'true',
+          },
+          props_num: { duration_ms: 4_500 },
+        }),
+        makeEvent({
+          event_id: 'a3',
+          seq_id: 3,
+          session_id: 'sess_a1',
+          tab_id: 'tab_1',
+          user_id: 'alice',
+          anonymous_id: 'anon_a',
+          event_type: 'custom',
+          event_name: '$api_action',
+          url_path: '/api-product/multimodal',
+          event_time_ms: base + 18_000,
+          client_ts: base + 18_000,
+          http_status: 200,
+          net_duration_ms: 300,
+          props_str: {
+            brand: 'novita',
+            runtime_mode: 'standalone',
+            module_group: 'api-product',
+            module_key: 'api-product-multimodal',
+            module_label: '多模态产品',
+            sub_module: 'config',
+            api_path: '/v1/admin/fusion/create',
+            method: 'POST',
+            category: 'write',
+            is_mutation: 'true',
+            biz_success: 'false',
+            biz_error_code: '400',
+            biz_error_message: 'Invalid OpenAPI Schema',
+          },
+          props_num: { duration_ms: 300 },
+        }),
+        makeEvent({
+          event_id: 'a4',
+          seq_id: 4,
+          session_id: 'sess_a1',
+          tab_id: 'tab_1',
+          user_id: 'alice',
+          anonymous_id: 'anon_a',
+          event_type: 'custom',
+          event_name: '$api_action',
+          url_path: '/api-product/multimodal',
+          event_time_ms: base + 25_000,
+          client_ts: base + 25_000,
+          http_status: 200,
+          net_duration_ms: 280,
+          props_str: {
+            brand: 'novita',
+            runtime_mode: 'standalone',
+            module_group: 'api-product',
+            module_key: 'api-product-multimodal',
+            module_label: '多模态产品',
+            sub_module: 'config',
+            api_path: '/v1/admin/fusion/create',
+            method: 'POST',
+            category: 'write',
+            is_mutation: 'true',
+            biz_success: 'true',
+          },
+          props_num: { duration_ms: 280 },
+        }),
+        makeEvent({
+          event_id: 'a5',
+          seq_id: 5,
+          session_id: 'sess_a1',
+          tab_id: 'tab_1',
+          user_id: 'alice',
+          anonymous_id: 'anon_a',
+          event_type: '$heartbeat',
+          event_name: '$heartbeat',
+          url_path: '/api-product/multimodal',
+          event_time_ms: base + 30_000,
+          client_ts: base + 30_000,
+          active_duration_ms: 30_000,
+          props_str: {
+            brand: 'novita',
+            runtime_mode: 'standalone',
+            module_group: 'api-product',
+            module_key: 'api-product-multimodal',
+            module_label: '多模态产品',
+            sub_module: 'config',
+          },
+          props_num: {
+            active_start_ts: base,
+            active_end_ts: base + 30_000,
+            wall_duration_ms: 30_000,
+          },
+        }),
+        // Overlapping Tab 2 for Alice: [20s, 40s] (overlaps 10s with Tab 1 -> deduped total should be 40s, raw = 50s!)
+        makeEvent({
+          event_id: 'a6',
+          seq_id: 1,
+          session_id: 'sess_a1',
+          tab_id: 'tab_2',
+          user_id: 'alice',
+          anonymous_id: 'anon_a',
+          event_type: '$pageview',
+          event_name: '$pageview',
+          url_path: '/pricing/discount',
+          event_time_ms: base + 20_000,
+          client_ts: base + 20_000,
+          props_str: {
+            brand: 'novita',
+            runtime_mode: 'standalone',
+            module_group: 'pricing',
+            module_key: 'pricing-discount',
+            module_label: '折扣管理',
+          },
+        }),
+        makeEvent({
+          event_id: 'a7',
+          seq_id: 2,
+          session_id: 'sess_a1',
+          tab_id: 'tab_2',
+          user_id: 'alice',
+          anonymous_id: 'anon_a',
+          event_type: '$pageleave',
+          event_name: '$pageleave',
+          url_path: '/pricing/discount',
+          event_time_ms: base + 40_000,
+          client_ts: base + 40_000,
+          active_duration_ms: 20_000,
+          props_str: {
+            brand: 'novita',
+            runtime_mode: 'standalone',
+            module_group: 'pricing',
+            module_key: 'pricing-discount',
+            module_label: '折扣管理',
+            leave_reason: 'spa_navigation',
+          },
+          props_num: {
+            active_start_ts: base + 20_000,
+            active_end_ts: base + 40_000,
+            wall_duration_ms: 20_000,
+          },
+        }),
+        // Bob on ppio (wujie): spends 15s on pricing-discount
+        makeEvent({
+          event_id: 'b1',
+          seq_id: 1,
+          session_id: 'sess_b1',
+          tab_id: 'tab_b',
+          user_id: 'bob',
+          anonymous_id: 'anon_b',
+          event_type: '$pageview',
+          event_name: '$pageview',
+          url_path: '/pricing/discount',
+          event_time_ms: base + 5_000,
+          client_ts: base + 5_000,
+          props_str: {
+            brand: 'ppio',
+            runtime_mode: 'wujie',
+            module_group: 'pricing',
+            module_key: 'pricing-discount',
+            module_label: '折扣管理',
+          },
+        }),
+        makeEvent({
+          event_id: 'b2',
+          seq_id: 2,
+          session_id: 'sess_b1',
+          tab_id: 'tab_b',
+          user_id: 'bob',
+          anonymous_id: 'anon_b',
+          event_type: '$pageleave',
+          event_name: '$pageleave',
+          url_path: '/pricing/discount',
+          event_time_ms: base + 20_000,
+          client_ts: base + 20_000,
+          active_duration_ms: 15_000,
+          props_str: {
+            brand: 'ppio',
+            runtime_mode: 'wujie',
+            module_group: 'pricing',
+            module_key: 'pricing-discount',
+            module_label: '折扣管理',
+            leave_reason: 'unmount',
+          },
+          props_num: {
+            active_start_ts: base + 5_000,
+            active_end_ts: base + 20_000,
+            wall_duration_ms: 15_000,
+          },
+        }),
+      ]);
+
+      // 1. User activity summary: Alice deduped_active_ms = 40_000 (not 50_000!)
+      const users = await isoStore.getUserActivitySummaries({
+        projectId: 'proj_demo',
+        fromTsMs: base - 10_000,
+        toTsMs: base + 120_000,
+      });
+      expect(users.length).toBe(2);
+      const alice = users.find((u) => u.actor_id === 'alice')!;
+      expect(alice.display_name).toBe('Alice Ops');
+      expect(alice.deduped_active_ms).toBe(40_000);
+      expect(alice.raw_active_ms).toBe(50_000);
+      expect(alice.write_action_count).toBe(2);
+      expect(alice.write_success_count).toBe(1);
+      expect(alice.write_error_count).toBe(1);
+      expect(alice.ai_tool_call_count).toBe(1);
+
+      // 2. Module usage report
+      const modReport = await isoStore.getModuleUsageReport({
+        projectId: 'proj_demo',
+        fromTsMs: base - 10_000,
+        toTsMs: base + 120_000,
+        groupBy: 'module_key',
+      });
+      const discountRow = modReport.rows.find((r) => r.module_key === 'pricing-discount')!;
+      expect(discountRow.total_active_ms).toBe(35_000);
+      expect(discountRow.unique_actors).toBe(2);
+
+      const multiRow = modReport.rows.find((r) => r.module_key === 'api-product-multimodal')!;
+      expect(multiRow.avg_first_write_ms).toBe(25_000);
+      expect(multiRow.ai_tool_call_count).toBe(1);
+      expect(multiRow.write_error_count).toBe(1);
+
+      // 3. Cohort comparison: novita vs ppio
+      const cmp = await isoStore.compareCohorts({
+        project_id: 'proj_demo',
+        dimension: 'brand',
+        from_ts_ms: base - 10_000,
+        to_ts_ms: base + 120_000,
+        left: { value: 'novita', label: 'Novita' },
+        right: { value: 'ppio', label: 'PPIO' },
+      });
+      expect(cmp.left.total_deduped_active_ms).toBe(40_000);
+      expect(cmp.right.total_deduped_active_ms).toBe(15_000);
+
+      // 4. Narrative compression collapses heartbeats & captures writes/AI/errors
+      const narrative = await isoStore.getSessionNarrative('proj_demo', { sessionId: 'sess_a1' });
+      expect(narrative.collapsed_heartbeats).toBe(2);
+      expect(narrative.deduped_active_ms).toBe(40_000);
+      expect(narrative.steps.some((s) => s.category === 'ai_tool')).toBe(true);
+      expect(narrative.steps.some((s) => s.category === 'write' && s.summary.includes('FAILED'))).toBe(true);
+      expect(narrative.summary_text).toContain('Actor alice');
+
+      // 5. Semantic catalog persistence
+      await isoStore.upsertProjectSemanticCatalog('proj_demo', {
+        project_id: 'proj_demo',
+        app_name: 'admin-cloudplatform',
+        updated_at: new Date().toISOString(),
+        modules: [
+          {
+            module_group: 'api-product',
+            module_key: 'api-product-multimodal',
+            label: '多模态产品',
+            path: '/api-product/multimodal',
+            spec_summary: 'Manage multimodal product OpenAPI schemas and pricing configs.',
+          },
+        ],
+        events: [],
+        metrics_glossary: [],
+      });
+      const loadedCatalog = await isoStore.getProjectSemanticCatalog('proj_demo');
+      expect(loadedCatalog?.app_name).toBe('admin-cloudplatform');
+      expect(loadedCatalog?.modules.length).toBe(1);
+
+      // 6. Guarded Read-Only SQL: allows scoped SELECT & CTE, blocks cross-tenant & mutations
+      const qRes = await isoStore.runReadonlySql(
+        'proj_demo',
+        `WITH e AS (SELECT user_id, active_duration_ms FROM events)
+         SELECT user_id, SUM(active_duration_ms) AS total_ms
+         FROM e GROUP BY user_id ORDER BY total_ms DESC`
+      );
+      expect(qRes.row_count).toBe(2);
+      expect(qRes.rows.every((r) => r.user_id !== 'secret_ceo')).toBe(true);
+
+      // Attempting to filter another project_id still returns 0 rows because of tenant scoping!
+      const crossTenant = await isoStore.runReadonlySql(
+        'proj_demo',
+        `SELECT * FROM events WHERE project_id = 'proj_secret'`
+      );
+      expect(crossTenant.row_count).toBe(0);
+
+      // Forbidden tables / mutations / multi-statements must throw SqlGuardError
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'SELECT * FROM projects')
+      ).rejects.toThrow(SqlGuardError);
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'DELETE FROM events')
+      ).rejects.toThrow(SqlGuardError);
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'SELECT 1; DROP TABLE events')
+      ).rejects.toThrow(SqlGuardError);
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'PRAGMA table_info(events)')
+      ).rejects.toThrow(SqlGuardError);
+    } finally {
+      await isoStore.close();
     }
   });
 });

@@ -1,6 +1,8 @@
 export type EventType =
   | '$pageview'
   | '$pageleave'
+  | '$heartbeat'
+  | '$subview'
   | 'custom'
   | '$error'
   | '$network'
@@ -242,4 +244,263 @@ export interface OverviewMetrics {
     count: number;
     affected_sessions: number;
   }>;
+}
+
+// ==================== Phase 1 & Phase 3 Analytics & Agent Types ====================
+
+export interface TimeInterval {
+  start: number;
+  end: number;
+}
+
+export interface ModuleResolution {
+  normalized_path: string;
+  module_group: string;
+  module_key: string;
+  module_label?: string;
+  sub_module?: string;
+}
+
+export interface ModuleCatalogItem {
+  module_group: string;
+  module_key: string;
+  label: string;
+  path: string;
+  sub_modules?: string[];
+  spec_summary?: string;
+  hidden_brands?: string[];
+}
+
+export interface SemanticEventPropertyDoc {
+  key: string;
+  type: string;
+  description: string;
+  enum_values?: string[];
+}
+
+export interface SemanticEventDoc {
+  event_name: string;
+  event_type?: EventType;
+  description: string;
+  properties?: SemanticEventPropertyDoc[];
+}
+
+export interface MetricGlossaryItem {
+  name: string;
+  unit: string;
+  description: string;
+  formula: string;
+  caveats?: string;
+}
+
+export interface ProjectSemanticCatalog {
+  project_id: string;
+  app_name?: string;
+  updated_at: string;
+  modules: ModuleCatalogItem[];
+  events: SemanticEventDoc[];
+  metrics_glossary: MetricGlossaryItem[];
+  notes?: string;
+}
+
+export interface UserModuleBreakdownItem {
+  module_group: string;
+  module_key: string;
+  module_label: string;
+  active_ms: number;
+  wall_ms: number;
+  visit_count: number;
+  write_action_count: number;
+  write_error_count: number;
+}
+
+export interface UserDailyBreakdownItem {
+  date: string; // YYYY-MM-DD (UTC)
+  deduped_active_ms: number;
+  raw_active_ms: number;
+  wall_span_ms: number;
+  sessions: number;
+  pageviews: number;
+  write_actions: number;
+  errors: number;
+}
+
+export interface UserActivitySummary {
+  project_id: string;
+  actor_id: string;
+  display_name: string;
+  linked_anonymous_ids: string[];
+  session_count: number;
+  active_days: number;
+  deduped_active_ms: number;
+  raw_active_ms: number;
+  wall_span_ms: number;
+  pageview_count: number;
+  custom_event_count: number;
+  write_action_count: number;
+  write_success_count: number;
+  write_error_count: number;
+  ai_tool_call_count: number;
+  js_error_count: number;
+  api_error_count: number;
+  first_seen: string;
+  last_seen: string;
+  brands: string[];
+  runtime_modes: string[];
+  top_modules: UserModuleBreakdownItem[];
+  daily_breakdown: UserDailyBreakdownItem[];
+}
+
+export interface ModuleUsageRow {
+  module_group: string;
+  module_key: string;
+  module_label: string;
+  sub_module: string;
+  normalized_path: string;
+  actor_id?: string;
+  unique_actors: number;
+  session_count: number;
+  visit_count: number;
+  total_active_ms: number;
+  avg_active_ms_per_visit: number;
+  p50_visit_active_ms: number;
+  p90_visit_active_ms: number;
+  total_wall_ms: number;
+  write_action_count: number;
+  write_success_count: number;
+  write_error_count: number;
+  avg_first_write_ms: number | null;
+  p50_first_write_ms: number | null;
+  ai_tool_call_count: number;
+  ai_tool_total_ms: number;
+  js_error_count: number;
+  api_error_count: number;
+}
+
+export interface ModuleUsageReport {
+  project_id: string;
+  from_ts_ms: number;
+  to_ts_ms: number;
+  group_by: 'module_key' | 'module_group' | 'sub_module' | 'actor';
+  total_active_ms: number;
+  total_visits: number;
+  total_write_actions: number;
+  rows: ModuleUsageRow[];
+}
+
+export type CohortDimension =
+  | 'brand'
+  | 'runtime_mode'
+  | 'actor_id'
+  | 'release_version'
+  | 'time_window';
+
+export interface CohortSelector {
+  label?: string;
+  value?: string; // used for brand / runtime_mode / actor_id / release_version
+  from_ts_ms?: number; // optional override (required for time_window)
+  to_ts_ms?: number;
+}
+
+export interface CohortCompareRequest {
+  project_id: string;
+  dimension: CohortDimension;
+  from_ts_ms: number;
+  to_ts_ms: number;
+  module_key?: string;
+  module_group?: string;
+  left: CohortSelector;
+  right: CohortSelector;
+}
+
+export interface CohortMetricSnapshot {
+  label: string;
+  unique_actors: number;
+  session_count: number;
+  total_deduped_active_ms: number;
+  avg_active_ms_per_actor: number;
+  avg_active_ms_per_session: number;
+  visit_count: number;
+  p50_visit_active_ms: number;
+  p90_visit_active_ms: number;
+  write_action_count: number;
+  write_error_rate_pct: number;
+  avg_first_write_ms: number | null;
+  ai_tool_call_count: number;
+  error_count: number;
+}
+
+export interface CohortCompareResult {
+  project_id: string;
+  dimension: CohortDimension;
+  module_filter?: string;
+  left: CohortMetricSnapshot;
+  right: CohortMetricSnapshot;
+  deltas: {
+    avg_active_ms_per_actor_pct: number | null;
+    p50_visit_active_ms_pct: number | null;
+    write_error_rate_pp: number;
+    avg_first_write_ms_pct: number | null;
+  };
+}
+
+export interface NarrativeModuleSegment {
+  module_group: string;
+  module_key: string;
+  module_label: string;
+  sub_module: string;
+  url_path: string;
+  tab_id: string;
+  entered_at: string;
+  left_at: string;
+  active_ms: number;
+  wall_ms: number;
+  write_success_count: number;
+  write_error_count: number;
+  ai_tool_call_count: number;
+  error_count: number;
+}
+
+export interface NarrativeStep {
+  offset_sec: number;
+  timestamp: string;
+  session_id: string;
+  tab_id: string;
+  category: 'navigation' | 'submodule' | 'write' | 'ai_tool' | 'custom' | 'error' | 'identify';
+  module_key: string;
+  summary: string;
+  detail?: Record<string, unknown>;
+  seek_replay_offset_ms: number;
+}
+
+export interface SessionNarrativeResult {
+  project_id: string;
+  scope: 'session' | 'actor';
+  target_id: string;
+  actor_id: string;
+  session_ids: string[];
+  start_time: string;
+  end_time: string;
+  deduped_active_ms: number;
+  wall_span_ms: number;
+  total_raw_events: number;
+  collapsed_heartbeats: number;
+  summary_text: string;
+  module_segments: NarrativeModuleSegment[];
+  steps: NarrativeStep[];
+  replay_hints: Array<{
+    session_id: string;
+    tab_id: string;
+    has_replay: boolean;
+    error_seek_offsets_ms: number[];
+  }>;
+}
+
+export interface ReadonlyQueryResult {
+  columns: string[];
+  rows: Array<Record<string, unknown>>;
+  row_count: number;
+  truncated: boolean;
+  engine: 'sqlite' | 'clickhouse';
+  elapsed_ms: number;
 }
