@@ -255,12 +255,16 @@ export const consoleApi = {
     requestJson<SchemaResponse>(`/api/schema?projectId=${encodeURIComponent(projectId)}`),
   listSessions: (params: {
     projectId: string;
+    hours?: number;
+    limit?: number;
     eventName?: string;
     hasErrors?: boolean;
     hasReplay?: boolean;
     q?: string;
   }) => {
     const sp = new URLSearchParams({ projectId: params.projectId });
+    if (params.hours) sp.set('hours', String(params.hours));
+    if (params.limit) sp.set('limit', String(params.limit));
     if (params.eventName) sp.set('eventName', params.eventName);
     if (params.hasErrors) sp.set('hasErrors', '1');
     if (params.hasReplay) sp.set('hasReplay', '1');
@@ -287,7 +291,7 @@ export const consoleApi = {
       `/api/replays/${encodeURIComponent(sessionId)}/stream?${sp.toString()}`
     );
   },
-  runFunnel: (payload: Omit<FunnelRequest, 'from_ts_ms' | 'to_ts_ms'>) =>
+  runFunnel: (payload: FunnelRequest) =>
     requestJson<FunnelResult>('/api/funnel', {
       method: 'POST',
       body: JSON.stringify(payload),

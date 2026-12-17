@@ -4,6 +4,7 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowUpRight,
+  BookOpen,
   Check,
   Clock,
   Copy,
@@ -11,14 +12,11 @@ import {
   GitBranch,
   Lock,
   LogOut,
-  Moon,
   Play,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
-  Sun,
-  Trash2,
   UserCheck,
   Video,
   X,
@@ -26,33 +24,32 @@ import {
 import type {
   AuthConfig,
   CurrentUser,
-  EventType,
-  FunnelResult,
-  FunnelStepInput,
   OverviewMetrics,
   ProjectConfig,
   SessionSummary,
   TimelineEvent,
-  UserActivitySummary,
 } from '@prooftrace/protocol';
 import {
   ApiError,
   consoleApi,
   setApiCsrfToken,
-  type ActorTimelineResponse,
   type ReplayStreamResponse,
   type SchemaResponse,
 } from './api';
 import { ReplayViewer } from './ReplayViewer';
+import { eventColor, isFailure } from './timeline';
 import { BrandLogo } from './BrandLogo';
-import { formatDuration, ModuleAnalyticsView } from './ModuleAnalyticsView';
+import { ThemeSwitcher, useTheme } from './ThemeSwitcher';
+import { AnalysisIntro, useAnalysisIntro, type IntroNavigation } from './AnalysisIntro';
+import { FunnelView } from './FunnelView';
+import { UserJourneyView } from './UserJourneyView';
+import { ModuleAnalyticsView } from './ModuleAnalyticsView';
 import { AgentWorkbenchView } from './AgentWorkbenchView';
 import { LoginGate } from './LoginGate';
 import { ProjectsWorkspaceView } from './ProjectsWorkspaceView';
 
-type TabKey = 'overview' | 'analytics' | 'sessions' | 'user' | 'funnel' | 'agent' | 'projects';
+type TabKey = 'overview' | 'analytics' | 'sessions' | 'behavior' | 'agent' | 'projects';
 type TimelineFilter = 'all' | 'custom' | 'errors' | 'nav';
-type ThemeMode = 'dark' | 'light';
 
 function formatTime(iso: string): string {
   try {
@@ -62,39 +59,19 @@ function formatTime(iso: string): string {
   }
 }
 
-function eventDotClass(ev: TimelineEvent): string {
-  if (ev.event_type === '$error') return 'g-dot-red';
-  if (ev.event_type === '$network') {
-    return ev.http_status >= 400 || ev.http_status === 0 ? 'g-dot-amber' : 'g-dot-gray';
-  }
-  if (ev.event_type === 'custom') return 'g-dot-blue';
-  if (ev.event_type === '$identify') return 'g-dot-purple';
-  return 'g-dot-green';
-}
+type AnalysisMode = 'user' | 'funnel';
+type SessionTarget = Pick<SessionSummary, 'project_id' | 'session_id' | 'resolved_actor_id'>;
 
-function eventBadgeClass(ev: TimelineEvent): string {
-  if (ev.event_type === '$error') return 'g-badge-red';
-  if (ev.event_type === '$network') {
-    return ev.http_status >= 400 || ev.http_status === 0 ? 'g-badge-amber' : 'g-badge-gray';
-  }
-  if (ev.event_type === 'custom') return 'g-badge-blue';
-  if (ev.event_type === '$identify') return 'g-badge-purple';
-  return 'g-badge-green';
+// Delay the first query until the panel is opened. Keep the draft and selection
+// while inspecting a session, and discard them when the project changes.
+function AnalysisPanel({ active, children }: { active: boolean; children: React.ReactNode }) {
+  const [visited, setVisited] = useState(false);
+  useEffect(() => { if (active) setVisited(true); }, [active]);
+  return active || visited ? <div hidden={!active}>{children}</div> : null;
 }
-
-const DEFAULT_FUNNEL_STEPS: FunnelStepInput[] = [
-  { label: '访问首页', event_type: '$pageview', url_path: '/' },
-  { label: '浏览定价页', event_type: '$pageview', url_path: '/pricing' },
-  { label: '选择套餐 (自定义)', event_type: 'custom', event_name: 'select_plan' },
-  { label: '提交订单 (自定义)', event_type: 'custom', event_name: 'submit_order' },
-  { label: '支付成功 (自定义)', event_type: 'custom', event_name: 'payment_succeeded' },
-];
 
 export const App: React.FC = () => {
-  const [theme, setTheme] = useState<ThemeMode>(() => {
-    const saved = window.localStorage.getItem('prooftrace-theme');
-    return saved === 'light' ? 'light' : 'dark';
-  });
+  const { theme, setTheme } = useTheme();
   const [tab, setTab] = useState<TabKey>('overview');
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
@@ -119,13 +96,14 @@ export const App: React.FC = () => {
   const [copiedKey, setCopiedKey] = useState(false);
 
   // Session Filters
+  const [filterProject, setFilterProject] = useState(projectId);
   const [filterEventName, setFilterEventName] = useState('');
   const [filterHasErrors, setFilterHasErrors] = useState(false);
   const [filterHasReplay, setFilterHasReplay] = useState(false);
   const [filterQuery, setFilterQuery] = useState('');
 
   // Selected Session Inspector + rrweb Replay
-  const [selectedSession, setSelectedSession] = useState<SessionSummary | null>(null);
+  const [selectedSession, setSelectedSession] = useState<SessionTarget | null>(null);
   const [sessionEvents, setSessionEvents] = useState<TimelineEvent[]>([]);
   const [timelineFilter, setTimelineFilter] = useState<TimelineFilter>('all');
   const [replayStream, setReplayStream] = useState<ReplayStreamResponse | null>(null);
@@ -133,21 +111,27 @@ export const App: React.FC = () => {
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [seekTarget, setSeekTarget] = useState<{ offsetMs: number; nonce: number } | null>(null);
 
-  // User Identity Stitching View
-  const [actorInput, setActorInput] = useState('');
-  const [actorData, setActorData] = useState<ActorTimelineResponse | null>(null);
-  const [actorSummary, setActorSummary] = useState<UserActivitySummary | null>(null);
+  const sessionRequest = useRef(0);
+  const [fromAnalysis, setFromAnalysis] = useState<AnalysisMode | null>(null);
+  const [analysisMode, setAnalysisMode] = useState<AnalysisMode>('funnel');
+  const [refreshVersions, setRefreshVersions] = useState({ user: 0, funnel: 0 });
+  const [showGuide, setShowGuide] = useState(false);
+  const intro = useAnalysisIntro(currentUser?.id);
+  const introNav: IntroNavigation | undefined = intro.active && !showGuide ? {
+    onNavigate(step) {
+      setAnalysisMode(step === 3 ? 'user' : 'funnel');
+      if (step !== 3) intro.setStep(step);
+    },
+    onDismiss: intro.dismiss,
+  } : undefined;
+  function startIntro() {
+    setTab('behavior');
+    setAnalysisMode('funnel');
+    setShowGuide(false);
+    intro.start();
+  }
+  const [actorRequest, setActorRequest] = useState<{ projectId: string; actorId: string } | null>(null);
   const [agentNarrativeActor, setAgentNarrativeActor] = useState('');
-
-  // Funnel Builder
-  const [funnelSteps, setFunnelSteps] = useState<FunnelStepInput[]>(DEFAULT_FUNNEL_STEPS);
-  const [funnelWindowSec, setFunnelWindowSec] = useState(1800);
-  const [funnelResult, setFunnelResult] = useState<FunnelResult | null>(null);
-
-  useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme);
-    window.localStorage.setItem('prooftrace-theme', theme);
-  }, [theme]);
 
   const isAuthenticated = !authChecking && (!authConfig?.auth_required || Boolean(currentUser));
 
@@ -266,12 +250,25 @@ export const App: React.FC = () => {
 
   // Reset per-project views when active project changes
   useEffect(() => {
+    sessionsReqSeqRef.current++;
+    overviewReqSeqRef.current++;
+    setOverview(null);
+    setSchema(null);
+    setSessions([]);
+    setFilterProject(projectId);
+    setFilterEventName('');
+    setFilterHasErrors(false);
+    setFilterHasReplay(false);
+    setFilterQuery('');
+    setDebouncedFilterQuery('');
     setSelectedSession(null);
     setSessionEvents([]);
     setReplayStream(null);
-    setActorData(null);
-    setActorSummary(null);
-    setFunnelResult(null);
+    sessionRequest.current++;
+    setActorRequest(null);
+    setAgentNarrativeActor('');
+    setFromAnalysis(null);
+    setShowGuide(false);
   }, [projectId]);
 
   const refreshOverviewAndSchema = useCallback(async () => {
@@ -299,6 +296,7 @@ export const App: React.FC = () => {
       setSessions([]);
       return;
     }
+    if (filterProject !== projectId) return;
     const seq = ++sessionsReqSeqRef.current;
     try {
       const sess = await consoleApi.listSessions({
@@ -316,6 +314,7 @@ export const App: React.FC = () => {
   }, [
     isAuthenticated,
     projectId,
+    filterProject,
     filterEventName,
     filterHasErrors,
     filterHasReplay,
@@ -346,9 +345,13 @@ export const App: React.FC = () => {
     void refreshSessions();
   }, [refreshSessions]);
 
-  const openSessionDetail = async (session: SessionSummary) => {
-    setSelectedSession(session);
-    setSelectedEventId(null);
+  const openSessionDetail = async (session: SessionTarget, event?: TimelineEvent) => {
+    if (session.project_id !== projectId) return;
+    const id = ++sessionRequest.current;
+    setFromAnalysis(tab === 'behavior' ? analysisMode : null);
+    setSessionEvents([]);
+    setSelectedSession({ project_id: projectId, session_id: session.session_id, resolved_actor_id: session.resolved_actor_id });
+    setSelectedEventId(event?.event_id ?? null);
     setTimelineFilter('all');
     setSeekTarget(null);
     setReplayStream(null);
@@ -357,28 +360,48 @@ export const App: React.FC = () => {
 
     const [tlRes, rpRes] = await Promise.allSettled([
       consoleApi.getSessionTimeline(projectId, session.session_id),
-      consoleApi.getReplayStream(projectId, session.session_id),
+      consoleApi.getReplayStream(projectId, session.session_id, event?.tab_id),
     ]);
+    if (id !== sessionRequest.current) return;
 
     if (tlRes.status === 'fulfilled') {
       setSessionEvents(tlRes.value.events);
+    } else {
+      handleAuthExpired(tlRes.reason);
     }
     if (rpRes.status === 'fulfilled') {
-      setReplayStream(rpRes.value);
+      const stream = rpRes.value;
+      setReplayStream(stream);
+      if (event && stream.tab_id === event.tab_id && stream.events.length >= 2 &&
+          event.client_ts >= stream.start_client_ts && event.client_ts <= stream.end_client_ts) {
+        setSeekTarget({ offsetMs: Math.max(0, event.client_ts - stream.start_client_ts - 2000), nonce: Date.now() });
+      }
     } else {
+      handleAuthExpired(rpRes.reason);
       setReplayStream(null);
     }
     setReplayLoading(false);
   };
 
+  const eventRow = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (tab === 'sessions' && !replayLoading && selectedEventId) {
+      eventRow.current?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [tab, replayLoading, selectedEventId]);
+
   const handleSwitchReplayTab = async (tabId: string) => {
     if (!selectedSession) return;
+    const id = ++sessionRequest.current;
     setReplayLoading(true);
+    setSeekTarget(null);
     try {
       const stream = await consoleApi.getReplayStream(projectId, selectedSession.session_id, tabId);
-      setReplayStream(stream);
+      if (id === sessionRequest.current) setReplayStream(stream);
+    } catch (err) {
+      if (id === sessionRequest.current) handleAuthExpired(err);
     } finally {
-      setReplayLoading(false);
+      if (id === sessionRequest.current) setReplayLoading(false);
     }
   };
 
@@ -392,49 +415,16 @@ export const App: React.FC = () => {
     }
   };
 
-  const openActorProfile = async (actorId: string) => {
+  const openActorProfile = (actorId: string) => {
     if (!actorId.trim()) return;
-    const cleanId = actorId.trim();
-    setActorInput(cleanId);
-    setTab('user');
-    const [tlRes, sumRes] = await Promise.all([
-      consoleApi.getActorTimeline(projectId, cleanId),
-      consoleApi.getUserActivitySummary(projectId, cleanId, 24 * 30).catch(() => ({ summary: null })),
-    ]);
-    setActorData(tlRes);
-    setActorSummary(sumRes.summary);
+    setActorRequest({ projectId, actorId: actorId.trim() });
+    setAnalysisMode('user');
+    setTab('behavior');
   };
 
   const openAgentNarrative = (actorId: string) => {
     setAgentNarrativeActor(actorId);
     setTab('agent');
-  };
-
-  const executeFunnel = useCallback(async () => {
-    if (!isAuthenticated || !projectId) return;
-    try {
-      const res = await consoleApi.runFunnel({
-        project_id: projectId,
-        window_seconds: funnelWindowSec,
-        steps: funnelSteps,
-      });
-      setFunnelResult(res);
-    } catch (err) {
-      handleAuthExpired(err);
-    }
-  }, [isAuthenticated, projectId, funnelWindowSec, funnelSteps, handleAuthExpired]);
-
-  useEffect(() => {
-    if (tab === 'funnel' && isAuthenticated && projectId) {
-      void executeFunnel();
-    }
-  }, [tab, isAuthenticated, projectId, executeFunnel]);
-
-  const handlePurgeActor = async () => {
-    if (!actorData || !projectId) return;
-    await consoleApi.deleteActorData(projectId, actorData.actor_id);
-    setActorData(null);
-    await refreshData();
   };
 
   const handleLogout = async () => {
@@ -464,7 +454,7 @@ export const App: React.FC = () => {
   const filteredSessionEvents = sessionEvents.filter((ev) => {
     if (timelineFilter === 'custom') return ev.event_type === 'custom';
     if (timelineFilter === 'errors') {
-      return ev.event_type === '$error' || (ev.event_type === '$network' && (ev.http_status >= 400 || ev.http_status === 0));
+      return isFailure(ev);
     }
     if (timelineFilter === 'nav') {
       return (
@@ -568,6 +558,7 @@ export const App: React.FC = () => {
                   className="v-key-pill geist-mono"
                   onClick={handleCopyKey}
                   title="点击复制 SDK Public API Key"
+                  aria-label={copiedKey ? '已复制上报 Key' : '复制上报 Key'}
                 >
                   <span>{activeProject.public_api_key.slice(0, 16)}...</span>
                   {copiedKey ? <Check size={11} /> : <Copy size={11} />}
@@ -588,32 +579,18 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="g-btn"
-              onClick={() => void refreshData()}
+              onClick={() => {
+                if (tab === 'behavior') {
+                  setRefreshVersions(v => ({ ...v, [analysisMode]: v[analysisMode] + 1 }));
+                }
+                void refreshData();
+              }}
               disabled={loading || !projectId}
             >
               <RefreshCw size={13} />
               {loading ? '刷新中' : '刷新数据'}
             </button>
-            <div className="g-segmented" role="group" aria-label="Theme switcher">
-              <button
-                type="button"
-                className={theme === 'dark' ? 'active' : ''}
-                onClick={() => setTheme('dark')}
-                title="Dark Theme"
-                aria-label="Dark Theme"
-              >
-                <Moon size={13} />
-              </button>
-              <button
-                type="button"
-                className={theme === 'light' ? 'active' : ''}
-                onClick={() => setTheme('light')}
-                title="Light Theme"
-                aria-label="Light Theme"
-              >
-                <Sun size={13} />
-              </button>
-            </div>
+            <ThemeSwitcher theme={theme} setTheme={setTheme} />
             {currentUser && (
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginLeft: 4 }}>
                 <span
@@ -687,7 +664,10 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`v-tab ${tab === 'sessions' ? 'active' : ''}`}
-            onClick={() => setTab('sessions')}
+            onClick={() => {
+              if (fromAnalysis) setSelectedSession(null);
+              setTab('sessions');
+            }}
           >
             <Video size={14} />
             <span>会话与画面回放</span>
@@ -697,19 +677,11 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
-            className={`v-tab ${tab === 'user' ? 'active' : ''}`}
-            onClick={() => setTab('user')}
-          >
-            <UserCheck size={14} />
-            <span>用户全链路归并</span>
-          </button>
-          <button
-            type="button"
-            className={`v-tab ${tab === 'funnel' ? 'active' : ''}`}
-            onClick={() => setTab('funnel')}
+            className={`v-tab ${tab === 'behavior' ? 'active' : ''}`}
+            onClick={() => setTab('behavior')}
           >
             <GitBranch size={14} />
-            <span>自定义转化漏斗</span>
+            <span>漏斗与用户旅程</span>
           </button>
           <button
             type="button"
@@ -786,10 +758,15 @@ export const App: React.FC = () => {
                   实时行为遥测、自定义业务事件、异常链路与 rrweb 会话回放健康度
                 </p>
               </div>
-              <span className="g-badge g-badge-green">
-                <span className="g-dot g-dot-green" />
-                Live · Last 24h
-              </span>
+              <div className="v-overview-actions">
+                <span className="g-badge g-badge-green">
+                  <span className="g-dot g-dot-green" />
+                  Live · Last 24h
+                </span>
+                <button type="button" className="g-btn" onClick={startIntro}>
+                  <BookOpen size={14} />分析入门
+                </button>
+              </div>
             </div>
 
             {/* Connected Vercel-style 6-cell Metric Strip */}
@@ -1211,9 +1188,15 @@ export const App: React.FC = () => {
         {projectId && tab === 'sessions' && selectedSession && (
           <>
             <div className="v-page-head">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                <button type="button" className="g-btn" onClick={() => setSelectedSession(null)}>
-                  <ArrowLeft size={14} /> 返回列表
+              <div className="v-session-identity">
+                <button type="button" className="g-btn" onClick={() => {
+                  setSelectedSession(null);
+                  if (fromAnalysis) {
+                    setAnalysisMode(fromAnalysis);
+                    setTab('behavior');
+                  }
+                }}>
+                  <ArrowLeft size={14} /> {fromAnalysis === 'user' ? '返回用户旅程' : fromAnalysis === 'funnel' ? '返回漏斗' : '返回列表'}
                 </button>
                 <span className="v-slash">/</span>
                 <span className="geist-mono" style={{ fontSize: 13, color: 'var(--ds-gray-900)' }}>
@@ -1225,13 +1208,12 @@ export const App: React.FC = () => {
                 </span>
               </div>
 
-              <button
-                type="button"
-                className="g-btn g-btn-primary"
-                onClick={() => void openActorProfile(selectedSession.resolved_actor_id)}
-              >
-                <UserCheck size={14} /> 查看该用户跨会话归并档案
-              </button>
+              {fromAnalysis !== 'user' && selectedSession.resolved_actor_id && (
+                <button type="button" className="g-btn g-btn-primary"
+                  onClick={() => openActorProfile(selectedSession.resolved_actor_id)}>
+                  <UserCheck size={14} /> 查看用户旅程
+                </button>
+              )}
             </div>
 
             <div className="v-replay-split">
@@ -1271,6 +1253,9 @@ export const App: React.FC = () => {
                 </div>
 
                 <div className="v-log-list" data-testid="session-timeline">
+                  {!replayLoading && !sessionEvents.length && (
+                    <div className="v-empty">未加载到会话事件，请返回后重试。</div>
+                  )}
                   {filteredSessionEvents.map((ev) => {
                     const isSelected = selectedEventId === ev.event_id;
                     const hasProps =
@@ -1278,13 +1263,14 @@ export const App: React.FC = () => {
                     return (
                       <div
                         key={ev.event_id}
+                        ref={isSelected ? eventRow : undefined}
                         className={`v-log-row ${isSelected ? 'selected' : ''}`}
                         onClick={() => handleSelectTimelineEvent(ev)}
                       >
                         <div className="v-log-top">
                           <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                            <span className={`g-dot ${eventDotClass(ev)}`} />
-                            <span className={`g-badge ${eventBadgeClass(ev)} geist-mono`}>
+                            <span className={`g-dot g-dot-${eventColor(ev)}`} />
+                            <span className={`g-badge g-badge-${eventColor(ev)} geist-mono`}>
                               {ev.event_name}
                             </span>
                             <span
@@ -1365,369 +1351,81 @@ export const App: React.FC = () => {
           </>
         )}
 
-        {/* ==================== IDENTITY STITCHING VIEW ==================== */}
-        {projectId && tab === 'user' && (
-          <>
-            <div className="v-page-head">
-              <div>
-                <h1 className="v-page-title">Identity Stitching</h1>
-                <p className="v-page-subtitle">
-                  零 UPDATE 动态归并登录前匿名浏览记录与登录后实名操作，还原完整用户跨会话轨迹
-                </p>
-              </div>
-            </div>
-
-            <div className="v-filter-bar">
-              <div className="v-search-wrap" style={{ maxWidth: 440 }}>
-                <Search size={14} />
-                <input
-                  className="g-input"
-                  placeholder="输入 user_id（如 user_ethan_8848）或 anonymous_id..."
-                  value={actorInput}
-                  onChange={(e) => setActorInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') void openActorProfile(actorInput);
-                  }}
-                />
-              </div>
-              <button
-                type="button"
-                className="g-btn g-btn-primary"
-                onClick={() => void openActorProfile(actorInput)}
-              >
-                查询全链路轨迹
-              </button>
-              {actorData && (
-                <button
-                  type="button"
-                  className="g-btn g-btn-danger"
-                  style={{ marginLeft: 'auto' }}
-                  onClick={() => void handlePurgeActor()}
-                >
-                  <Trash2 size={13} /> GDPR 合规清除数据与录像
+        {projectId && (
+          <div key={projectId} className="v-behavior" hidden={tab !== 'behavior'}>
+            <div className="v-analysis-head">
+              <h1 className="v-page-title">行为分析</h1>
+              <div className="g-segmented" role="group" aria-label="分析视图">
+                <button type="button" className={analysisMode === 'funnel' ? 'active' : ''}
+                  aria-pressed={analysisMode === 'funnel'} onClick={() => setAnalysisMode('funnel')}>
+                  <GitBranch size={14} />转化漏斗
                 </button>
+                <button type="button" className={analysisMode === 'user' ? 'active' : ''}
+                  aria-pressed={analysisMode === 'user'} onClick={() => setAnalysisMode('user')}>
+                  <UserCheck size={14} />用户旅程
+                </button>
+              </div>
+              <button type="button" className="g-btn" aria-expanded={showGuide} aria-controls="analysis-guide"
+                onClick={() => setShowGuide(!showGuide)}><BookOpen size={14} />使用说明</button>
+            </div>
+            <section id="analysis-guide" className="g-card v-guide" hidden={!showGuide}>
+              {analysisMode === 'funnel' ? (
+                <>
+                  <div><strong>01　选一条路径</strong><p>选择模板，展开步骤编辑。页面路径精确匹配，留空表示任意页面。自定义事件名要与 <code>tracker.track()</code> 一致。</p></div>
+                  <div><strong>02　运行分析</strong><p>统计范围决定取哪些事件。转化窗口从首步算起，同一用户须在窗口内按顺序完成，允许中间出现其他事件。</p></div>
+                  <div><strong>03　查找流失线索</strong><p>点击柱形查看相邻两步的人数差。上一步为自定义事件时，可查触发过它的会话，再点击用户 ID 查看旅程。相关会话可能包含已转化用户。</p></div>
+                </>
+              ) : (
+                <>
+                  <div><strong>01　找到用户</strong><p>在近 30 天的活跃用户中搜索 ID 或姓名。已绑定账号的匿名 ID 请先搜索再选人。已知归并后的完整 ID 可直接打开。</p></div>
+                  <div><strong>02　核对身份归并</strong><p>展开关联匿名 ID，筛选「身份」查看 <code>$identify</code>。每条事件保留上报时的身份状态，一个用户可以跨多个会话。</p></div>
+                  <div><strong>03　还原现场</strong><p>筛选「业务」或「异常」，展开事件查看属性。选择「会话」查看时间轴，有录制时可点「回放」定位到对应画面。</p></div>
+                </>
               )}
-            </div>
-
-            {actorData ? (
-              <>
-                {actorSummary && (
-                  <section className="v-kpi-strip" style={{ marginBottom: 16 }}>
-                    <div className="v-kpi-cell">
-                      <div className="v-kpi-label">
-                        <span>去重活跃总时长 (30d)</span>
-                        <span className="g-dot g-dot-green" />
-                      </div>
-                      <div className="v-kpi-value tabular-nums">
-                        {formatDuration(actorSummary.deduped_active_ms)}
-                      </div>
-                      <div className="v-kpi-sub">
-                        总会话跨度 {formatDuration(actorSummary.wall_span_ms)}
-                      </div>
-                    </div>
-                    <div className="v-kpi-cell">
-                      <div className="v-kpi-label">
-                        <span>活跃天数 / 会话数</span>
-                        <span className="g-dot g-dot-purple" />
-                      </div>
-                      <div className="v-kpi-value tabular-nums">
-                        {actorSummary.active_days} 天 / {actorSummary.session_count}
-                      </div>
-                      <div className="v-kpi-sub">{actorSummary.pageview_count} 次模块访问</div>
-                    </div>
-                    <div className="v-kpi-cell">
-                      <div className="v-kpi-label">
-                        <span>写操作 / 失败数</span>
-                        <span className="g-dot g-dot-blue" />
-                      </div>
-                      <div className="v-kpi-value tabular-nums">
-                        {actorSummary.write_action_count}{' '}
-                        <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--ds-amber-900)' }}>
-                          / {actorSummary.write_error_count} 败
-                        </span>
-                      </div>
-                      <div className="v-kpi-sub">AI 工具调用 {actorSummary.ai_tool_call_count} 次</div>
-                    </div>
-                    <div className="v-kpi-cell">
-                      <div className="v-kpi-label">
-                        <span>Top 耗时模块</span>
-                        <span className="g-dot g-dot-gray" />
-                      </div>
-                      <div className="geist-mono" style={{ fontSize: 12.5, fontWeight: 600, marginTop: 4 }}>
-                        {actorSummary.top_modules[0]?.module_key || '—'}
-                      </div>
-                      <div className="v-kpi-sub">
-                        {actorSummary.top_modules[0]
-                          ? formatDuration(actorSummary.top_modules[0].active_ms)
-                          : '无停留记录'}
-                      </div>
-                    </div>
-                  </section>
-                )}
-              <section className="g-card" style={{ overflow: 'hidden' }}>
-                <div className="v-card-head">
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                    <span className="g-badge g-badge-purple geist-mono">
-                      <span className="g-dot g-dot-purple" />
-                      Canonical Actor: {actorData.actor_id}
-                    </span>
-                    <span className="g-badge g-badge-gray tabular-nums">
-                      关联会话: {actorData.session_ids.length}
-                    </span>
-                    <span className="g-badge g-badge-green geist-mono">
-                      已归并匿名设备: {actorData.linked_anonymous_ids.join(', ')}
-                    </span>
-                  </div>
-                </div>
-
-                <table className="v-table" data-testid="actor-timeline-table">
-                  <thead>
-                    <tr>
-                      <th>时间</th>
-                      <th>上报时身份状态</th>
-                      <th>事件</th>
-                      <th>页面路径</th>
-                      <th>属性 / 异常详情</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {actorData.events.map((ev) => (
-                      <tr key={ev.event_id}>
-                        <td className="geist-mono" style={{ color: 'var(--ds-gray-900)', fontSize: 12 }}>
-                          {formatTime(ev.event_time)}
-                        </td>
-                        <td>
-                          {ev.user_id ? (
-                            <span className="g-badge g-badge-green">
-                              <span className="g-dot g-dot-green" />
-                              已登录 ({ev.user_id})
-                            </span>
-                          ) : (
-                            <span className="g-badge g-badge-amber">
-                              <span className="g-dot g-dot-amber" />
-                              登录前匿名 · 零UPDATE归并
-                            </span>
-                          )}
-                        </td>
-                        <td>
-                          <span className={`g-badge ${eventBadgeClass(ev)} geist-mono`}>
-                            {ev.event_name}
-                          </span>
-                        </td>
-                        <td className="geist-mono" style={{ fontSize: 12.5 }}>
-                          {ev.url_path}
-                        </td>
-                        <td
-                          className="geist-mono"
-                          style={{
-                            fontSize: 11.5,
-                            color: 'var(--ds-gray-900)',
-                            maxWidth: 420,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {ev.error_message ||
-                            JSON.stringify({ ...ev.props_str, ...ev.props_num }).slice(0, 140)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </section>
-              </>
-            ) : (
-              <section className="g-card">
-                <div className="v-empty">
-                  请输入 <code className="geist-mono">user_id</code> 或从「会话与画面回放」中点击用户进入归并档案。
-                </div>
-              </section>
-            )}
-          </>
-        )}
-
-        {/* ==================== CUSTOM FUNNEL VIEW ==================== */}
-        {projectId && tab === 'funnel' && (
-          <>
-            <div className="v-page-head">
-              <div>
-                <h1 className="v-page-title">Conversion Funnels</h1>
-                <p className="v-page-subtitle">
-                  基于归并用户去重的多步转化漏斗（windowFunnel），自动关联每步流失遭遇的 JS/API 故障
-                </p>
-              </div>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <span style={{ fontSize: 12.5, color: 'var(--ds-gray-900)' }}>转化窗口 (s)</span>
-                <input
-                  className="g-input geist-mono"
-                  type="number"
-                  style={{ width: 88 }}
-                  value={funnelWindowSec}
-                  onChange={(e) => setFunnelWindowSec(Number(e.target.value) || 1800)}
-                />
-                <button
-                  type="button"
-                  className="g-btn"
-                  onClick={() =>
-                    setFunnelSteps([
-                      ...funnelSteps,
-                      { label: '新步骤', event_type: 'custom', event_name: '' },
-                    ])
-                  }
-                >
-                  <Plus size={13} /> 添加步骤
-                </button>
-                <button
-                  type="button"
-                  className="g-btn g-btn-primary"
-                  onClick={() => void executeFunnel()}
-                >
-                  计算漏斗转化
-                </button>
-              </div>
-            </div>
-
-            <section className="g-card">
-              <div className="v-card-head">
-                <span className="v-card-title">步骤定义 (Steps)</span>
-              </div>
-              <div className="v-card-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                {funnelSteps.map((s, idx) => (
-                  <div
-                    key={idx}
-                    style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}
-                  >
-                    <span className="g-badge g-badge-gray geist-mono" style={{ minWidth: 56, justifyContent: 'center' }}>
-                      Step {idx + 1}
-                    </span>
-                    <input
-                      className="g-input"
-                      placeholder="步骤名称"
-                      value={s.label ?? ''}
-                      onChange={(e) => {
-                        const next = [...funnelSteps];
-                        next[idx] = { ...s, label: e.target.value };
-                        setFunnelSteps(next);
-                      }}
-                    />
-                    <select
-                      className="g-select geist-mono"
-                      value={s.event_type}
-                      onChange={(e) => {
-                        const next = [...funnelSteps];
-                        next[idx] = { ...s, event_type: e.target.value as EventType };
-                        setFunnelSteps(next);
-                      }}
-                    >
-                      <option value="$pageview">$pageview</option>
-                      <option value="custom">custom</option>
-                      <option value="$identify">$identify</option>
-                    </select>
-                    {s.event_type === '$pageview' ? (
-                      <input
-                        className="g-input geist-mono"
-                        placeholder="URL 路径如 /pricing"
-                        value={s.url_path ?? ''}
-                        onChange={(e) => {
-                          const next = [...funnelSteps];
-                          next[idx] = { ...s, url_path: e.target.value, event_name: undefined };
-                          setFunnelSteps(next);
-                        }}
-                      />
-                    ) : (
-                      <input
-                        className="g-input geist-mono"
-                        placeholder="事件名如 submit_order"
-                        value={s.event_name ?? ''}
-                        onChange={(e) => {
-                          const next = [...funnelSteps];
-                          next[idx] = { ...s, event_name: e.target.value, url_path: undefined };
-                          setFunnelSteps(next);
-                        }}
-                      />
-                    )}
-                    {funnelSteps.length > 1 && (
-                      <button
-                        type="button"
-                        className="g-btn g-btn-ghost g-btn-sm"
-                        onClick={() => setFunnelSteps(funnelSteps.filter((_, i) => i !== idx))}
-                      >
-                        移除
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
+              <button type="button" className="g-btn g-btn-sm" onClick={startIntro}>
+                <Play size={12} />重新开始引导
+              </button>
             </section>
-
-            {funnelResult && (
-              <section className="g-card" data-testid="funnel-results">
-                <div className="v-card-head">
-                  <span className="v-card-title">转化结果与流失归因</span>
-                  <span className="geist-mono" style={{ fontSize: 12, color: 'var(--ds-gray-900)' }}>
-                    Window: {funnelResult.window_seconds}s
-                  </span>
-                </div>
-                <div className="v-card-body" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-                  {funnelResult.steps.map((st) => (
-                    <div key={st.step}>
-                      <div
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'baseline',
-                          marginBottom: 7,
-                          gap: 12,
-                          flexWrap: 'wrap',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <span className="geist-mono" style={{ fontSize: 12, color: 'var(--ds-gray-700)' }}>
-                            0{st.step}
-                          </span>
-                          <span style={{ fontWeight: 500 }}>{st.label}</span>
-                        </div>
-                        <div className="geist-mono" style={{ fontSize: 12.5, display: 'flex', gap: 12 }}>
-                          <span style={{ fontWeight: 600 }}>{st.actors_reached} 用户</span>
-                          <span style={{ color: 'var(--ds-gray-900)' }}>
-                            总转化 <strong style={{ color: 'var(--ds-gray-1000)' }}>{st.conversion_from_start_pct}%</strong>
-                          </span>
-                          <span style={{ color: 'var(--ds-green-900)' }}>
-                            较上步 {st.conversion_from_prev_pct}%
-                          </span>
-                        </div>
-                      </div>
-                      <div className="v-funnel-track">
-                        <div
-                          className="v-funnel-fill"
-                          style={{ width: `${Math.max(1.5, st.conversion_from_start_pct)}%` }}
-                        />
-                      </div>
-                      {st.dropoff_errors.length > 0 && (
-                        <div style={{ marginTop: 8, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                          <span style={{ fontSize: 12, color: 'var(--ds-red-900)' }}>流失步异常归因:</span>
-                          {st.dropoff_errors.map((de, i) => (
-                            <span key={i} className="g-badge g-badge-red">
-                              <span className="g-dot g-dot-red" />
-                              {de.message.slice(0, 56)} ({de.affected_actors} 人受阻)
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </section>
-            )}
-          </>
+            {introNav && analysisMode === 'user' && <AnalysisIntro step={3} {...introNav} />}
+            <AnalysisPanel active={tab === 'behavior' && analysisMode === 'funnel'}>
+              <FunnelView projectId={projectId} schema={schema} refreshVersion={refreshVersions.funnel}
+                intro={introNav && analysisMode === 'funnel' ? { ...introNav, step: intro.step } : undefined}
+                onInspectActor={openActorProfile}
+                onInspectSession={s => void openSessionDetail(s)} onAuthExpired={handleAuthExpired} />
+            </AnalysisPanel>
+            <AnalysisPanel active={tab === 'behavior' && analysisMode === 'user'}>
+              <UserJourneyView
+                projectId={projectId}
+                refreshVersion={refreshVersions.user}
+                projectName={activeProject?.name ?? projectId}
+                canDelete={activeProject?.effective_role === 'owner' || activeProject?.effective_role === 'admin'}
+                request={actorRequest?.projectId === projectId ? actorRequest : null}
+                onInspectEvent={ev => void openSessionDetail(ev, ev)}
+                onNarrative={openAgentNarrative}
+                onAuthExpired={handleAuthExpired}
+                onDeleted={() => {
+                  sessionRequest.current++;
+                  setRefreshVersions(v => ({ ...v, funnel: v.funnel + 1 }));
+                  setAgentNarrativeActor('');
+                  setActorRequest(null);
+                  setSessions([]);
+                  setSelectedSession(null);
+                  setSessionEvents([]);
+                  setReplayStream(null);
+                  void refreshData();
+                }}
+                onExploreSessions={() => { setSelectedSession(null); setTab('sessions'); }}
+              />
+            </AnalysisPanel>
+          </div>
         )}
 
         {/* ==================== MODULE & DWELL ANALYTICS VIEW ==================== */}
         {projectId && tab === 'analytics' && (
           <ModuleAnalyticsView
+            key={projectId}
             projectId={projectId}
-            onInspectActor={(aid) => void openActorProfile(aid)}
+            onInspectActor={openActorProfile}
             onInspectNarrative={(aid) => openAgentNarrative(aid)}
           />
         )}

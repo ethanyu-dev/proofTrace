@@ -576,21 +576,43 @@
   overflow-x: auto;
 }
 
-/* ==================== Geist Funnel Visualization ==================== */
-.v-funnel-track {
-  height: 24px;
-  border-radius: var(--ds-radius-xs);
-  background: var(--ds-gray-alpha-100);
-  box-shadow: inset 0 0 0 1px var(--ds-gray-alpha-200);
-  overflow: hidden;
+/* Shared analysis views */
+.v-session-identity { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+.v-session-identity .g-badge { white-space: normal; height: auto; min-height: 20px; }
+.v-log-row.selected { scroll-margin-top: 150px; }
+.v-behavior:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
+.v-analysis-head { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+.v-analysis-head .g-btn { margin-left: auto; }
+.v-analysis-head .g-segmented button { padding-inline: 12px; font-size: 13px; gap: 6px; }
+.v-behavior :is(button, input, select, summary):focus-visible {
+  outline: 2px solid var(--ds-focus-color);
+  outline-offset: 1px;
 }
+.v-guide:not([hidden]) {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  padding: 18px;
+  font-size: 13px;
+}
+.v-guide p { margin: 6px 0 0; font-size: 12px; line-height: 1.7; color: var(--ds-gray-900); }
+.v-guide code { font-family: var(--font-mono); color: var(--ds-gray-1000); }
 
-.v-funnel-fill {
-  height: 100%;
-  border-radius: var(--ds-radius-xs);
-  background: var(--ds-contrast-bg);
-  opacity: 0.9;
-  transition: width 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+@media (max-width: 900px) {
+  .v-header-top { padding-inline: 14px; }
+  .v-header-top .v-key-pill { gap: 0; font-size: 0; }
+  .v-scope .v-project-select { min-width: 0; }
+  .v-guide:not([hidden]) { grid-template-columns: minmax(0, 1fr); }
+  .v-subnav-wrap { padding-inline: 6px; }
+}
+@media (max-width: 680px) {
+  .v-header-top { height: auto; flex-wrap: wrap; gap: 8px; padding-block: 10px; }
+  .v-header-actions { flex-wrap: wrap; }
+  .v-analysis-head { gap: 12px; }
+  .v-analysis-head .g-segmented { order: 1; width: 100%; }
+  .v-analysis-head .g-segmented button { flex: 1; justify-content: center; }
+  .v-main { padding: 18px 12px 48px; }
+  .v-behavior:not([hidden]) { gap: 14px; }
 }
 
 .v-empty {
@@ -598,4 +620,39 @@
   text-align: center;
   color: var(--ds-gray-900);
   font-size: 13px;
+}
+
+.v-overview-actions, .v-intro, .v-intro-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.v-guide > button { justify-self: start; }
+.v-intro {
+  grid-column: 1 / -1;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 16px 18px;
+  font-size: 14px;
+}
+.v-intro > div:first-child { flex: 1 1 380px; }
+.v-intro strong { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+.v-intro strong span {
+  background: var(--ds-blue-100);
+  color: var(--ds-blue-900);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 7px;
+  border-radius: var(--ds-radius-sm);
+}
+.v-intro p { color: var(--ds-gray-900); margin: 6px 0 0; font-size: 13px; line-height: 1.6; }
+@media (max-width: 680px) {
+  .v-intro { padding: 14px; gap: 10px; }
+  .v-intro-actions { gap: 6px; }
+  .v-intro-actions button { padding-inline: 7px; }
+}
+@media (max-width: 360px) {
+  .v-header-actions { gap: 6px; }
+  .v-header-actions > .g-btn { font-size: 12px; padding-inline: 6px; gap: 4px; }
 }
