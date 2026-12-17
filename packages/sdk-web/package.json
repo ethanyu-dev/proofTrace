@@ -1,6 +1,6 @@
 {
   "name": "@prooftrace/sdk-web",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Browser telemetry, SPA active dwell / module duration tracking, error/network correlation, and rrweb session replay SDK for ProofTrace.",
   "license": "MIT",
   "type": "module",

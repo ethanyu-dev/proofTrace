@@ -1,0 +1,303 @@
+import { record } from 'rrweb';
+import {
+  PROOFTRACE_REPLAY_BRIDGE_KEY,
+  WUJIE_SANDBOX_IFRAME_SELECTOR,
+  mergeSelectors,
+  type HostBridgeRecordOptions,
+  type HostReplayBridge,
+  type RrwebEventLike,
+  type WujieAwareWindow,
+} from './microfrontend.js';
+import { patchShadowStylesInEvent } from './shadow-css.js';
+
+export type HostBridgeRecorderFn = (
+  options: Record<string, unknown>
+) => (() => void) | undefined;
+
+export interface HostReplayBridgeOptions {
+  /** Target window where the bridge is installed (defaults to global window). */
+  targetWindow?: Window;
+  /** Additional CSS selector for blocked elements (always merged with Wujie sandbox iframe selector). */
+  blockSelector?: string;
+  /** Mask all input values on host recorder (default true). */
+  maskAllInputs?: boolean;
+  /** Default blockClass (default 'rr-block'). */
+  blockClass?: string;
+  /** Default maskTextClass (default 'rr-mask'). */
+  maskTextClass?: string;
+  /** Default ignoreClass (default 'rr-ignore'). */
+  ignoreClass?: string;
+  /** Default inlineStylesheet (default true). */
+  inlineStylesheet?: boolean;
+  /** Default collectFonts (default false). */
+  collectFonts?: boolean;
+  /** Default recordCanvas (default false). */
+  recordCanvas?: boolean;
+  /** Enable cross-origin iframe stitching on host rrweb (default false). */
+  recordCrossOriginIframes?: boolean;
+  /** Optional slimDOMOptions forwarded to rrweb.record. */
+  slimDOMOptions?: boolean | 'all' | Record<string, boolean>;
+  /** Exclude Wujie's hidden JS sandbox iframe automatically (default true). */
+  excludeWujieSandboxIframe?: boolean;
+  /** Inline ShadowRoot <link rel="stylesheet"> & rewrite sub-app relative URLs (default true). */
+  inlineShadowStylesheets?: boolean;
+  /** Optional custom errorHandler for rrweb internal errors. */
+  errorHandler?: (error: unknown) => void | boolean;
+  /** Custom rrweb record implementation (for testing or custom builds). */
+  recorderFn?: HostBridgeRecorderFn;
+  /** Custom takeFullSnapshot hook paired with custom recorderFn (for testing). */
+  takeFullSnapshotFn?: (isCheckout?: boolean) => void;
+}
+
+interface BridgeSubscriber {
+  id: symbol;
+  options: HostBridgeRecordOptions;
+  needsKeyframe: boolean;
+  receivedMeta: boolean;
+}
+
+/**
+ * Installs a multiplexed, zero-overhead host replay bridge on `window.__PROOFTRACE_REPLAY_BRIDGE__`.
+ *
+ * Designed for micro-frontend hosts (such as Duo hosting Wujie / qiankun admin sub-apps):
+ * - Stays completely idle (0 observers, 0 CPU) until a sub-app subscribes.
+ * - Shares ONE host-realm `rrweb.record()` instance safely across host + multiple sub-apps.
+ * - Automatically blocks Wujie's hidden 0x0 JS execution iframe and patches ShadowRoot stylesheets.
+ * - Tears down host recording automatically when the last subscriber unmounts.
+ *
+ * Returns an `uninstall()` cleanup function.
+ */
+export function installHostReplayBridge(options: HostReplayBridgeOptions = {}): () => void {
+  const targetWin = (options.targetWindow ??
+    (typeof window !== 'undefined' ? window : null)) as WujieAwareWindow | null;
+  if (!targetWin) return () => {};
+
+  const subscribers = new Map<symbol, BridgeSubscriber>();
+  const registeredShadows = new Map<ShadowRoot, string>();
+  let activeStop: (() => void) | null = null;
+  let lastMetaEvent: RrwebEventLike | null = null;
+  let lastFullSnapshotEvent: RrwebEventLike | null = null;
+
+  const recorderFn: HostBridgeRecorderFn =
+    options.recorderFn ??
+    ((opts) =>
+      record(opts as unknown as Parameters<typeof record>[0]) as (() => void) | undefined);
+
+  const invokeTakeFullSnapshot = (isCheckout = true): boolean => {
+    if (options.takeFullSnapshotFn) {
+      try {
+        options.takeFullSnapshotFn(isCheckout);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    try {
+      const fn = (record as unknown as { takeFullSnapshot?: (checkout?: boolean) => void })
+        .takeFullSnapshot;
+      if (typeof fn === 'function') {
+        fn(isCheckout);
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  };
+
+  const broadcast = (rawEvent: RrwebEventLike, isCheckout?: boolean) => {
+    // Patch ShadowRoot stylesheets in host-realm snapshots/mutations once per event
+    const shouldPatchShadow =
+      options.inlineShadowStylesheets !== false &&
+      Array.from(subscribers.values()).some((s) => s.options.inlineShadowStylesheets !== false);
+    if (shouldPatchShadow) {
+      try {
+        patchShadowStylesInEvent(rawEvent, targetWin.document, registeredShadows);
+      } catch {
+        // Never allow post-processing to drop replay events
+      }
+    }
+
+    if (rawEvent.type === 4) {
+      lastMetaEvent = rawEvent;
+    } else if (rawEvent.type === 2) {
+      lastFullSnapshotEvent = rawEvent;
+    }
+
+    for (const sub of subscribers.values()) {
+      if (sub.needsKeyframe) {
+        if (rawEvent.type === 4) {
+          sub.receivedMeta = true;
+        } else if (rawEvent.type === 2) {
+          if (!sub.receivedMeta && lastMetaEvent) {
+            try {
+              sub.options.emit({ ...lastMetaEvent, timestamp: rawEvent.timestamp }, isCheckout);
+            } catch {
+              // ignore
+            }
+          }
+          sub.receivedMeta = true;
+          sub.needsKeyframe = false;
+        } else {
+          // Skip incremental deltas emitted before this subscriber received its initial keyframe
+          continue;
+        }
+      }
+      try {
+        sub.options.emit(rawEvent, isCheckout);
+      } catch {
+        // Isolate misbehaving subscriber
+      }
+    }
+  };
+
+  const startUnderlyingRecorder = (seedOpts: HostBridgeRecordOptions) => {
+    if (activeStop) return;
+
+    const excludeWujie =
+      options.excludeWujieSandboxIframe !== false &&
+      seedOpts.excludeWujieSandboxIframe !== false;
+
+    const combinedBlockSelector = mergeSelectors(
+      mergeSelectors(options.blockSelector, seedOpts.blockSelector),
+      excludeWujie ? WUJIE_SANDBOX_IFRAME_SELECTOR : undefined
+    );
+
+    const recordOpts: Record<string, unknown> = {
+      emit: (ev: RrwebEventLike, isCheckout?: boolean) => broadcast(ev, isCheckout),
+      checkoutEveryNms: seedOpts.checkoutEveryNms ?? 60_000,
+      maskAllInputs: options.maskAllInputs ?? seedOpts.maskAllInputs ?? true,
+      blockClass: options.blockClass ?? seedOpts.blockClass ?? 'rr-block',
+      maskTextClass: options.maskTextClass ?? seedOpts.maskTextClass ?? 'rr-mask',
+      ignoreClass: options.ignoreClass ?? seedOpts.ignoreClass ?? 'rr-ignore',
+      inlineStylesheet: options.inlineStylesheet ?? seedOpts.inlineStylesheet ?? true,
+      collectFonts: options.collectFonts ?? seedOpts.collectFonts ?? false,
+      recordCanvas: options.recordCanvas ?? seedOpts.recordCanvas ?? false,
+      recordCrossOriginIframes:
+        options.recordCrossOriginIframes ?? seedOpts.recordCrossOriginIframes ?? false,
+      sampling: {
+        mousemove: 50,
+        mouseInteraction: true,
+        scroll: 150,
+        input: 'last',
+      },
+      errorHandler:
+        options.errorHandler ??
+        seedOpts.errorHandler ??
+        (() => {
+          return true;
+        }),
+    };
+
+    if (combinedBlockSelector) recordOpts.blockSelector = combinedBlockSelector;
+    if (seedOpts.maskTextSelector) recordOpts.maskTextSelector = seedOpts.maskTextSelector;
+    if (seedOpts.ignoreSelector) recordOpts.ignoreSelector = seedOpts.ignoreSelector;
+    if (options.slimDOMOptions !== undefined || seedOpts.slimDOMOptions !== undefined) {
+      recordOpts.slimDOMOptions = options.slimDOMOptions ?? seedOpts.slimDOMOptions;
+    }
+
+    const stop = recorderFn(recordOpts);
+    activeStop = stop ?? (() => {});
+  };
+
+  const stopUnderlyingRecorderIfEmpty = () => {
+    if (subscribers.size > 0) return;
+    if (activeStop) {
+      try {
+        activeStop();
+      } catch {
+        // ignore teardown errors
+      }
+      activeStop = null;
+    }
+    lastMetaEvent = null;
+    lastFullSnapshotEvent = null;
+  };
+
+  const bridge: HostReplayBridge = {
+    version: 1,
+    hostOrigin: (() => {
+      try {
+        return targetWin.location?.origin || '';
+      } catch {
+        return '';
+      }
+    })(),
+
+    record(subOpts: HostBridgeRecordOptions): (() => void) | undefined {
+      const id = Symbol('prooftrace-bridge-sub');
+      const alreadyRunning = activeStop !== null;
+
+      if (subOpts.shadowRoot && subOpts.subAppBaseUrl) {
+        registeredShadows.set(subOpts.shadowRoot, subOpts.subAppBaseUrl);
+      }
+
+      const subscriber: BridgeSubscriber = {
+        id,
+        options: subOpts,
+        needsKeyframe: alreadyRunning,
+        receivedMeta: false,
+      };
+      subscribers.set(id, subscriber);
+
+      if (!alreadyRunning) {
+        try {
+          startUnderlyingRecorder(subOpts);
+        } catch (err) {
+          subscribers.delete(id);
+          if (subOpts.shadowRoot) registeredShadows.delete(subOpts.shadowRoot);
+          throw err;
+        }
+      } else {
+        // Trigger a fresh checkout keyframe so the newly joined sub-app immediately has Meta + FullSnapshot
+        const triggered = invokeTakeFullSnapshot(true);
+        if (!triggered && lastMetaEvent && lastFullSnapshotEvent) {
+          // Fallback if underlying custom recorder does not expose takeFullSnapshot
+          subscriber.needsKeyframe = false;
+          try {
+            subOpts.emit({ ...lastMetaEvent, timestamp: Date.now() }, true);
+            subOpts.emit({ ...lastFullSnapshotEvent, timestamp: Date.now() }, true);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      let stopped = false;
+      return () => {
+        if (stopped) return;
+        stopped = true;
+        subscribers.delete(id);
+        if (subOpts.shadowRoot) {
+          const stillUsed = Array.from(subscribers.values()).some(
+            (s) => s.options.shadowRoot === subOpts.shadowRoot
+          );
+          if (!stillUsed) {
+            registeredShadows.delete(subOpts.shadowRoot);
+          }
+        }
+        stopUnderlyingRecorderIfEmpty();
+      };
+    },
+
+    takeFullSnapshot(isCheckout = true) {
+      if (!activeStop) return;
+      invokeTakeFullSnapshot(isCheckout);
+    },
+
+    getSubscriberCount() {
+      return subscribers.size;
+    },
+  };
+
+  targetWin[PROOFTRACE_REPLAY_BRIDGE_KEY] = bridge;
+
+  return () => {
+    subscribers.clear();
+    registeredShadows.clear();
+    stopUnderlyingRecorderIfEmpty();
+    if (targetWin[PROOFTRACE_REPLAY_BRIDGE_KEY] === bridge) {
+      delete targetWin[PROOFTRACE_REPLAY_BRIDGE_KEY];
+    }
+  };
+}

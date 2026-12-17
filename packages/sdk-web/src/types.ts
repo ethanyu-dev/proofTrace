@@ -78,19 +78,73 @@ export interface ApiActionInput {
   extraProps?: Record<string, unknown>;
 }
 
+export type MicroFrontendRuntime =
+  | 'standalone'
+  | 'wujie'
+  | 'qiankun'
+  | 'iframe_same_origin'
+  | 'iframe_cross_origin';
+
+export type ReplayRecordingStrategy =
+  | 'native'
+  | 'host_bridge'
+  | 'cross_realm_host'
+  | 'custom';
+
+export interface ReplayMicroFrontendConfig {
+  /**
+   * Recording strategy selection:
+   * - 'auto' (default): In Wujie, uses host bridge when installed, otherwise falls back
+   *   automatically to the zero-host-change cross-realm full-host recorder.
+   *   In qiankun, uses host bridge when installed, otherwise native with single-recorder guard.
+   * - 'host_bridge': Require host bridge (falls back to cross_realm/native if absent).
+   * - 'cross_realm': Force cross-realm host document recorder (Wujie / same-origin iframe).
+   * - 'native': Always call rrweb.record() in the current JS realm.
+   */
+  strategy?: 'auto' | 'host_bridge' | 'cross_realm' | 'native';
+  /** Override auto-detected sub-app base URL (e.g. window.__WUJIE.url) for ShadowRoot CSS URL rewriting. */
+  subAppBaseUrl?: string;
+  /** Inline <link rel="stylesheet"> inside ShadowRoot and rewrite relative sub-app URLs (default true). */
+  inlineShadowStylesheets?: boolean;
+  /** Automatically exclude Wujie's hidden 0x0 JS sandbox iframe (default true). */
+  excludeWujieSandboxIframe?: boolean;
+  /**
+   * In Wujie alive / keep-alive mode, automatically pause host recording when <wujie-app>
+   * disconnects or becomes hidden so switching to another sub-app won't leak unrelated screens
+   * into this project's replay stream (default true).
+   */
+  autoPauseOnHidden?: boolean;
+}
+
 export interface ReplayPluginConfig {
   enabled?: boolean;
   mode?: ReplayMode; // 'off' | 'sample' | 'on_error' | 'always'
   sampleRate?: number; // 0..1
-  chunkIntervalMs?: number; // default 10_000
-  checkoutEveryNms?: number; // default 120_000 (2 min periodic FullSnapshot)
+  chunkIntervalMs?: number; // default 8_000
+  checkoutEveryNms?: number; // default 60_000 (periodic FullSnapshot)
   bufferWindowMs?: number; // default 60_000 (ring buffer for on_error mode)
   postTriggerMs?: number; // default 30_000 (continue uploading after trigger)
   triggerEvents?: string[]; // custom event names that also flush on_error buffer
   maskAllInputs?: boolean; // default true
   blockClass?: string; // default 'rr-block'
+  blockSelector?: string; // CSS selector for elements to block from recording
   maskTextClass?: string; // default 'rr-mask'
+  maskTextSelector?: string; // CSS selector for text nodes to mask
   ignoreClass?: string; // default 'rr-ignore'
+  ignoreSelector?: string; // CSS selector for form inputs to ignore
+  inlineStylesheet?: boolean; // default true
+  collectFonts?: boolean; // default false
+  recordCanvas?: boolean; // default false
+  recordCrossOriginIframes?: boolean; // default false (enable on both host & cross-origin iframe)
+  slimDOMOptions?: boolean | 'all' | Record<string, boolean>;
+  errorHandler?: (error: unknown) => void | boolean;
+  microFrontend?: ReplayMicroFrontendConfig;
+  /**
+   * When enabled on a host application running ProofTrace, exposes a multiplexed host replay bridge
+   * on window.__PROOFTRACE_REPLAY_BRIDGE__ so embedded Wujie/qiankun sub-apps share the host's
+   * single rrweb recorder without conflicts.
+   */
+  exposeHostBridge?: boolean;
 }
 
 export interface TrackerConfig {
@@ -115,6 +169,9 @@ export interface ReplayRuntimeStatus {
   triggered: boolean;
   bufferedChunks: number;
   uploadedChunks: number;
+  runtime?: MicroFrontendRuntime;
+  strategy?: ReplayRecordingStrategy;
+  paused?: boolean;
 }
 
 export interface TrackerStateSnapshot {

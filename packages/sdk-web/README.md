@@ -53,6 +53,23 @@ tracker.identify('user_8848', { role: 'ops' });
 await tracker.reset();
 ```
 
+## Micro-Frontend Session Replay (Wujie / qiankun / iframe)
+
+`@prooftrace/sdk-web` handles micro-frontend replay out of the box:
+
+- **Wujie (Zero Host Changes)**: Automatically detects `window.__POWERED_BY_WUJIE__` and records the full same-origin host page + `<wujie-app>` open `ShadowRoot`, inlining ShadowRoot `<link rel="stylesheet">` stylesheets, rewriting relative sub-app asset URLs, excluding Wujie's hidden `0x0` JS sandbox iframe, and auto-pausing when `<wujie-app>` detaches or hides in `alive` mode.
+- **Optional Host Replay Bridge (Best Fidelity)**: Host apps can install a 1-line multiplexed bridge (`installHostReplayBridge()`) or set `replay.exposeHostBridge: true` on the host tracker so embedded Wujie/qiankun sub-apps share one host-realm `rrweb.record()` instance with zero prototype conflicts:
+
+```ts
+// Host application entry (optional)
+import { installHostReplayBridge } from '@prooftrace/sdk-web';
+
+const uninstall = installHostReplayBridge({ maskAllInputs: true });
+```
+
+- **Cross-Origin `<iframe>`**: Pass `replay: { recordCrossOriginIframes: true }` on both host and child iframe trackers.
+- **Keep-Alive Control**: Call `tracker.pauseReplay()` / `tracker.resumeReplay()` / `tracker.takeReplaySnapshot()` in keep-alive lifecycle hooks if needed.
+
 ## License
 
 MIT

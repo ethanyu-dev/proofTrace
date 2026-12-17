@@ -12,6 +12,71 @@ interface ReplayViewerProps {
   onSelectEvent: (ev: TimelineEvent) => void;
 }
 
+interface ReplayEnvMeta {
+  runtime?: string;
+  strategy?: string;
+  wujie_id?: string;
+}
+
+interface ReplayDiagnostics {
+  envMeta: ReplayEnvMeta | null;
+  hasFullSnapshot: boolean;
+  zeroViewportDetected: boolean;
+}
+
+function inspectReplayStream(events: unknown[]): ReplayDiagnostics {
+  let envMeta: ReplayEnvMeta | null = null;
+  let hasFullSnapshot = false;
+  let zeroViewportDetected = false;
+  let hasValidViewport = false;
+
+  for (const raw of events) {
+    if (!raw || typeof raw !== 'object') continue;
+    const ev = raw as { type?: number; data?: Record<string, unknown> };
+    if (ev.type === 2) {
+      hasFullSnapshot = true;
+    } else if (ev.type === 4 && ev.data) {
+      const w = Number(ev.data.width ?? 0);
+      const h = Number(ev.data.height ?? 0);
+      if (w > 0 && h > 0) {
+        hasValidViewport = true;
+      } else {
+        zeroViewportDetected = true;
+      }
+    } else if (ev.type === 5 && ev.data?.tag === '$prooftrace_replay_env' && ev.data.payload) {
+      envMeta = ev.data.payload as ReplayEnvMeta;
+    }
+  }
+
+  return {
+    envMeta,
+    hasFullSnapshot,
+    zeroViewportDetected: zeroViewportDetected && !hasValidViewport,
+  };
+}
+
+function formatReplayEnvBadge(meta: ReplayEnvMeta): string {
+  const runtimeLabel =
+    meta.runtime === 'wujie'
+      ? 'Wujie'
+      : meta.runtime === 'qiankun'
+        ? 'qiankun'
+        : meta.runtime === 'iframe_cross_origin'
+          ? 'Cross-Origin iframe'
+          : meta.runtime === 'iframe_same_origin'
+            ? 'iframe'
+            : meta.runtime || 'MFE';
+  const strategyLabel =
+    meta.strategy === 'host_bridge'
+      ? 'Host Bridge'
+      : meta.strategy === 'cross_realm_host'
+        ? 'Cross-Realm'
+        : meta.strategy === 'native'
+          ? 'Native'
+          : meta.strategy || '';
+  return strategyLabel ? `${runtimeLabel} · ${strategyLabel}` : runtimeLabel;
+}
+
 function getMarkerColor(ev: TimelineEvent): string {
   if (ev.event_type === '$error') return 'var(--ds-red-700)';
   if (ev.event_type === '$network' && (ev.http_status >= 400 || ev.http_status === 0)) {
@@ -108,6 +173,7 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
 
   const totalDurationMs = Math.max(1, stream.end_client_ts - stream.start_client_ts);
   const tabEvents = timelineEvents.filter((e) => e.tab_id === stream.tab_id);
+  const diagnostics = inspectReplayStream(stream.events);
 
   return (
     <div className="v-player-card">
@@ -117,6 +183,18 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
             <span className="g-dot g-dot-green" />
             rrweb Visual Replay
           </span>
+          {diagnostics.envMeta && (
+            <span
+              className="g-badge g-badge-blue"
+              title={
+                diagnostics.envMeta.wujie_id
+                  ? `Micro-frontend sub-app: ${diagnostics.envMeta.wujie_id}`
+                  : 'Micro-frontend replay strategy'
+              }
+            >
+              {formatReplayEnvBadge(diagnostics.envMeta)}
+            </span>
+          )}
           <span className="geist-mono" style={{ fontSize: 12, color: 'var(--ds-gray-900)' }}>
             {stream.loaded_chunks}/{stream.total_chunks} chunks · {stream.events.length} DOM frames ·{' '}
             {(totalDurationMs / 1000).toFixed(1)}s
@@ -140,6 +218,23 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
       </div>
 
       <div className="v-player-stage">
+        {(!diagnostics.hasFullSnapshot || diagnostics.zeroViewportDetected) && (
+          <div
+            style={{
+              padding: '8px 12px',
+              marginBottom: 8,
+              borderRadius: 6,
+              fontSize: 12,
+              background: 'var(--ds-amber-100, rgba(245, 166, 35, 0.12))',
+              color: 'var(--ds-amber-900, #b45309)',
+              border: '1px solid var(--ds-amber-400, rgba(245, 166, 35, 0.35))',
+            }}
+          >
+            {!diagnostics.hasFullSnapshot
+              ? '诊断提示：当前录像分片缺少 FullSnapshot 关键帧，画面可能无法渲染（建议检查是否处于微前端保活切换或首片尚未上报）。'
+              : '诊断提示：检测到录制视口为 0×0，常见于旧版 SDK 在 Wujie 隐藏 JS iframe 内直接录制；请升级 @prooftrace/sdk-web 启用微前端跨 Realm / 宿主桥接录制。'}
+          </div>
+        )}
         {playerError ? (
           <div className="v-empty" style={{ color: 'var(--ds-red-900)' }}>
             播放器错误: {playerError}

@@ -1,7 +1,23 @@
 import { record } from 'rrweb';
 import type { ReplayMode } from '@prooftrace/protocol';
 import { compressGzipAsync } from '../transport.js';
-import type { ReplayPluginConfig, TrackerKernel, TrackerPlugin } from '../types.js';
+import type {
+  MicroFrontendRuntime,
+  ReplayMicroFrontendConfig,
+  ReplayPluginConfig,
+  ReplayRecordingStrategy,
+  TrackerKernel,
+  TrackerPlugin,
+} from '../types.js';
+import {
+  WUJIE_SANDBOX_IFRAME_SELECTOR,
+  detectMicroFrontendEnvironment,
+  isWujieShadowHostActive,
+  mergeSelectors,
+  type MicroFrontendEnvironment,
+} from '../replay/microfrontend.js';
+import { installHostReplayBridge } from '../replay/host-bridge.js';
+import { createCrossRealmHostRecorder } from '../replay/cross-realm-recorder.js';
 
 export interface RrwebEvent {
   type: number;
@@ -24,9 +40,20 @@ export type RrwebRecordFn = (options: {
   checkoutEveryNms?: number;
   maskAllInputs?: boolean;
   blockClass?: string;
+  blockSelector?: string;
   maskTextClass?: string;
+  maskTextSelector?: string;
   ignoreClass?: string;
+  ignoreSelector?: string;
+  inlineStylesheet?: boolean;
+  collectFonts?: boolean;
+  recordCanvas?: boolean;
+  recordCrossOriginIframes?: boolean;
+  slimDOMOptions?: boolean | 'all' | Record<string, boolean>;
+  errorHandler?: (error: unknown) => void | boolean;
 }) => (() => void) | undefined;
+
+const NATIVE_RECORDER_LOCK_KEY = '__PROOFTRACE_NATIVE_RECORDER_ACTIVE__';
 
 function hashSessionToUnit(sessionId: string): number {
   let h = 2166136261;
@@ -38,12 +65,18 @@ function hashSessionToUnit(sessionId: string): number {
 }
 
 /**
- * Visual Session Replay Plugin powered by rrweb.
- * Supports:
- * - 'always': continuous compressed chunk streaming
- * - 'sample': deterministic hash sampling per session_id
- * - 'on_error' (Buffer-until-Trigger): 60s rolling ring buffer in memory preserving a FullSnapshot anchor,
- *   retroactively uploading the prior 60s + next 30s when an error, API failure, or trigger custom event occurs!
+ * Visual Session Replay Plugin powered by rrweb with full micro-frontend support:
+ * - Recording modes:
+ *   - 'always': continuous compressed chunk streaming
+ *   - 'sample': deterministic hash sampling per session_id
+ *   - 'on_error' (Buffer-until-Trigger): 60s rolling ring buffer preserving a FullSnapshot anchor,
+ *     retroactively uploading prior 60s + next 30s on error / failed API / trigger event
+ * - Micro-frontend embedding strategies:
+ *   - Wujie: prefers optional host bridge (`installHostReplayBridge()`), otherwise automatically
+ *     falls back to zero-host-change cross-realm full-host DOM + ShadowRoot recording
+ *   - qiankun: shares host bridge if present, otherwise guards against double-patching shared DOM
+ *   - iframe (same-origin & cross-origin): supports `recordCrossOriginIframes` and full option passthrough
+ *   - Wujie `alive` keep-alive: auto-pauses when `<wujie-app>` detaches/hides and resumes with a fresh keyframe
  */
 export class ReplayPlugin implements TrackerPlugin {
   readonly name = 'replay';
@@ -57,13 +90,35 @@ export class ReplayPlugin implements TrackerPlugin {
   private readonly triggerEvents: Set<string>;
   private readonly maskAllInputs: boolean;
   private readonly blockClass: string;
+  private readonly blockSelector?: string;
   private readonly maskTextClass: string;
+  private readonly maskTextSelector?: string;
   private readonly ignoreClass: string;
-  private readonly recorderFn: RrwebRecordFn;
+  private readonly ignoreSelector?: string;
+  private readonly inlineStylesheet: boolean;
+  private readonly collectFonts: boolean;
+  private readonly recordCanvas: boolean;
+  private readonly recordCrossOriginIframes: boolean;
+  private readonly slimDOMOptions?: boolean | 'all' | Record<string, boolean>;
+  private readonly errorHandler?: (error: unknown) => void | boolean;
+  private readonly microFrontend: ReplayMicroFrontendConfig;
+  private readonly exposeHostBridge: boolean;
+  private readonly customRecorderFn?: RrwebRecordFn;
 
   private stopRecording: (() => void) | null = null;
+  private takeSnapshotFn: ((isCheckout?: boolean) => void) | null = null;
+  private uninstallExposedBridge: (() => void) | null = null;
+  private releaseNativeLock: (() => void) | null = null;
   private flushTimer: ReturnType<typeof setInterval> | null = null;
+  private livenessTimer: ReturnType<typeof setInterval> | null = null;
   private unsubEventBus: (() => void) | null = null;
+
+  private detectedRuntime: MicroFrontendRuntime = 'standalone';
+  private activeStrategy: ReplayRecordingStrategy = 'native';
+  private env: MicroFrontendEnvironment | null = null;
+  private manualPaused = false;
+  private autoPaused = false;
+  private envMarkerEmitted = false;
 
   private currentEvents: RrwebEvent[] = [];
   private currentHasFullSnapshot = false;
@@ -85,26 +140,20 @@ export class ReplayPlugin implements TrackerPlugin {
     this.triggerEvents = new Set(config.triggerEvents ?? []);
     this.maskAllInputs = config.maskAllInputs ?? true;
     this.blockClass = config.blockClass ?? 'rr-block';
+    this.blockSelector = config.blockSelector;
     this.maskTextClass = config.maskTextClass ?? 'rr-mask';
+    this.maskTextSelector = config.maskTextSelector;
     this.ignoreClass = config.ignoreClass ?? 'rr-ignore';
-    this.recorderFn =
-      recorderFn ??
-      ((opts) =>
-        record({
-          emit: opts.emit,
-          checkoutEveryNms: opts.checkoutEveryNms,
-          maskAllInputs: opts.maskAllInputs,
-          blockClass: opts.blockClass,
-          maskTextClass: opts.maskTextClass,
-          ignoreClass: opts.ignoreClass,
-          recordCanvas: false,
-          sampling: {
-            mousemove: 50,
-            mouseInteraction: true,
-            scroll: 150,
-            input: 'last',
-          },
-        }));
+    this.ignoreSelector = config.ignoreSelector;
+    this.inlineStylesheet = config.inlineStylesheet ?? true;
+    this.collectFonts = config.collectFonts ?? false;
+    this.recordCanvas = config.recordCanvas ?? false;
+    this.recordCrossOriginIframes = config.recordCrossOriginIframes ?? false;
+    this.slimDOMOptions = config.slimDOMOptions;
+    this.errorHandler = config.errorHandler;
+    this.microFrontend = config.microFrontend ?? {};
+    this.exposeHostBridge = config.exposeHostBridge ?? false;
+    this.customRecorderFn = recorderFn;
   }
 
   setup(kernel: TrackerKernel): void {
@@ -120,7 +169,50 @@ export class ReplayPlugin implements TrackerPlugin {
     this.currentHasFullSnapshot = false;
     this.triggered = false;
     this.triggerActiveUntilTs = 0;
+    this.manualPaused = false;
+    this.autoPaused = false;
+    this.envMarkerEmitted = false;
     this.startMode();
+  }
+
+  /**
+   * Manually pauses replay recording (e.g. inside a Wujie `deactivated` keep-alive hook).
+   * Seals any pending chunk cleanly and suppresses incoming host frames until `resume()` is called.
+   */
+  pause(): void {
+    if (this.manualPaused) return;
+    this.manualPaused = true;
+    void this.sealAndProcessCurrentChunk();
+    this.publishStatus();
+  }
+
+  /**
+   * Resumes replay recording after `pause()` and immediately emits a fresh Meta + FullSnapshot
+   * checkout keyframe so playback stays consistent across the paused gap.
+   */
+  resume(): void {
+    if (!this.manualPaused) return;
+    this.manualPaused = false;
+    this.publishStatus();
+    if (!this.autoPaused && this.stopRecording) {
+      this.takeFullSnapshot(true);
+    }
+  }
+
+  /**
+   * Triggers an immediate rrweb checkout FullSnapshot if recording is active.
+   */
+  takeFullSnapshot(isCheckout = true): void {
+    if (!this.stopRecording || this.isPaused()) return;
+    try {
+      this.takeSnapshotFn?.(isCheckout);
+    } catch (err) {
+      this.kernel?.emitDebug('takeFullSnapshot failed', err);
+    }
+  }
+
+  private isPaused(): boolean {
+    return this.manualPaused || this.autoPaused;
   }
 
   private startMode(): void {
@@ -159,15 +251,7 @@ export class ReplayPlugin implements TrackerPlugin {
           ? Math.min(this.checkoutEveryNms, Math.max(15_000, Math.floor(this.bufferWindowMs / 2)))
           : this.checkoutEveryNms;
 
-      const stop = this.recorderFn({
-        emit: (event, isCheckout) => this.handleRrwebEvent(event, Boolean(isCheckout)),
-        checkoutEveryNms: checkoutMs,
-        maskAllInputs: this.maskAllInputs,
-        blockClass: this.blockClass,
-        maskTextClass: this.maskTextClass,
-        ignoreClass: this.ignoreClass,
-      });
-      this.stopRecording = stop ?? null;
+      this.startRecorderWithStrategy(checkoutMs);
     } catch (err) {
       this.kernel.emitDebug('rrweb failed to initialize', err);
       this.publishStatus();
@@ -178,10 +262,284 @@ export class ReplayPlugin implements TrackerPlugin {
       void this.sealAndProcessCurrentChunk();
     }, this.chunkIntervalMs);
 
+    this.startWujieLivenessWatcher();
     this.publishStatus();
   }
 
+  private startRecorderWithStrategy(checkoutMs: number): void {
+    const safeErrorHandler = (err: unknown): boolean | void => {
+      if (this.errorHandler) {
+        return this.errorHandler(err);
+      }
+      this.kernel.emitDebug('rrweb internal error', err);
+      return true;
+    };
+
+    const emit = (event: RrwebEvent, isCheckout?: boolean) =>
+      this.handleRrwebEvent(event, Boolean(isCheckout));
+
+    // 1. Explicit custom recorderFn (unit tests / custom wrapper)
+    if (this.customRecorderFn) {
+      this.detectedRuntime = detectMicroFrontendEnvironment().runtime;
+      this.activeStrategy = 'custom';
+      const stop = this.customRecorderFn({
+        emit,
+        checkoutEveryNms: checkoutMs,
+        maskAllInputs: this.maskAllInputs,
+        blockClass: this.blockClass,
+        blockSelector: this.blockSelector,
+        maskTextClass: this.maskTextClass,
+        maskTextSelector: this.maskTextSelector,
+        ignoreClass: this.ignoreClass,
+        ignoreSelector: this.ignoreSelector,
+        inlineStylesheet: this.inlineStylesheet,
+        collectFonts: this.collectFonts,
+        recordCanvas: this.recordCanvas,
+        recordCrossOriginIframes: this.recordCrossOriginIframes,
+        slimDOMOptions: this.slimDOMOptions,
+        errorHandler: safeErrorHandler,
+      });
+      this.stopRecording = stop ?? null;
+      this.takeSnapshotFn = null;
+      return;
+    }
+
+    // 2. Detect micro-frontend runtime
+    let env = detectMicroFrontendEnvironment();
+    this.env = env;
+    this.detectedRuntime = env.runtime;
+
+    const excludeWujieIframe =
+      !env.wujieDegrade && this.microFrontend.excludeWujieSandboxIframe !== false;
+    const inlineShadowStylesheets = this.microFrontend.inlineShadowStylesheets !== false;
+    const subAppBaseUrl = this.microFrontend.subAppBaseUrl ?? env.subAppBaseUrl;
+
+    // If this is a host app opting into `exposeHostBridge: true` and no bridge is installed yet,
+    // install the multiplexed bridge on the host window so host + sub-apps share one rrweb instance.
+    if (this.exposeHostBridge && !env.hostBridge && env.hostWindow) {
+      this.uninstallExposedBridge = installHostReplayBridge({
+        targetWindow: env.hostWindow,
+        blockSelector: this.blockSelector,
+        maskAllInputs: this.maskAllInputs,
+        blockClass: this.blockClass,
+        maskTextClass: this.maskTextClass,
+        ignoreClass: this.ignoreClass,
+        inlineStylesheet: this.inlineStylesheet,
+        collectFonts: this.collectFonts,
+        recordCanvas: this.recordCanvas,
+        recordCrossOriginIframes: this.recordCrossOriginIframes,
+        slimDOMOptions: this.slimDOMOptions,
+        excludeWujieSandboxIframe: excludeWujieIframe,
+        inlineShadowStylesheets,
+        errorHandler: safeErrorHandler,
+      });
+      env = detectMicroFrontendEnvironment();
+      this.env = env;
+    }
+
+    const desiredStrategy = this.microFrontend.strategy ?? 'auto';
+
+    // Check initial Wujie host visibility before starting emission
+    if (
+      env.runtime === 'wujie' &&
+      this.microFrontend.autoPauseOnHidden !== false &&
+      env.shadowHost &&
+      !isWujieShadowHostActive(env.shadowHost, env.hostWindow)
+    ) {
+      this.autoPaused = true;
+    }
+
+    // Strategy A: Optional Host Bridge (best fidelity, multiplexed single host rrweb instance)
+    const shouldUseBridge =
+      Boolean(env.hostBridge) &&
+      (desiredStrategy === 'host_bridge' ||
+        (desiredStrategy === 'auto' &&
+          (env.runtime === 'wujie' ||
+            env.runtime === 'qiankun' ||
+            this.exposeHostBridge)));
+
+    if (shouldUseBridge && env.hostBridge) {
+      this.activeStrategy = 'host_bridge';
+      const bridge = env.hostBridge;
+      const stop = bridge.record({
+        emit,
+        checkoutEveryNms: checkoutMs,
+        maskAllInputs: this.maskAllInputs,
+        blockClass: this.blockClass,
+        blockSelector: this.blockSelector,
+        maskTextClass: this.maskTextClass,
+        maskTextSelector: this.maskTextSelector,
+        ignoreClass: this.ignoreClass,
+        ignoreSelector: this.ignoreSelector,
+        inlineStylesheet: this.inlineStylesheet,
+        collectFonts: this.collectFonts,
+        recordCanvas: this.recordCanvas,
+        recordCrossOriginIframes: this.recordCrossOriginIframes,
+        slimDOMOptions: this.slimDOMOptions,
+        errorHandler: safeErrorHandler,
+        subAppId: env.wujieId,
+        subAppBaseUrl,
+        shadowRoot: env.shadowRoot,
+        inlineShadowStylesheets,
+        excludeWujieSandboxIframe: excludeWujieIframe,
+      });
+      this.stopRecording = stop ?? null;
+      this.takeSnapshotFn = (checkout) => bridge.takeFullSnapshot?.(checkout);
+      return;
+    }
+
+    // Strategy B: Zero-host-change Cross-Realm Full-Host Recorder (Wujie ShadowDOM fallback or forced cross_realm).
+    // Note: in Wujie degrade mode (no ShadowRoot; visible iframe owns both JS and DOM), native rrweb.record()
+    // works directly in the visible iframe when no host bridge is installed.
+    const canUseCrossRealm = Boolean(env.hostWindow && env.hostDocument);
+    const shouldUseCrossRealm =
+      canUseCrossRealm &&
+      (desiredStrategy === 'cross_realm' ||
+        ((desiredStrategy === 'auto' || desiredStrategy === 'host_bridge') &&
+          env.runtime === 'wujie' &&
+          !env.wujieDegrade));
+
+    if (shouldUseCrossRealm && env.hostWindow && env.hostDocument) {
+      this.activeStrategy = 'cross_realm_host';
+      const controller = createCrossRealmHostRecorder({
+        hostWindow: env.hostWindow,
+        hostDocument: env.hostDocument,
+        emit,
+        checkoutEveryNms: checkoutMs,
+        maskAllInputs: this.maskAllInputs,
+        blockClass: this.blockClass,
+        blockSelector: this.blockSelector,
+        maskTextClass: this.maskTextClass,
+        maskTextSelector: this.maskTextSelector,
+        ignoreClass: this.ignoreClass,
+        ignoreSelector: this.ignoreSelector,
+        inlineStylesheet: this.inlineStylesheet,
+        slimDOMOptions: this.slimDOMOptions,
+        errorHandler: safeErrorHandler,
+        shadowRoot: env.shadowRoot,
+        wujieIframe: env.wujieDegrade ? null : env.wujieIframe,
+        subAppBaseUrl,
+        inlineShadowStylesheets,
+        excludeWujieSandboxIframe: excludeWujieIframe,
+      });
+      this.stopRecording = controller.stop;
+      this.takeSnapshotFn = controller.takeFullSnapshot;
+      return;
+    }
+
+    // Strategy C: Native rrweb.record() (standalone, qiankun, standard iframe, or explicit 'native')
+    this.activeStrategy = 'native';
+
+    // Qiankun shared-document conflict guard: prevent two native rrweb instances from corrupting global patches
+    if (env.runtime === 'qiankun' && env.hostWindow) {
+      const hostMap = env.hostWindow as unknown as Record<string, unknown>;
+      if (hostMap[NATIVE_RECORDER_LOCK_KEY]) {
+        this.kernel.emitDebug(
+          'Another ProofTrace native rrweb recorder is already active in this qiankun host document. ' +
+            'Install installHostReplayBridge() or set exposeHostBridge: true on the host to share recording safely.'
+        );
+        return;
+      }
+      hostMap[NATIVE_RECORDER_LOCK_KEY] = true;
+      this.releaseNativeLock = () => {
+        delete hostMap[NATIVE_RECORDER_LOCK_KEY];
+      };
+    }
+
+    const effectiveBlockSelector = mergeSelectors(
+      this.blockSelector,
+      excludeWujieIframe ? WUJIE_SANDBOX_IFRAME_SELECTOR : undefined
+    );
+
+    const recordOpts: Record<string, unknown> = {
+      emit,
+      checkoutEveryNms: checkoutMs,
+      maskAllInputs: this.maskAllInputs,
+      blockClass: this.blockClass,
+      maskTextClass: this.maskTextClass,
+      ignoreClass: this.ignoreClass,
+      inlineStylesheet: this.inlineStylesheet,
+      collectFonts: this.collectFonts,
+      recordCanvas: this.recordCanvas,
+      recordCrossOriginIframes: this.recordCrossOriginIframes,
+      errorHandler: safeErrorHandler,
+      sampling: {
+        mousemove: 50,
+        mouseInteraction: true,
+        scroll: 150,
+        input: 'last',
+      },
+    };
+    if (effectiveBlockSelector) recordOpts.blockSelector = effectiveBlockSelector;
+    if (this.maskTextSelector) recordOpts.maskTextSelector = this.maskTextSelector;
+    if (this.ignoreSelector) recordOpts.ignoreSelector = this.ignoreSelector;
+    if (this.slimDOMOptions !== undefined) recordOpts.slimDOMOptions = this.slimDOMOptions;
+
+    const stop = record(recordOpts as unknown as Parameters<typeof record>[0]);
+    this.stopRecording = stop ?? null;
+    this.takeSnapshotFn = (checkout) => {
+      const fn = (record as unknown as { takeFullSnapshot?: (c?: boolean) => void })
+        .takeFullSnapshot;
+      fn?.(checkout);
+    };
+  }
+
+  private startWujieLivenessWatcher(): void {
+    if (
+      this.microFrontend.autoPauseOnHidden === false ||
+      this.detectedRuntime !== 'wujie' ||
+      !this.env?.shadowHost
+    ) {
+      return;
+    }
+
+    const checkLiveness = () => {
+      if (!this.env?.shadowHost || !this.stopRecording) return;
+      const active = isWujieShadowHostActive(this.env.shadowHost, this.env.hostWindow);
+      if (!active && !this.autoPaused) {
+        this.autoPaused = true;
+        void this.sealAndProcessCurrentChunk();
+        this.publishStatus();
+      } else if (active && this.autoPaused) {
+        this.autoPaused = false;
+        this.publishStatus();
+        if (!this.manualPaused) {
+          this.takeFullSnapshot(true);
+        }
+      }
+    };
+
+    this.livenessTimer = setInterval(checkLiveness, 1_000);
+  }
+
   private handleRrwebEvent(event: RrwebEvent, isCheckout: boolean): void {
+    // Immediate zero-latency Wujie hide/disconnect check before accepting host events
+    if (
+      this.microFrontend.autoPauseOnHidden !== false &&
+      this.detectedRuntime === 'wujie' &&
+      this.env?.shadowHost
+    ) {
+      const active = isWujieShadowHostActive(this.env.shadowHost, this.env.hostWindow);
+      if (!active) {
+        if (!this.autoPaused) {
+          this.autoPaused = true;
+          void this.sealAndProcessCurrentChunk();
+          this.publishStatus();
+        }
+        return;
+      } else if (this.autoPaused) {
+        this.autoPaused = false;
+        this.publishStatus();
+        if (!this.manualPaused && event.type !== 4 && event.type !== 2) {
+          // Request a fresh keyframe before recording deltas after an auto-paused gap
+          this.takeFullSnapshot(true);
+          return;
+        }
+      }
+    }
+
+    if (this.isPaused()) return;
+
     // EventType.Meta = 4, EventType.FullSnapshot = 2
     if (event.type === 4) {
       this.lastMetaEvent = event;
@@ -202,6 +560,30 @@ export class ReplayPlugin implements TrackerPlugin {
     }
 
     this.currentEvents.push(event);
+
+    // Emit lightweight custom metadata event once right after the first FullSnapshot when recording
+    // inside a micro-frontend runtime (or via host bridge / cross-realm recorder) so ReplayViewer
+    // can display the runtime & strategy badge without backend schema changes.
+    const isMicroFrontendRecording =
+      this.activeStrategy === 'host_bridge' ||
+      this.activeStrategy === 'cross_realm_host' ||
+      (this.activeStrategy === 'native' && this.detectedRuntime !== 'standalone');
+    if (event.type === 2 && !this.envMarkerEmitted && isMicroFrontendRecording) {
+      this.envMarkerEmitted = true;
+      this.currentEvents.push({
+        type: 5, // EventType.Custom
+        timestamp: event.timestamp,
+        data: {
+          tag: '$prooftrace_replay_env',
+          payload: {
+            runtime: this.detectedRuntime,
+            strategy: this.activeStrategy,
+            wujie_id: this.env?.wujieId ?? undefined,
+          },
+        },
+      });
+    }
+
     this.publishStatus();
   }
 
@@ -315,10 +697,13 @@ export class ReplayPlugin implements TrackerPlugin {
   private publishStatus(): void {
     this.kernel?.setReplayStatus({
       mode: this.mode,
-      active: Boolean(this.stopRecording),
+      active: Boolean(this.stopRecording) && !this.isPaused(),
       triggered: this.triggered || this.isUploadingActive,
       bufferedChunks: this.ringBuffer.length + (this.currentEvents.length > 0 ? 1 : 0),
       uploadedChunks: this.uploadedChunks,
+      runtime: this.detectedRuntime,
+      strategy: this.activeStrategy,
+      paused: this.isPaused(),
     });
   }
 
@@ -326,6 +711,10 @@ export class ReplayPlugin implements TrackerPlugin {
     if (this.flushTimer) {
       clearInterval(this.flushTimer);
       this.flushTimer = null;
+    }
+    if (this.livenessTimer) {
+      clearInterval(this.livenessTimer);
+      this.livenessTimer = null;
     }
     if (this.unsubEventBus) {
       this.unsubEventBus();
@@ -338,6 +727,23 @@ export class ReplayPlugin implements TrackerPlugin {
         // Ignore teardown errors
       }
       this.stopRecording = null;
+    }
+    this.takeSnapshotFn = null;
+    if (this.releaseNativeLock) {
+      try {
+        this.releaseNativeLock();
+      } catch {
+        // Ignore
+      }
+      this.releaseNativeLock = null;
+    }
+    if (this.uninstallExposedBridge) {
+      try {
+        this.uninstallExposedBridge();
+      } catch {
+        // Ignore
+      }
+      this.uninstallExposedBridge = null;
     }
   }
 }
