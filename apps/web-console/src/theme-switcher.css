@@ -1,0 +1,8 @@
+.v-theme-switcher button:focus-visible {
+  outline: 2px solid var(--ds-focus-color);
+  outline-offset: -1px;
+}
+
+@media (max-width: 680px) {
+  .v-theme-switcher button { padding-inline: 6px; }
+}

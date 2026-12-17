@@ -1,7 +1,19 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <script>
+      // Match useTheme before stylesheets and React load, including on the login page.
+      (() => {
+        let saved;
+        try { saved = localStorage.getItem('prooftrace-theme'); } catch {}
+        const root = document.documentElement;
+        root.dataset.theme = saved === 'light' || saved === 'dark'
+          ? saved
+          : window.matchMedia?.('(prefers-color-scheme: dark)').matches === false ? 'light' : 'dark';
+        root.style.colorScheme = root.dataset.theme;
+      })();
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>ProofTrace — Behavior &amp; Session Replay</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />

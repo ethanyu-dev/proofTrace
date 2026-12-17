@@ -17,9 +17,9 @@
 - **匿名转实名零 UPDATE 打通**：通过 `identity_mappings` + ClickHouse `identity_dict` 内存字典，登录后自动将历史匿名访问与报错归并到同一用户档案；登出 `tracker.reset()` 轮换 `anonymous_id` + `session_id` 防串号。
 - **异常与网络上下文自动挂载**：自动捕获 JS 异常/资源加载失败/Promise Rejection（带指纹限流与最近 10 条面包屑）、拦截 Fetch/XHR 慢请求与 4xx/5xx 故障并提取 W3C `traceparent` / `x-request-id` 打通后端链路。
 - **`rrweb` 视觉级会话回放与时间轴联动**：结构化事件入 ClickHouse、Gzip 压缩录像切片入 S3/R2/MinIO；支持全量/比例录制与省 85%+ 成本的 **`on_error` 60 秒环形缓冲回溯录制**；点击时间轴任意事件自动跳至事故发生前 2 秒回放。
-- **自定义转化漏斗与流失归因**：基于 ClickHouse `windowFunnel` 计算多步转化，并定位每步流失用户遭遇的报错与失败接口。
+- **[转化漏斗与用户旅程](./docs/behavior-analysis.md)**　从总览的「分析入门」开始，按三步引导选用 8 个业务模板之一、核对项目事件、追踪流失和用户旅程。SQLite 还提供关联异常线索，ClickHouse 当前仅返回分步统计。
 - **企业飞书 SSO、多环境 Project 与团队协作**：支持接入企业飞书 OAuth 登录（租户隔离 + 单次 State 防重放 + HttpOnly Cookie + CSRF 校验）；任何成员均可自助创建 `dev / test / staging / prod` 多环境 Project 与上报 API Key（支持一键轮换并即时失效网关缓存）、通过成员管理或可过期飞书邀请链接协作，以及签发个人 MCP/API Bearer Token（`pt_pat_*`）供 AI Agent 安全调用。
-- **明暗双主题 Geist 控制台**：抽离 `@prooftrace/design-tokens`，提供纯无彩 Dark / Light 双主题与自适应平台 Logo / Favicon。
+- **Geist 控制台主题**　默认跟随设备明暗模式。右上角可手动选择浅色或深色，点显示器恢复跟随。[Design Tokens 开发指南](./packages/design-tokens/README.md)列出主题变量、状态色、字体、圆角、焦点和共用控件。
 
 ## 技术栈
 
@@ -41,6 +41,8 @@ pnpm dev
 - **分析回放控制台 (Web Console)**: http://localhost:5173
 - **交互式演示站点 (CloudShop Demo)**: http://localhost:5174
 - **采集网关 & 查询 API**: http://localhost:4000 （`/v1/e`, `/v1/r`, `/api/*`, `/health`, `/metrics`）
+
+在演示站走一次「查看定价套餐 → 选择套餐 → 模拟支付」，回到控制台的「漏斗与用户旅程」，选择「下单与支付」运行分析。参见[操作示例、指标口径与交互优化建议](./docs/behavior-analysis.md)。
 
 ## Web SDK 快速接入
 
