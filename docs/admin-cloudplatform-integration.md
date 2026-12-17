@@ -107,11 +107,19 @@ export function initProofTrace(): BehaviorTracker | null {
       ignoreUrls: ["/health"],
     },
     replay: {
-      // Wujie ShadowRoot 环境下按需验证后开启；独立模式默认 on_error 省 85%+ 成本
-      enabled: !isWujie && APP_ENV.PROOFTRACE_REPLAY_MODE !== "off",
+      // 独立模式与 Wujie 微前端嵌入均已原生支持（默认 on_error 省 85%+ 成本）：
+      // - 宿主接入 installHostReplayBridge() 时自动走宿主单实例桥接（最佳保真度）；
+      // - 宿主零改动时自动降级为内置跨 Realm 宿主+ShadowRoot 完整录制器，含 ShadowRoot <link> 样式内联与 URL 重写。
+      enabled: APP_ENV.PROOFTRACE_REPLAY_MODE !== "off",
       mode: (APP_ENV.PROOFTRACE_REPLAY_MODE as "on_error" | "sample" | "always" | "off") || "on_error",
       maskAllInputs: true,
       triggerEvents: ["$api_action"],
+      microFrontend: {
+        strategy: "auto",
+        inlineShadowStylesheets: true,
+        excludeWujieSandboxIframe: true,
+        autoPauseOnHidden: true,
+      },
     },
   });
 
@@ -152,6 +160,21 @@ function unmountApp() {
   void unmountProofTrace("wujie_unmount");
   // ... 原有卸载逻辑
 }
+```
+
+### 3.1 （可选）Wujie `alive` 保活模式 & 宿主轻量桥接
+
+- **零改动宿主（默认生效）**：无需改动 Duo 宿主代码，子应用启用 `replay` 后会自动跨同源 Realm 录制宿主完整外框（顶栏、侧边栏、宿主全局弹层）+ `<wujie-app>` `ShadowRoot` 内容，并在切走子应用（`<wujie-app>` 隐藏/卸载）时自动暂停，切回时自动补录 `FullSnapshot` 关键帧。如果业务侧使用了 Wujie `alive` 的 `activated` / `deactivated` 钩子，也可显式调用 `getProofTrace()?.pauseReplay()` 与 `getProofTrace()?.resumeReplay()`。
+- **可选宿主桥接（最佳保真度 · 推荐 Duo 宿主 2 行接入）**：若需要在宿主侧原生捕获动态 `CSSStyleSheet.insertRule`、`attachShadow` 或多个子应用共享同一份录制器，可在 Duo 宿主入口加 2 行（无子应用订阅时 0 开销）：
+
+```ts
+// Duo 宿主入口（可选）
+import { installHostReplayBridge } from "@prooftrace/sdk-web";
+
+// 返回卸载函数；若 Duo 宿主自身也初始化了 ProofTrace，可直接设置 replay.exposeHostBridge: true
+installHostReplayBridge({
+  maskAllInputs: true,
+});
 ```
 
 ---

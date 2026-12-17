@@ -12,6 +12,7 @@ import { LifecyclePlugin } from './plugins/lifecycle.js';
 import { ErrorPlugin } from './plugins/error.js';
 import { NetworkPlugin } from './plugins/network.js';
 import { ReplayPlugin } from './plugins/replay.js';
+import { getViewportWindow } from './replay/microfrontend.js';
 import type {
   ApiActionInput,
   Breadcrumb,
@@ -118,11 +119,14 @@ export class BehaviorTracker implements TrackerKernel {
       referrer: typeof document !== 'undefined' ? document.referrer : '',
       screen:
         typeof window !== 'undefined'
-          ? {
-              w: window.innerWidth || window.screen?.width || 0,
-              h: window.innerHeight || window.screen?.height || 0,
-              dpr: window.devicePixelRatio || 1,
-            }
+          ? (() => {
+              const vpWin = getViewportWindow() ?? window;
+              return {
+                w: vpWin.innerWidth || vpWin.screen?.width || window.screen?.width || 0,
+                h: vpWin.innerHeight || vpWin.screen?.height || window.screen?.height || 0,
+                dpr: vpWin.devicePixelRatio || window.devicePixelRatio || 1,
+              };
+            })()
           : undefined,
       utm,
     };
@@ -288,6 +292,27 @@ export class BehaviorTracker implements TrackerKernel {
    */
   setReplayMode(mode: ReplayMode): void {
     this.replayPlugin?.setMode(mode);
+  }
+
+  /**
+   * Pauses session replay recording (useful for micro-frontend keep-alive / Wujie `deactivated` hooks).
+   */
+  pauseReplay(): void {
+    this.replayPlugin?.pause();
+  }
+
+  /**
+   * Resumes session replay recording and captures a fresh FullSnapshot keyframe.
+   */
+  resumeReplay(): void {
+    this.replayPlugin?.resume();
+  }
+
+  /**
+   * Requests an immediate rrweb checkout FullSnapshot.
+   */
+  takeReplaySnapshot(isCheckout = true): void {
+    this.replayPlugin?.takeFullSnapshot(isCheckout);
   }
 
   enqueueEvent(
