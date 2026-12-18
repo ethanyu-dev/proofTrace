@@ -421,7 +421,7 @@ select:focus-visible {
   gap: 2px;
 }
 
-.g-segmented button {
+.g-segmented :is(button, a) {
   height: 26px;
   padding: 0 8px;
   border: 0;
@@ -430,6 +430,7 @@ select:focus-visible {
   color: var(--ds-gray-900);
   font-size: 12px;
   font-weight: 500;
+  text-decoration: none;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -437,11 +438,11 @@ select:focus-visible {
   transition: background-color 0.12s ease, color 0.12s ease;
 }
 
-.g-segmented button:hover {
+.g-segmented :is(button, a):hover {
   color: var(--ds-gray-1000);
 }
 
-.g-segmented button.active {
+.g-segmented :is(button, a).active {
   background: var(--ds-gray-200);
   color: var(--ds-gray-1000);
   box-shadow: var(--ds-shadow-border-subtle);
