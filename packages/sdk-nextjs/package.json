@@ -1,0 +1,78 @@
+{
+  "name": "@prooftrace/sdk-nextjs",
+  "version": "0.2.1",
+  "description": "Zero-boilerplate Next.js App Router, first-party ingest proxy (next.config), Server Actions/Route Handlers, and instrumentation.ts SDK for ProofTrace.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ethanyu-dev/proofTrace.git",
+    "directory": "packages/sdk-nextjs"
+  },
+  "homepage": "https://github.com/ethanyu-dev/proofTrace#readme",
+  "bugs": {
+    "url": "https://github.com/ethanyu-dev/proofTrace/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "prooftrace",
+    "nextjs",
+    "next",
+    "react",
+    "sdk",
+    "telemetry",
+    "session-replay",
+    "analytics",
+    "observability"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "import": "./dist/client.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    },
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "import": "./dist/config.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup && tsc --emitDeclarationOnly",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@prooftrace/protocol": "workspace:*",
+    "@prooftrace/sdk-react": "workspace:*",
+    "@prooftrace/sdk-web": "workspace:*"
+  },
+  "peerDependencies": {
+    "next": ">=13.4.0",
+    "react": ">=18.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
+}

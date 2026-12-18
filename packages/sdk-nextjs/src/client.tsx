@@ -1,0 +1,225 @@
+import React, { useMemo, useRef } from 'react';
+import { useParams, usePathname } from 'next/navigation';
+import {
+  ProofTraceErrorBoundary,
+  ProofTraceProvider,
+  type ProofTraceErrorBoundaryProps,
+  type ProofTraceProviderProps,
+} from '@prooftrace/sdk-react';
+import {
+  DEFAULT_INGEST_ENDPOINT,
+  type ReplayMode,
+  type RouteResolverContext,
+  type TrackerConfig,
+} from '@prooftrace/sdk-web';
+import {
+  normalizeNextRoutePath,
+  resolveNextModule,
+  type NextRouteParams,
+} from './route-normalize.js';
+
+declare const __PROOFTRACE_NEXTJS_SDK_VERSION__: string | undefined;
+
+export const NEXTJS_SDK_NAME = '@prooftrace/sdk-nextjs';
+export const NEXTJS_SDK_VERSION: string =
+  typeof __PROOFTRACE_NEXTJS_SDK_VERSION__ === 'string'
+    ? __PROOFTRACE_NEXTJS_SDK_VERSION__
+    : '0.2.1';
+
+const VALID_REPLAY_MODES = new Set<ReplayMode>(['off', 'sample', 'on_error', 'always']);
+
+function parseReplayMode(raw: string | undefined): ReplayMode | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim() as ReplayMode;
+  return VALID_REPLAY_MODES.has(trimmed) ? trimmed : undefined;
+}
+
+function normalizeProxyPath(raw: string | undefined): string {
+  if (!raw) return '';
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+}
+
+export interface ProofTraceNextProviderProps
+  extends Omit<ProofTraceProviderProps, 'apiKey' | 'endpoint' | 'release'> {
+  /** Defaults to `process.env.NEXT_PUBLIC_PROOFTRACE_API_KEY`. */
+  apiKey?: string;
+  /**
+   * Explicit ingest endpoint. When omitted:
+   * 1. If `useProxy !== false` and a proxy path is configured (`proxyPath` or `NEXT_PUBLIC_PROOFTRACE_PROXY_PATH`),
+   *    routes via same-origin `${window.location.origin}${proxyPath}` to bypass ad-blockers & CORS.
+   * 2. Otherwise falls back to `process.env.NEXT_PUBLIC_PROOFTRACE_ENDPOINT` or `https://ingest.prooftrace.dev`.
+   */
+  endpoint?: string;
+  /** Same-origin proxy prefix configured in `withProofTrace()` (defaults to `NEXT_PUBLIC_PROOFTRACE_PROXY_PATH`). */
+  proxyPath?: string;
+  /** Whether to prefer the same-origin `withProofTrace` proxy when available (default `true`). */
+  useProxy?: boolean;
+  /** Defaults to `process.env.NEXT_PUBLIC_PROOFTRACE_RELEASE`. */
+  release?: string;
+  /** Shorthand for `config.replay.mode` (defaults to `NEXT_PUBLIC_PROOFTRACE_REPLAY_MODE` or `'on_error'`). */
+  replayMode?: ReplayMode;
+  /**
+   * Automatically normalize Next.js dynamic route segments (e.g. `/blog/launch` -> `/blog/[slug]`)
+   * via `usePathname()` + `useParams()` without calling `useSearchParams()` (preserves SSG/ISR).
+   * Defaults to `true`.
+   */
+  normalizeDynamicRoutes?: boolean;
+  /**
+   * Optional fallback UI to wrap children in a built-in `ProofTraceErrorBoundary`.
+   * Omit if you prefer mounting `<ProofTraceErrorBoundary>` explicitly.
+   */
+  errorBoundaryFallback?: ProofTraceErrorBoundaryProps['fallback'];
+}
+
+export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
+  apiKey,
+  endpoint,
+  proxyPath,
+  useProxy = true,
+  release,
+  replayMode,
+  normalizeDynamicRoutes = true,
+  errorBoundaryFallback,
+  config,
+  globalProperties,
+  autoTrackDeclarativeEvents = true,
+  children,
+  ...rest
+}) => {
+  // Static `process.env.NEXT_PUBLIC_*` reads so Webpack / Turbopack inline them into the client bundle
+  const envApiKey =
+    typeof process !== 'undefined' ? process.env.NEXT_PUBLIC_PROOFTRACE_API_KEY : undefined;
+  const envEndpoint =
+    typeof process !== 'undefined' ? process.env.NEXT_PUBLIC_PROOFTRACE_ENDPOINT : undefined;
+  const envProxyPath =
+    typeof process !== 'undefined' ? process.env.NEXT_PUBLIC_PROOFTRACE_PROXY_PATH : undefined;
+  const envRelease =
+    typeof process !== 'undefined' ? process.env.NEXT_PUBLIC_PROOFTRACE_RELEASE : undefined;
+  const envReplayMode =
+    typeof process !== 'undefined' ? process.env.NEXT_PUBLIC_PROOFTRACE_REPLAY_MODE : undefined;
+
+  // Deliberately avoids `useSearchParams()` so root `app/layout.tsx` remains SSG/ISR friendly without <Suspense>
+  const pathname = usePathname();
+  const params = useParams();
+
+  const routeSnapshotRef = useRef<{ pathname: string | null; params: NextRouteParams }>({
+    pathname,
+    params,
+  });
+  routeSnapshotRef.current = { pathname, params };
+
+  const resolvedApiKey = (apiKey ?? envApiKey ?? '').trim();
+  const resolvedRelease = (release ?? envRelease ?? '').trim() || undefined;
+  const resolvedProxy = normalizeProxyPath(proxyPath ?? envProxyPath);
+
+  const resolvedEndpoint = useMemo(() => {
+    if (endpoint?.trim()) return endpoint.trim();
+    if (useProxy && resolvedProxy && typeof window !== 'undefined' && window.location?.origin) {
+      return `${window.location.origin}${resolvedProxy}`;
+    }
+    return envEndpoint?.trim() || DEFAULT_INGEST_ENDPOINT;
+  }, [endpoint, useProxy, resolvedProxy, envEndpoint]);
+
+  const userRouteResolverRef = useRef(config?.lifecycle?.routeResolver);
+  userRouteResolverRef.current = config?.lifecycle?.routeResolver;
+
+  const mergedConfig = useMemo<Omit<TrackerConfig, 'apiKey' | 'endpoint' | 'release'>>(() => {
+    const effectiveReplayMode =
+      replayMode ?? config?.replay?.mode ?? parseReplayMode(envReplayMode) ?? 'on_error';
+
+    const nextRouteResolver = normalizeDynamicRoutes
+      ? (ctx: RouteResolverContext) => {
+          const custom = userRouteResolverRef.current?.(ctx);
+          if (custom) return custom;
+          const snap = routeSnapshotRef.current;
+          if (!snap.params || Object.keys(snap.params).length === 0) return null;
+          // Only apply active Next.js params when the pathname matches the active Next.js route
+          if (snap.pathname && snap.pathname !== ctx.pathname && snap.pathname !== ctx.normalizedPath) {
+            return null;
+          }
+          return resolveNextModule(ctx.normalizedPath, snap.params);
+        }
+      : config?.lifecycle?.routeResolver;
+
+    return {
+      ...config,
+      lifecycle: {
+        heartbeatIntervalMs: 30_000,
+        idleTimeoutMs: 60_000,
+        ...(config?.lifecycle ?? {}),
+        routeResolver: nextRouteResolver,
+      },
+      replay: {
+        maskAllInputs: true,
+        ...(config?.replay ?? {}),
+        enabled: config?.replay?.enabled ?? effectiveReplayMode !== 'off',
+        mode: effectiveReplayMode,
+      },
+    };
+  }, [config, replayMode, envReplayMode, normalizeDynamicRoutes]);
+
+  const mergedGlobalProps = useMemo(
+    () => ({
+      framework: 'nextjs',
+      ...(globalProperties ?? {}),
+    }),
+    [globalProperties]
+  );
+
+  const content =
+    errorBoundaryFallback !== undefined ? (
+      <ProofTraceErrorBoundary fallback={errorBoundaryFallback}>{children}</ProofTraceErrorBoundary>
+    ) : (
+      children
+    );
+
+  return (
+    <ProofTraceProvider
+      {...rest}
+      apiKey={resolvedApiKey}
+      endpoint={resolvedEndpoint}
+      release={resolvedRelease}
+      config={mergedConfig}
+      globalProperties={mergedGlobalProps}
+      autoTrackDeclarativeEvents={autoTrackDeclarativeEvents}
+    >
+      {content}
+    </ProofTraceProvider>
+  );
+};
+
+export {
+  ProofTraceContext,
+  ProofTraceProvider,
+  ProofTraceErrorBoundary,
+  TrackClick,
+  useProofTrace,
+  useTrack,
+  useTrackExposure,
+  useSubModule,
+  useProofTraceIdentity,
+  createTypedProofTraceHooks,
+  getActiveProofTraceTracker,
+  setActiveProofTraceTracker,
+} from '@prooftrace/sdk-react';
+export { normalizeNextRoutePath, resolveNextModule, type NextRouteParams };
+export type {
+  ApiActionInput,
+  BehaviorTracker,
+  ModuleResolution,
+  ProofTraceContextValue,
+  ProofTraceErrorBoundaryFallbackProps,
+  ProofTraceErrorBoundaryProps,
+  ProofTraceEventMap,
+  ProofTraceProviderProps,
+  ProofTraceUser,
+  RawTelemetryEvent,
+  ReplayMode,
+  TrackClickProps,
+  TrackExposureOptions,
+  TrackerConfig,
+  TrackerStateSnapshot,
+  UseTrackReturn,
+} from '@prooftrace/sdk-react';

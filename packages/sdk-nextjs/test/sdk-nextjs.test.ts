@@ -1,0 +1,329 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { BatchEnvelopeSchema } from '@prooftrace/protocol';
+import type { RawTelemetryEvent } from '@prooftrace/sdk-web';
+import { __resetProofTraceReactSingletonsForTests } from '../../sdk-react/src/singleton.js';
+
+let mockPathname = '/blog/ai-launch-2026';
+let mockParams: Record<string, string | string[] | undefined> = { slug: 'ai-launch-2026' };
+
+vi.mock('next/navigation', () => ({
+  usePathname: () => mockPathname,
+  useParams: () => mockParams,
+}));
+
+import {
+  ProofTraceNextProvider,
+  getActiveProofTraceTracker,
+  normalizeNextRoutePath,
+  useTrack,
+} from '../src/client.js';
+import { withProofTrace } from '../src/config.js';
+import {
+  createNextRequestErrorHandler,
+  createServerTracker,
+  extractTraceIdFromHeaders,
+} from '../src/server.js';
+
+describe('@prooftrace/sdk-nextjs route normalization', () => {
+  it('normalizes single, multi, URL-encoded, and catch-all Next.js dynamic routes', () => {
+    expect(normalizeNextRoutePath('/blog/ai-launch-2026', { slug: 'ai-launch-2026' })).toBe(
+      '/blog/[slug]'
+    );
+    expect(
+      normalizeNextRoutePath('/en-US/orders/ord_42', { locale: 'en-US', id: 'ord_42' })
+    ).toBe('/[locale]/orders/[id]');
+    expect(
+      normalizeNextRoutePath('/docs/sdk/nextjs/setup', { slug: ['sdk', 'nextjs', 'setup'] })
+    ).toBe('/docs/[...slug]');
+    expect(normalizeNextRoutePath('/pricing', {})).toBe('/pricing');
+    expect(normalizeNextRoutePath('/', {})).toBe('/');
+  });
+});
+
+describe('@prooftrace/sdk-nextjs/config (withProofTrace)', () => {
+  const origEnv = { ...process.env };
+
+  afterEach(() => {
+    process.env = { ...origEnv };
+  });
+
+  it('adds first-party proxy rewrite and injects NEXT_PUBLIC_PROOFTRACE_PROXY_PATH + git SHA release', async () => {
+    process.env.VERCEL_GIT_COMMIT_SHA = 'abcdef1234567890';
+    process.env.npm_package_name = 'official-site';
+
+    const wrapped = withProofTrace(
+      {
+        reactStrictMode: true,
+        async rewrites() {
+          return [{ source: '/old', destination: '/new' }];
+        },
+      },
+      {
+        proxyPath: '/__pt',
+        ingestEndpoint: 'https://ingest.prooftrace.dev/',
+      }
+    );
+
+    expect(wrapped.reactStrictMode).toBe(true);
+    expect(wrapped.env?.NEXT_PUBLIC_PROOFTRACE_PROXY_PATH).toBe('/__pt');
+    expect(wrapped.env?.NEXT_PUBLIC_PROOFTRACE_RELEASE).toBe('official-site@abcdef1');
+
+    const rules = await wrapped.rewrites!();
+    expect(Array.isArray(rules)).toBe(true);
+    expect(rules).toEqual([
+      { source: '/__pt/v1/:path*', destination: 'https://ingest.prooftrace.dev/v1/:path*' },
+      { source: '/old', destination: '/new' },
+    ]);
+  });
+
+  it('supports object-shaped rewrites, function-style nextConfig, and proxyPath: false', async () => {
+    const fnConfig = withProofTrace(
+      async () => ({
+        async rewrites() {
+          return {
+            beforeFiles: [{ source: '/a', destination: '/b' }],
+            afterFiles: [],
+            fallback: [],
+          };
+        },
+      }),
+      { proxyPath: 'ingest', ingestEndpoint: 'https://ingest.example.com', release: 'web@2.0.0' }
+    );
+
+    const resolved = await fnConfig('phase-production-build', {});
+    expect(resolved.env?.NEXT_PUBLIC_PROOFTRACE_PROXY_PATH).toBe('/ingest');
+    expect(resolved.env?.NEXT_PUBLIC_PROOFTRACE_RELEASE).toBe('web@2.0.0');
+    const rewritesObj = await resolved.rewrites!();
+    expect(rewritesObj).toEqual({
+      beforeFiles: [
+        { source: '/ingest/v1/:path*', destination: 'https://ingest.example.com/v1/:path*' },
+        { source: '/a', destination: '/b' },
+      ],
+      afterFiles: [],
+      fallback: [],
+    });
+
+    const noProxy = withProofTrace({ poweredByHeader: false }, { proxyPath: false });
+    expect(noProxy.rewrites).toBeUndefined();
+    expect(noProxy.env?.NEXT_PUBLIC_PROOFTRACE_PROXY_PATH).toBeUndefined();
+  });
+});
+
+describe('@prooftrace/sdk-nextjs/server', () => {
+  it('sends BatchEnvelopeSchema-valid custom events, identify, and instrumentation onRequestError payloads', async () => {
+    const sentPayloads: unknown[] = [];
+    const fetchSpy = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      sentPayloads.push(JSON.parse(String(init?.body ?? '{}')));
+      return new Response(JSON.stringify({ accepted: 1 }), { status: 202 });
+    });
+
+    const tracker = createServerTracker({
+      apiKey: 'pk_live_next_server_123',
+      endpoint: 'https://ingest.prooftrace.dev',
+      release: 'official-site@1.4.0',
+      fetchFn: fetchSpy as unknown as typeof fetch,
+    });
+
+    const trackRes = await tracker.track('lead_form_submitted', {
+      userId: 'lead_42',
+      url: 'https://site.example.com/contact?token=secret999&utm=home',
+      headers: {
+        traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',
+        referer: 'https://google.com/',
+      },
+      props: { company_size: '50-200', enterprise: true },
+    });
+
+    expect(trackRes).toEqual({ ok: true, status: 202 });
+    const parsedTrack = BatchEnvelopeSchema.safeParse(sentPayloads[0]);
+    expect(parsedTrack.success).toBe(true);
+    if (parsedTrack.success) {
+      expect(parsedTrack.data.api_key).toBe('pk_live_next_server_123');
+      expect(parsedTrack.data.context.user_id).toBe('lead_42');
+      expect(parsedTrack.data.events[0].event_name).toBe('lead_form_submitted');
+      expect(parsedTrack.data.events[0].trace_id).toBe('4bf92f3577b34da6a3ce929d0e0e4736');
+      expect(parsedTrack.data.events[0].url).toContain('token=%5BREDACTED%5D');
+      expect(parsedTrack.data.events[0].props).toMatchObject({
+        runtime: 'nextjs_server',
+        company_size: '50-200',
+        enterprise: true,
+      });
+    }
+
+    const idRes = await tracker.identify('user_77', 'anon_abc12345', { plan: 'pro' });
+    expect(idRes.ok).toBe(true);
+    const parsedId = BatchEnvelopeSchema.safeParse(sentPayloads[1]);
+    expect(parsedId.success).toBe(true);
+    if (parsedId.success) {
+      expect(parsedId.data.events[0].event_type).toBe('$identify');
+      expect(parsedId.data.events[0].props?.identified_user_id).toBe('user_77');
+    }
+
+    const onRequestError = createNextRequestErrorHandler({
+      apiKey: 'pk_live_next_server_123',
+      fetchFn: fetchSpy as unknown as typeof fetch,
+    });
+    const boom = Object.assign(new Error('DB connection refused'), { digest: 'DIGEST_991' });
+    await onRequestError(
+      boom,
+      {
+        path: '/pricing',
+        method: 'GET',
+        headers: { 'x-request-id': 'req_xyz_789' },
+      },
+      {
+        routerKind: 'App Router',
+        routePath: '/pricing',
+        routeType: 'render',
+      }
+    );
+
+    const parsedErr = BatchEnvelopeSchema.safeParse(sentPayloads[2]);
+    expect(parsedErr.success).toBe(true);
+    if (parsedErr.success) {
+      const ev = parsedErr.data.events[0];
+      expect(ev.event_type).toBe('$error');
+      expect(ev.event_name).toBe('$server_error');
+      expect(ev.trace_id).toBe('req_xyz_789');
+      expect(ev.error_message).toContain('DB connection refused');
+      expect(ev.props).toMatchObject({
+        router_kind: 'App Router',
+        route_path: '/pricing',
+        route_type: 'render',
+        digest: 'DIGEST_991',
+        http_method: 'GET',
+      });
+    }
+
+    expect(extractTraceIdFromHeaders(new Headers({ 'x-trace-id': 'tr_123' }))).toBe('tr_123');
+  });
+
+  it('skips cleanly when no apiKey is configured', async () => {
+    const fetchSpy = vi.fn();
+    const tracker = createServerTracker({
+      apiKey: '',
+      fetchFn: fetchSpy as unknown as typeof fetch,
+    });
+    const res = await tracker.track('noop_event');
+    expect(res.ok).toBe(false);
+    expect(res.skipped).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('@prooftrace/sdk-nextjs client (ProofTraceNextProvider)', () => {
+  const origEnv = { ...process.env };
+  let host: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 202,
+        headers: new Headers(),
+        text: async () => '',
+      })
+    );
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+    mockPathname = '/blog/ai-launch-2026';
+    mockParams = { slug: 'ai-launch-2026' };
+    window.history.replaceState({}, '', '/blog/ai-launch-2026');
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    __resetProofTraceReactSingletonsForTests();
+    host.remove();
+    localStorage.clear();
+    sessionStorage.clear();
+    process.env = { ...origEnv };
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('auto-reads NEXT_PUBLIC env vars, resolves first-party proxy endpoint, normalizes dynamic routes, and captures RSC clicks', async () => {
+    process.env.NEXT_PUBLIC_PROOFTRACE_API_KEY = 'pk_live_next_site_001';
+    process.env.NEXT_PUBLIC_PROOFTRACE_PROXY_PATH = '/__pt';
+    process.env.NEXT_PUBLIC_PROOFTRACE_RELEASE = 'marketing-site@3.1.0';
+    process.env.NEXT_PUBLIC_PROOFTRACE_REPLAY_MODE = 'off';
+
+    const emitted: RawTelemetryEvent[] = [];
+
+    function MarketingHero() {
+      const { track } = useTrack();
+      return React.createElement(
+        'div',
+        null,
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            'data-testid': 'rsc-cta',
+            'data-pt-event': 'hero_cta_click',
+            'data-pt-props': '{"position":"hero"}',
+          },
+          'Start Free'
+        ),
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            'data-testid': 'hook-cta',
+            onClick: () => track('book_demo_clicked', { source: 'blog' }),
+          },
+          'Book Demo'
+        )
+      );
+    }
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ProofTraceNextProvider,
+          {
+            config: { lifecycle: { heartbeatIntervalMs: 0 } },
+            onTrackerReady: (t) => {
+              t.onEvent((ev) => emitted.push(ev));
+            },
+          },
+          React.createElement(MarketingHero)
+        )
+      );
+    });
+
+    const tracker = getActiveProofTraceTracker()!;
+    expect(tracker).not.toBeNull();
+    expect(tracker.config.apiKey).toBe('pk_live_next_site_001');
+    expect(tracker.config.endpoint).toBe(`${window.location.origin}/__pt`);
+    expect(tracker.config.release).toBe('marketing-site@3.1.0');
+
+    // Dynamic Next.js route /blog/ai-launch-2026 is normalized to /blog/[slug]
+    expect(tracker.getCurrentModuleContext()).toMatchObject({
+      normalized_path: '/blog/[slug]',
+      module_group: 'blog',
+      module_key: 'blog-[slug]',
+    });
+
+    // Click RSC declarative CTA & client hook CTA
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="rsc-cta"]')!.click();
+      host.querySelector<HTMLButtonElement>('[data-testid="hook-cta"]')!.click();
+    });
+
+    const rscEv = emitted.find((e) => e.event_name === 'hero_cta_click');
+    expect(rscEv?.path).toBe('/blog/[slug]');
+    expect(rscEv?.props).toMatchObject({ framework: 'nextjs', position: 'hero' });
+
+    const hookEv = emitted.find((e) => e.event_name === 'book_demo_clicked');
+    expect(hookEv?.path).toBe('/blog/[slug]');
+    expect(hookEv?.props).toMatchObject({ framework: 'nextjs', source: 'blog' });
+  });
+});

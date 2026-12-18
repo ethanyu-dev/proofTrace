@@ -1,0 +1,61 @@
+{
+  "name": "@prooftrace/sdk-react",
+  "version": "0.2.1",
+  "description": "React Provider, hooks, typed custom event tracking, StrictMode-safe initialization, and ErrorBoundary for ProofTrace.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ethanyu-dev/proofTrace.git",
+    "directory": "packages/sdk-react"
+  },
+  "homepage": "https://github.com/ethanyu-dev/proofTrace#readme",
+  "bugs": {
+    "url": "https://github.com/ethanyu-dev/proofTrace/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "prooftrace",
+    "react",
+    "sdk",
+    "telemetry",
+    "session-replay",
+    "analytics",
+    "error-boundary"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup && tsc --emitDeclarationOnly",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@prooftrace/sdk-web": "workspace:*"
+  },
+  "peerDependencies": {
+    "react": ">=18.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
+}
