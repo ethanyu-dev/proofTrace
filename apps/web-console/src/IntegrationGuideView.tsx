@@ -10,6 +10,7 @@ import {
   Compass,
   Copy,
   FileCode2,
+  Layers,
   Lock,
   Plus,
   Settings,
@@ -23,9 +24,10 @@ import { HighlightedCode, type CodeLanguage } from './codeHighlight';
 import { ENV_META } from './projectMeta';
 import { buildProjectSettingsPath, ROUTES } from './routes';
 
-type GuideSection = 'quickstart' | 'html' | 'react' | 'custom-events' | 'verify';
+type GuideSection = 'quickstart' | 'html' | 'react' | 'nextjs' | 'custom-events' | 'verify';
 type PkgManager = 'pnpm' | 'npm' | 'yarn';
 type ReactCustomDemoTab = 'checkout' | 'exposure' | 'mutation';
+type NextCustomDemoTab = 'rsc' | 'client' | 'server';
 
 interface IntegrationGuideViewProps {
   projects: ProjectConfig[];
@@ -38,6 +40,7 @@ const VALID_SECTIONS: readonly GuideSection[] = [
   'quickstart',
   'html',
   'react',
+  'nextjs',
   'custom-events',
   'verify',
 ];
@@ -48,17 +51,24 @@ const NAV_ITEMS: Array<{
   shortDesc: string;
   icon: React.ComponentType<{ size?: number }>;
 }> = [
-  { key: 'quickstart', label: '接入流程总览', shortDesc: '新项目 4 步上线与自动采集能力', icon: Compass },
+  { key: 'quickstart', label: '接入流程总览', shortDesc: '新项目 4 步上线与 SDK 选型矩阵', icon: Compass },
   { key: 'html', label: '普通 HTML 接入', shortDesc: 'ESM CDN 零构建接入与纯 HTTP 上报', icon: FileCode2 },
-  { key: 'react', label: 'React 项目接入', shortDesc: '单例封装、ErrorBoundary 与登录打通', icon: Code2 },
-  { key: 'custom-events', label: '自定义事件配置', shortDesc: '命名规范、护栏限额、漏斗与语义目录', icon: SlidersHorizontal },
+  { key: 'react', label: 'React 项目接入', shortDesc: '@prooftrace/sdk-react 声明式 Provider 与 Hooks', icon: Code2 },
+  { key: 'nextjs', label: 'Next.js 项目接入', shortDesc: '@prooftrace/sdk-nextjs 同源代理、RSC 与服务端上报', icon: Layers },
+  { key: 'custom-events', label: '自定义事件配置', shortDesc: '类型安全 Hooks、护栏限额、漏斗与语义目录', icon: SlidersHorizontal },
   { key: 'verify', label: '脱敏与联调验收', shortDesc: '隐私屏蔽、白名单与上线检查清单', icon: ShieldCheck },
 ];
 
-const INSTALL_CMD: Record<PkgManager, string> = {
-  pnpm: 'pnpm add @prooftrace/sdk-web',
-  npm: 'npm install @prooftrace/sdk-web',
-  yarn: 'yarn add @prooftrace/sdk-web',
+const INSTALL_CMD_REACT: Record<PkgManager, string> = {
+  pnpm: 'pnpm add @prooftrace/sdk-react',
+  npm: 'npm install @prooftrace/sdk-react',
+  yarn: 'yarn add @prooftrace/sdk-react',
+};
+
+const INSTALL_CMD_NEXTJS: Record<PkgManager, string> = {
+  pnpm: 'pnpm add @prooftrace/sdk-nextjs',
+  npm: 'npm install @prooftrace/sdk-nextjs',
+  yarn: 'yarn add @prooftrace/sdk-nextjs',
 };
 
 const BUILTIN_EVENTS_TABLE = [
@@ -173,6 +183,7 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
   const [searchParams, setSearchParams] = useSearchParams();
   const [pkgManager, setPkgManager] = useState<PkgManager>('pnpm');
   const [reactCustomTab, setReactCustomTab] = useState<ReactCustomDemoTab>('checkout');
+  const [nextCustomTab, setNextCustomTab] = useState<NextCustomDemoTab>('rsc');
   const [copiedId, setCopiedId] = useState('');
 
   const rawSection = searchParams.get('section') as GuideSection | null;
@@ -261,7 +272,7 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
   // ==================== Code Snippets ====================
   const htmlEsmSnippet = `<!-- 建议放在 <head> 底部或 </body> 前；无需 Vite / Webpack 等构建工具 -->
 <script type="module">
-  // 生产环境可锁定版本，例如：https://esm.sh/@prooftrace/sdk-web@0.2.1
+  // 生产环境可锁定版本，例如：https://esm.sh/@prooftrace/sdk-web@0.3.0
   import { createTracker } from 'https://esm.sh/@prooftrace/sdk-web';
 
   const tracker = createTracker({
@@ -390,172 +401,309 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
   const reactEnvSnippet = `# .env.production (public_api_key 为公开上报密钥，靠 allowed_origins 与限流保护)
 VITE_PROOFTRACE_API_KEY=${snippetApiKey}
 VITE_PROOFTRACE_ENDPOINT=${ingestEndpoint}
-VITE_PROOFTRACE_REPLAY_MODE=${snippetReplayMode}
-# Next.js 项目请改用 NEXT_PUBLIC_PROOFTRACE_* 前缀`;
+VITE_PROOFTRACE_REPLAY_MODE=${snippetReplayMode}`;
 
-  const reactModuleSnippet = `// src/telemetry/prooftrace.ts
-import { createTracker, type BehaviorTracker, type ReplayMode } from '@prooftrace/sdk-web';
+  const reactProviderSnippet = `// src/App.tsx — 使用 @prooftrace/sdk-react 单点包裹（内置 StrictMode/HMR 防重、登录态同步与 data-pt-event 委托）
+import React from 'react';
+import {
+  ProofTraceProvider,
+  ProofTraceErrorBoundary,
+  type ReplayMode,
+} from '@prooftrace/sdk-react';
+import { useCurrentUser } from './auth';
+import { AppRoutes } from './routes';
 
-let trackerInstance: BehaviorTracker | null = null;
+export function App() {
+  const user = useCurrentUser();
+  const replayMode =
+    (import.meta.env.VITE_PROOFTRACE_REPLAY_MODE as ReplayMode) || '${snippetReplayMode}';
 
-export function getProofTrace(): BehaviorTracker | null {
-  return trackerInstance;
-}
-
-export function initProofTrace(): BehaviorTracker | null {
-  if (typeof window === 'undefined') return null;
-  if (trackerInstance) return trackerInstance;
-
-  const apiKey = import.meta.env.VITE_PROOFTRACE_API_KEY;
-  if (!apiKey) return null;
-
-  const replayMode = (import.meta.env.VITE_PROOFTRACE_REPLAY_MODE as ReplayMode) || '${snippetReplayMode}';
-
-  trackerInstance = createTracker({
-    apiKey,
-    endpoint: import.meta.env.VITE_PROOFTRACE_ENDPOINT || '${ingestEndpoint}',
-    release: '${snippetRelease}',
-    lifecycle: {
-      heartbeatIntervalMs: 30_000,
-      idleTimeoutMs: 60_000,
-      // 可选：将动态路由参数归一化为稳定模块，避免 /orders/1001 与 /orders/1002 拆散统计
-      routeResolver: ({ normalizedPath }) => {
-        if (/^\\/orders\\/[^/]+$/.test(normalizedPath)) {
-          return {
-            normalized_path: '/orders/:id',
-            module_group: 'orders',
-            module_key: 'order-detail',
-            module_label: '订单详情',
-          };
-        }
-        return null;
-      },
-    },
-    network: {
-      enabled: true,
-      slowThresholdMs: 2_000,
-      ignoreUrls: ['/health'],
-    },
-    replay: {
-      enabled: replayMode !== 'off',
-      mode: replayMode,
-      bufferWindowMs: 60_000,
-      postTriggerMs: 30_000,
-      triggerEvents: ['payment_failed', 'submit_order_failed'],
-      maskAllInputs: true,
-    },
-  });
-
-  trackerInstance.setGlobalProperties({
-    app_env: import.meta.env.MODE,
-  });
-
-  return trackerInstance;
-}
-
-export async function destroyProofTrace(reason = 'unmount'): Promise<void> {
-  if (!trackerInstance) return;
-  const current = trackerInstance;
-  trackerInstance = null;
-  await current.unmount(reason);
+  return (
+    <ProofTraceProvider
+      apiKey={import.meta.env.VITE_PROOFTRACE_API_KEY}
+      endpoint={import.meta.env.VITE_PROOFTRACE_ENDPOINT || '${ingestEndpoint}'}
+      release="${snippetRelease}"
+      // 传入 user 自动 identify()；退出登录变为 null 时自动 reset()，防止共用浏览器串号
+      user={
+        user
+          ? { id: user.id, traits: { display_name: user.name, role: user.role ?? 'member' } }
+          : null
+      }
+      globalProperties={{ app_env: import.meta.env.MODE }}
+      config={{
+        lifecycle: {
+          heartbeatIntervalMs: 30_000,
+          idleTimeoutMs: 60_000,
+          // 可选：将动态路由参数归一化为稳定模块，避免 /orders/1001 与 /orders/1002 拆散统计
+          routeResolver: ({ normalizedPath }) => {
+            if (/^\\/orders\\/[^/]+$/.test(normalizedPath)) {
+              return {
+                normalized_path: '/orders/:id',
+                module_group: 'orders',
+                module_key: 'order-detail',
+                module_label: '订单详情',
+              };
+            }
+            return null;
+          },
+        },
+        network: {
+          enabled: true,
+          slowThresholdMs: 2_000,
+          ignoreUrls: ['/health'],
+        },
+        replay: {
+          enabled: replayMode !== 'off',
+          mode: replayMode,
+          bufferWindowMs: 60_000,
+          postTriggerMs: 30_000,
+          triggerEvents: ['payment_failed', 'submit_order_failed'],
+          maskAllInputs: true,
+        },
+      }}
+    >
+      <ProofTraceErrorBoundary
+        fallback={({ reset }) => (
+          <div>
+            页面渲染异常，<button type="button" onClick={reset}>点击重试</button>
+          </div>
+        )}
+      >
+        <AppRoutes />
+      </ProofTraceErrorBoundary>
+    </ProofTraceProvider>
+  );
 }`;
 
-  const reactEntryAndAuthSnippet = `// 1) src/main.tsx — 在应用入口单点初始化（兼容 React 18/19 StrictMode，避免重复初始化）
-import React from 'react';
-import ReactDOM from 'react-dom/client';
-import { initProofTrace } from './telemetry/prooftrace';
-import { ProofTraceErrorBoundary } from './telemetry/ProofTraceErrorBoundary';
-import App from './App';
+  const reactComponentHooksSnippet = `// src/components/CheckoutPanel.tsx — 使用内置 Hooks 与声明式组件完成业务埋点
+import React, { useState } from 'react';
+import {
+  TrackClick,
+  useSubModule,
+  useTrack,
+  useTrackExposure,
+} from '@prooftrace/sdk-react';
 
-initProofTrace();
+export function CheckoutPanel({ planId, amount }: { planId: string; amount: number }) {
+  const { track, trackAndFlush } = useTrack();
+  const [activeTab, setActiveTab] = useState<'card' | 'invoice'>('card');
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <ProofTraceErrorBoundary>
-      <App />
-    </ProofTraceErrorBoundary>
-  </React.StrictMode>
-);
+  // 1) 同路由页内 Tab 切换自动上报 $subview 并切分停留耗时
+  useSubModule(activeTab);
 
-// 2) src/telemetry/ProofTraceErrorBoundary.tsx — 捕获 React 渲染异常并挂载到时间轴
-import React from 'react';
-import { getProofTrace } from './prooftrace';
+  // 2) 组件曝光埋点（内置 useRef 防重，安全兼容 React 18/19 StrictMode）
+  useTrackExposure('checkout_panel_viewed', { plan_id: planId, amount }, { key: planId });
 
-export class ProofTraceErrorBoundary extends React.Component<
-  { children: React.ReactNode },
-  { hasError: boolean }
-> {
-  state = { hasError: false };
+  // 3) 异步提交链路：下单 -> 成功立即 flush / 失败联动回溯录屏
+  const handleCheckout = async () => {
+    track('submit_order', { plan_id: planId, amount, tab: activeTab });
 
-  static getDerivedStateFromError() {
-    return { hasError: true };
-  }
-
-  componentDidCatch(error: Error, info: React.ErrorInfo) {
-    getProofTrace()?.captureException(error, {
-      component_stack: info.componentStack ?? '',
+    const res = await fetch('/api/checkout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId, amount }),
     });
-  }
+    const data = await res.json();
 
-  render() {
-    if (this.state.hasError) {
-      return <div>页面渲染异常，请刷新重试</div>;
+    if (res.ok) {
+      await trackAndFlush('payment_succeeded', { order_id: data.orderId, amount });
+    } else {
+      track('payment_failed', { error_code: String(data.code || res.status), amount });
     }
-    return this.props.children;
-  }
-}
+  };
 
-// 3) 登录态绑定与登出清理（如 AuthProvider 中）
-import { useEffect } from 'react';
-import { getProofTrace } from './telemetry/prooftrace';
+  return (
+    <section>
+      <div role="tablist">
+        <button type="button" onClick={() => setActiveTab('card')}>银行卡</button>
+        <button type="button" onClick={() => setActiveTab('invoice')}>企业发票</button>
+      </div>
 
-export function useProofTraceIdentity(user: { id: string; name: string; role?: string } | null) {
-  useEffect(() => {
-    if (!user?.id) return;
-    getProofTrace()?.identify(user.id, {
-      display_name: user.name,
-      role: user.role ?? 'member',
-    });
-  }, [user?.id, user?.name, user?.role]);
-}
+      {/* 4) 声明式点击埋点组件；或直接使用原生 data-pt-event 属性 */}
+      <TrackClick event="checkout_help_click" props={{ plan_id: planId }}>
+        <a href="/docs/billing">计费说明</a>
+      </TrackClick>
 
-// 退出登录回调中务必调用 reset()：
-export async function handleLogout(doLogout: () => Promise<void>) {
-  await getProofTrace()?.reset();
-  await doLogout();
+      <button type="button" onClick={() => void handleCheckout()}>
+        确认下单 (\${amount})
+      </button>
+    </section>
+  );
 }`;
 
-  const reactAdvancedSnippet = `// A. 同路由页内 <Tabs> 子模块耗时统计（如 Ant Design / Radix Tabs）
-<Tabs
-  activeKey={activeTab}
-  onChange={(nextKey) => {
-    setActiveTab(nextKey);
-    getProofTrace()?.setSubModule(nextKey); // 发射 $subview 并切分上一 Tab 停留耗时
-  }}
-/>
+  const reactAdvancedSnippet = `// A. AuthProvider 在 ProofTraceProvider 内层时，用 useProofTraceIdentity 同步登录态
+import { useProofTraceIdentity } from '@prooftrace/sdk-react';
 
-// B. Next.js App Router 客户端初始化（src/components/TelemetryProvider.tsx）
-'use client';
-import { useEffect } from 'react';
-import { initProofTrace } from '@/telemetry/prooftrace';
-
-export function TelemetryProvider() {
-  useEffect(() => {
-    initProofTrace();
-  }, []);
+export function AuthTelemetrySync({ user }: { user: { id: string; name: string; role?: string } | null }) {
+  // 登录后自动 identify()，退出登录 user 变为 null 时自动 reset()
+  useProofTraceIdentity(
+    user ? { id: user.id, traits: { display_name: user.name, role: user.role ?? 'member' } } : null
+  );
   return null;
 }
 
+// B. 在组件树外（如 axios / fetch 拦截器、Redux 中间件）获取活跃单例
+import { getActiveProofTraceTracker } from '@prooftrace/sdk-react';
+
+getActiveProofTraceTracker()?.trackApiAction({
+  method: 'POST',
+  apiPath: '/api/v1/orders',
+  durationMs: 320,
+  httpStatus: 200,
+  bizSuccess: true,
+  isMutation: true,
+});
+
 // C. Wujie / qiankun 微前端场景（子应用零改动宿主即可录制完整 ShadowRoot 画面）
-// 1. 子应用 lifecycle.routerBasename: '/product-ops' 剥离微前端前缀
-// 2. 子应用卸载钩子（window.__WUJIE_UNMOUNT）调用 await destroyProofTrace('wujie_unmount')
+// 1. 子应用传入 config={{ lifecycle: { routerBasename: '/product-ops' } }} 剥离微前端前缀
+// 2. 子应用卸载钩子（window.__WUJIE_UNMOUNT）卸载 React Root 时，ProofTraceProvider 会自动清理
 // 3. 宿主应用可选 1 行桥接以共享单一 rrweb 实例：
 //    import { installHostReplayBridge } from '@prooftrace/sdk-web';
 //    installHostReplayBridge({ maskAllInputs: true });`;
 
-  const reactEventHookSnippet = `// src/telemetry/useProofTrace.ts — 集中声明业务事件契约，编译期防拼写错误与动态事件名
-import { useCallback } from 'react';
-import { getProofTrace } from './prooftrace';
+  const nextjsEnvSnippet = `# .env.production
+# 浏览器端公开上报 Key（靠 allowed_origins 与限流保护）
+NEXT_PUBLIC_PROOFTRACE_API_KEY=${snippetApiKey}
+NEXT_PUBLIC_PROOFTRACE_REPLAY_MODE=${snippetReplayMode}
+
+# withProofTrace 同源代理目标地址 & 服务端上报地址（无需暴露给前端或可与上面一致）
+PROOFTRACE_INGEST_ENDPOINT=${ingestEndpoint}
+# 若服务端需要使用独立 Key，可额外设置 PROOFTRACE_API_KEY（默认自动回退到 NEXT_PUBLIC_PROOFTRACE_API_KEY）`;
+
+  const nextjsConfigSnippet = `// next.config.ts — 一行开启同源反代 /__pt（绕过 AdBlocker 与跨域预检）并自动注入 Git Release
+import type { NextConfig } from 'next';
+import { withProofTrace } from '@prooftrace/sdk-nextjs/config';
+
+const nextConfig: NextConfig = {
+  // 你原有的 Next.js 配置（含自定义 rewrites 会自动安全合并）
+};
+
+export default withProofTrace(nextConfig, {
+  proxyPath: '/__pt',
+  // ingestEndpoint 默认读取 process.env.PROOFTRACE_INGEST_ENDPOINT
+  // release 默认自动读取 VERCEL_GIT_COMMIT_SHA / RAILWAY_GIT_COMMIT_SHA / GITHUB_SHA
+});`;
+
+  const nextjsLayoutSnippet = `// app/layout.tsx — 根布局 1 行挂载（零 'use client' 污染，保持 SSG / ISR 静态优化）
+import type { ReactNode } from 'react';
+import { ProofTraceNextProvider } from '@prooftrace/sdk-nextjs';
+
+export default function RootLayout({ children }: { children: ReactNode }) {
+  return (
+    <html lang="zh-CN">
+      <body>
+        {/* 自动读取 NEXT_PUBLIC_PROOFTRACE_*、优先走 /__pt 同源代理、自动归一化 [slug] 动态路由 */}
+        <ProofTraceNextProvider
+          globalProperties={{ site: '${slugifyReleaseName(selectedProject?.name ?? 'official-site')}' }}
+          config={{
+            replay: {
+              triggerEvents: ['lead_submit_failed', 'payment_failed'],
+            },
+          }}
+        >
+          {children}
+        </ProofTraceNextProvider>
+      </body>
+    </html>
+  );
+}`;
+
+  const nextjsRscSnippet = `// app/pricing/page.tsx — 纯 React Server Component（零客户端 JS 体积，点击事件由 Provider 自动委托上报）
+export default async function PricingPage() {
+  return (
+    <main>
+      <h1>选择适合你的方案</h1>
+      {/* 无需加 'use client'：Provider 已在根布局监听带 data-pt-event 的点击 */}
+      <a
+        href="/contact"
+        data-pt-event="hero_cta_click"
+        data-pt-prop-position="pricing_top"
+        data-pt-prop-plan="pro"
+        data-pt-prop-price="99"
+      >
+        预约企业演示
+      </a>
+
+      {/* 也可以直接传 JSON 格式的 data-pt-props */}
+      <button
+        type="button"
+        data-pt-event="download_whitepaper"
+        data-pt-props='{"doc":"architecture_2026","lang":"zh"}'
+      >
+        下载技术白皮书
+      </button>
+    </main>
+  );
+}`;
+
+  const nextjsClientSnippet = `// src/telemetry/events.ts — 官网自定义事件契约（与 Client Component 强类型联动）
+import { createTypedProofTraceHooks } from '@prooftrace/sdk-nextjs';
+
+export interface SiteEventMap {
+  hero_cta_click: { position: string; plan: string };
+  demo_form_submitted: { company_size: string; source: string };
+  pricing_section_viewed: { billing_cycle: 'monthly' | 'annual' };
+}
+
+export const { useTrack, useTrackExposure, TrackClick } =
+  createTypedProofTraceHooks<SiteEventMap>();
+
+// app/components/DemoForm.tsx
+'use client';
+import React from 'react';
+import { useTrack, useTrackExposure } from '@/telemetry/events';
+
+export function DemoForm() {
+  const { trackAndFlush } = useTrack();
+  useTrackExposure('pricing_section_viewed', { billing_cycle: 'annual' });
+
+  const onSubmit = async (companySize: string) => {
+    await trackAndFlush('demo_form_submitted', {
+      company_size: companySize,
+      source: 'landing_page',
+    });
+  };
+
+  return <button type="button" onClick={() => void onSubmit('50-200')}>提交预约</button>;
+}`;
+
+  const nextjsServerSnippet = `// app/actions/lead.ts — Server Action / Route Handler 服务端埋点（零 DOM 依赖，Node & Edge 通用）
+'use server';
+
+import { headers } from 'next/headers';
+import { trackServerEvent } from '@prooftrace/sdk-nextjs/server';
+
+export async function submitEnterpriseLead(input: { email: string; company: string; seats: number }) {
+  const reqHeaders = await headers();
+  // ... 校验并写入 CRM / 数据库
+
+  // 自动提取 traceparent / x-request-id，并读取 PROOFTRACE_INGEST_ENDPOINT + API Key
+  await trackServerEvent('lead_created_server', {
+    path: '/contact',
+    headers: reqHeaders,
+    props: {
+      company: input.company,
+      seats: input.seats,
+      channel: 'nextjs_server_action',
+    },
+  });
+
+  return { ok: true };
+}`;
+
+  const nextjsInstrumentationSnippet = `// instrumentation.ts（项目根目录或 src/instrumentation.ts）
+// Next.js 15+ 自动捕获 SSR 渲染、Route Handler、Server Action 与 Middleware 未处理异常
+import { createNextRequestErrorHandler } from '@prooftrace/sdk-nextjs/server';
+
+export const onRequestError = createNextRequestErrorHandler({
+  globalProperties: {
+    site: '${slugifyReleaseName(selectedProject?.name ?? 'official-site')}',
+  },
+});`;
+
+  const reactEventHookSnippet = `// src/telemetry/events.ts — 使用 SDK 内置工厂集中声明业务事件契约（编译期防拼写与动态事件名）
+import { createTypedProofTraceHooks } from '@prooftrace/sdk-react';
+// Next.js 项目可直接改为：from '@prooftrace/sdk-nextjs'
 
 export interface AppEventMap {
   select_plan: { plan_id: 'starter' | 'pro' | 'enterprise'; price_usd: number; is_annual: boolean };
@@ -567,32 +715,12 @@ export interface AppEventMap {
   pricing_rule_saved: { rule_id: string; tier_count: number };
 }
 
-export function useProofTraceTrack() {
-  const track = useCallback(
-    <K extends keyof AppEventMap>(eventName: K, props: AppEventMap[K]) => {
-      getProofTrace()?.track(eventName, props);
-    },
-    []
-  );
-
-  const trackAndFlush = useCallback(
-    async <K extends keyof AppEventMap>(eventName: K, props: AppEventMap[K]) => {
-      getProofTrace()?.track(eventName, props);
-      await getProofTrace()?.flush();
-    },
-    []
-  );
-
-  const setSubModule = useCallback((subModule: string) => {
-    getProofTrace()?.setSubModule(subModule);
-  }, []);
-
-  return { track, trackAndFlush, setSubModule };
-}`;
+export const { useTrack, useTrackExposure, TrackClick } =
+  createTypedProofTraceHooks<AppEventMap>();`;
 
   const reactCustomCheckoutSnippet = `// src/components/PricingCheckoutCard.tsx — 点击、表单提交、异步支付结果 & 回溯录屏联动
 import React, { useState } from 'react';
-import { useProofTraceTrack } from '@/telemetry/useProofTrace';
+import { useTrack } from '@/telemetry/events';
 
 const PLANS = [
   { id: 'starter', name: 'Starter', price: 29 },
@@ -600,7 +728,7 @@ const PLANS = [
 ] as const;
 
 export function PricingCheckoutCard() {
-  const { track, trackAndFlush } = useProofTraceTrack();
+  const { track, trackAndFlush } = useTrack();
   const [plan, setPlan] = useState<(typeof PLANS)[number]>(PLANS[1]);
   const [coupon, setCoupon] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -682,9 +810,9 @@ export function PricingCheckoutCard() {
   );
 }`;
 
-  const reactCustomExposureSnippet = `// src/components/UpgradeModal.tsx — 弹窗/模块曝光埋点（防止 render 重复与 StrictMode 双发）
-import React, { useEffect, useRef } from 'react';
-import { useProofTraceTrack } from '@/telemetry/useProofTrace';
+  const reactCustomExposureSnippet = `// src/components/UpgradeModal.tsx — 弹窗/模块曝光埋点（内置 StrictMode 防双发）
+import React from 'react';
+import { useTrack, useTrackExposure } from '@/telemetry/events';
 
 interface UpgradeModalProps {
   open: boolean;
@@ -694,23 +822,14 @@ interface UpgradeModalProps {
 }
 
 export function UpgradeModal({ open, source, currentPlan, onUpgrade }: UpgradeModalProps) {
-  const { track } = useProofTraceTrack();
-  // 用 ref 锁住单次打开周期，避免 React 18/19 StrictMode 下 useEffect 双执行导致双倍曝光
-  const reportedOpenRef = useRef(false);
+  const { track } = useTrack();
 
-  useEffect(() => {
-    if (!open) {
-      reportedOpenRef.current = false;
-      return;
-    }
-    if (reportedOpenRef.current) return;
-    reportedOpenRef.current = true;
-
-    track('upgrade_modal_viewed', {
-      source,
-      current_plan: currentPlan,
-    });
-  }, [open, source, currentPlan, track]);
+  // useTrackExposure 内置 useRef 防重：每次从关闭变为打开只上报一次，安全兼容 React 18/19 StrictMode
+  useTrackExposure(
+    'upgrade_modal_viewed',
+    { source, current_plan: currentPlan },
+    { enabled: open, key: source }
+  );
 
   if (!open) return null;
 
@@ -732,11 +851,10 @@ export function UpgradeModal({ open, source, currentPlan, onUpgrade }: UpgradeMo
 
   const reactCustomMutationSnippet = `// src/hooks/useSavePricingRule.ts — React 写操作耗时 + HTTP 200 业务错误 + 成功自定义事件
 import { useCallback, useState } from 'react';
-import { getProofTrace } from '@/telemetry/prooftrace';
-import { useProofTraceTrack } from '@/telemetry/useProofTrace';
+import { useTrack } from '@/telemetry/events';
 
 export function useSavePricingRule() {
-  const { track } = useProofTraceTrack();
+  const { track, trackApiAction } = useTrack();
   const [saving, setSaving] = useState(false);
 
   const saveRule = useCallback(
@@ -753,7 +871,7 @@ export function useSavePricingRule() {
         const bizSuccess = res.ok && !body.error && (body.code === undefined || body.code < 400);
 
         // 1) 上报结构化写操作 $api_action（自动驱动「停留与耗时」中的首写耗时 & 写错误率）
-        getProofTrace()?.trackApiAction({
+        trackApiAction({
           method: 'POST',
           apiPath: '/api/v1/pricing/rules',
           durationMs: Date.now() - startedAt,
@@ -780,89 +898,60 @@ export function useSavePricingRule() {
         setSaving(false);
       }
     },
-    [track]
+    [track, trackApiAction]
   );
 
   return { saveRule, saving };
 }`;
 
-  const reactQuickCustomEventSnippet = `// src/components/CheckoutButton.tsx — 在 React 业务组件中直接上报自定义事件
-import React from 'react';
-import { getProofTrace } from '@/telemetry/prooftrace';
+  const customEventTrackSnippet = `import { useTrack } from '@prooftrace/sdk-react'; // Next.js 可从 '@prooftrace/sdk-nextjs' 引入
 
-export function CheckoutButton({ planId, amount }: { planId: string; amount: number }) {
-  const handleClick = async () => {
-    const tracker = getProofTrace();
-    // 1. 点击下单时上报自定义事件（无需在控制台预先建表）
-    tracker?.track('submit_order', {
-      plan_id: planId,
-      amount,
-    });
-
-    const res = await fetch('/api/checkout', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ planId, amount }),
-    });
-    const data = await res.json();
-
-    if (res.ok) {
-      tracker?.track('payment_succeeded', { order_id: data.orderId, amount });
-      // 若下一步会立即跳转外链或整页刷新，可调用 flush() 确保事件发出
-      await tracker?.flush();
-    } else {
-      tracker?.track('payment_failed', { error_code: String(data.code || res.status), amount });
-    }
-  };
-
-  return (
-    <button type="button" onClick={() => void handleClick()}>
-      确认下单 (\${amount})
-    </button>
-  );
-}`;
-
-  const customEventTrackSnippet = `import { getProofTrace } from '@/telemetry/prooftrace';
+const { track, trackAndFlush } = useTrack();
 
 // 1. 业务关键转化事件（无需在控制台预建表，首次上报即自动收录到项目事件目录）
-getProofTrace()?.track('select_plan', {
+track('select_plan', {
   plan_id: 'pro',            // 字符串 -> props_str['plan_id']
   price_usd: 99,             // 数值   -> props_num['price_usd']
   is_annual: true,           // 布尔   -> props_str['is_annual']='true' 且 props_num['is_annual']=1
 });
 
 // 2. 表单提交 / 订单支付事件（可与「转化漏斗」模板或自定义漏斗直接串联）
-getProofTrace()?.track('submit_order', {
+track('submit_order', {
   plan_id: 'pro',
   coupon_used: Boolean(couponCode),
   amount: 99,
 });
 
-getProofTrace()?.track('payment_succeeded', {
+// 3. 页面跳转或支付完成后若马上离开当前页，调用 trackAndFlush 确保立即落盘
+await trackAndFlush('payment_succeeded', {
   order_id: order.id,        // 动态 ID 放在 props，绝对不要拼进 event_name！
   payment_method: 'card',
   amount: 99,
-});
-
-// 3. 页面跳转或表单提交后若马上离开当前页，可手动 flush 确保立即发出
-await getProofTrace()?.flush();`;
+});`;
 
   const customEventAdvancedSnippet = `// 1. 在 on_error 省成本模式下，指定关键业务事件自动触发回溯录屏（前 60s + 后 30s）
-createTracker({
-  apiKey: '${snippetApiKey}',
-  endpoint: '${ingestEndpoint}',
-  replay: {
-    mode: 'on_error',
-    bufferWindowMs: 60_000,
-    postTriggerMs: 30_000,
-    triggerEvents: ['payment_failed', 'checkout_blocked', 'export_timeout'],
-    maskAllInputs: true,
-  },
-});
+<ProofTraceProvider
+  apiKey="${snippetApiKey}"
+  endpoint="${ingestEndpoint}"
+  config={{
+    replay: {
+      mode: 'on_error',
+      bufferWindowMs: 60_000,
+      postTriggerMs: 30_000,
+      triggerEvents: ['payment_failed', 'checkout_blocked', 'export_timeout'],
+      maskAllInputs: true,
+    },
+  }}
+  globalProperties={{ brand: 'novita', run_env: 'prod' }}
+>
+  {children}
+</ProofTraceProvider>
 
 // 2. 统一在请求封装层上报写操作与 HTTP 200 业务错误（自动产出 $api_action）
+import { getActiveProofTraceTracker } from '@prooftrace/sdk-react';
+
 const startedAt = Date.now();
-getProofTrace()?.trackApiAction({
+getActiveProofTraceTracker()?.trackApiAction({
   method: 'POST',
   apiPath: '/api/v1/pricing/rules',
   durationMs: Date.now() - startedAt,
@@ -875,13 +964,6 @@ getProofTrace()?.trackApiAction({
   entityType: 'pricing_rule',
   entityId: 'rule_42',
   traceId: response.headers.get('x-request-id') || undefined,
-});
-
-// 3. 全局业务上下文（一次注入，后续所有事件自动携带，便于按品牌/租户/角色对比分析）
-getProofTrace()?.setGlobalProperties({
-  brand: 'novita',
-  run_env: 'prod',
-  runtime_mode: 'standalone',
 });`;
 
   const semanticCatalogSnippet = `curl -X PUT '${consoleOrigin}/api/projects/${snippetProjectId}/catalog' \\
@@ -932,7 +1014,7 @@ getProofTrace()?.setGlobalProperties({
         <div>
           <h1 className="v-page-title">接入说明</h1>
           <p className="v-page-subtitle">
-            后续新项目接入 ProofTrace 的完整指引，涵盖普通 HTML、React 应用、自定义事件配置与上线联调验收
+            后续新项目接入 ProofTrace 的完整指引，涵盖普通 HTML、React、Next.js 官网与全栈应用、自定义事件配置与上线联调验收
           </p>
         </div>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -1061,7 +1143,11 @@ getProofTrace()?.setGlobalProperties({
               <section className="g-card">
                 <div className="v-card-head">
                   <span className="v-card-title">新项目接入四步走</span>
-                  <span className="g-badge g-badge-blue geist-mono">@prooftrace/sdk-web</span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span className="g-badge g-badge-gray geist-mono">@prooftrace/sdk-web</span>
+                    <span className="g-badge g-badge-blue geist-mono">@prooftrace/sdk-react</span>
+                    <span className="g-badge g-badge-purple geist-mono">@prooftrace/sdk-nextjs</span>
+                  </div>
                 </div>
                 <div className="v-card-body v-guide-stack">
                   <div className="v-guide-steps-grid">
@@ -1078,11 +1164,11 @@ getProofTrace()?.setGlobalProperties({
 
                     <div className="v-guide-step-card">
                       <div className="v-guide-step-num geist-mono">02</div>
-                      <div className="v-guide-step-title">引入 SDK 并初始化</div>
+                      <div className="v-guide-step-title">按技术栈选择专用 SDK</div>
                       <p className="v-guide-text">
-                        静态页 / 多页站点可直接通过 ESM CDN 的 <code className="geist-mono">&lt;script type="module"&gt;</code>{' '}
-                        零构建引入；React / Vite / Next.js 项目安装 npm 包{' '}
-                        <code className="geist-mono">@prooftrace/sdk-web</code> 单点初始化。
+                        静态页 / 多页站点直接用 ESM CDN 引入 <code className="geist-mono">@prooftrace/sdk-web</code>；
+                        React SPA 安装 <code className="geist-mono">@prooftrace/sdk-react</code>；
+                        Next.js 官网与全栈应用安装 <code className="geist-mono">@prooftrace/sdk-nextjs</code>（含同源反代与服务端上报）。
                       </p>
                     </div>
 
@@ -1090,9 +1176,10 @@ getProofTrace()?.setGlobalProperties({
                       <div className="v-guide-step-num geist-mono">03</div>
                       <div className="v-guide-step-title">绑定身份与自定义埋点</div>
                       <p className="v-guide-text">
-                        用户登录后调用 <code className="geist-mono">tracker.identify(userId)</code> 零 UPDATE
-                        打通历史匿名行为，登出调用 <code className="geist-mono">await tracker.reset()</code>；在关键操作处用{' '}
-                        <code className="geist-mono">tracker.track()</code> 上报业务事件。
+                        React / Next.js 直接向 Provider 传 <code className="geist-mono">user</code> 自动同步{' '}
+                        <code className="geist-mono">identify / reset</code>；业务埋点用{' '}
+                        <code className="geist-mono">useTrack()</code>、<code className="geist-mono">data-pt-event</code> 或{' '}
+                        <code className="geist-mono">trackServerEvent()</code>。
                       </p>
                     </div>
 
@@ -1100,8 +1187,9 @@ getProofTrace()?.setGlobalProperties({
                       <div className="v-guide-step-num geist-mono">04</div>
                       <div className="v-guide-step-title">验收数据并配置漏斗</div>
                       <p className="v-guide-text">
-                        在浏览器 Network 面板确认 <code className="geist-mono">POST /v1/e</code> 返回{' '}
-                        <code className="geist-mono">202</code>，回到控制台「会话回放」查看时间轴与画面，在「漏斗与旅程」直接勾选自定义事件建立漏斗。
+                        在浏览器 Network 面板确认 <code className="geist-mono">POST /v1/e</code>（或同源{' '}
+                        <code className="geist-mono">/__pt/v1/e</code>）返回{' '}
+                        <code className="geist-mono">202</code>，回到控制台「会话回放」与「漏斗与旅程」核对事件与画面。
                       </p>
                     </div>
                   </div>
@@ -1120,6 +1208,13 @@ getProofTrace()?.setGlobalProperties({
                       onClick={() => setSection('react')}
                     >
                       <Code2 size={13} /> React 项目接入 <ArrowRight size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="g-btn"
+                      onClick={() => setSection('nextjs')}
+                    >
+                      <Layers size={13} /> Next.js 项目接入 <ArrowRight size={12} />
                     </button>
                     <button
                       type="button"
@@ -1283,7 +1378,7 @@ getProofTrace()?.setGlobalProperties({
             <>
               <section className="g-card">
                 <div className="v-card-head">
-                  <span className="v-card-title">Step 1：安装 SDK 与配置环境变量</span>
+                  <span className="v-card-title">Step 1：安装 @prooftrace/sdk-react 与配置环境变量</span>
                   <div className="g-segmented" role="group" aria-label="选择包管理器">
                     {(['pnpm', 'npm', 'yarn'] as PkgManager[]).map((pm) => (
                       <button
@@ -1298,11 +1393,18 @@ getProofTrace()?.setGlobalProperties({
                   </div>
                 </div>
                 <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    Vite / CRA / React Router SPA 推荐直接安装{' '}
+                    <code className="geist-mono">@prooftrace/sdk-react</code>（自动依赖{' '}
+                    <code className="geist-mono">@prooftrace/sdk-web</code>），开箱内置 StrictMode 单例防重、
+                    <code className="geist-mono">ProofTraceErrorBoundary</code>、声明式{' '}
+                    <code className="geist-mono">data-pt-event</code> 点击委托与类型安全 Hooks。
+                  </p>
                   <CodeBlock
                     id="react-install"
                     title="Terminal"
                     lang="bash"
-                    code={INSTALL_CMD[pkgManager]}
+                    code={INSTALL_CMD_REACT[pkgManager]}
                     copiedId={copiedId}
                     onCopy={copyText}
                   />
@@ -1316,8 +1418,17 @@ getProofTrace()?.setGlobalProperties({
                   />
                   <div className="v-callout">
                     <span>
-                      <strong>安全边界提醒：</strong>前端仅注入项目的公开上报密钥（<code className="geist-mono">pk_test_*</code> /{' '}
-                      <code className="geist-mono">pk_live_*</code>）；切勿将个人 MCP 令牌（<code className="geist-mono">pt_pat_*</code>）写入前端代码。
+                      <strong>Next.js 项目提示：</strong>若项目使用 Next.js App Router / Pages Router，请前往{' '}
+                      <button
+                        type="button"
+                        className="v-inline-link"
+                        style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer' }}
+                        onClick={() => setSection('nextjs')}
+                      >
+                        Next.js 项目接入
+                      </button>{' '}
+                      使用专用的 <code className="geist-mono">@prooftrace/sdk-nextjs</code>（含同源反代与服务端上报）。
+                      另外切勿将个人 MCP 令牌（<code className="geist-mono">pt_pat_*</code>）写入前端代码。
                     </span>
                   </div>
                 </div>
@@ -1325,41 +1436,21 @@ getProofTrace()?.setGlobalProperties({
 
               <section className="g-card">
                 <div className="v-card-head">
-                  <span className="v-card-title">Step 2：创建单点初始化模块</span>
-                  <span className="g-badge g-badge-blue geist-mono">TypeScript</span>
+                  <span className="v-card-title">Step 2：挂载 ProofTraceProvider 与 ErrorBoundary</span>
+                  <span className="g-badge g-badge-blue geist-mono">StrictMode &amp; HMR 安全</span>
                 </div>
                 <div className="v-card-body v-guide-stack">
                   <p className="v-guide-text">
-                    推荐将 Tracker 收敛到独立的单例模块 <code className="geist-mono">src/telemetry/prooftrace.ts</code>：
-                    既能避免 React 18/19 <code className="geist-mono">StrictMode</code> 开发模式下重复挂载产生双倍{' '}
-                    <code className="geist-mono">$pageview</code> 或重复录屏，也方便在请求封装、路由和业务组件中按需调用。
+                    无需手写单例模块或自定义 ErrorBoundary：在根组件包裹{' '}
+                    <code className="geist-mono">&lt;ProofTraceProvider&gt;</code>，传入{' '}
+                    <code className="geist-mono">user</code> 即可自动打通 <code className="geist-mono">identify()</code> 与登出{' '}
+                    <code className="geist-mono">reset()</code>，并自动监听 SPA 路由跳转与页面渲染异常。
                   </p>
                   <CodeBlock
-                    id="react-module"
-                    title="src/telemetry/prooftrace.ts"
-                    lang="ts"
-                    code={reactModuleSnippet}
-                    copiedId={copiedId}
-                    onCopy={copyText}
-                  />
-                </div>
-              </section>
-
-              <section className="g-card">
-                <div className="v-card-head">
-                  <span className="v-card-title">Step 3：入口挂载、ErrorBoundary 与登录态打通</span>
-                </div>
-                <div className="v-card-body v-guide-stack">
-                  <p className="v-guide-text">
-                    SDK 会自动监听 <code className="geist-mono">history.pushState</code> /{' '}
-                    <code className="geist-mono">popstate</code>（天然兼容 React Router、TanStack Router 等 SPA 路由），无需手工监听每次路由跳转。
-                    只需补充入口初始化、渲染异常兜底与登录态绑定：
-                  </p>
-                  <CodeBlock
-                    id="react-entry"
-                    title="main.tsx & Auth / ErrorBoundary"
+                    id="react-provider"
+                    title="src/App.tsx"
                     lang="tsx"
-                    code={reactEntryAndAuthSnippet}
+                    code={reactProviderSnippet}
                     copiedId={copiedId}
                     onCopy={copyText}
                   />
@@ -1368,26 +1459,27 @@ getProofTrace()?.setGlobalProperties({
 
               <section className="g-card">
                 <div className="v-card-head">
-                  <span className="v-card-title">Step 4：在 React 组件中上报自定义事件</span>
+                  <span className="v-card-title">Step 3：在业务组件中使用 Hooks 上报事件与子模块</span>
                   <button
                     type="button"
                     className="g-btn g-btn-sm"
                     onClick={() => setSection('custom-events')}
                   >
-                    更多 React 埋点示范与规范 <ArrowRight size={12} />
+                    强类型契约与更多示范 <ArrowRight size={12} />
                   </button>
                 </div>
                 <div className="v-card-body v-guide-stack">
                   <p className="v-guide-text">
-                    在点击回调、表单提交或异步请求完成后直接调用 <code className="geist-mono">getProofTrace()?.track(eventName, props)</code>{' '}
-                    即可自动上报并收录到项目事件目录。注意<strong>不要在组件渲染（render）主体中直接调用</strong>，曝光类事件应放入{' '}
-                    <code className="geist-mono">useEffect</code> 并配合 <code className="geist-mono">useRef</code> 防重。
+                    组件内通过 <code className="geist-mono">useTrack()</code> 上报点击与异步结果，用{' '}
+                    <code className="geist-mono">useTrackExposure()</code> 安全上报弹窗/模块曝光（内置防重），用{' '}
+                    <code className="geist-mono">useSubModule()</code> 切分页内 Tab 停留时长，或用{' '}
+                    <code className="geist-mono">&lt;TrackClick&gt;</code> / <code className="geist-mono">data-pt-event</code> 声明式埋点。
                   </p>
                   <CodeBlock
-                    id="react-custom-quick"
-                    title="src/components/CheckoutButton.tsx"
+                    id="react-hooks"
+                    title="src/components/CheckoutPanel.tsx"
                     lang="tsx"
-                    code={reactQuickCustomEventSnippet}
+                    code={reactComponentHooksSnippet}
                     copiedId={copiedId}
                     onCopy={copyText}
                   />
@@ -1396,14 +1488,208 @@ getProofTrace()?.setGlobalProperties({
 
               <section className="g-card">
                 <div className="v-card-head">
-                  <span className="v-card-title">进阶场景：页内 Tabs、Next.js (SSR) 与微前端</span>
+                  <span className="v-card-title">Step 4：进阶场景（嵌套 Auth、非组件拦截器与微前端）</span>
                 </div>
                 <div className="v-card-body v-guide-stack">
                   <CodeBlock
                     id="react-advanced"
-                    title="tabs-nextjs-microfrontend.tsx"
+                    title="auth-interceptor-microfrontend.tsx"
                     lang="tsx"
                     code={reactAdvancedSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* ==================== 3.5 Next.js Integration ==================== */}
+          {activeSection === 'nextjs' && (
+            <>
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">Step 1：安装 @prooftrace/sdk-nextjs 与配置环境变量</span>
+                  <div className="g-segmented" role="group" aria-label="选择包管理器">
+                    {(['pnpm', 'npm', 'yarn'] as PkgManager[]).map((pm) => (
+                      <button
+                        key={pm}
+                        type="button"
+                        className={pkgManager === pm ? 'active' : ''}
+                        onClick={() => setPkgManager(pm)}
+                      >
+                        <span className="geist-mono">{pm}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    专为 Next.js 官网与全栈应用设计：包含<strong>客户端自动初始化</strong>（不调用{' '}
+                    <code className="geist-mono">useSearchParams</code>，100% 保留 SSG / ISR 静态生成）、
+                    <strong>同源反代插件</strong>（绕过 AdBlocker 与 CORS）、<strong>RSC 零 JS 声明式埋点</strong>、
+                    <strong>动态路由归一化</strong>，以及 <strong>Node / Edge 服务端上报与全局错误采集</strong>。
+                  </p>
+                  <CodeBlock
+                    id="nextjs-install"
+                    title="Terminal"
+                    lang="bash"
+                    code={INSTALL_CMD_NEXTJS[pkgManager]}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                  <CodeBlock
+                    id="nextjs-env"
+                    title=".env.production"
+                    lang="env"
+                    code={nextjsEnvSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">Step 2：在 next.config.ts 开启同源反代与 Release 注入</span>
+                  <span className="g-badge g-badge-green">防 AdBlocker 拦截</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    官网访客常安装广告拦截插件，直接请求第三方上报域名容易丢数。使用{' '}
+                    <code className="geist-mono">withProofTrace</code> 只需 1 行即可将{' '}
+                    <code className="geist-mono">/__pt/v1/*</code> 自动重写转发到 ProofTrace 采集网关，并自动读取 CI Git Commit SHA 作为{' '}
+                    <code className="geist-mono">release</code> 版本号。
+                  </p>
+                  <CodeBlock
+                    id="nextjs-config"
+                    title="next.config.ts"
+                    lang="ts"
+                    code={nextjsConfigSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">Step 3：在 app/layout.tsx 挂载 ProofTraceNextProvider</span>
+                  <span className="g-badge g-badge-blue geist-mono">App Router · SSG / ISR 安全</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    直接在 Server Component 根布局引入 <code className="geist-mono">&lt;ProofTraceNextProvider&gt;</code>，
+                    不会把整个页面降级为客户端组件，也不强制要求包裹 <code className="geist-mono">&lt;Suspense&gt;</code>；
+                    动态路由如 <code className="geist-mono">/blog/ai-launch</code> 会自动归一化为{' '}
+                    <code className="geist-mono">/blog/[slug]</code> 聚合统计停留时长。
+                  </p>
+                  <CodeBlock
+                    id="nextjs-layout"
+                    title="app/layout.tsx"
+                    lang="tsx"
+                    code={nextjsLayoutSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">Step 4：在 RSC、Client 组件与 Server Action 中上报事件</span>
+                  <div className="g-segmented" role="tablist" aria-label="Next.js 埋点场景">
+                    {(
+                      [
+                        ['rsc', 'Server Component (零 JS)'],
+                        ['client', 'Client 强类型 Hook'],
+                        ['server', 'Server Action / API'],
+                      ] as Array<[NextCustomDemoTab, string]>
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        role="tab"
+                        aria-selected={nextCustomTab === key}
+                        data-testid={`next-custom-tab-${key}`}
+                        className={nextCustomTab === key ? 'active' : ''}
+                        onClick={() => setNextCustomTab(key)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  {nextCustomTab === 'rsc' && (
+                    <>
+                      <p className="v-guide-text">
+                        官网落地页、定价页等纯 Server Component 无需改成{' '}
+                        <code className="geist-mono">&apos;use client&apos;</code>，直接在按钮或链接上标注{' '}
+                        <code className="geist-mono">data-pt-event</code> 与{' '}
+                        <code className="geist-mono">data-pt-prop-*</code>，根布局 Provider 会自动冒泡捕获并自动识别数字与布尔类型。
+                      </p>
+                      <CodeBlock
+                        id="nextjs-rsc"
+                        title="app/pricing/page.tsx"
+                        lang="tsx"
+                        code={nextjsRscSnippet}
+                        copiedId={copiedId}
+                        onCopy={copyText}
+                      />
+                    </>
+                  )}
+                  {nextCustomTab === 'client' && (
+                    <>
+                      <p className="v-guide-text">
+                        交互表单、弹窗等 Client Component 可直接从{' '}
+                        <code className="geist-mono">@prooftrace/sdk-nextjs</code> 引入{' '}
+                        <code className="geist-mono">createTypedProofTraceHooks</code>，获得与 React 版完全一致的强类型事件提示。
+                      </p>
+                      <CodeBlock
+                        id="nextjs-client"
+                        title="src/telemetry/events.ts & DemoForm.tsx"
+                        lang="tsx"
+                        code={nextjsClientSnippet}
+                        copiedId={copiedId}
+                        onCopy={copyText}
+                      />
+                    </>
+                  )}
+                  {nextCustomTab === 'server' && (
+                    <>
+                      <p className="v-guide-text">
+                        在 Server Actions、Route Handlers 或 Webhook 回调中，使用轻量级子入口{' '}
+                        <code className="geist-mono">@prooftrace/sdk-nextjs/server</code>（零 React / DOM / rrweb 依赖，Node 与 Edge Runtime 均可用）直接上报高可信服务端事件。
+                      </p>
+                      <CodeBlock
+                        id="nextjs-server"
+                        title="app/actions/lead.ts"
+                        lang="ts"
+                        code={nextjsServerSnippet}
+                        copiedId={copiedId}
+                        onCopy={copyText}
+                      />
+                    </>
+                  )}
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">Step 5：（推荐）接入 Next.js 15+ 服务端全局异常采集</span>
+                  <span className="g-badge g-badge-purple geist-mono">instrumentation.ts</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    只需 2 行导出 <code className="geist-mono">onRequestError</code>，即可自动捕获 SSR 渲染、Route Handler、Server Action 与 Middleware 的未处理异常并关联{' '}
+                    <code className="geist-mono">traceparent</code> / <code className="geist-mono">x-request-id</code>。
+                  </p>
+                  <CodeBlock
+                    id="nextjs-instrumentation"
+                    title="instrumentation.ts"
+                    lang="ts"
+                    code={nextjsInstrumentationSnippet}
                     copiedId={copiedId}
                     onCopy={copyText}
                   />
@@ -1439,17 +1725,18 @@ getProofTrace()?.setGlobalProperties({
 
               <section className="g-card">
                 <div className="v-card-head">
-                  <span className="v-card-title">2. React 项目中的自定义事件完整示范</span>
-                  <span className="g-badge g-badge-blue geist-mono">React + TypeScript</span>
+                  <span className="v-card-title">2. React / Next.js 中的自定义事件完整示范</span>
+                  <span className="g-badge g-badge-blue geist-mono">@prooftrace/sdk-react</span>
                 </div>
                 <div className="v-card-body v-guide-stack">
                   <p className="v-guide-text">
-                    推荐先用一份类型安全的自定义 Hook 集中约束事件名和属性结构（编译期杜绝拼写错误和把动态 ID 拼进事件名），再在 React 组件的交互回调、曝光副作用与写操作 Hook 中复用：
+                    推荐使用 SDK 内置的 <code className="geist-mono">createTypedProofTraceHooks&lt;AppEventMap&gt;()</code>{' '}
+                    集中约束事件名和属性结构（编译期杜绝拼写错误和把动态 ID 拼进事件名），再在 React / Next.js 组件的交互回调、曝光副作用与写操作 Hook 中复用：
                   </p>
 
                   <CodeBlock
                     id="custom-react-hook"
-                    title="src/telemetry/useProofTrace.ts"
+                    title="src/telemetry/events.ts"
                     lang="ts"
                     code={reactEventHookSnippet}
                     copiedId={copiedId}
@@ -1505,8 +1792,8 @@ getProofTrace()?.setGlobalProperties({
                         <div className="v-callout">
                           <span>
                             <strong>避坑提示：</strong>切勿在 React 函数组件体（render 阶段）直接调用{' '}
-                            <code className="geist-mono">track()</code>，否则每次 state 更新都会重复上报；曝光事件应放在{' '}
-                            <code className="geist-mono">useEffect</code> 并配合 <code className="geist-mono">useRef</code> 去重。
+                            <code className="geist-mono">track()</code>，否则每次 state 更新都会重复上报；请直接使用{' '}
+                            <code className="geist-mono">useTrackExposure()</code>（内置 <code className="geist-mono">useRef</code> 去重，安全兼容 StrictMode）。
                           </span>
                         </div>
                         <CodeBlock
@@ -1612,8 +1899,8 @@ getProofTrace()?.setGlobalProperties({
                   </p>
                   <CodeBlock
                     id="custom-advanced"
-                    title="advanced-custom-events.ts"
-                    lang="ts"
+                    title="advanced-custom-events.tsx"
+                    lang="tsx"
                     code={customEventAdvancedSnippet}
                     copiedId={copiedId}
                     onCopy={copyText}
@@ -1780,7 +2067,7 @@ getProofTrace()?.setGlobalProperties({
                       </tr>
                       <tr>
                         <td style={{ fontWeight: 500, whiteSpace: 'nowrap' }}>开发模式双倍 $pageview</td>
-                        <td style={{ color: 'var(--ds-gray-900)' }}>React 18/19 <code className="geist-mono">StrictMode</code> 会双次执行 <code className="geist-mono">useEffect</code>；请采用模块级单例 <code className="geist-mono">initProofTrace()</code> 初始化。</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>React 18/19 <code className="geist-mono">StrictMode</code> 会双次执行 <code className="geist-mono">useEffect</code>；推荐使用 <code className="geist-mono">@prooftrace/sdk-react</code> / <code className="geist-mono">@prooftrace/sdk-nextjs</code> 的 Provider（内置单例防重），直接使用 core SDK 时请以模块单例初始化。</td>
                       </tr>
                       <tr>
                         <td style={{ fontWeight: 500, whiteSpace: 'nowrap' }}>会话有事件但无回放画面</td>
