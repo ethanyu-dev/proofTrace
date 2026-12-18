@@ -1,6 +1,6 @@
 {
   "name": "@prooftrace/protocol",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Public TypeScript types, Zod validation schemas, URL/PII sanitization, and telemetry contracts for ProofTrace.",
   "license": "MIT",
   "type": "module",
