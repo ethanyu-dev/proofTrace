@@ -1,0 +1,1422 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router';
+import {
+  ArrowRight,
+  ArrowUpRight,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Code2,
+  Compass,
+  Copy,
+  FileCode2,
+  Lock,
+  Plus,
+  Settings,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Terminal,
+} from 'lucide-react';
+import type { ProjectConfig, ReplayMode } from '@prooftrace/protocol';
+import { ENV_META } from './projectMeta';
+import { buildProjectSettingsPath, ROUTES } from './routes';
+
+type GuideSection = 'quickstart' | 'html' | 'react' | 'custom-events' | 'verify';
+type PkgManager = 'pnpm' | 'npm' | 'yarn';
+
+interface IntegrationGuideViewProps {
+  projects: ProjectConfig[];
+  lastProjectId: string;
+  authRequired: boolean;
+  demoSiteUrl?: string;
+}
+
+const VALID_SECTIONS: readonly GuideSection[] = [
+  'quickstart',
+  'html',
+  'react',
+  'custom-events',
+  'verify',
+];
+
+const NAV_ITEMS: Array<{
+  key: GuideSection;
+  label: string;
+  shortDesc: string;
+  icon: React.ComponentType<{ size?: number }>;
+}> = [
+  { key: 'quickstart', label: '接入流程总览', shortDesc: '新项目 4 步上线与自动采集能力', icon: Compass },
+  { key: 'html', label: '普通 HTML 接入', shortDesc: 'ESM CDN 零构建接入与纯 HTTP 上报', icon: FileCode2 },
+  { key: 'react', label: 'React 项目接入', shortDesc: '单例封装、ErrorBoundary 与登录打通', icon: Code2 },
+  { key: 'custom-events', label: '自定义事件配置', shortDesc: '命名规范、护栏限额、漏斗与语义目录', icon: SlidersHorizontal },
+  { key: 'verify', label: '脱敏与联调验收', shortDesc: '隐私屏蔽、白名单与上线检查清单', icon: ShieldCheck },
+];
+
+const INSTALL_CMD: Record<PkgManager, string> = {
+  pnpm: 'pnpm add @prooftrace/sdk-web',
+  npm: 'npm install @prooftrace/sdk-web',
+  yarn: 'yarn add @prooftrace/sdk-web',
+};
+
+const BUILTIN_EVENTS_TABLE = [
+  {
+    name: '$pageview / $pageleave / $heartbeat',
+    trigger: '自动拦截 SPA 路由与页面可见性',
+    detail: '默认每 30s 上报活跃切片，60s 无交互自动暂停计时，并采集最大滚动深度（max_scroll_pct）。',
+  },
+  {
+    name: '$js_error / $resource_error / $unhandled_rejection',
+    trigger: '全局 error 与 unhandledrejection',
+    detail: '自动采集错误堆栈、指纹限流（同指纹默认 5 次/分）与最近 10 条用户操作面包屑。',
+  },
+  {
+    name: '$api_error / $api_slow',
+    trigger: '自动拦截 fetch 与 XMLHttpRequest',
+    detail: '自动记录 4xx/5xx、断网失败与慢请求（默认 > 2000ms），并提取 traceparent / x-request-id。',
+  },
+  {
+    name: '$identify / $subview / $api_action',
+    trigger: '按需调用对应 SDK 方法',
+    detail: '用于匿名转实名归并、同路由页内 Tab 耗时统计，以及 HTTP 200 业务错误与写操作耗时监控。',
+  },
+];
+
+const GUARDRAILS_TABLE = [
+  { rule: '单项目唯一自定义事件名上限', limit: '2,000 个', note: '超出将触发基数溢出保护并折叠为 $overflow_event' },
+  { rule: '事件名最大长度 (event_name)', limit: '128 字符', note: '超出自动截断，建议使用稳定 snake_case 名称' },
+  { rule: '单条事件最多属性键 (props)', limit: '64 个键', note: '数字写入 props_num，字符串写入 props_str，布尔双写' },
+  { rule: '单属性字符串最大长度', limit: '2,048 字符', note: '超出截断；null / undefined 自动忽略' },
+  { rule: '单批次事件上报上限 (/v1/e)', limit: '200 条 / 512 KB', note: 'SDK 自动按 batchSize 与 flushIntervalMs 攒批压缩发送' },
+];
+
+function slugifyReleaseName(name: string): string {
+  const cleaned = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return cleaned || 'my-web-app';
+}
+
+interface CodeBlockProps {
+  id: string;
+  title: string;
+  lang: string;
+  code: string;
+  copiedId: string;
+  onCopy: (id: string, value: string) => void;
+  extraAction?: React.ReactNode;
+}
+
+const CodeBlock: React.FC<CodeBlockProps> = ({
+  id,
+  title,
+  lang,
+  code,
+  copiedId,
+  onCopy,
+  extraAction,
+}) => {
+  const isCopied = copiedId === id;
+  return (
+    <div className="v-code-block">
+      <div className="v-code-head">
+        <div className="v-code-meta">
+          <Terminal size={12} />
+          <span className="v-code-title geist-mono">{title}</span>
+          <span className="g-badge g-badge-gray geist-mono">{lang}</span>
+        </div>
+        <div className="v-code-actions">
+          {extraAction}
+          <button
+            type="button"
+            className="g-btn g-btn-sm"
+            onClick={() => onCopy(id, code)}
+            data-testid={`copy-${id}`}
+          >
+            {isCopied ? <Check size={12} /> : <Copy size={12} />}
+            {isCopied ? '已复制' : '复制'}
+          </button>
+        </div>
+      </div>
+      <pre className="v-code-pre geist-mono">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+};
+
+export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
+  projects,
+  lastProjectId,
+  authRequired,
+  demoSiteUrl,
+}) => {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [pkgManager, setPkgManager] = useState<PkgManager>('pnpm');
+  const [copiedId, setCopiedId] = useState('');
+
+  const rawSection = searchParams.get('section') as GuideSection | null;
+  const activeSection: GuideSection =
+    rawSection && VALID_SECTIONS.includes(rawSection) ? rawSection : 'quickstart';
+
+  const urlProjectId = searchParams.get('project') || '';
+  const defaultProjectId = useMemo(() => {
+    if (urlProjectId && projects.some((p) => p.id === urlProjectId)) return urlProjectId;
+    if (lastProjectId && projects.some((p) => p.id === lastProjectId)) return lastProjectId;
+    const unmasked = projects.find((p) => !p.public_api_key.includes('••••'));
+    return unmasked?.id ?? projects[0]?.id ?? '';
+  }, [urlProjectId, lastProjectId, projects]);
+
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(defaultProjectId);
+
+  useEffect(() => {
+    if (urlProjectId && projects.some((p) => p.id === urlProjectId)) {
+      setSelectedProjectId(urlProjectId);
+      return;
+    }
+    if (!selectedProjectId && defaultProjectId) {
+      setSelectedProjectId(defaultProjectId);
+    } else if (selectedProjectId && !projects.some((p) => p.id === selectedProjectId)) {
+      setSelectedProjectId(defaultProjectId);
+    }
+  }, [urlProjectId, projects, defaultProjectId, selectedProjectId]);
+
+  const selectedProject = useMemo(
+    () => projects.find((p) => p.id === selectedProjectId) ?? null,
+    [projects, selectedProjectId]
+  );
+
+  const setSection = (section: GuideSection) => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (section === 'quickstart') next.delete('section');
+        else next.set('section', section);
+        return next;
+      },
+      { replace: true }
+    );
+  };
+
+  const handleSelectProject = (nextId: string) => {
+    setSelectedProjectId(nextId);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (nextId) next.set('project', nextId);
+        else next.delete('project');
+        return next;
+      },
+      { replace: true }
+    );
+  };
+
+  const copyText = (id: string, value: string) => {
+    void navigator.clipboard?.writeText(value);
+    setCopiedId(id);
+    window.setTimeout(() => {
+      setCopiedId((prev) => (prev === id ? '' : prev));
+    }, 1500);
+  };
+
+  const runtimeCfg = (
+    window as {
+      __PROOFTRACE_CONFIG__?: {
+        ingestEndpoint?: string;
+        consoleUrl?: string;
+      };
+    }
+  ).__PROOFTRACE_CONFIG__;
+
+  const ingestEndpoint = runtimeCfg?.ingestEndpoint || 'https://ingest.prooftrace.dev';
+  const consoleOrigin = (runtimeCfg?.consoleUrl || window.location.origin).replace(/\/+$/, '');
+
+  const isMaskedKey = Boolean(selectedProject?.public_api_key.includes('••••'));
+  const snippetApiKey =
+    selectedProject && !isMaskedKey ? selectedProject.public_api_key : 'pk_live_YOUR_PROJECT_API_KEY';
+  const snippetProjectId = selectedProject?.id ?? 'proj_your_project_id';
+  const snippetRelease = `${slugifyReleaseName(selectedProject?.name ?? 'my-web-app')}@1.0.0`;
+  const snippetReplayMode: ReplayMode = selectedProject?.replay_mode ?? 'on_error';
+
+  // ==================== Code Snippets ====================
+  const htmlEsmSnippet = `<!-- 建议放在 <head> 底部或 </body> 前；无需 Vite / Webpack 等构建工具 -->
+<script type="module">
+  // 生产环境可锁定版本，例如：https://esm.sh/@prooftrace/sdk-web@0.2.1
+  import { createTracker } from 'https://esm.sh/@prooftrace/sdk-web';
+
+  const tracker = createTracker({
+    apiKey: '${snippetApiKey}',
+    endpoint: '${ingestEndpoint}',
+    release: '${snippetRelease}',
+    lifecycle: {
+      heartbeatIntervalMs: 30_000,
+      idleTimeoutMs: 60_000,
+    },
+    network: {
+      enabled: true,
+      slowThresholdMs: 2_000,
+    },
+    replay: {
+      mode: '${snippetReplayMode}', // 'on_error' | 'always' | 'sample' | 'off'
+      bufferWindowMs: 60_000,
+      maskAllInputs: true,
+    },
+  });
+
+  // 注入站点级公共属性（会自动附加到所有页面事件和自定义事件）
+  tracker.setGlobalProperties({
+    site: '${slugifyReleaseName(selectedProject?.name ?? 'marketing-site')}',
+  });
+
+  // 挂载到全局，方便页面其他脚本或按钮点击回调直接调用
+  window.prooftrace = tracker;
+</script>`;
+
+  const htmlEventsSnippet = `<!-- 1. 声明式标记：在任意按钮 / 链接添加 data-pt-event 属性 -->
+<button
+  type="button"
+  data-pt-event="hero_cta_click"
+  data-pt-props='{"position":"top_banner","plan":"pro"}'
+>
+  立即预约演示
+</button>
+
+<!-- 2. 敏感区域隐私屏蔽（回放画面自动整块遮挡或文本打码） -->
+<div class="rr-block">内部机密区块（不会出现在录像中）</div>
+<span class="rr-mask">138-0000-8888</span>
+
+<script type="module">
+  // 统一事件委托：自动捕获所有带 data-pt-event 的点击
+  document.addEventListener('click', (event) => {
+    const el = event.target.closest?.('[data-pt-event]');
+    if (!el || !window.prooftrace) return;
+
+    const eventName = el.getAttribute('data-pt-event');
+    let props = {};
+    const rawProps = el.getAttribute('data-pt-props');
+    if (rawProps) {
+      try {
+        props = JSON.parse(rawProps);
+      } catch {
+        // 忽略非法 JSON
+      }
+    }
+    window.prooftrace.track(eventName, props);
+  });
+
+  // 登录成功后绑定业务用户 ID（自动归并登录前的匿名访问记录）
+  function onUserSignedIn(user) {
+    window.prooftrace?.identify(String(user.id), {
+      display_name: user.name,
+      tier: user.plan,
+    });
+  }
+
+  // 退出登录时重置匿名 ID 与会话，防止多人共用浏览器串号
+  async function onUserSignedOut() {
+    await window.prooftrace?.reset();
+  }
+</script>`;
+
+  const htmlHttpFallbackSnippet = `<script>
+  // 零依赖纯 HTTP 上报兜底（仅上报结构化事件；如需自动停留与 rrweb 回放请使用上方 SDK）
+  (function () {
+    const ENDPOINT = '${ingestEndpoint.replace(/\/+$/, '')}/v1/e';
+    const API_KEY = '${snippetApiKey}';
+    const anonId = localStorage.getItem('pt_anon_id') || ('anon_' + crypto.randomUUID());
+    localStorage.setItem('pt_anon_id', anonId);
+    const sessionId = sessionStorage.getItem('pt_sess_id') || ('sess_' + crypto.randomUUID());
+    sessionStorage.setItem('pt_sess_id', sessionId);
+    let seq = 0;
+
+    window.trackCustomEvent = function (eventName, props) {
+      const now = Date.now();
+      const payload = {
+        api_key: API_KEY,
+        sent_at: now,
+        context: {
+          anonymous_id: anonId,
+          user_id: '',
+          session_id: sessionId,
+          tab_id: 'tab_main',
+          release: '${snippetRelease}',
+        },
+        events: [
+          {
+            event_id: 'ev_' + crypto.randomUUID().replace(/-/g, '').slice(0, 24),
+            seq_id: ++seq,
+            event_type: 'custom',
+            event_name: eventName,
+            client_ts: now,
+            url: location.href,
+            path: location.pathname,
+            props: props || {},
+          },
+        ],
+      };
+
+      const body = JSON.stringify(payload);
+      // 离开页面时可用 navigator.sendBeacon(ENDPOINT, new Blob([body], { type: 'text/plain;charset=UTF-8' }))
+      fetch(ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        keepalive: true,
+      }).catch(() => {});
+    };
+  })();
+</script>`;
+
+  const reactEnvSnippet = `# .env.production (public_api_key 为公开上报密钥，靠 allowed_origins 与限流保护)
+VITE_PROOFTRACE_API_KEY=${snippetApiKey}
+VITE_PROOFTRACE_ENDPOINT=${ingestEndpoint}
+VITE_PROOFTRACE_REPLAY_MODE=${snippetReplayMode}
+# Next.js 项目请改用 NEXT_PUBLIC_PROOFTRACE_* 前缀`;
+
+  const reactModuleSnippet = `// src/telemetry/prooftrace.ts
+import { createTracker, type BehaviorTracker, type ReplayMode } from '@prooftrace/sdk-web';
+
+let trackerInstance: BehaviorTracker | null = null;
+
+export function getProofTrace(): BehaviorTracker | null {
+  return trackerInstance;
+}
+
+export function initProofTrace(): BehaviorTracker | null {
+  if (typeof window === 'undefined') return null;
+  if (trackerInstance) return trackerInstance;
+
+  const apiKey = import.meta.env.VITE_PROOFTRACE_API_KEY;
+  if (!apiKey) return null;
+
+  const replayMode = (import.meta.env.VITE_PROOFTRACE_REPLAY_MODE as ReplayMode) || '${snippetReplayMode}';
+
+  trackerInstance = createTracker({
+    apiKey,
+    endpoint: import.meta.env.VITE_PROOFTRACE_ENDPOINT || '${ingestEndpoint}',
+    release: '${snippetRelease}',
+    lifecycle: {
+      heartbeatIntervalMs: 30_000,
+      idleTimeoutMs: 60_000,
+      // 可选：将动态路由参数归一化为稳定模块，避免 /orders/1001 与 /orders/1002 拆散统计
+      routeResolver: ({ normalizedPath }) => {
+        if (/^\\/orders\\/[^/]+$/.test(normalizedPath)) {
+          return {
+            normalized_path: '/orders/:id',
+            module_group: 'orders',
+            module_key: 'order-detail',
+            module_label: '订单详情',
+          };
+        }
+        return null;
+      },
+    },
+    network: {
+      enabled: true,
+      slowThresholdMs: 2_000,
+      ignoreUrls: ['/health'],
+    },
+    replay: {
+      enabled: replayMode !== 'off',
+      mode: replayMode,
+      bufferWindowMs: 60_000,
+      postTriggerMs: 30_000,
+      triggerEvents: ['payment_failed', 'submit_order_failed'],
+      maskAllInputs: true,
+    },
+  });
+
+  trackerInstance.setGlobalProperties({
+    app_env: import.meta.env.MODE,
+  });
+
+  return trackerInstance;
+}
+
+export async function destroyProofTrace(reason = 'unmount'): Promise<void> {
+  if (!trackerInstance) return;
+  const current = trackerInstance;
+  trackerInstance = null;
+  await current.unmount(reason);
+}`;
+
+  const reactEntryAndAuthSnippet = `// 1) src/main.tsx — 在应用入口单点初始化（兼容 React 18/19 StrictMode，避免重复初始化）
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import { initProofTrace } from './telemetry/prooftrace';
+import { ProofTraceErrorBoundary } from './telemetry/ProofTraceErrorBoundary';
+import App from './App';
+
+initProofTrace();
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <ProofTraceErrorBoundary>
+      <App />
+    </ProofTraceErrorBoundary>
+  </React.StrictMode>
+);
+
+// 2) src/telemetry/ProofTraceErrorBoundary.tsx — 捕获 React 渲染异常并挂载到时间轴
+import React from 'react';
+import { getProofTrace } from './prooftrace';
+
+export class ProofTraceErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    getProofTrace()?.captureException(error, {
+      component_stack: info.componentStack ?? '',
+    });
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return <div>页面渲染异常，请刷新重试</div>;
+    }
+    return this.props.children;
+  }
+}
+
+// 3) 登录态绑定与登出清理（如 AuthProvider 中）
+import { useEffect } from 'react';
+import { getProofTrace } from './telemetry/prooftrace';
+
+export function useProofTraceIdentity(user: { id: string; name: string; role?: string } | null) {
+  useEffect(() => {
+    if (!user?.id) return;
+    getProofTrace()?.identify(user.id, {
+      display_name: user.name,
+      role: user.role ?? 'member',
+    });
+  }, [user?.id, user?.name, user?.role]);
+}
+
+// 退出登录回调中务必调用 reset()：
+export async function handleLogout(doLogout: () => Promise<void>) {
+  await getProofTrace()?.reset();
+  await doLogout();
+}`;
+
+  const reactAdvancedSnippet = `// A. 同路由页内 <Tabs> 子模块耗时统计（如 Ant Design / Radix Tabs）
+<Tabs
+  activeKey={activeTab}
+  onChange={(nextKey) => {
+    setActiveTab(nextKey);
+    getProofTrace()?.setSubModule(nextKey); // 发射 $subview 并切分上一 Tab 停留耗时
+  }}
+/>
+
+// B. Next.js App Router 客户端初始化（src/components/TelemetryProvider.tsx）
+'use client';
+import { useEffect } from 'react';
+import { initProofTrace } from '@/telemetry/prooftrace';
+
+export function TelemetryProvider() {
+  useEffect(() => {
+    initProofTrace();
+  }, []);
+  return null;
+}
+
+// C. Wujie / qiankun 微前端场景（子应用零改动宿主即可录制完整 ShadowRoot 画面）
+// 1. 子应用 lifecycle.routerBasename: '/product-ops' 剥离微前端前缀
+// 2. 子应用卸载钩子（window.__WUJIE_UNMOUNT）调用 await destroyProofTrace('wujie_unmount')
+// 3. 宿主应用可选 1 行桥接以共享单一 rrweb 实例：
+//    import { installHostReplayBridge } from '@prooftrace/sdk-web';
+//    installHostReplayBridge({ maskAllInputs: true });`;
+
+  const customEventTrackSnippet = `import { getProofTrace } from '@/telemetry/prooftrace';
+
+// 1. 业务关键转化事件（无需在控制台预建表，首次上报即自动收录到项目事件目录）
+getProofTrace()?.track('select_plan', {
+  plan_id: 'pro',            // 字符串 -> props_str['plan_id']
+  price_usd: 99,             // 数值   -> props_num['price_usd']
+  is_annual: true,           // 布尔   -> props_str['is_annual']='true' 且 props_num['is_annual']=1
+});
+
+// 2. 表单提交 / 订单支付事件（可与「转化漏斗」模板或自定义漏斗直接串联）
+getProofTrace()?.track('submit_order', {
+  plan_id: 'pro',
+  coupon_used: Boolean(couponCode),
+  amount: 99,
+});
+
+getProofTrace()?.track('payment_succeeded', {
+  order_id: order.id,        // 动态 ID 放在 props，绝对不要拼进 event_name！
+  payment_method: 'card',
+  amount: 99,
+});
+
+// 3. 页面跳转或表单提交后若马上离开当前页，可手动 flush 确保立即发出
+await getProofTrace()?.flush();`;
+
+  const customEventAdvancedSnippet = `// 1. 在 on_error 省成本模式下，指定关键业务事件自动触发回溯录屏（前 60s + 后 30s）
+createTracker({
+  apiKey: '${snippetApiKey}',
+  endpoint: '${ingestEndpoint}',
+  replay: {
+    mode: 'on_error',
+    bufferWindowMs: 60_000,
+    postTriggerMs: 30_000,
+    triggerEvents: ['payment_failed', 'checkout_blocked', 'export_timeout'],
+    maskAllInputs: true,
+  },
+});
+
+// 2. 统一在请求封装层上报写操作与 HTTP 200 业务错误（自动产出 $api_action）
+const startedAt = Date.now();
+getProofTrace()?.trackApiAction({
+  method: 'POST',
+  apiPath: '/api/v1/pricing/rules',
+  durationMs: Date.now() - startedAt,
+  httpStatus: 200,
+  bizSuccess: false,
+  bizErrorCode: 'QUOTA_EXCEEDED',
+  bizErrorMessage: 'Discount rule limit reached',
+  isMutation: true,
+  category: 'write', // 'write' | 'ai_tool' | 'batch' | 'read'
+  entityType: 'pricing_rule',
+  entityId: 'rule_42',
+  traceId: response.headers.get('x-request-id') || undefined,
+});
+
+// 3. 全局业务上下文（一次注入，后续所有事件自动携带，便于按品牌/租户/角色对比分析）
+getProofTrace()?.setGlobalProperties({
+  brand: 'novita',
+  run_env: 'prod',
+  runtime_mode: 'standalone',
+});`;
+
+  const semanticCatalogSnippet = `curl -X PUT '${consoleOrigin}/api/projects/${snippetProjectId}/catalog' \\
+  -H 'Content-Type: application/json' \\${
+    authRequired
+      ? `\n  -H 'Authorization: Bearer pt_pat_YOUR_WRITE_TOKEN' \\`
+      : ''
+  }
+  -d '{
+    "app_name": "${selectedProject?.name ?? 'my-web-app'}",
+    "modules": [
+      {
+        "module_group": "checkout",
+        "module_key": "checkout-pay",
+        "label": "结算收银台",
+        "path": "/checkout",
+        "sub_modules": ["card", "invoice"],
+        "spec_summary": "用户核对套餐、使用优惠码并完成支付的核心模块"
+      }
+    ],
+    "events": [
+      {
+        "event_name": "submit_order",
+        "event_type": "custom",
+        "description": "用户点击确认支付提交订单",
+        "properties": [
+          { "key": "plan_id", "type": "string", "description": "套餐 ID", "enum_values": ["starter", "pro", "enterprise"] },
+          { "key": "amount", "type": "number", "description": "实付金额（USD）" },
+          { "key": "coupon_used", "type": "boolean", "description": "是否使用了优惠码" }
+        ]
+      },
+      {
+        "event_name": "payment_succeeded",
+        "event_type": "custom",
+        "description": "支付网关回调成功完成订单"
+      }
+    ],
+    "notes": "核心转化路径：/pricing -> select_plan -> submit_order -> payment_succeeded"
+  }'`;
+
+  const currentIdx = NAV_ITEMS.findIndex((item) => item.key === activeSection);
+  const prevNav = currentIdx > 0 ? NAV_ITEMS[currentIdx - 1] : null;
+  const nextNav = currentIdx >= 0 && currentIdx < NAV_ITEMS.length - 1 ? NAV_ITEMS[currentIdx + 1] : null;
+
+  return (
+    <>
+      <div className="v-page-head">
+        <div>
+          <h1 className="v-page-title">接入说明</h1>
+          <p className="v-page-subtitle">
+            后续新项目接入 ProofTrace 的完整指引，涵盖普通 HTML、React 应用、自定义事件配置与上线联调验收
+          </p>
+        </div>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {demoSiteUrl && (
+            <a href={demoSiteUrl} target="_blank" rel="noreferrer" className="g-btn">
+              Demo 演示站 <ArrowUpRight size={13} />
+            </a>
+          )}
+          <Link to={`${ROUTES.projects}?create=1`} className="g-btn g-btn-primary">
+            <Plus size={14} /> 新建项目
+          </Link>
+        </div>
+      </div>
+
+      {/* Interactive Project Context Selector */}
+      <section className="g-card v-guide-context-bar" data-testid="guide-project-context">
+        <div className="v-guide-context-main">
+          <div className="v-guide-context-picker">
+            <label htmlFor="guide-project-select" className="v-guide-context-label">
+              代码片段自动填充项目
+            </label>
+            <select
+              id="guide-project-select"
+              className="g-select v-guide-project-select"
+              value={selectedProjectId}
+              onChange={(e) => handleSelectProject(e.target.value)}
+            >
+              {projects.length === 0 ? (
+                <option value="">暂无项目 · 使用通用占位符示例</option>
+              ) : (
+                <>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({ENV_META[p.environment].label})
+                    </option>
+                  ))}
+                  <option value="">使用通用占位符示例</option>
+                </>
+              )}
+            </select>
+          </div>
+
+          <div className="v-guide-context-chips">
+            <div className="v-guide-kv">
+              <span className="v-guide-kv-label">Endpoint</span>
+              <button
+                type="button"
+                className="v-project-key-chip v-project-key-copy geist-mono"
+                onClick={() => copyText('ctx-endpoint', ingestEndpoint)}
+                title="点击复制上报地址"
+              >
+                <span>{ingestEndpoint}</span>
+                {copiedId === 'ctx-endpoint' ? <Check size={11} /> : <Copy size={11} />}
+              </button>
+            </div>
+
+            <div className="v-guide-kv">
+              <span className="v-guide-kv-label">API Key</span>
+              {selectedProject && isMaskedKey ? (
+                <span
+                  className="v-project-key-chip geist-mono"
+                  title="当前为只读权限，代码片段已使用占位符，请联系项目所有者获取完整密钥"
+                >
+                  <Lock size={11} />
+                  <span>{selectedProject.public_api_key}</span>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="v-project-key-chip v-project-key-copy geist-mono"
+                  onClick={() => copyText('ctx-key', snippetApiKey)}
+                  title="点击复制当前代码片段使用的 API Key"
+                >
+                  <span>
+                    {snippetApiKey.length > 28
+                      ? `${snippetApiKey.slice(0, 26)}...`
+                      : snippetApiKey}
+                  </span>
+                  {copiedId === 'ctx-key' ? <Check size={11} /> : <Copy size={11} />}
+                </button>
+              )}
+            </div>
+
+            {selectedProject && (
+              <Link
+                to={buildProjectSettingsPath(selectedProject.id)}
+                className="g-btn g-btn-sm"
+                title="前往当前项目的设置与白名单配置"
+              >
+                <Settings size={12} /> 项目设置
+              </Link>
+            )}
+          </div>
+        </div>
+
+        {selectedProject && isMaskedKey && (
+          <div className="v-guide-context-note">
+            当前账号对「{selectedProject.name}」为只读权限，下方代码示例中的 <code className="geist-mono">apiKey</code>{' '}
+            已自动替换为占位符，上线前请联系项目所有者或编辑者获取完整密钥。
+          </div>
+        )}
+      </section>
+
+      {/* Main Two-Column Guide Layout */}
+      <div className="v-settings-layout">
+        <aside className="v-settings-nav" aria-label="接入说明章节">
+          {NAV_ITEMS.map(({ key, label, icon: Icon }) => (
+            <button
+              key={key}
+              type="button"
+              className={`v-settings-nav-item ${activeSection === key ? 'active' : ''}`}
+              aria-current={activeSection === key ? 'true' : undefined}
+              data-testid={`guide-nav-${key}`}
+              onClick={() => setSection(key)}
+            >
+              <Icon size={14} />
+              <span>{label}</span>
+            </button>
+          ))}
+        </aside>
+
+        <div className="v-guide-content">
+          {/* ==================== 1. Quickstart Overview ==================== */}
+          {activeSection === 'quickstart' && (
+            <>
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">新项目接入四步走</span>
+                  <span className="g-badge g-badge-blue geist-mono">@prooftrace/sdk-web</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <div className="v-guide-steps-grid">
+                    <div className="v-guide-step-card">
+                      <div className="v-guide-step-num geist-mono">01</div>
+                      <div className="v-guide-step-title">新建项目与域名白名单</div>
+                      <p className="v-guide-text">
+                        在「全部项目」按 <code className="geist-mono">dev / test / staging / prod</code> 独立创建项目，获取专属{' '}
+                        <code className="geist-mono">public_api_key</code>，并在{' '}
+                        <code className="geist-mono">allowed_origins</code> 配置站点来源域名（支持{' '}
+                        <code className="geist-mono">*.example.com</code>）。
+                      </p>
+                    </div>
+
+                    <div className="v-guide-step-card">
+                      <div className="v-guide-step-num geist-mono">02</div>
+                      <div className="v-guide-step-title">引入 SDK 并初始化</div>
+                      <p className="v-guide-text">
+                        静态页 / 多页站点可直接通过 ESM CDN 的 <code className="geist-mono">&lt;script type="module"&gt;</code>{' '}
+                        零构建引入；React / Vite / Next.js 项目安装 npm 包{' '}
+                        <code className="geist-mono">@prooftrace/sdk-web</code> 单点初始化。
+                      </p>
+                    </div>
+
+                    <div className="v-guide-step-card">
+                      <div className="v-guide-step-num geist-mono">03</div>
+                      <div className="v-guide-step-title">绑定身份与自定义埋点</div>
+                      <p className="v-guide-text">
+                        用户登录后调用 <code className="geist-mono">tracker.identify(userId)</code> 零 UPDATE
+                        打通历史匿名行为，登出调用 <code className="geist-mono">await tracker.reset()</code>；在关键操作处用{' '}
+                        <code className="geist-mono">tracker.track()</code> 上报业务事件。
+                      </p>
+                    </div>
+
+                    <div className="v-guide-step-card">
+                      <div className="v-guide-step-num geist-mono">04</div>
+                      <div className="v-guide-step-title">验收数据并配置漏斗</div>
+                      <p className="v-guide-text">
+                        在浏览器 Network 面板确认 <code className="geist-mono">POST /v1/e</code> 返回{' '}
+                        <code className="geist-mono">202</code>，回到控制台「会话回放」查看时间轴与画面，在「漏斗与旅程」直接勾选自定义事件建立漏斗。
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="v-guide-quick-links">
+                    <button
+                      type="button"
+                      className="g-btn"
+                      onClick={() => setSection('html')}
+                    >
+                      <FileCode2 size={13} /> 普通 HTML 接入 <ArrowRight size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="g-btn"
+                      onClick={() => setSection('react')}
+                    >
+                      <Code2 size={13} /> React 项目接入 <ArrowRight size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="g-btn"
+                      onClick={() => setSection('custom-events')}
+                    >
+                      <SlidersHorizontal size={13} /> 自定义事件配置 <ArrowRight size={12} />
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              <section className="g-card" style={{ overflow: 'hidden' }}>
+                <div className="v-card-head">
+                  <span className="v-card-title">初始化后自动采集的内置事件</span>
+                  <span className="g-badge g-badge-green">开箱即用</span>
+                </div>
+                <div className="v-guide-table-wrap">
+                  <table className="v-table">
+                    <thead>
+                      <tr>
+                        <th>内置事件名</th>
+                        <th>触发方式</th>
+                        <th>自动采集内容</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {BUILTIN_EVENTS_TABLE.map((row) => (
+                        <tr key={row.name}>
+                          <td className="geist-mono" style={{ fontSize: 12, fontWeight: 600 }}>
+                            {row.name}
+                          </td>
+                          <td style={{ whiteSpace: 'nowrap', color: 'var(--ds-gray-900)' }}>{row.trigger}</td>
+                          <td style={{ color: 'var(--ds-gray-900)', lineHeight: 1.55 }}>{row.detail}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section className="g-card" style={{ overflow: 'hidden' }}>
+                <div className="v-card-head">
+                  <span className="v-card-title">多环境与录屏策略推荐</span>
+                </div>
+                <div className="v-guide-table-wrap">
+                  <table className="v-table">
+                    <thead>
+                      <tr>
+                        <th>环境</th>
+                        <th>Key 前缀</th>
+                        <th>推荐 replay.mode</th>
+                        <th>建议配置</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td><span className="g-badge g-badge-blue geist-mono">DEV / TEST</span></td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>pk_test_*</td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>always</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>全量录制便于 QA 复现与联调；可开启 <code className="geist-mono">debug: true</code>。</td>
+                      </tr>
+                      <tr>
+                        <td><span className="g-badge g-badge-amber geist-mono">STAGING</span></td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>pk_test_*</td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>always / sample</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>回归验证脱敏规则（<code className="geist-mono">maskAllInputs</code> / <code className="geist-mono">.rr-block</code>）与域名白名单。</td>
+                      </tr>
+                      <tr>
+                        <td><span className="g-badge g-badge-red geist-mono">PROD</span></td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>pk_live_*</td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>on_error</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>报错或命中 <code className="geist-mono">triggerEvents</code> 时回溯上传前 60s + 后 30s，节省 85%+ 流量与存储；务必收紧 <code className="geist-mono">allowed_origins</code>。</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* ==================== 2. Plain HTML Integration ==================== */}
+          {activeSection === 'html' && (
+            <>
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">方式一：ESM CDN 零构建引入（推荐）</span>
+                  <span className="g-badge g-badge-green">含自动停留 + 异常 + rrweb 录屏</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    适用于纯静态 HTML 落地页、官网、jQuery / 多页应用（MPA）或服务端模板渲染（Django / Rails / Go Template / PHP）。
+                    <code className="geist-mono">@prooftrace/sdk-web</code> 发布为标准浏览器 ESM，直接通过{' '}
+                    <code className="geist-mono">&lt;script type="module"&gt;</code> 引入即可获得完整的自动采集与会话回放能力。
+                  </p>
+                  <CodeBlock
+                    id="html-esm"
+                    title="index.html"
+                    lang="html"
+                    code={htmlEsmSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                  <div className="v-callout">
+                    <span>
+                      <strong>内网 / 无公网 CDN 提示：</strong>若业务页面运行在隔离内网环境，可先通过打包工具将{' '}
+                      <code className="geist-mono">@prooftrace/sdk-web</code> 产物托管至公司静态资源 CDN，再将上方{' '}
+                      <code className="geist-mono">import</code> 地址替换为内部地址。
+                    </span>
+                  </div>
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">在 HTML 页面中上报自定义事件与绑定用户身份</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    普通 HTML 页面推荐使用 <code className="geist-mono">data-pt-event</code> 统一事件委托，无需给每个按钮手写点击脚本；
+                    因为 <code className="geist-mono">type="module"</code> 默认延迟执行，其他脚本中请使用可选链{' '}
+                    <code className="geist-mono">window.prooftrace?.track(...)</code> 调用。
+                  </p>
+                  <CodeBlock
+                    id="html-events"
+                    title="landing-page.html"
+                    lang="html"
+                    code={htmlEventsSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">方式二：纯 HTTP 直接上报（零外部脚本兜底）</span>
+                  <span className="g-badge g-badge-gray geist-mono">POST /v1/e</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    若页面有极严苛的 CSP / 离线限制、仅需上报少量关键自定义事件且不需要 <code className="geist-mono">rrweb</code>{' '}
+                    录屏，可直接按 ProofTrace 协议向采集网关 <code className="geist-mono">POST {ingestEndpoint.replace(/\/+$/, '')}/v1/e</code>{' '}
+                    发送 JSON 批次。
+                  </p>
+                  <CodeBlock
+                    id="html-http-fallback"
+                    title="minimal-beacon.html"
+                    lang="html"
+                    code={htmlHttpFallbackSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* ==================== 3. React Integration ==================== */}
+          {activeSection === 'react' && (
+            <>
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">Step 1：安装 SDK 与配置环境变量</span>
+                  <div className="g-segmented" role="group" aria-label="选择包管理器">
+                    {(['pnpm', 'npm', 'yarn'] as PkgManager[]).map((pm) => (
+                      <button
+                        key={pm}
+                        type="button"
+                        className={pkgManager === pm ? 'active' : ''}
+                        onClick={() => setPkgManager(pm)}
+                      >
+                        <span className="geist-mono">{pm}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <CodeBlock
+                    id="react-install"
+                    title="Terminal"
+                    lang="bash"
+                    code={INSTALL_CMD[pkgManager]}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                  <CodeBlock
+                    id="react-env"
+                    title=".env.production"
+                    lang="env"
+                    code={reactEnvSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                  <div className="v-callout">
+                    <span>
+                      <strong>安全边界提醒：</strong>前端仅注入项目的公开上报密钥（<code className="geist-mono">pk_test_*</code> /{' '}
+                      <code className="geist-mono">pk_live_*</code>）；切勿将个人 MCP 令牌（<code className="geist-mono">pt_pat_*</code>）写入前端代码。
+                    </span>
+                  </div>
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">Step 2：创建单点初始化模块</span>
+                  <span className="g-badge g-badge-blue geist-mono">TypeScript</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    推荐将 Tracker 收敛到独立的单例模块 <code className="geist-mono">src/telemetry/prooftrace.ts</code>：
+                    既能避免 React 18/19 <code className="geist-mono">StrictMode</code> 开发模式下重复挂载产生双倍{' '}
+                    <code className="geist-mono">$pageview</code> 或重复录屏，也方便在请求封装、路由和业务组件中按需调用。
+                  </p>
+                  <CodeBlock
+                    id="react-module"
+                    title="src/telemetry/prooftrace.ts"
+                    lang="ts"
+                    code={reactModuleSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">Step 3：入口挂载、ErrorBoundary 与登录态打通</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    SDK 会自动监听 <code className="geist-mono">history.pushState</code> /{' '}
+                    <code className="geist-mono">popstate</code>（天然兼容 React Router、TanStack Router 等 SPA 路由），无需手工监听每次路由跳转。
+                    只需补充入口初始化、渲染异常兜底与登录态绑定：
+                  </p>
+                  <CodeBlock
+                    id="react-entry"
+                    title="main.tsx & Auth / ErrorBoundary"
+                    lang="tsx"
+                    code={reactEntryAndAuthSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">进阶场景：页内 Tabs、Next.js (SSR) 与微前端</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <CodeBlock
+                    id="react-advanced"
+                    title="tabs-nextjs-microfrontend.tsx"
+                    lang="tsx"
+                    code={reactAdvancedSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* ==================== 4. Custom Events Guide ==================== */}
+          {activeSection === 'custom-events' && (
+            <>
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">1. 上报自定义事件：Schema-less 自动发现</span>
+                  <span className="g-badge g-badge-green">无需提前建表</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    ProofTrace 采用<strong>零预注册（Schema-less）</strong>机制：业务代码首次调用{' '}
+                    <code className="geist-mono">tracker.track(eventName, props)</code> 后，采集网关会自动将事件名与属性类型登记到当前项目的事件目录（
+                    <code className="geist-mono">/api/schema</code>），数秒内即可在「总览」「会话回放筛选」「转化漏斗」和「用户旅程」中直接使用。
+                  </p>
+                  <CodeBlock
+                    id="custom-track"
+                    title="business-events.ts"
+                    lang="ts"
+                    code={customEventTrackSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+
+              <section className="g-card" style={{ overflow: 'hidden' }}>
+                <div className="v-card-head">
+                  <span className="v-card-title">2. 命名规范与平台护栏（必读）</span>
+                  <span className="g-badge g-badge-amber">防止基数爆炸</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <div className="v-guide-do-dont">
+                    <div className="v-guide-rule-box v-guide-rule-do">
+                      <div className="v-guide-rule-title">推荐做法</div>
+                      <ul className="v-guide-list">
+                        <li>
+                          使用稳定的小写 <code className="geist-mono">snake_case</code>（动词_名词），如{' '}
+                          <code className="geist-mono">select_plan</code>、<code className="geist-mono">submit_order</code>、
+                          <code className="geist-mono">export_report</code>。
+                        </li>
+                        <li>
+                          动态实体（订单号、模型 ID、优惠码）全部放入第二参数 <code className="geist-mono">props</code>。
+                        </li>
+                        <li>
+                          数值指标直接传 <code className="geist-mono">number</code>（如 <code className="geist-mono">amount: 99</code>），后端自动入{' '}
+                          <code className="geist-mono">props_num</code> 支持数值聚合。
+                        </li>
+                      </ul>
+                    </div>
+                    <div className="v-guide-rule-box v-guide-rule-dont">
+                      <div className="v-guide-rule-title">避免踩坑</div>
+                      <ul className="v-guide-list">
+                        <li>
+                          <strong>切勿把动态 ID 拼进事件名</strong>（如{' '}
+                          <code className="geist-mono">click_order_10086</code>），会迅速耗尽 2,000 个事件上限并被折叠为{' '}
+                          <code className="geist-mono">$overflow_event</code>。
+                        </li>
+                        <li>
+                          不要以 <code className="geist-mono">$</code> 开头（系统内置保留前缀，如{' '}
+                          <code className="geist-mono">$pageview</code>、<code className="geist-mono">$api_action</code>）。
+                        </li>
+                        <li>
+                          切勿在 <code className="geist-mono">props</code> 中上报密码、Token、银行卡号等敏感明文。
+                        </li>
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+                <div className="v-guide-table-wrap" style={{ borderTop: '1px solid var(--ds-gray-alpha-200)' }}>
+                  <table className="v-table">
+                    <thead>
+                      <tr>
+                        <th>校验护栏</th>
+                        <th>上限</th>
+                        <th>说明</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {GUARDRAILS_TABLE.map((item) => (
+                        <tr key={item.rule}>
+                          <td style={{ fontWeight: 500 }}>{item.rule}</td>
+                          <td className="geist-mono" style={{ whiteSpace: 'nowrap', fontSize: 12 }}>
+                            {item.limit}
+                          </td>
+                          <td style={{ color: 'var(--ds-gray-900)' }}>{item.note}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">3. 进阶自定义事件配置：触发录屏、写操作与全局属性</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    除常规 <code className="geist-mono">track()</code> 外，还可以将自定义事件与{' '}
+                    <code className="geist-mono">on_error</code> 回溯录屏联动、在统一请求层上报{' '}
+                    <code className="geist-mono">$api_action</code>，或注入全局维度属性：
+                  </p>
+                  <CodeBlock
+                    id="custom-advanced"
+                    title="advanced-custom-events.ts"
+                    lang="ts"
+                    code={customEventAdvancedSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">4. 在漏斗与 AI Agent / MCP 中使用自定义事件</span>
+                  <span className="g-badge g-badge-purple">
+                    <Sparkles size={11} /> Semantic Catalog
+                  </span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <div className="v-guide-subblock">
+                    <div className="v-guide-subblock-title">A. 在「转化漏斗」中配置业务步骤</div>
+                    <p className="v-guide-text">
+                      进入项目 → <strong>漏斗与旅程</strong> → <strong>转化漏斗</strong>，点击任意步骤展开编辑器后点「选项目事件」，即可直接勾选该项目中已自动收录的自定义事件名（无需手动拼写），并与页面路径（<code className="geist-mono">url_path</code>）或身份绑定（<code className="geist-mono">$identify</code>）组合为 1–10 步转化漏斗。
+                    </p>
+                  </div>
+
+                  <div className="v-guide-subblock">
+                    <div className="v-guide-subblock-title">B. （可选）同步 Semantic Catalog 语义说明，赋能 Agent / MCP</div>
+                    <p className="v-guide-text">
+                      如果想让内置 Agent Workbench 或 Cursor / Claude MCP 精准理解每个模块、自定义事件与属性枚举值的业务含义，可在 CI 发布时调用{' '}
+                      <code className="geist-mono">PUT /api/projects/:projectId/catalog</code> 注册语义文档
+                      {authRequired ? (
+                        <>
+                          （需在{' '}
+                          <Link to={ROUTES.tokens} className="v-inline-link">
+                            个人 MCP 令牌
+                          </Link>{' '}
+                          中勾选 <code className="geist-mono">write</code> 权限签发 Bearer Token）
+                        </>
+                      ) : null}
+                      ：
+                    </p>
+                    <CodeBlock
+                      id="semantic-catalog"
+                      title="sync-catalog.sh"
+                      lang="bash"
+                      code={semanticCatalogSnippet}
+                      copiedId={copiedId}
+                      onCopy={copyText}
+                    />
+                  </div>
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* ==================== 5. Privacy & Verification ==================== */}
+          {activeSection === 'verify' && (
+            <>
+              <section className="g-card" style={{ overflow: 'hidden' }}>
+                <div className="v-card-head">
+                  <span className="v-card-title">隐私脱敏与安全控制</span>
+                  <span className="g-badge g-badge-green">默认保护输入</span>
+                </div>
+                <div className="v-guide-table-wrap">
+                  <table className="v-table">
+                    <thead>
+                      <tr>
+                        <th>配置项 / CSS 类名</th>
+                        <th>默认行为</th>
+                        <th>作用说明</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>replay.maskAllInputs</td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>true</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>默认对所有输入框（密码、手机号、卡号等）打码为星号。</td>
+                      </tr>
+                      <tr>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>.rr-block</td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>blockClass</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>整个 DOM 区块在录像中以占位色块替代，不采集其内部任何内容。</td>
+                      </tr>
+                      <tr>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>.rr-mask</td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>maskTextClass</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>保留元素布局，将其中的敏感文本内容替换为脱敏掩码。</td>
+                      </tr>
+                      <tr>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>.rr-ignore</td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>ignoreClass</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>忽略指定表单控件的输入变更事件（常用于调试浮窗或敏感输入）。</td>
+                      </tr>
+                      <tr>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>allowed_origins</td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>项目级配置</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>生产环境建议填写精确来源（如 <code className="geist-mono">https://app.example.com</code>）或泛域名（<code className="geist-mono">*.example.com</code>），防止 Key 被第三方盗刷。</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">上线前 5 步联调验收清单</span>
+                </div>
+                <div className="v-card-body">
+                  <ol className="v-guide-checklist">
+                    <li>
+                      <CheckCircle2 size={15} className="v-guide-check-icon" />
+                      <div>
+                        <strong>核对网关响应 202：</strong>打开浏览器 DevTools → Network，触发页面访问与点击，确认{' '}
+                        <code className="geist-mono">POST /v1/e</code> 返回 <code className="geist-mono">202 Accepted</code>。
+                      </div>
+                    </li>
+                    <li>
+                      <CheckCircle2 size={15} className="v-guide-check-icon" />
+                      <div>
+                        <strong>即时冲刷验证队列：</strong>联调时可临时设置 <code className="geist-mono">debug: true</code>，或在控制台执行{' '}
+                        <code className="geist-mono">await window.prooftrace?.flush()</code> 立即上报队列数据。
+                      </div>
+                    </li>
+                    <li>
+                      <CheckCircle2 size={15} className="v-guide-check-icon" />
+                      <div>
+                        <strong>核对总览与自定义事件：</strong>进入项目「总览」确认 <code className="geist-mono">$pageview</code> 与自定义事件排行出现刚才上报的名称。
+                      </div>
+                    </li>
+                    <li>
+                      <CheckCircle2 size={15} className="v-guide-check-icon" />
+                      <div>
+                        <strong>抽检会话回放与脱敏：</strong>在「会话回放」打开对应会话，确认时间轴可联动跳转，且敏感输入框与{' '}
+                        <code className="geist-mono">.rr-block</code> 区域已正确遮挡。
+                      </div>
+                    </li>
+                    <li>
+                      <CheckCircle2 size={15} className="v-guide-check-icon" />
+                      <div>
+                        <strong>验证身份归并：</strong>先匿名操作几步再登录调用 <code className="geist-mono">identify(userId)</code>，在「漏斗与旅程 → 用户旅程」搜索该账号，确认登录前后轨迹已合并。
+                      </div>
+                    </li>
+                  </ol>
+                </div>
+              </section>
+
+              <section className="g-card" style={{ overflow: 'hidden' }}>
+                <div className="v-card-head">
+                  <span className="v-card-title">常见问题速查</span>
+                </div>
+                <div className="v-guide-table-wrap">
+                  <table className="v-table">
+                    <thead>
+                      <tr>
+                        <th>现象</th>
+                        <th>原因与处理方式</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td className="geist-mono" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>POST /v1/e 返回 401</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>API Key 拼写错误或已在项目设置中轮换，请核对并更新为最新 Key。</td>
+                      </tr>
+                      <tr>
+                        <td className="geist-mono" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>POST /v1/e 返回 403</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>当前页面 <code className="geist-mono">Origin</code> 未包含在项目的 <code className="geist-mono">allowed_origins</code> 白名单中，前往项目设置补充后保存即可。</td>
+                      </tr>
+                      <tr>
+                        <td style={{ fontWeight: 500, whiteSpace: 'nowrap' }}>开发模式双倍 $pageview</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>React 18/19 <code className="geist-mono">StrictMode</code> 会双次执行 <code className="geist-mono">useEffect</code>；请采用模块级单例 <code className="geist-mono">initProofTrace()</code> 初始化。</td>
+                      </tr>
+                      <tr>
+                        <td style={{ fontWeight: 500, whiteSpace: 'nowrap' }}>会话有事件但无回放画面</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>检查 <code className="geist-mono">replay.mode</code>：处于 <code className="geist-mono">on_error</code> 时仅报错或命中 <code className="geist-mono">triggerEvents</code> 才上传录像；测试环境建议设为 <code className="geist-mono">always</code>。</td>
+                      </tr>
+                      <tr>
+                        <td className="geist-mono" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>出现 $overflow_event</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>单项目自定义事件名达到 2,000 上限，请排查是否将动态 ID 拼入了事件名，应改为固定名称 + <code className="geist-mono">props</code>。</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* Section Footer Pager */}
+          <div className="v-guide-pager">
+            {prevNav ? (
+              <button
+                type="button"
+                className="g-btn"
+                onClick={() => setSection(prevNav.key)}
+              >
+                ← 上一节：{prevNav.label}
+              </button>
+            ) : (
+              <span />
+            )}
+            {nextNav ? (
+              <button
+                type="button"
+                className="g-btn g-btn-primary"
+                onClick={() => setSection(nextNav.key)}
+              >
+                下一节：{nextNav.label} <ArrowRight size={13} />
+              </button>
+            ) : (
+              <Link to={ROUTES.projects} className="g-btn g-btn-primary">
+                <BookOpen size={13} /> 返回全部项目
+              </Link>
+            )}
+          </div>
+        </div>
+      </div>
+    </>
+  );
+};
+
+export default IntegrationGuideView;

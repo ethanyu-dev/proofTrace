@@ -41,6 +41,7 @@ const PROJECT_TAB_ICONS: Record<ProjectTabKey, React.ComponentType<{ size?: numb
 const WORKSPACE_TAB_ICONS: Record<WorkspaceTabKey, React.ComponentType<{ size?: number }>> = {
   projects: FolderKanban,
   tokens: KeyRound,
+  guide: BookOpen,
 };
 
 interface ConsoleHeaderProps {
@@ -57,6 +58,7 @@ interface ConsoleHeaderProps {
   onOpenProjectsPanel: () => void;
   onCreateProject: () => void;
   onPreloadProjectTab: (tabKey: ProjectTabKey) => void;
+  onPreloadWorkspaceTab?: (tabKey: WorkspaceTabKey) => void;
   onStartIntro?: () => void;
   onLogout: () => void;
 }
@@ -75,6 +77,7 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
   onOpenProjectsPanel,
   onCreateProject,
   onPreloadProjectTab,
+  onPreloadWorkspaceTab,
   onStartIntro,
   onLogout,
 }) => {
@@ -100,7 +103,10 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
   }, [menuOpen]);
 
   const showProjectSubnav = scope === 'project' && Boolean(activeProject);
-  const showWorkspaceSubnav = scope === 'workspace' && authRequired && Boolean(currentUser);
+  const showWorkspaceSubnav = scope === 'workspace';
+  const visibleWorkspaceTabs = WORKSPACE_ROUTE_TABS.filter(
+    (tabItem) => tabItem.key !== 'tokens' || (authRequired && Boolean(currentUser))
+  );
   const showUtilityMenu = Boolean(currentUser || demoSiteUrl || onStartIntro);
 
   return (
@@ -141,6 +147,16 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
                 /
               </span>
               <span className="v-crumb-current">个人 MCP 令牌</span>
+            </div>
+          ) : activeTab === 'guide' ? (
+            <div className="v-crumb-trail">
+              <Link to={ROUTES.projects} className="v-crumb-link">
+                项目工作台
+              </Link>
+              <span className="v-slash" aria-hidden="true">
+                /
+              </span>
+              <span className="v-crumb-current">接入说明</span>
             </div>
           ) : (
             <span className="v-crumb-current">项目工作台</span>
@@ -235,6 +251,16 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
                     </Link>
                   )}
 
+                  <Link
+                    to={ROUTES.guide}
+                    className="v-dropdown-item"
+                    role="menuitem"
+                    onClick={() => setMenuOpen(false)}
+                  >
+                    <BookOpen size={13} />
+                    <span>接入说明</span>
+                  </Link>
+
                   {onStartIntro && activeProject && (
                     <button
                       type="button"
@@ -320,7 +346,7 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
 
       {showWorkspaceSubnav && (
         <nav className="v-subnav-wrap" aria-label="工作台导航">
-          {WORKSPACE_ROUTE_TABS.map((tabItem) => {
+          {visibleWorkspaceTabs.map((tabItem) => {
             const Icon = WORKSPACE_TAB_ICONS[tabItem.key];
             const isActive = activeTab === tabItem.key;
             return (
@@ -330,6 +356,8 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
                 className={`v-tab ${isActive ? 'active' : ''}`}
                 aria-current={isActive ? 'page' : undefined}
                 data-testid={tabItem.testId}
+                onMouseEnter={() => onPreloadWorkspaceTab?.(tabItem.key)}
+                onFocus={() => onPreloadWorkspaceTab?.(tabItem.key)}
               >
                 <Icon size={14} />
                 <span>{tabItem.label}</span>

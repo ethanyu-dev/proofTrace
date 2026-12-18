@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import {
   AlertTriangle,
   ArrowUpRight,
+  BookOpen,
   Check,
   Code2,
   Copy,
@@ -26,6 +27,7 @@ import type {
 } from '@prooftrace/protocol';
 import { consoleApi } from './api';
 import { ENV_META } from './projectMeta';
+import { ROUTES } from './routes';
 
 type SettingsSection = 'general' | 'sdk' | 'members' | 'danger';
 
@@ -481,16 +483,24 @@ export const tracker = createTracker({
             <section className="g-card">
               <div className="v-card-head">
                 <span className="v-card-title">快速接入 @prooftrace/sdk-web</span>
-                {!isMaskedKey && (
-                  <button
-                    type="button"
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <Link
+                    to={`${ROUTES.guide}?project=${encodeURIComponent(project.id)}`}
                     className="g-btn g-btn-sm"
-                    onClick={() => copyText('sdk-snippet', sdkSnippet)}
                   >
-                    {copiedId === 'sdk-snippet' ? <Check size={12} /> : <Copy size={12} />}
-                    {copiedId === 'sdk-snippet' ? '已复制' : '复制代码'}
-                  </button>
-                )}
+                    <BookOpen size={12} /> 完整接入说明
+                  </Link>
+                  {!isMaskedKey && (
+                    <button
+                      type="button"
+                      className="g-btn g-btn-sm"
+                      onClick={() => copyText('sdk-snippet', sdkSnippet)}
+                    >
+                      {copiedId === 'sdk-snippet' ? <Check size={12} /> : <Copy size={12} />}
+                      {copiedId === 'sdk-snippet' ? '已复制' : '复制代码'}
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="v-card-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 <div style={{ fontSize: 13, color: 'var(--ds-gray-900)' }}>

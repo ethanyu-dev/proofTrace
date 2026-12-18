@@ -81,6 +81,7 @@ describe('console route helpers', () => {
     });
     expect(parseConsolePathname('/projects')).toMatchObject({ scope: 'workspace', tab: 'projects' });
     expect(parseConsolePathname('/tokens')).toMatchObject({ scope: 'workspace', tab: 'tokens' });
+    expect(parseConsolePathname('/guide')).toMatchObject({ scope: 'workspace', tab: 'guide' });
 
     expect(resolveProjectIdFromPathname('/projects/proj_a/overview')).toBe('proj_a');
     expect(resolveTabFromPathname('/projects/proj_a/overview')).toBe('overview');
@@ -117,6 +118,7 @@ describe('console route helpers', () => {
 
     expect(getPageTitleForPathname('/projects')).toBe('项目工作台 · ProofTrace');
     expect(getPageTitleForPathname('/tokens')).toBe('个人 MCP 令牌 · ProofTrace');
+    expect(getPageTitleForPathname('/guide')).toBe('接入说明 · ProofTrace');
     expect(getPageTitleForPathname('/projects/proj_a/sessions/sess_123', 'Alpha')).toBe(
       '会话回放详情 · Alpha · ProofTrace'
     );
@@ -547,5 +549,70 @@ describe('console frontend router integration', () => {
     await flushLazy();
     expect(currentPath).toBe('/login');
     expect(host.querySelector('[data-testid="login-page"]')).not.toBeNull();
+  });
+
+  it('shows 接入说明 tab in workspace subnav and switches HTML, React, and custom events guides with project auto-fill', async () => {
+    // 1. Authenticated workspace shows 全部项目 -> 个人 MCP 令牌 -> 接入说明 in order
+    vi.mocked(consoleApi.getAuthConfig).mockResolvedValue({
+      auth_required: true,
+      local: true,
+      feishu: true,
+    });
+    vi.mocked(consoleApi.getMe).mockResolvedValue({
+      auth_required: true,
+      user: {
+        id: 'u_dada',
+        name: '达达',
+        avatar_url: '',
+        role: 'admin',
+        provider: 'feishu',
+        csrf: 'csrf_tok',
+      },
+    });
+
+    await mountAt('/projects');
+    const workspaceTabs = Array.from(
+      host.querySelectorAll<HTMLAnchorElement>('header nav[aria-label="工作台导航"] a')
+    );
+    expect(workspaceTabs.map((el) => el.dataset.testid)).toEqual([
+      'tab-projects',
+      'tab-tokens',
+      'tab-guide',
+    ]);
+    expect(workspaceTabs[2].textContent).toContain('接入说明');
+
+    // Click 接入说明 tab
+    await act(async () => workspaceTabs[2].click());
+    await flushLazy();
+    expect(currentPath).toBe('/guide');
+    expect(document.title).toBe('接入说明 · ProofTrace');
+    expect(workspaceTabs[2].getAttribute('aria-current')).toBe('page');
+    expect(host.textContent).toContain('新项目接入四步走');
+
+    // Switch to 普通 HTML 接入 section and verify selected project's API Key is auto-filled
+    const htmlNav = host.querySelector<HTMLButtonElement>('[data-testid="guide-nav-html"]')!;
+    await act(async () => htmlNav.click());
+    expect(currentPath).toBe('/guide?section=html');
+    expect(host.textContent).toContain('https://esm.sh/@prooftrace/sdk-web');
+    expect(host.textContent).toContain('pk_live_alpha_1234567890');
+
+    // Switch to React 项目接入 section
+    const reactNav = host.querySelector<HTMLButtonElement>('[data-testid="guide-nav-react"]')!;
+    await act(async () => reactNav.click());
+    expect(currentPath).toBe('/guide?section=react');
+    expect(host.textContent).toContain('pnpm add @prooftrace/sdk-web');
+    expect(host.textContent).toContain('ProofTraceErrorBoundary');
+
+    // Switch to 自定义事件配置 section
+    const customNav = host.querySelector<HTMLButtonElement>('[data-testid="guide-nav-custom-events"]')!;
+    await act(async () => customNav.click());
+    expect(currentPath).toBe('/guide?section=custom-events');
+    expect(host.textContent).toContain('Schema-less');
+    expect(host.textContent).toContain('triggerEvents');
+    expect(host.textContent).toContain('/api/projects/proj_a/catalog');
+
+    // Deep link with ?project=proj_b pre-fills Beta's API key
+    await mountAt('/guide?section=html&project=proj_b');
+    expect(host.textContent).toContain('pk_test_beta_1234567890');
   });
 });
