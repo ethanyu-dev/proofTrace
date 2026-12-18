@@ -68,6 +68,7 @@ async function verifyExtractedTarball({
     'package/README.md',
     'package/dist/index.js',
     'package/dist/index.d.ts',
+    ...(pkgMeta.extraRequiredFiles ?? []),
   ]) {
     assert.ok(entries.includes(requiredFile), `${pkgMeta.name} tarball missing required file: ${requiredFile}`);
   }
@@ -125,6 +126,28 @@ async function verifyExtractedTarball({
 
   const packedReadme = await readFile(join(extractDir, 'package', 'README.md'), 'utf8');
   assert.equal(packedReadme.includes('../../'), false, `${pkgMeta.name}/README.md has broken relative links`);
+
+  for (const clientFile of pkgMeta.clientBannerFiles ?? []) {
+    const content = await readFile(join(extractDir, clientFile), 'utf8');
+    assert.ok(
+      content.startsWith("'use client';") || content.startsWith('"use client";'),
+      `${pkgMeta.name} ${clientFile} must start with 'use client' directive for RSC compatibility`
+    );
+  }
+
+  for (const serverFile of pkgMeta.serverPureFiles ?? []) {
+    const content = await readFile(join(extractDir, serverFile), 'utf8');
+    assert.equal(
+      content.includes('use client'),
+      false,
+      `${pkgMeta.name} ${serverFile} must not contain 'use client' directive`
+    );
+    assert.equal(
+      content.includes('rrweb'),
+      false,
+      `${pkgMeta.name} ${serverFile} must not bundle or import rrweb`
+    );
+  }
 }
 
 /**
@@ -148,7 +171,16 @@ async function verifyIsolatedConsumer({ tarballs, expectedVersion, scratchDir })
     { cwd: REPO_ROOT }
   );
 
+  // Copy React peer deps & types from the workspace (100% offline, no npmjs fetch of `next`)
   const deployedNodeModules = join(stageDir, 'node_modules');
+  const reactPkgNodeModules = resolve(REPO_ROOT, 'packages/sdk-react/node_modules');
+  for (const peerPkg of ['react', 'react-dom', '@types/react']) {
+    const srcPeer = join(reactPkgNodeModules, peerPkg);
+    const dstPeer = join(deployedNodeModules, peerPkg);
+    await mkdir(join(dstPeer, '..'), { recursive: true });
+    await rm(dstPeer, { recursive: true, force: true });
+    await runChecked('cp', ['-RL', srcPeer, dstPeer]);
+  }
   const scopeDir = join(deployedNodeModules, '@prooftrace');
   await rm(scopeDir, { recursive: true, force: true });
   await mkdir(scopeDir, { recursive: true });
@@ -163,7 +195,7 @@ async function verifyIsolatedConsumer({ tarballs, expectedVersion, scratchDir })
   }
 
   // Remove deployed package source files so stageDir acts purely as an external consumer app
-  for (const leftover of ['dist', 'src', 'package.json', 'README.md', 'LICENSE', 'tsconfig.json', 'tsup.config.ts']) {
+  for (const leftover of ['dist', 'src', 'types', 'package.json', 'README.md', 'LICENSE', 'tsconfig.json', 'tsup.config.ts']) {
     await rm(join(stageDir, leftover), { recursive: true, force: true });
   }
   await writeFile(
@@ -180,7 +212,7 @@ async function verifyIsolatedConsumer({ tarballs, expectedVersion, scratchDir })
     )}\n`
   );
 
-  // 1. ESM runtime smoke check
+  // 1. ESM runtime smoke check (including zero-DOM Next.js server & config entrypoints)
   const runtimeSmoke = `
     import assert from 'node:assert/strict';
     import {
@@ -195,11 +227,39 @@ async function verifyIsolatedConsumer({ tarballs, expectedVersion, scratchDir })
       SDK_VERSION,
       createTracker,
     } from '@prooftrace/sdk-web';
+    import {
+      REACT_SDK_NAME,
+      REACT_SDK_VERSION,
+      ProofTraceProvider,
+      ProofTraceErrorBoundary,
+      createTypedProofTraceHooks,
+    } from '@prooftrace/sdk-react';
+    import {
+      NEXTJS_SERVER_SDK_NAME,
+      NEXTJS_SERVER_SDK_VERSION,
+      createServerTracker,
+      createNextRequestErrorHandler,
+    } from '@prooftrace/sdk-nextjs/server';
+    import { withProofTrace } from '@prooftrace/sdk-nextjs/config';
 
     assert.equal(SDK_NAME, '@prooftrace/sdk-web');
     assert.equal(SDK_VERSION, ${JSON.stringify(expectedVersion)});
+    assert.equal(REACT_SDK_NAME, '@prooftrace/sdk-react');
+    assert.equal(REACT_SDK_VERSION, ${JSON.stringify(expectedVersion)});
+    assert.equal(NEXTJS_SERVER_SDK_NAME, '@prooftrace/sdk-nextjs/server');
+    assert.equal(NEXTJS_SERVER_SDK_VERSION, ${JSON.stringify(expectedVersion)});
     assert.equal(typeof createTracker, 'function');
     assert.equal(typeof BehaviorTracker, 'function');
+    assert.equal(typeof ProofTraceProvider, 'function');
+    assert.equal(typeof ProofTraceErrorBoundary, 'function');
+    assert.equal(typeof createTypedProofTraceHooks, 'function');
+    assert.equal(typeof createServerTracker, 'function');
+    assert.equal(typeof createNextRequestErrorHandler, 'function');
+    assert.equal(typeof withProofTrace, 'function');
+    const nextCfg = withProofTrace({}, { proxyPath: '/__pt', ingestEndpoint: 'https://ingest.prooftrace.dev' });
+    assert.equal(nextCfg.env.NEXT_PUBLIC_PROOFTRACE_PROXY_PATH, '/__pt');
+    const rewrites = await nextCfg.rewrites();
+    assert.equal(rewrites[0].source, '/__pt/v1/:path*');
     assert.equal(typeof BatchEnvelopeSchema.safeParse, 'function');
     assert.equal(
       sanitizeUrl('https://console.example.com/pricing?token=secret123&tab=rules').url,
@@ -226,23 +286,67 @@ async function verifyIsolatedConsumer({ tarballs, expectedVersion, scratchDir })
       type BehaviorTracker,
       type TrackerConfig,
     } from '@prooftrace/sdk-web';
+    import {
+      ProofTraceProvider,
+      ProofTraceErrorBoundary,
+      createTypedProofTraceHooks,
+      type ProofTraceProviderProps,
+    } from '@prooftrace/sdk-react';
+    import {
+      ProofTraceNextProvider,
+      normalizeNextRoutePath,
+      type ProofTraceNextProviderProps,
+    } from '@prooftrace/sdk-nextjs';
+    import {
+      createServerTracker,
+      createNextRequestErrorHandler,
+      type ServerTrackerConfig,
+    } from '@prooftrace/sdk-nextjs/server';
+    import { withProofTrace, type WithProofTraceOptions } from '@prooftrace/sdk-nextjs/config';
 
     export const info = {
       sdkVersion: SDK_VERSION,
       cleaned: sanitizeUrl('https://example.com/?a=1'),
       mod: deriveDefaultModuleFromPath('/llm/product'),
+      nextRoute: normalizeNextRoutePath('/blog/hello', { slug: 'hello' }),
     };
+
+    export const typedHooks = createTypedProofTraceHooks<{
+      select_plan: { plan_id: string; price: number };
+    }>();
 
     export function initExample(config: TrackerConfig): BehaviorTracker {
       return createTracker(config);
     }
 
+    export function initServer(config: ServerTrackerConfig) {
+      return {
+        tracker: createServerTracker(config),
+        onRequestError: createNextRequestErrorHandler(config),
+      };
+    }
+
+    export function wrapNext(opts: WithProofTraceOptions) {
+      return withProofTrace({ reactStrictMode: true }, opts);
+    }
+
     export function acceptContracts(
       env: BatchEnvelope,
       report: ModuleUsageReport,
-      project: ProjectConfig
+      project: ProjectConfig,
+      reactProps: ProofTraceProviderProps,
+      nextProps: ProofTraceNextProviderProps
     ) {
-      return { env, report, project };
+      return {
+        env,
+        report,
+        project,
+        reactProps,
+        nextProps,
+        ProofTraceProvider,
+        ProofTraceErrorBoundary,
+        ProofTraceNextProvider,
+      };
     }
   `;
   await writeFile(join(stageDir, 'consumer.ts'), consumerTs);
@@ -289,11 +393,10 @@ async function main() {
   const rootLicense = await readFile(resolve(REPO_ROOT, 'LICENSE'), 'utf8');
 
   if (!values['skip-build']) {
-    await runChecked(
-      'pnpm',
-      ['--filter', '@prooftrace/protocol', '--filter', '@prooftrace/sdk-web', '-r', 'build'],
-      { cwd: REPO_ROOT }
-    );
+    const filterArgs = PUBLIC_PACKAGES.flatMap((pkg) => ['--filter', pkg.name]);
+    await runChecked('pnpm', [...filterArgs, '-r', '--workspace-concurrency=1', 'build'], {
+      cwd: REPO_ROOT,
+    });
   }
 
   const scratchDir = await mkdtemp(join(tmpdir(), 'prooftrace-npm-pack-'));

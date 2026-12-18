@@ -1,0 +1,48 @@
+declare const __PROOFTRACE_REACT_SDK_VERSION__: string | undefined;
+
+export const REACT_SDK_NAME = '@prooftrace/sdk-react';
+export const REACT_SDK_VERSION: string =
+  typeof __PROOFTRACE_REACT_SDK_VERSION__ === 'string'
+    ? __PROOFTRACE_REACT_SDK_VERSION__
+    : '0.2.1';
+
+export {
+  ProofTraceContext,
+  ProofTraceProvider,
+  ProofTraceErrorBoundary,
+} from './provider.js';
+export {
+  useProofTrace,
+  useTrack,
+  useTrackExposure,
+  useSubModule,
+  useProofTraceIdentity,
+  TrackClick,
+  createTypedProofTraceHooks,
+} from './hooks.js';
+export {
+  getActiveProofTraceTracker,
+  setActiveProofTraceTracker,
+  acquireSingletonTracker,
+  parseDeclarativeClickTarget,
+} from './singleton.js';
+export type {
+  ProofTraceUser,
+  ProofTraceEventMap,
+  ProofTraceContextValue,
+  ProofTraceProviderProps,
+  ProofTraceErrorBoundaryProps,
+  ProofTraceErrorBoundaryFallbackProps,
+  TrackExposureOptions,
+  TrackClickProps,
+  UseTrackReturn,
+} from './types.js';
+export type {
+  ApiActionInput,
+  BehaviorTracker,
+  ModuleResolution,
+  RawTelemetryEvent,
+  ReplayMode,
+  TrackerConfig,
+  TrackerStateSnapshot,
+} from '@prooftrace/sdk-web';

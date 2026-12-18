@@ -7,7 +7,7 @@ export const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 /**
  * Public npm packages in strict topological dependency order:
- * @prooftrace/protocol -> @prooftrace/sdk-web
+ * @prooftrace/protocol -> @prooftrace/sdk-web -> @prooftrace/sdk-react -> @prooftrace/sdk-nextjs
  */
 export const PUBLIC_PACKAGES = [
   {
@@ -21,6 +21,29 @@ export const PUBLIC_PACKAGES = [
     name: '@prooftrace/sdk-web',
     dir: 'packages/sdk-web',
     expectedDependencies: ['@prooftrace/protocol', 'fflate', 'rrweb'],
+  },
+  {
+    key: 'sdk-react',
+    name: '@prooftrace/sdk-react',
+    dir: 'packages/sdk-react',
+    expectedDependencies: ['@prooftrace/sdk-web'],
+    clientBannerFiles: ['package/dist/index.js'],
+  },
+  {
+    key: 'sdk-nextjs',
+    name: '@prooftrace/sdk-nextjs',
+    dir: 'packages/sdk-nextjs',
+    expectedDependencies: ['@prooftrace/protocol', '@prooftrace/sdk-react', '@prooftrace/sdk-web'],
+    extraRequiredFiles: [
+      'package/dist/client.js',
+      'package/dist/client.d.ts',
+      'package/dist/server.js',
+      'package/dist/server.d.ts',
+      'package/dist/config.js',
+      'package/dist/config.d.ts',
+    ],
+    clientBannerFiles: ['package/dist/index.js', 'package/dist/client.js'],
+    serverPureFiles: ['package/dist/server.js', 'package/dist/config.js'],
   },
 ];
 

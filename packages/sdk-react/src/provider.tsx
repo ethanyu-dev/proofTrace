@@ -1,0 +1,196 @@
+import React, { Component, createContext, useEffect, useMemo, useRef, useState } from 'react';
+import type { BehaviorTracker } from '@prooftrace/sdk-web';
+import {
+  acquireSingletonTracker,
+  getActiveProofTraceTracker,
+  parseDeclarativeClickTarget,
+  setActiveProofTraceTracker,
+} from './singleton.js';
+import type {
+  ProofTraceContextValue,
+  ProofTraceErrorBoundaryProps,
+  ProofTraceProviderProps,
+} from './types.js';
+
+export const ProofTraceContext = createContext<ProofTraceContextValue>({
+  tracker: null,
+  isReady: false,
+});
+
+export const ProofTraceProvider: React.FC<ProofTraceProviderProps> = ({
+  apiKey,
+  endpoint,
+  release,
+  enabled = true,
+  config,
+  globalProperties,
+  user,
+  autoTrackDeclarativeEvents = true,
+  tracker: externalTracker,
+  onTrackerReady,
+  children,
+}) => {
+  const [tracker, setTracker] = useState<BehaviorTracker | null>(() => externalTracker ?? null);
+  const configRef = useRef(config);
+  configRef.current = config;
+  const globalPropsRef = useRef(globalProperties);
+  globalPropsRef.current = globalProperties;
+  const onReadyRef = useRef(onTrackerReady);
+  onReadyRef.current = onTrackerReady;
+  const notifiedTrackerRef = useRef<BehaviorTracker | null>(null);
+  const lastIdentifiedUserRef = useRef<string | null>(null);
+
+  // 1. Acquire StrictMode- & HMR-safe tracker instance on client mount
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    if (!enabled) {
+      setTracker(null);
+      return;
+    }
+
+    if (externalTracker) {
+      if (globalPropsRef.current) {
+        externalTracker.setGlobalProperties(globalPropsRef.current);
+      }
+      setActiveProofTraceTracker(externalTracker);
+      setTracker(externalTracker);
+      if (notifiedTrackerRef.current !== externalTracker) {
+        notifiedTrackerRef.current = externalTracker;
+        onReadyRef.current?.(externalTracker);
+      }
+      return;
+    }
+
+    const trimmedKey = apiKey?.trim();
+    if (!trimmedKey) {
+      setTracker(null);
+      return;
+    }
+
+    const { tracker: instance, release: releaseSingleton } = acquireSingletonTracker({
+      ...(configRef.current ?? {}),
+      apiKey: trimmedKey,
+      ...(endpoint !== undefined ? { endpoint } : {}),
+      ...(release !== undefined ? { release } : {}),
+    });
+
+    if (globalPropsRef.current) {
+      instance.setGlobalProperties(globalPropsRef.current);
+    }
+
+    setTracker(instance);
+    if (notifiedTrackerRef.current !== instance) {
+      notifiedTrackerRef.current = instance;
+      onReadyRef.current?.(instance);
+    }
+
+    return () => {
+      releaseSingleton();
+    };
+  }, [apiKey, endpoint, release, enabled, externalTracker]);
+
+  // 2. Sync global properties whenever they change
+  const globalPropsSignature = globalProperties ? JSON.stringify(globalProperties) : '';
+  useEffect(() => {
+    if (!tracker || !globalProperties) return;
+    tracker.setGlobalProperties(globalProperties);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tracker, globalPropsSignature]);
+
+  // 3. Automatic identity stitching & logout reset
+  const userId = user?.id?.trim() || '';
+  const userTraitsSignature = user?.traits ? JSON.stringify(user.traits) : '';
+  useEffect(() => {
+    if (!tracker) return;
+
+    if (userId) {
+      if (lastIdentifiedUserRef.current !== userId || userTraitsSignature) {
+        lastIdentifiedUserRef.current = userId;
+        tracker.identify(userId, user?.traits);
+      }
+    } else if (user === null && lastIdentifiedUserRef.current) {
+      lastIdentifiedUserRef.current = null;
+      void tracker.reset();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tracker, userId, userTraitsSignature, user === null]);
+
+  // 4. Optional document-level declarative click tracking (`data-pt-event`)
+  useEffect(() => {
+    if (!tracker || !autoTrackDeclarativeEvents || typeof document === 'undefined') return;
+
+    const handleClick = (ev: MouseEvent) => {
+      const parsed = parseDeclarativeClickTarget(ev.target);
+      if (!parsed) return;
+      tracker.track(parsed.eventName, parsed.props);
+      if (parsed.flush) {
+        void tracker.flush(true);
+      }
+    };
+
+    document.addEventListener('click', handleClick, { capture: true, passive: true });
+    return () => {
+      document.removeEventListener('click', handleClick, { capture: true });
+    };
+  }, [tracker, autoTrackDeclarativeEvents]);
+
+  const contextValue = useMemo<ProofTraceContextValue>(
+    () => ({
+      tracker,
+      isReady: Boolean(tracker),
+    }),
+    [tracker]
+  );
+
+  return (
+    <ProofTraceContext.Provider value={contextValue}>
+      {children}
+    </ProofTraceContext.Provider>
+  );
+};
+
+interface ErrorBoundaryState {
+  error: Error | null;
+}
+
+export class ProofTraceErrorBoundary extends Component<
+  ProofTraceErrorBoundaryProps,
+  ErrorBoundaryState
+> {
+  static contextType = ProofTraceContext;
+  declare context: React.ContextType<typeof ProofTraceContext>;
+
+  state: ErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    const tracker = this.context?.tracker ?? getActiveProofTraceTracker();
+    tracker?.captureException(error, {
+      component_stack: info.componentStack ?? '',
+      ...(this.props.extraProps ?? {}),
+    });
+    this.props.onError?.(error, info);
+  }
+
+  private readonly handleReset = () => {
+    this.setState({ error: null });
+  };
+
+  render(): React.ReactNode {
+    if (this.state.error) {
+      const { fallback } = this.props;
+      if (typeof fallback === 'function') {
+        return fallback({ error: this.state.error, reset: this.handleReset });
+      }
+      if (fallback !== undefined) {
+        return fallback;
+      }
+      return null;
+    }
+    return this.props.children;
+  }
+}
