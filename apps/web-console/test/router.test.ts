@@ -602,17 +602,36 @@ describe('console frontend router integration', () => {
     expect(currentPath).toBe('/guide?section=react');
     expect(host.textContent).toContain('pnpm add @prooftrace/sdk-web');
     expect(host.textContent).toContain('ProofTraceErrorBoundary');
+    expect(host.textContent).toContain('CheckoutButton');
+    // Verify syntax highlighting tokens render inside code blocks
+    expect(host.querySelectorAll('.v-code-pre .v-tok-keyword').length).toBeGreaterThan(0);
+    expect(host.querySelectorAll('.v-code-pre .v-tok-string').length).toBeGreaterThan(0);
 
-    // Switch to 自定义事件配置 section
+    // Switch to 自定义事件配置 section and verify React custom event demos & tab switcher
     const customNav = host.querySelector<HTMLButtonElement>('[data-testid="guide-nav-custom-events"]')!;
     await act(async () => customNav.click());
     expect(currentPath).toBe('/guide?section=custom-events');
     expect(host.textContent).toContain('Schema-less');
+    expect(host.textContent).toContain('useProofTraceTrack');
+    expect(host.textContent).toContain('PricingCheckoutCard');
     expect(host.textContent).toContain('triggerEvents');
     expect(host.textContent).toContain('/api/projects/proj_a/catalog');
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="react-custom-tab-exposure"]')!.click();
+    });
+    expect(host.textContent).toContain('UpgradeModal');
+    expect(host.textContent).toContain('reportedOpenRef');
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="react-custom-tab-mutation"]')!.click();
+    });
+    expect(host.textContent).toContain('useSavePricingRule');
+    expect(host.textContent).toContain('trackApiAction');
 
     // Deep link with ?project=proj_b pre-fills Beta's API key
     await mountAt('/guide?section=html&project=proj_b');
     expect(host.textContent).toContain('pk_test_beta_1234567890');
+    expect(host.querySelectorAll('.v-code-pre .v-tok-tag').length).toBeGreaterThan(0);
   });
 });
