@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router';
+import { Link, useNavigate, useSearchParams } from 'react-router';
 import {
   Activity,
   ArrowRight,
@@ -62,6 +62,7 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
   projectsLoaded,
   onProjectsChanged,
 }) => {
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [query, setQuery] = useState('');
   const [envFilter, setEnvFilter] = useState<'all' | ProjectEnvironment>('all');
@@ -344,6 +345,15 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
                 key={project.id}
                 className={`g-card v-project-card ${isRecent ? 'recent' : ''}`}
                 data-testid={`project-card-${project.id}`}
+                onClick={(e) => {
+                  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+                    return;
+                  }
+                  const target = e.target as HTMLElement | null;
+                  if (target?.closest('a, button, input, select, textarea')) return;
+                  if (window.getSelection?.()?.toString()) return;
+                  navigate(buildProjectOverviewPath(project.id));
+                }}
               >
                 <div className="v-project-card-body">
                   <div className="v-project-card-head">
