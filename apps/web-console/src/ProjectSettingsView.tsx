@@ -250,7 +250,7 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
 
   const ingestEndpoint =
     (window as { __PROOFTRACE_CONFIG__?: { ingestEndpoint?: string } }).__PROOFTRACE_CONFIG__
-      ?.ingestEndpoint || window.location.origin;
+      ?.ingestEndpoint || 'https://ingest.prooftrace.dev';
 
   const isMaskedKey = project.public_api_key.includes('••••');
 

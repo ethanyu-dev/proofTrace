@@ -51,7 +51,8 @@ import { createTracker } from '@prooftrace/sdk-web';
 
 const tracker = createTracker({
   apiKey: 'pk_demo_prooftrace_2026',
-  endpoint: 'http://localhost:4000',
+  // 可选，默认上报至 https://ingest.prooftrace.dev（本地开发或私有部署可覆盖）
+  endpoint: 'https://ingest.prooftrace.dev',
   release: 'my-app@1.0.0',
   replay: {
     mode: 'on_error', // 'always' | 'sample' | 'on_error' | 'off'
@@ -98,7 +99,7 @@ await tracker.reset();
 默认不配置任何鉴权环境变量时，控制台以零配置开放模式运行（方便本地 `pnpm dev`）。在生产环境配置以下环境变量后自动开启企业飞书登录门禁与按项目隔离的权限模型：
 
 ```bash
-PROOFTRACE_PUBLIC_URL=https://your-prooftrace-domain.example.com
+PROOFTRACE_PUBLIC_URL=https://prooftrace.dev
 PROOFTRACE_FEISHU_APP_ID=cli_xxxxxxxxxxxxxxxx
 PROOFTRACE_FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxx
 PROOFTRACE_FEISHU_TENANT_KEY=xxxxxxxxxxxxxxxx   # 强制锁定允许登录的企业租户
