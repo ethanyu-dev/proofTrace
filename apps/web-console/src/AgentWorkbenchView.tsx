@@ -46,14 +46,14 @@ interface AgentWorkbenchViewProps {
   projectId: string;
   refreshVersion?: number;
   initialNarrativeActorId?: string;
-  onNavigateProjects?: () => void;
+  onNavigateTokens?: () => void;
 }
 
 export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
   projectId,
   refreshVersion = 0,
   initialNarrativeActorId = '',
-  onNavigateProjects,
+  onNavigateTokens,
 }) => {
   const [catalog, setCatalog] = useState<AgentCatalogResponse | null>(null);
   const [toolsInfo, setToolsInfo] = useState<AgentToolsResponse | null>(null);
@@ -159,8 +159,8 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
           </p>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          {toolsInfo?.auth_required && onNavigateProjects && (
-            <button type="button" className="g-btn" onClick={onNavigateProjects}>
+          {toolsInfo?.auth_required && onNavigateTokens && (
+            <button type="button" className="g-btn" onClick={onNavigateTokens}>
               前往签发个人 MCP Token
             </button>
           )}

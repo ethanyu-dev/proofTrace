@@ -10,22 +10,7 @@ import {
   useNavigate,
   useSearchParams,
 } from 'react-router';
-import {
-  Activity,
-  ArrowUpRight,
-  Check,
-  Clock,
-  Copy,
-  FolderKanban,
-  GitBranch,
-  Lock,
-  LogOut,
-  Plus,
-  RefreshCw,
-  Sparkles,
-  Video,
-  X,
-} from 'lucide-react';
+import { FolderKanban, X } from 'lucide-react';
 import type {
   AuthConfig,
   CurrentUser,
@@ -34,25 +19,36 @@ import type {
   TimelineEvent,
 } from '@prooftrace/protocol';
 import { ApiError, consoleApi, setApiCsrfToken, type SchemaResponse } from './api';
-import { BrandLogo } from './BrandLogo';
-import { ThemeSwitcher, useTheme } from './ThemeSwitcher';
+import { AmbientBackdrop } from './AmbientBackdrop';
+import { ConsoleHeader } from './ConsoleHeader';
+import { readLastProjectId, writeLastProjectId } from './projectMeta';
+import { useTheme } from './ThemeSwitcher';
 import { useAnalysisIntro, type IntroNavigation } from './useAnalysisIntro';
 import {
-  buildAgentPath,
-  buildJourneyPath,
-  buildSessionDetailPath,
-  buildSessionsPath,
-  CONSOLE_ROUTE_TABS,
+  buildLegacyRedirectPath,
+  buildLoginPath,
+  buildProjectAgentPath,
+  buildProjectFunnelPath,
+  buildProjectJourneyPath,
+  buildProjectOverviewPath,
+  buildProjectSessionDetailPath,
+  buildProjectSessionsPath,
+  buildSwitchProjectPath,
   getPageTitleForPathname,
-  resolveBehaviorModeFromPathname,
-  resolveTabFromPathname,
+  LEGACY_ROUTES,
+  parseConsolePathname,
   ROUTES,
+  sanitizeLoginNext,
   type BehaviorMode,
+  type ProjectTabKey,
   type SessionRouteState,
-  type TabKey,
 } from './routes';
 
 const loadLoginGate = () => import('./LoginGate').then((m) => ({ default: m.LoginGate }));
+const loadProjectsPanelView = () =>
+  import('./ProjectsPanelView').then((m) => ({ default: m.ProjectsPanelView }));
+const loadPersonalTokensView = () =>
+  import('./PersonalTokensView').then((m) => ({ default: m.PersonalTokensView }));
 const loadOverviewView = () => import('./OverviewView').then((m) => ({ default: m.OverviewView }));
 const loadModuleAnalyticsView = () =>
   import('./ModuleAnalyticsView').then((m) => ({ default: m.ModuleAnalyticsView }));
@@ -64,19 +60,21 @@ const loadBehaviorAnalysisView = () =>
   import('./BehaviorAnalysisView').then((m) => ({ default: m.BehaviorAnalysisView }));
 const loadAgentWorkbenchView = () =>
   import('./AgentWorkbenchView').then((m) => ({ default: m.AgentWorkbenchView }));
-const loadProjectsWorkspaceView = () =>
-  import('./ProjectsWorkspaceView').then((m) => ({ default: m.ProjectsWorkspaceView }));
+const loadProjectSettingsView = () =>
+  import('./ProjectSettingsView').then((m) => ({ default: m.ProjectSettingsView }));
 
 const LazyLoginGate = lazy(loadLoginGate);
+const LazyProjectsPanelView = lazy(loadProjectsPanelView);
+const LazyPersonalTokensView = lazy(loadPersonalTokensView);
 const LazyOverviewView = lazy(loadOverviewView);
 const LazyModuleAnalyticsView = lazy(loadModuleAnalyticsView);
 const LazySessionsListView = lazy(loadSessionsListView);
 const LazySessionDetailView = lazy(loadSessionDetailView);
 const LazyBehaviorAnalysisView = lazy(loadBehaviorAnalysisView);
 const LazyAgentWorkbenchView = lazy(loadAgentWorkbenchView);
-const LazyProjectsWorkspaceView = lazy(loadProjectsWorkspaceView);
+const LazyProjectSettingsView = lazy(loadProjectSettingsView);
 
-function preloadTab(tabKey: TabKey): void {
+function preloadProjectTab(tabKey: ProjectTabKey): void {
   switch (tabKey) {
     case 'overview':
       void loadOverviewView();
@@ -94,25 +92,18 @@ function preloadTab(tabKey: TabKey): void {
     case 'agent':
       void loadAgentWorkbenchView();
       break;
-    case 'projects':
-      void loadProjectsWorkspaceView();
+    case 'settings':
+      void loadProjectSettingsView();
       break;
   }
 }
 
-const TAB_ICONS: Record<TabKey, React.ComponentType<{ size?: number }>> = {
-  overview: Activity,
-  analytics: Clock,
-  sessions: Video,
-  behavior: GitBranch,
-  agent: Sparkles,
-  projects: FolderKanban,
-};
-
 function RouteFallback({ label = '正在加载页面模块...' }: { label?: string }) {
   return (
     <section className="g-card" aria-busy="true">
-      <div className="v-empty" role="status">{label}</div>
+      <div className="v-empty" role="status">
+        {label}
+      </div>
     </section>
   );
 }
@@ -167,11 +158,11 @@ class RouteErrorBoundary extends Component<
 function AgentRouteView({
   projectId,
   refreshVersion,
-  onNavigateProjects,
+  onNavigateTokens,
 }: {
   projectId: string;
   refreshVersion: number;
-  onNavigateProjects: () => void;
+  onNavigateTokens: () => void;
 }) {
   const [searchParams] = useSearchParams();
   const actor = searchParams.get('actor') ?? '';
@@ -180,49 +171,87 @@ function AgentRouteView({
       projectId={projectId}
       refreshVersion={refreshVersion}
       initialNarrativeActorId={actor}
-      onNavigateProjects={onNavigateProjects}
+      onNavigateTokens={onNavigateTokens}
     />
   );
 }
 
+function LegacyProjectRedirect({
+  projects,
+  projectsLoaded,
+  lastProjectId,
+}: {
+  projects: ProjectConfig[];
+  projectsLoaded: boolean;
+  lastProjectId: string;
+}) {
+  const location = useLocation();
+  if (!projectsLoaded) {
+    return <RouteFallback label="正在定位项目路径..." />;
+  }
+  const preferredId =
+    projects.find((p) => p.id === lastProjectId)?.id ?? projects[0]?.id ?? '';
+  if (!preferredId) {
+    return <Navigate to={ROUTES.projects} replace />;
+  }
+  const target = buildLegacyRedirectPath(location.pathname, location.search, preferredId);
+  return <Navigate to={target} replace />;
+}
+
+function ProjectNotFoundCard({ projectId }: { projectId: string }) {
+  return (
+    <section className="g-card v-empty-panel" role="alert">
+      <FolderKanban size={28} className="v-empty-panel-icon" />
+      <div className="v-empty-panel-title">找不到该项目或暂无访问权限</div>
+      <p className="v-empty-panel-desc">
+        项目 <code className="geist-mono">{projectId}</code> 不存在、已被删除，或当前账号未被授予访问权限。
+      </p>
+      <Link to={ROUTES.projects} className="g-btn g-btn-primary">
+        返回项目工作台
+      </Link>
+    </section>
+  );
+}
+
 const ConsoleApp: React.FC = () => {
-  const { theme, setTheme } = useTheme();
+  const themeState = useTheme();
   const location = useLocation();
   const navigate = useNavigate();
 
-  const activeTab = resolveTabFromPathname(location.pathname);
-  const behaviorMode = resolveBehaviorModeFromPathname(location.pathname);
-  const isBehaviorRoute = activeTab === 'behavior';
+  const parsedRoute = parseConsolePathname(location.pathname);
+  const routeProjectId = parsedRoute.projectId;
+  const activeTab = parsedRoute.tab;
+  const behaviorMode = parsedRoute.behaviorMode;
+  const isBehaviorRoute = parsedRoute.scope === 'project' && activeTab === 'behavior';
   const [lastBehaviorMode, setLastBehaviorMode] = useState<BehaviorMode>(behaviorMode ?? 'funnel');
 
   useEffect(() => {
     if (behaviorMode) setLastBehaviorMode(behaviorMode);
   }, [behaviorMode]);
 
-  useEffect(() => {
-    document.title = getPageTitleForPathname(location.pathname);
-  }, [location.pathname]);
-
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
-  const [authError, setAuthError] = useState<string | null>(() =>
-    new URLSearchParams(location.search).get('auth_error')
-  );
   const [pendingInviteToken, setPendingInviteToken] = useState<string | null>(() =>
     new URLSearchParams(location.search).get('invite')
   );
-  const [inviteBanner, setInviteBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
-    null
-  );
+  const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const redeemingInviteRef = useRef(false);
+  const manualLogoutRef = useRef(false);
+
+  // Pick up ?invite=... whenever the user lands on an authenticated route with an invite param
+  useEffect(() => {
+    const token = new URLSearchParams(location.search).get('invite')?.trim();
+    if (token && !redeemingInviteRef.current) {
+      setPendingInviteToken(token);
+    }
+  }, [location.search]);
 
   const [projects, setProjects] = useState<ProjectConfig[]>([]);
-  const [projectId, setProjectId] = useState<string>('');
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
+  const [lastProjectId, setLastProjectId] = useState<string>(() => readLastProjectId());
   const [schema, setSchema] = useState<SchemaResponse | null>(null);
   const [sessionsCount, setSessionsCount] = useState(0);
-  const [routeLoading, setRouteLoading] = useState(false);
-  const [copiedKey, setCopiedKey] = useState(false);
 
   const [refreshVersions, setRefreshVersions] = useState({
     overview: 0,
@@ -234,23 +263,42 @@ const ConsoleApp: React.FC = () => {
     schema: 0,
   });
 
-  // Only load and mount the behavior chunk once the user opens /behavior/*
+  const activeProject = routeProjectId
+    ? projects.find((p) => p.id === routeProjectId) ?? null
+    : null;
+  const activeProjectId = activeProject?.id ?? '';
+
+  useEffect(() => {
+    document.title = getPageTitleForPathname(location.pathname, activeProject?.name);
+  }, [location.pathname, activeProject?.name]);
+
+  // Remember last visited valid project for subtle highlighting and legacy URL redirects
+  useEffect(() => {
+    if (activeProjectId) {
+      setLastProjectId(activeProjectId);
+      writeLastProjectId(activeProjectId);
+    }
+  }, [activeProjectId]);
+
+  // Only load and mount the behavior chunk once the user opens /projects/:id/behavior/*
   const [behaviorMounted, setBehaviorMounted] = useState(isBehaviorRoute);
   useEffect(() => {
-    if (isBehaviorRoute) setBehaviorMounted(true);
-  }, [isBehaviorRoute]);
+    if (isBehaviorRoute && activeProjectId) {
+      setBehaviorMounted(true);
+    }
+  }, [isBehaviorRoute, activeProjectId]);
 
   const [showGuide, setShowGuide] = useState(false);
   const intro = useAnalysisIntro(currentUser?.id);
   const introNav: IntroNavigation | undefined =
-    intro.active && !showGuide
+    intro.active && !showGuide && activeProjectId
       ? {
           onNavigate(step) {
             if (step === 3) {
-              navigate(ROUTES.behaviorJourney);
+              navigate(buildProjectJourneyPath(activeProjectId));
             } else {
               intro.setStep(step);
-              navigate(ROUTES.behaviorFunnel);
+              navigate(buildProjectFunnelPath(activeProjectId));
             }
           },
           onDismiss: intro.dismiss,
@@ -258,10 +306,11 @@ const ConsoleApp: React.FC = () => {
       : undefined;
 
   const startIntro = useCallback(() => {
+    if (!activeProjectId) return;
     setShowGuide(false);
     intro.start();
-    navigate(ROUTES.behaviorFunnel);
-  }, [intro, navigate]);
+    navigate(buildProjectFunnelPath(activeProjectId));
+  }, [activeProjectId, intro, navigate]);
 
   const isAuthenticated = !authChecking && (!authConfig?.auth_required || Boolean(currentUser));
 
@@ -304,30 +353,17 @@ const ConsoleApp: React.FC = () => {
     };
   }, []);
 
-  const loadProjects = useCallback(
-    async (preferredProjectId?: string) => {
-      if (!isAuthenticated) return;
-      try {
-        const { projects: list } = await consoleApi.listProjects();
-        setProjects(list);
-        setProjectId((prev) => {
-          if (preferredProjectId && list.some((p) => p.id === preferredProjectId)) {
-            return preferredProjectId;
-          }
-          if (prev && list.some((p) => p.id === prev)) {
-            return prev;
-          }
-          return list[0]?.id ?? '';
-        });
-        if (list.length === 0) {
-          navigate(ROUTES.projects, { replace: true });
-        }
-      } catch (err) {
-        handleAuthExpired(err);
-      }
-    },
-    [isAuthenticated, handleAuthExpired, navigate]
-  );
+  const loadProjects = useCallback(async () => {
+    if (!isAuthenticated) return;
+    try {
+      const { projects: list } = await consoleApi.listProjects();
+      setProjects(list);
+      setProjectsLoaded(true);
+    } catch (err) {
+      handleAuthExpired(err);
+      setProjectsLoaded(true);
+    }
+  }, [isAuthenticated, handleAuthExpired]);
 
   useEffect(() => {
     if (!isAuthenticated) return;
@@ -350,15 +386,15 @@ const ConsoleApp: React.FC = () => {
     void (async () => {
       try {
         const res = await consoleApi.redeemInvite(token);
-        setInviteBanner({
+        setBanner({
           kind: 'ok',
           text: `已通过邀请链接加入项目「${res.project_name}」（权限：${res.role}）`,
         });
-        await loadProjects(res.project_id);
-        navigate(ROUTES.overview, { replace: true });
+        await loadProjects();
+        navigate(buildProjectOverviewPath(res.project_id), { replace: true });
       } catch (err) {
         handleAuthExpired(err);
-        setInviteBanner({
+        setBanner({
           kind: 'err',
           text: `邀请链接兑换失败：${err instanceof Error ? err.message : String(err)}`,
         });
@@ -366,20 +402,28 @@ const ConsoleApp: React.FC = () => {
         redeemingInviteRef.current = false;
       }
     })();
-  }, [isAuthenticated, pendingInviteToken, location.pathname, location.search, loadProjects, handleAuthExpired, navigate]);
+  }, [
+    isAuthenticated,
+    pendingInviteToken,
+    location.pathname,
+    location.search,
+    loadProjects,
+    handleAuthExpired,
+    navigate,
+  ]);
 
-  // Load schema lazily only for routes that consume custom event catalog (/sessions & /behavior/*)
+  // Load schema lazily only for project routes that consume custom event catalog (/sessions & /behavior/*)
   const schemaReqSeqRef = useRef(0);
   const needsSchema = activeTab === 'sessions' || activeTab === 'behavior';
-  const hasCurrentSchema = schema?.project_id === projectId;
+  const hasCurrentSchema = schema?.project_id === activeProjectId;
 
   useEffect(() => {
-    if (!isAuthenticated || !projectId || !needsSchema) return;
+    if (!isAuthenticated || !activeProjectId || !needsSchema) return;
     if (hasCurrentSchema && refreshVersions.schema === 0) return;
 
     const seq = ++schemaReqSeqRef.current;
     void consoleApi
-      .getSchema(projectId)
+      .getSchema(activeProjectId)
       .then((sc) => {
         if (seq !== schemaReqSeqRef.current) return;
         setSchema(sc);
@@ -390,69 +434,44 @@ const ConsoleApp: React.FC = () => {
       });
   }, [
     isAuthenticated,
-    projectId,
+    activeProjectId,
     needsSchema,
     hasCurrentSchema,
     refreshVersions.schema,
     handleAuthExpired,
   ]);
 
-  // Reset project-scoped state when switching projects
-  const prevProjectIdRef = useRef(projectId);
+  // Reset project-scoped transient state when switching projects or returning to workspace panel
+  const prevProjectIdRef = useRef(activeProjectId);
   useEffect(() => {
-    if (prevProjectIdRef.current === projectId) return;
-    const hadPrevious = Boolean(prevProjectIdRef.current);
-    prevProjectIdRef.current = projectId;
-
+    if (prevProjectIdRef.current === activeProjectId) return;
+    prevProjectIdRef.current = activeProjectId;
     schemaReqSeqRef.current++;
     setSchema(null);
     setSessionsCount(0);
     setShowGuide(false);
-    setBehaviorMounted(isBehaviorRoute);
+    setBehaviorMounted(isBehaviorRoute && Boolean(activeProjectId));
+  }, [activeProjectId, isBehaviorRoute]);
 
-    if (!hadPrevious) return;
+  const handleSelectProject = useCallback(
+    (nextProjectId: string) => {
+      navigate(buildSwitchProjectPath(location.pathname, nextProjectId));
+    },
+    [location.pathname, navigate]
+  );
 
-    // Leave project-specific deep links cleanly when switching to a different project
-    if (location.pathname.startsWith(`${ROUTES.sessions}/`)) {
-      navigate(ROUTES.sessions, { replace: true });
-    } else if (location.pathname === ROUTES.sessions && location.search) {
-      navigate(ROUTES.sessions, { replace: true });
-    } else if (
-      (location.pathname === ROUTES.behaviorJourney || location.pathname === ROUTES.agent) &&
-      new URLSearchParams(location.search).has('actor')
-    ) {
-      navigate(location.pathname, { replace: true });
-    }
-  }, [projectId, isBehaviorRoute, location.pathname, location.search, navigate]);
-
-  const handleRefreshActiveView = () => {
-    if (!projectId) {
-      void loadProjects();
-      return;
-    }
-    if (activeTab === 'projects') {
-      void loadProjects(projectId);
-      return;
-    }
-    setRefreshVersions((v) => {
-      switch (activeTab) {
-        case 'overview':
-          return { ...v, overview: v.overview + 1 };
-        case 'analytics':
-          return { ...v, analytics: v.analytics + 1 };
-        case 'sessions':
-          return { ...v, sessions: v.sessions + 1, schema: v.schema + 1 };
-        case 'behavior': {
-          const modeKey = behaviorMode ?? lastBehaviorMode;
-          return { ...v, [modeKey]: v[modeKey] + 1, schema: v.schema + 1 };
-        }
-        case 'agent':
-          return { ...v, agent: v.agent + 1 };
-        default:
-          return v;
+  const handleProjectDeleted = useCallback(
+    async (deletedProjectId: string) => {
+      if (lastProjectId === deletedProjectId) {
+        setLastProjectId('');
+        writeLastProjectId('');
       }
-    });
-  };
+      await loadProjects();
+      setBanner({ kind: 'ok', text: '项目及其关联数据已永久删除。' });
+      navigate(ROUTES.projects, { replace: true });
+    },
+    [lastProjectId, loadProjects, navigate]
+  );
 
   const openSessionDetail = useCallback(
     (
@@ -463,7 +482,7 @@ const ConsoleApp: React.FC = () => {
         event?: TimelineEvent;
       }
     ) => {
-      if (session.project_id !== projectId) return;
+      if (!activeProjectId || session.project_id !== activeProjectId) return;
       const state: SessionRouteState = {
         fromAnalysis: opts?.fromAnalysis,
         fromActorId: opts?.fromActorId,
@@ -471,29 +490,30 @@ const ConsoleApp: React.FC = () => {
         targetEvent: opts?.event,
       };
       navigate(
-        buildSessionDetailPath(session.session_id, {
+        buildProjectSessionDetailPath(activeProjectId, session.session_id, {
           tabId: opts?.event?.tab_id,
           eventId: opts?.event?.event_id,
         }),
         { state }
       );
     },
-    [projectId, navigate]
+    [activeProjectId, navigate]
   );
 
   const openActorProfile = useCallback(
     (actorId: string) => {
-      if (!actorId.trim()) return;
-      navigate(buildJourneyPath(actorId));
+      if (!activeProjectId || !actorId.trim()) return;
+      navigate(buildProjectJourneyPath(activeProjectId, actorId));
     },
-    [navigate]
+    [activeProjectId, navigate]
   );
 
   const openAgentNarrative = useCallback(
     (actorId: string) => {
-      navigate(buildAgentPath(actorId));
+      if (!activeProjectId) return;
+      navigate(buildProjectAgentPath(activeProjectId, actorId));
     },
-    [navigate]
+    [activeProjectId, navigate]
   );
 
   const handleLogout = async () => {
@@ -502,28 +522,21 @@ const ConsoleApp: React.FC = () => {
     } catch {
       // ignore network errors on logout
     }
+    manualLogoutRef.current = true;
     setApiCsrfToken('');
     setCurrentUser(null);
     setProjects([]);
-    setProjectId('');
+    setProjectsLoaded(false);
     setSchema(null);
     setSessionsCount(0);
     setBehaviorMounted(false);
+    navigate(ROUTES.login, { replace: true });
   };
 
-  const activeProject = projects.find((p) => p.id === projectId);
-  const isMaskedKey = Boolean(activeProject?.public_api_key.includes('••••'));
-
-  const handleCopyKey = () => {
-    if (!activeProject || isMaskedKey) return;
-    void navigator.clipboard?.writeText(activeProject.public_api_key);
-    setCopiedKey(true);
-    setTimeout(() => setCopiedKey(false), 1500);
-  };
-
-  const demoSiteUrl =
-    (window as { __PROOFTRACE_CONFIG__?: { demoSiteUrl?: string } }).__PROOFTRACE_CONFIG__
-      ?.demoSiteUrl || 'http://localhost:5174';
+  const configuredDemoUrl = (
+    window as { __PROOFTRACE_CONFIG__?: { demoSiteUrl?: string } }
+  ).__PROOFTRACE_CONFIG__?.demoSiteUrl;
+  const demoSiteUrl = configuredDemoUrl || (import.meta.env.DEV ? 'http://localhost:5174' : '');
 
   if (authChecking) {
     return (
@@ -533,7 +546,26 @@ const ConsoleApp: React.FC = () => {
     );
   }
 
+  // Unauthenticated when auth is required -> dedicated /login route
   if (authConfig?.auth_required && !currentUser) {
+    if (parsedRoute.scope !== 'auth') {
+      if (manualLogoutRef.current) {
+        return <Navigate to={ROUTES.login} replace />;
+      }
+      const searchParams = new URLSearchParams(location.search);
+      const authError = searchParams.get('auth_error');
+      searchParams.delete('auth_error');
+      const cleanedQs = searchParams.toString();
+      const nextTarget = `${location.pathname}${cleanedQs ? `?${cleanedQs}` : ''}`;
+      return (
+        <Navigate
+          to={buildLoginPath({ next: nextTarget, authError })}
+          replace
+        />
+      );
+    }
+
+    manualLogoutRef.current = false;
     return (
       <Suspense
         fallback={
@@ -544,338 +576,241 @@ const ConsoleApp: React.FC = () => {
       >
         <LazyLoginGate
           authConfig={authConfig}
-          authError={authError}
-          pendingInvite={Boolean(pendingInviteToken)}
-          onAuthenticated={(user) => {
+          themeState={themeState}
+          onAuthenticated={(user, nextPath) => {
             setCurrentUser(user);
-            if (authError) {
-              setAuthError(null);
-              const nextSearch = new URLSearchParams(location.search);
-              nextSearch.delete('auth_error');
-              const qs = nextSearch.toString();
-              navigate(`${location.pathname}${qs ? `?${qs}` : ''}`, { replace: true });
-            }
+            navigate(nextPath, { replace: true });
           }}
         />
       </Suspense>
     );
   }
 
+  // Already authenticated (or open local mode without auth) visiting /login -> redirect out
+  if (parsedRoute.scope === 'auth') {
+    const safeNext = sanitizeLoginNext(new URLSearchParams(location.search).get('next'));
+    return <Navigate to={safeNext || ROUTES.projects} replace />;
+  }
+
+  const renderProjectView = (render: (project: ProjectConfig) => React.ReactNode) => {
+    if (!projectsLoaded) {
+      return <RouteFallback label="正在加载项目信息..." />;
+    }
+    if (!activeProject) {
+      return <ProjectNotFoundCard projectId={routeProjectId ?? ''} />;
+    }
+    return render(activeProject);
+  };
+
   return (
     <div className="v-shell">
-      {/* ==================== Vercel Two-Row Sticky Header ==================== */}
-      <header className="v-header">
-        <div className="v-header-top">
-          <div className="v-scope">
-            <span className="v-logo-mark" data-testid="brand-logo">
-              <BrandLogo size={24} />
-            </span>
-            <span className="v-brand-name">ProofTrace</span>
-            <span className="v-slash">/</span>
-            <select
-              className="v-project-select"
-              value={projectId}
-              aria-label="Project selector"
-              disabled={projects.length === 0}
-              onChange={(e) => setProjectId(e.target.value)}
-            >
-              {projects.length === 0 ? (
-                <option value="">暂无可见项目</option>
-              ) : (
-                projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    [{(p.environment || 'prod').toUpperCase()}] {p.name}
-                  </option>
-                ))
-              )}
-            </select>
-            <button
-              type="button"
-              className="g-btn"
-              style={{ height: 30, padding: '0 8px' }}
-              title="新建或管理 Project 与密钥"
-              aria-label="Manage projects"
-              onClick={() => navigate(ROUTES.projects)}
-            >
-              <Plus size={13} />
-            </button>
-            {activeProject &&
-              (isMaskedKey ? (
-                <span
-                  className="v-key-pill geist-mono"
-                  style={{ cursor: 'default' }}
-                  title="仅项目所有者或编辑者可查看和复制完整上报 Key"
-                >
-                  <Lock size={11} />
-                  <span>{activeProject.public_api_key}</span>
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  className="v-key-pill geist-mono"
-                  onClick={handleCopyKey}
-                  title="点击复制 SDK Public API Key"
-                  aria-label={copiedKey ? '已复制上报 Key' : '复制上报 Key'}
-                >
-                  <span>{activeProject.public_api_key.slice(0, 16)}...</span>
-                  {copiedKey ? <Check size={11} /> : <Copy size={11} />}
-                </button>
-              ))}
-          </div>
-
-          <div className="v-header-actions">
-            <a href={demoSiteUrl} target="_blank" rel="noreferrer" className="g-btn">
-              Demo 站点
-              <ArrowUpRight size={14} />
-            </a>
-            <button
-              type="button"
-              className="g-btn"
-              onClick={handleRefreshActiveView}
-              disabled={routeLoading || (!projectId && activeTab !== 'projects')}
-            >
-              <RefreshCw size={13} />
-              {routeLoading ? '刷新中' : '刷新数据'}
-            </button>
-            <ThemeSwitcher theme={theme} setTheme={setTheme} />
-            {currentUser && (
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginLeft: 4 }}>
-                <span
-                  className="g-badge g-badge-gray"
-                  style={{ height: 28, padding: '0 8px', gap: 6 }}
-                  title={`${currentUser.name} (${currentUser.role})`}
-                >
-                  {currentUser.avatar_url ? (
-                    <img
-                      src={currentUser.avatar_url}
-                      alt={currentUser.name}
-                      style={{ width: 16, height: 16, borderRadius: '50%', objectFit: 'cover' }}
-                    />
-                  ) : (
-                    <span
-                      style={{
-                        width: 16,
-                        height: 16,
-                        borderRadius: '50%',
-                        background: 'var(--ds-blue-700)',
-                        color: '#fff',
-                        fontSize: 10,
-                        fontWeight: 600,
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
-                    >
-                      {(currentUser.name || 'U').slice(0, 1).toUpperCase()}
-                    </span>
-                  )}
-                  <span style={{ maxWidth: 96, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    {currentUser.name}
-                  </span>
-                </span>
-                <button
-                  type="button"
-                  className="g-btn g-btn-ghost"
-                  style={{ height: 28, padding: '0 8px' }}
-                  onClick={() => void handleLogout()}
-                  title="退出登录"
-                  aria-label="退出登录"
-                >
-                  <LogOut size={13} />
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-
-        <nav className="v-subnav-wrap" aria-label="Main navigation">
-          {CONSOLE_ROUTE_TABS.map((tabItem) => {
-            const Icon = TAB_ICONS[tabItem.key];
-            const isActive = activeTab === tabItem.key;
-            return (
-              <Link
-                key={tabItem.key}
-                to={tabItem.to}
-                className={`v-tab ${isActive ? 'active' : ''}`}
-                aria-current={isActive ? 'page' : undefined}
-                data-testid={tabItem.testId}
-                onMouseEnter={() => preloadTab(tabItem.key)}
-                onFocus={() => preloadTab(tabItem.key)}
-              >
-                <Icon size={14} />
-                <span>{tabItem.label}</span>
-                {tabItem.key === 'sessions' && sessionsCount > 0 && (
-                  <span className="g-badge g-badge-gray geist-mono">{sessionsCount}</span>
-                )}
-                {tabItem.key === 'projects' && (
-                  <span className="g-badge g-badge-gray geist-mono">{projects.length}</span>
-                )}
-              </Link>
-            );
-          })}
-        </nav>
-      </header>
+      <AmbientBackdrop variant="console" />
+      <ConsoleHeader
+        scope={parsedRoute.scope}
+        activeTab={activeTab}
+        projects={projects}
+        activeProject={activeProject}
+        sessionsCount={sessionsCount}
+        currentUser={currentUser}
+        authRequired={Boolean(authConfig?.auth_required)}
+        demoSiteUrl={demoSiteUrl || undefined}
+        themeState={themeState}
+        onSelectProject={handleSelectProject}
+        onOpenProjectsPanel={() => navigate(ROUTES.projects)}
+        onCreateProject={() => navigate(`${ROUTES.projects}?create=1`)}
+        onPreloadProjectTab={preloadProjectTab}
+        onStartIntro={activeProject ? startIntro : undefined}
+        onLogout={() => void handleLogout()}
+      />
 
       <main className="v-main">
-        {inviteBanner && (
+        {banner && (
           <div
-            style={{
-              marginBottom: 16,
-              padding: '10px 14px',
-              borderRadius: 'var(--ds-radius-md)',
-              background:
-                inviteBanner.kind === 'ok' ? 'var(--ds-green-100)' : 'var(--ds-red-100)',
-              color: inviteBanner.kind === 'ok' ? 'var(--ds-green-900)' : 'var(--ds-red-900)',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              fontSize: 13,
-            }}
+            className={`v-callout ${
+              banner.kind === 'ok' ? 'v-callout-success' : 'v-callout-error'
+            }`}
+            role="status"
           >
-            <span>{inviteBanner.text}</span>
+            <span>{banner.text}</span>
             <button
               type="button"
               className="g-btn g-btn-ghost g-btn-sm"
-              onClick={() => setInviteBanner(null)}
+              aria-label="关闭通知"
+              onClick={() => setBanner(null)}
             >
               <X size={13} />
             </button>
           </div>
         )}
 
-        {!projectId && activeTab !== 'projects' && (
-          <section className="g-card" style={{ padding: 32, textAlign: 'center' }}>
-            <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>
-              你还没有可访问的 Project
-            </div>
-            <div style={{ fontSize: 13, color: 'var(--ds-gray-800)', marginBottom: 16 }}>
-              你可以直接创建属于自己的测试 / 生产环境 Project 并生成上报 API Key，或通过同事分享的邀请链接加入已有项目。
-            </div>
-            <button
-              type="button"
-              className="g-btn g-btn-primary"
-              onClick={() => navigate(ROUTES.projects)}
-            >
-              <Plus size={14} /> 前往项目管理并新建 Project
-            </button>
-          </section>
-        )}
-
-        <RouteErrorBoundary resetKey={`${location.pathname}:${projectId}`}>
+        <RouteErrorBoundary resetKey={`${location.pathname}:${activeProjectId}`}>
           <Suspense fallback={<RouteFallback />}>
             <Routes>
+              {/* Workspace Root & Dedicated Project Selection Panel */}
               <Route
                 index
-                element={<Navigate to={`${ROUTES.overview}${location.search}`} replace />}
-              />
-              <Route
-                path={ROUTES.overview}
-                element={
-                  projectId ? (
-                    <LazyOverviewView
-                      projectId={projectId}
-                      refreshVersion={refreshVersions.overview}
-                      onStartIntro={startIntro}
-                      onSelectEvent={(eventName) => navigate(buildSessionsPath({ eventName }))}
-                      onSelectErrors={() => navigate(buildSessionsPath({ hasErrors: true }))}
-                      onAuthExpired={handleAuthExpired}
-                      onLoadingChange={setRouteLoading}
-                    />
-                  ) : null
-                }
-              />
-              <Route
-                path={ROUTES.analytics}
-                element={
-                  projectId ? (
-                    <LazyModuleAnalyticsView
-                      key={projectId}
-                      projectId={projectId}
-                      refreshVersion={refreshVersions.analytics}
-                      onInspectActor={openActorProfile}
-                      onInspectNarrative={openAgentNarrative}
-                    />
-                  ) : null
-                }
-              />
-              <Route
-                path={ROUTES.sessions}
-                element={
-                  projectId ? (
-                    <LazySessionsListView
-                      projectId={projectId}
-                      schema={schema}
-                      refreshVersion={refreshVersions.sessions}
-                      onOpenSession={(s) => openSessionDetail(s)}
-                      onSessionsCountChange={setSessionsCount}
-                      onAuthExpired={handleAuthExpired}
-                      onLoadingChange={setRouteLoading}
-                    />
-                  ) : null
-                }
-              />
-              <Route
-                path={ROUTES.sessionDetail}
-                element={
-                  projectId ? (
-                    <LazySessionDetailView
-                      projectId={projectId}
-                      refreshVersion={refreshVersions.sessions}
-                      onOpenActor={openActorProfile}
-                      onAuthExpired={handleAuthExpired}
-                      onLoadingChange={setRouteLoading}
-                    />
-                  ) : null
-                }
-              />
-              <Route
-                path={ROUTES.behavior}
-                element={<Navigate to={ROUTES.behaviorFunnel} replace />}
-              />
-              <Route path={ROUTES.behaviorFunnel} element={null} />
-              <Route path={ROUTES.behaviorJourney} element={null} />
-              <Route
-                path={ROUTES.agent}
-                element={
-                  projectId ? (
-                    <AgentRouteView
-                      projectId={projectId}
-                      refreshVersion={refreshVersions.agent}
-                      onNavigateProjects={() => navigate(ROUTES.projects)}
-                    />
-                  ) : null
-                }
+                element={<Navigate to={`${ROUTES.projects}${location.search}`} replace />}
               />
               <Route
                 path={ROUTES.projects}
                 element={
-                  <LazyProjectsWorkspaceView
+                  <LazyProjectsPanelView
                     projects={projects}
-                    activeProjectId={projectId}
-                    currentUser={currentUser}
-                    authRequired={Boolean(authConfig?.auth_required)}
-                    onSelectProject={(pid) => setProjectId(pid)}
+                    lastProjectId={lastProjectId}
+                    projectsLoaded={projectsLoaded}
                     onProjectsChanged={loadProjects}
                   />
                 }
               />
-              <Route path="*" element={<Navigate to={ROUTES.overview} replace />} />
+              <Route
+                path={ROUTES.tokens}
+                element={
+                  <LazyPersonalTokensView
+                    currentUser={currentUser}
+                    authRequired={Boolean(authConfig?.auth_required)}
+                  />
+                }
+              />
+
+              {/* Project-Scoped Module Routes (/projects/:projectId/*) */}
+              <Route
+                path={ROUTES.projectBase}
+                element={renderProjectView((proj) => (
+                  <Navigate to={buildProjectOverviewPath(proj.id)} replace />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectOverview}
+                element={renderProjectView((proj) => (
+                  <LazyOverviewView
+                    projectId={proj.id}
+                    refreshVersion={refreshVersions.overview}
+                    onStartIntro={startIntro}
+                    onSelectEvent={(eventName) =>
+                      navigate(buildProjectSessionsPath(proj.id, { eventName }))
+                    }
+                    onSelectErrors={() =>
+                      navigate(buildProjectSessionsPath(proj.id, { hasErrors: true }))
+                    }
+                    onAuthExpired={handleAuthExpired}
+                  />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectAnalytics}
+                element={renderProjectView((proj) => (
+                  <LazyModuleAnalyticsView
+                    key={proj.id}
+                    projectId={proj.id}
+                    refreshVersion={refreshVersions.analytics}
+                    onInspectActor={openActorProfile}
+                    onInspectNarrative={openAgentNarrative}
+                  />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectSessions}
+                element={renderProjectView((proj) => (
+                  <LazySessionsListView
+                    projectId={proj.id}
+                    schema={schema}
+                    refreshVersion={refreshVersions.sessions}
+                    onOpenSession={(s) => openSessionDetail(s)}
+                    onSessionsCountChange={setSessionsCount}
+                    onAuthExpired={handleAuthExpired}
+                  />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectSessionDetail}
+                element={renderProjectView((proj) => (
+                  <LazySessionDetailView
+                    projectId={proj.id}
+                    refreshVersion={refreshVersions.sessions}
+                    onOpenActor={openActorProfile}
+                    onAuthExpired={handleAuthExpired}
+                  />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectBehavior}
+                element={renderProjectView((proj) => (
+                  <Navigate to={buildProjectFunnelPath(proj.id)} replace />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectBehaviorFunnel}
+                element={renderProjectView(() => null)}
+              />
+              <Route
+                path={ROUTES.projectBehaviorJourney}
+                element={renderProjectView(() => null)}
+              />
+              <Route
+                path={ROUTES.projectAgent}
+                element={renderProjectView((proj) => (
+                  <AgentRouteView
+                    projectId={proj.id}
+                    refreshVersion={refreshVersions.agent}
+                    onNavigateTokens={() => navigate(ROUTES.tokens)}
+                  />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectSettings}
+                element={renderProjectView((proj) => (
+                  <LazyProjectSettingsView
+                    key={proj.id}
+                    project={proj}
+                    authRequired={Boolean(authConfig?.auth_required)}
+                    demoSiteUrl={demoSiteUrl || undefined}
+                    onProjectsChanged={loadProjects}
+                    onProjectDeleted={handleProjectDeleted}
+                  />
+                ))}
+              />
+
+              {/* Legacy Flat Route Backwards-Compatible Redirects */}
+              {[
+                LEGACY_ROUTES.overview,
+                LEGACY_ROUTES.analytics,
+                LEGACY_ROUTES.sessions,
+                LEGACY_ROUTES.sessionDetail,
+                LEGACY_ROUTES.behavior,
+                LEGACY_ROUTES.behaviorFunnel,
+                LEGACY_ROUTES.behaviorJourney,
+                LEGACY_ROUTES.agent,
+              ].map((legacyPath) => (
+                <Route
+                  key={legacyPath}
+                  path={legacyPath}
+                  element={
+                    <LegacyProjectRedirect
+                      projects={projects}
+                      projectsLoaded={projectsLoaded}
+                      lastProjectId={lastProjectId}
+                    />
+                  }
+                />
+              ))}
+
+              <Route path="*" element={<Navigate to={ROUTES.projects} replace />} />
             </Routes>
           </Suspense>
 
-          {projectId && behaviorMounted && (
+          {activeProject && behaviorMounted && (
             <Suspense
               fallback={
                 isBehaviorRoute ? <RouteFallback label="正在加载行为分析模块..." /> : null
               }
             >
               <LazyBehaviorAnalysisView
-                key={projectId}
-                projectId={projectId}
-                projectName={activeProject?.name ?? projectId}
+                key={activeProject.id}
+                projectId={activeProject.id}
+                projectName={activeProject.name}
                 canDelete={
-                  activeProject?.effective_role === 'owner' ||
-                  activeProject?.effective_role === 'admin'
+                  activeProject.effective_role === 'owner' ||
+                  activeProject.effective_role === 'admin'
                 }
                 schema={schema}
                 active={isBehaviorRoute}
@@ -904,7 +839,7 @@ const ConsoleApp: React.FC = () => {
                     funnel: v.funnel + 1,
                   }));
                 }}
-                onExploreSessions={() => navigate(ROUTES.sessions)}
+                onExploreSessions={() => navigate(buildProjectSessionsPath(activeProject.id))}
               />
             </Suspense>
           )}

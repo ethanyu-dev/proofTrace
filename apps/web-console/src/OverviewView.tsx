@@ -1,11 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, BookOpen } from 'lucide-react';
+import { AlertCircle, BookOpen, RefreshCw } from 'lucide-react';
 import type { OverviewMetrics } from '@prooftrace/protocol';
 import { consoleApi } from './api';
 
 interface OverviewViewProps {
   projectId: string;
-  refreshVersion: number;
+  refreshVersion?: number;
   onStartIntro: () => void;
   onSelectEvent: (eventName: string) => void;
   onSelectErrors: () => void;
@@ -15,7 +15,7 @@ interface OverviewViewProps {
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
   projectId,
-  refreshVersion,
+  refreshVersion = 0,
   onStartIntro,
   onSelectEvent,
   onSelectErrors,
@@ -24,6 +24,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 }) => {
   const [overview, setOverview] = useState<OverviewMetrics | null>(null);
   const [loading, setLoading] = useState(true);
+  const [localRefresh, setLocalRefresh] = useState(0);
   const reqSeqRef = useRef(0);
 
   useEffect(() => {
@@ -56,7 +57,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       active = false;
       onLoadingChange?.(false);
     };
-  }, [projectId, refreshVersion, onAuthExpired, onLoadingChange]);
+  }, [projectId, refreshVersion, localRefresh, onAuthExpired, onLoadingChange]);
 
   if (!overview) {
     return loading ? (
@@ -88,6 +89,16 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </span>
           <button type="button" className="g-btn" onClick={onStartIntro}>
             <BookOpen size={14} />分析入门
+          </button>
+          <button
+            type="button"
+            className="g-btn g-btn-ghost v-icon-btn"
+            onClick={() => setLocalRefresh((v) => v + 1)}
+            disabled={loading}
+            aria-label="刷新总览指标"
+            title="刷新总览指标"
+          >
+            <RefreshCw size={14} className={loading ? 'v-spin' : undefined} />
           </button>
         </div>
       </div>

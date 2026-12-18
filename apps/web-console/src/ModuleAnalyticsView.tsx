@@ -139,12 +139,13 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
           </div>
           <button
             type="button"
-            className="g-btn"
+            className="g-btn g-btn-ghost v-icon-btn"
             onClick={() => void loadAnalytics()}
             disabled={loading}
+            aria-label="刷新统计数据"
+            title="刷新统计数据"
           >
-            <RefreshCw size={13} />
-            {loading ? '计算中' : '刷新'}
+            <RefreshCw size={14} className={loading ? 'v-spin' : undefined} />
           </button>
         </div>
       </div>
@@ -162,13 +163,13 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
         </div>
         <input
           className="g-input geist-mono"
-          style={{ width: 140 }}
+          style={{ width: 176 }}
           placeholder="brand (如 novita)"
           value={brand}
           onChange={(e) => setBrand(e.target.value)}
         />
         <select
-          className="v-project-select"
+          className="g-select"
           value={runtimeMode}
           onChange={(e) => setRuntimeMode(e.target.value)}
           aria-label="Runtime mode filter"
@@ -200,7 +201,7 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
       </div>
 
       {/* KPI Strip */}
-      <section className="v-kpi-strip">
+      <section className="v-kpi-strip v-kpi-strip-4">
         <div className="v-kpi-cell">
           <div className="v-kpi-label">
             <span>活跃用户数</span>

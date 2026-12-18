@@ -1,18 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
-import { ArrowLeft, UserCheck } from 'lucide-react';
+import { ArrowLeft, RefreshCw, UserCheck } from 'lucide-react';
 import type { TimelineEvent } from '@prooftrace/protocol';
 import { consoleApi, type ReplayStreamResponse } from './api';
 import { formatTime } from './format';
 import { ReplayViewer } from './ReplayViewer';
-import { buildJourneyPath, ROUTES, type SessionRouteState } from './routes';
+import {
+  buildProjectFunnelPath,
+  buildProjectJourneyPath,
+  buildProjectSessionsPath,
+  type SessionRouteState,
+} from './routes';
 import { eventColor, isFailure } from './timeline';
 
 type TimelineFilter = 'all' | 'custom' | 'errors' | 'nav';
 
 interface SessionDetailViewProps {
   projectId: string;
-  refreshVersion: number;
+  refreshVersion?: number;
   onOpenActor: (actorId: string) => void;
   onAuthExpired: (err: unknown) => void;
   onLoadingChange?: (loading: boolean) => void;
@@ -20,7 +25,7 @@ interface SessionDetailViewProps {
 
 export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
   projectId,
-  refreshVersion,
+  refreshVersion = 0,
   onOpenActor,
   onAuthExpired,
   onLoadingChange,
@@ -40,6 +45,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
   const [timelineFilter, setTimelineFilter] = useState<TimelineFilter>('all');
   const [replayStream, setReplayStream] = useState<ReplayStreamResponse | null>(null);
   const [replayLoading, setReplayLoading] = useState(true);
+  const [localRefresh, setLocalRefresh] = useState(0);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(initialEventParam);
   const [seekTarget, setSeekTarget] = useState<{ offsetMs: number; nonce: number } | null>(null);
 
@@ -111,7 +117,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
       active = false;
       onLoadingChange?.(false);
     };
-  }, [projectId, sessionId, refreshVersion, onAuthExpired, onLoadingChange]);
+  }, [projectId, sessionId, refreshVersion, localRefresh, onAuthExpired, onLoadingChange]);
 
   const eventRowRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -161,14 +167,14 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
 
   const handleBack = () => {
     if (fromAnalysis === 'user') {
-      navigate(buildJourneyPath(routeState?.fromActorId ?? resolvedActorId));
+      navigate(buildProjectJourneyPath(projectId, routeState?.fromActorId ?? resolvedActorId));
       return;
     }
     if (fromAnalysis === 'funnel') {
-      navigate(ROUTES.behaviorFunnel);
+      navigate(buildProjectFunnelPath(projectId));
       return;
     }
-    navigate(ROUTES.sessions);
+    navigate(buildProjectSessionsPath(projectId));
   };
 
   const filteredSessionEvents = sessionEvents.filter((ev) => {
@@ -210,15 +216,27 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
           )}
         </div>
 
-        {fromAnalysis !== 'user' && resolvedActorId && (
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          {fromAnalysis !== 'user' && resolvedActorId && (
+            <button
+              type="button"
+              className="g-btn g-btn-primary"
+              onClick={() => onOpenActor(resolvedActorId)}
+            >
+              <UserCheck size={14} /> 查看用户旅程
+            </button>
+          )}
           <button
             type="button"
-            className="g-btn g-btn-primary"
-            onClick={() => onOpenActor(resolvedActorId)}
+            className="g-btn g-btn-ghost v-icon-btn"
+            onClick={() => setLocalRefresh((v) => v + 1)}
+            disabled={replayLoading}
+            aria-label="刷新会话回放"
+            title="刷新会话回放"
           >
-            <UserCheck size={14} /> 查看用户旅程
+            <RefreshCw size={14} className={replayLoading ? 'v-spin' : undefined} />
           </button>
-        )}
+        </div>
       </div>
 
       <div className="v-replay-split">

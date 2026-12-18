@@ -175,7 +175,7 @@ describe('@prooftrace/console-api Feishu SSO, user projects, invites, and scoped
     // 2. Outsider from another Feishu tenant is rejected
     const outsider = await feishuLogin('code_outsider');
     expect(outsider.sessionCookie).toBe('');
-    expect(outsider.location).toBe('/?auth_error=login_failed');
+    expect(outsider.location).toBe('/login?auth_error=login_failed');
 
     // 3. Enterprise Feishu logins succeed (Alice=member, Bob=member, Charlie=admin via union_id)
     const alice = await feishuLogin('code_alice', '/?invite=pending_check');
@@ -187,7 +187,7 @@ describe('@prooftrace/console-api Feishu SSO, user projects, invites, and scoped
       `http://console.test/api/auth/feishu/callback?code=code_alice&state=${alice.state}`,
       { headers: { cookie: `pt_login=${alice.loginCookie}` } }
     );
-    expect(replayRes.headers.get('location')).toBe('/?auth_error=login_failed');
+    expect(replayRes.headers.get('location')).toBe('/login?auth_error=login_failed');
 
     const bob = await feishuLogin('code_bob');
     const charlie = await feishuLogin('code_charlie_admin');

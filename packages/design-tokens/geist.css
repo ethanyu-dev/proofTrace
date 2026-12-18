@@ -79,11 +79,14 @@
   --ds-teal-700: #0ac7b4;
   --ds-teal-900: #0ac7b4;
 
-  /* ==================== Inverted Primary Actions ==================== */
+  /* ==================== Inverted Primary Actions & Brand Logo ==================== */
   --ds-contrast-bg: #ededed;
   --ds-contrast-bg-hover: #cccccc;
   --ds-contrast-fg: #0a0a0a;
-  --ds-brand-accent: #52a8ff;
+  --ds-brand-ink: #f2f5fa;
+  --ds-brand-guide: hsla(216, 40%, 96%, 0.28);
+  --ds-brand-accent: #66b2ff;
+  --ds-brand-accent-end: #2dd4bf;
 
   /* ==================== Shadows & Hairline Borders ==================== */
   --ds-shadow-border: 0 0 0 1px var(--ds-gray-alpha-400);
@@ -176,7 +179,10 @@
   --ds-contrast-bg: #171717;
   --ds-contrast-bg-hover: #383838;
   --ds-contrast-fg: #ffffff;
-  --ds-brand-accent: #0070f3;
+  --ds-brand-ink: #14171f;
+  --ds-brand-guide: hsla(224, 22%, 10%, 0.22);
+  --ds-brand-accent: #0068d6;
+  --ds-brand-accent-end: #0ea5a4;
 
   --ds-shadow-border: 0 0 0 1px var(--ds-gray-alpha-400);
   --ds-shadow-border-subtle: 0 0 0 1px var(--ds-gray-alpha-200);

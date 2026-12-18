@@ -204,22 +204,31 @@ export const App: React.FC = () => {
         <div className="demo-header-inner">
           <div style={{ display: 'flex', alignItems: 'center', gap: 18 }}>
             <span className="demo-brand">
-              <svg width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+                <defs>
+                  <linearGradient id="demo-brand-grad" x1="12" y1="8" x2="26" y2="26" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stopColor="var(--ds-brand-accent)" />
+                    <stop offset="100%" stopColor="var(--ds-brand-accent-end)" />
+                  </linearGradient>
+                </defs>
                 <path
-                  d="M25 11.2V9.5C25 7.01472 22.9853 5 20.5 5H9.5C7.01472 5 5 7.01472 5 9.5V22.5C5 24.9853 7.01472 27 9.5 27H20.5C22.9853 27 25 24.9853 25 22.5V20.8"
-                  stroke="var(--ds-gray-1000)"
-                  strokeWidth="2.15"
+                  d="M18.2 22.3H22.2C24.35 22.3 26 23.75 26 25.8"
+                  stroke="var(--ds-brand-guide)"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
+                <path
+                  d="M7.5 26.5V7.8C7.5 6.53 8.53 5.5 9.8 5.5H17.6C22.24 5.5 26 9.26 26 13.9C26 18.54 22.24 22.3 17.6 22.3H12.4"
+                  stroke="var(--ds-brand-ink)"
+                  strokeWidth="2.9"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
                 <path
-                  d="M8.5 16H11.8L14.2 10.6L17.4 21.4L19.8 16H22.2"
-                  stroke="var(--ds-gray-1000)"
-                  strokeWidth="2.15"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
+                  d="M14.3 10.7C14.3 10.16 14.89 9.83 15.35 10.11L20.45 13.21C20.89 13.48 20.89 14.12 20.45 14.39L15.35 17.49C14.89 17.77 14.3 17.44 14.3 16.9V10.7Z"
+                  fill="url(#demo-brand-grad)"
                 />
-                <circle cx="25.6" cy="16" r="2.4" fill="var(--ds-brand-accent)" />
+                <circle cx="26" cy="26" r="2.3" fill="url(#demo-brand-grad)" />
               </svg>
               CloudShop
             </span>

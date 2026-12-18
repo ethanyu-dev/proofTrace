@@ -20,7 +20,7 @@ describe('analysis onboarding in the console', () => {
   let host: HTMLDivElement;
   let root: Root;
   let page = 0;
-  const open = async (userId?: string, path = '/') => {
+  const open = async (userId?: string, path = '/projects/p/overview') => {
     window.history.replaceState({}, '', path);
     vi.mocked(consoleApi.getMe).mockResolvedValue({
       auth_required: !!userId,
@@ -49,12 +49,14 @@ describe('analysis onboarding in the console', () => {
     expect(intro()?.closest('[hidden]')).toBeNull();
     expect(intro()?.textContent).toContain(`0${step} / 03`);
     expect(control(mode).getAttribute('aria-current')).toBe('page');
-    expect(window.location.pathname).toBe(mode === '转化漏斗' ? '/behavior/funnel' : '/behavior/journey');
+    expect(window.location.pathname).toBe(
+      mode === '转化漏斗' ? '/projects/p/behavior/funnel' : '/projects/p/behavior/journey'
+    );
   };
 
   beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-    window.history.replaceState({}, '', '/');
+    window.history.replaceState({}, '', '/projects/p/overview');
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
@@ -88,10 +90,10 @@ describe('analysis onboarding in the console', () => {
 
   it('starts on entering analysis and moves between the real funnel and journey views', async () => {
     await open();
-    expect(window.location.pathname).toBe('/overview');
+    expect(window.location.pathname).toBe('/projects/p/overview');
     expect(consoleApi.runFunnel).not.toHaveBeenCalled();
     expect(consoleApi.getUsersActivity).not.toHaveBeenCalled();
-    await click('漏斗与用户旅程');
+    await click('漏斗与旅程');
     expectStep(1, '转化漏斗');
     expect(consoleApi.runFunnel).toHaveBeenCalledTimes(1);
     await click('沿用当前步骤');
@@ -116,9 +118,9 @@ describe('analysis onboarding in the console', () => {
     expect(intro()).toBeNull();
     expect(control('用户旅程').getAttribute('aria-current')).toBe('page');
     await open('alice');
-    await click('漏斗与用户旅程');
+    await click('漏斗与旅程');
     expect(intro()).toBeNull();
-    await click('总览看板');
+    await click('总览');
     await click('分析入门');
     expectStep(1, '转化漏斗');
   });
@@ -126,19 +128,19 @@ describe('analysis onboarding in the console', () => {
   it('keeps skips separate for local mode and each signed-in user', async () => {
     for (const user of [undefined, 'alice', 'bob']) {
       await open(user);
-      await click('漏斗与用户旅程');
+      await click('漏斗与旅程');
       expectStep(1, '转化漏斗');
       await click('跳过引导');
       expect(intro()).toBeNull();
       await open(user);
-      await click('漏斗与用户旅程');
+      await click('漏斗与旅程');
       expect(intro()).toBeNull();
     }
   });
 
   it('can restart from the journey instructions and restores the current step when help closes', async () => {
     await open();
-    await click('漏斗与用户旅程');
+    await click('漏斗与旅程');
     await click('跳过引导');
     await click('用户旅程');
     await click('使用说明');
@@ -157,11 +159,11 @@ describe('analysis onboarding in the console', () => {
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(deny);
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(deny);
     await open('alice');
-    await click('漏斗与用户旅程');
+    await click('漏斗与旅程');
     expectStep(1, '转化漏斗');
     await click('跳过引导');
-    await click('总览看板');
-    await click('漏斗与用户旅程');
+    await click('总览');
+    await click('漏斗与旅程');
     expect(intro()).toBeNull();
     await click('使用说明');
     await click('重新开始引导');

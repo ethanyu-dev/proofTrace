@@ -601,7 +601,7 @@ export class AuthService {
     }
 
     await this.issueSession(c, user);
-    return sanitizeReturnTo(consumed.return_to) || '/';
+    return sanitizeReturnTo(consumed.return_to) || '/projects';
   }
 
   async logout(c: Context): Promise<void> {

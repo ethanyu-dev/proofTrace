@@ -20,6 +20,20 @@ function readPreference(): Theme {
   return 'system';
 }
 
+function syncFavicon(resolvedTheme: 'light' | 'dark', preference: Theme) {
+  const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+  if (!link) return;
+  const target =
+    preference === 'system'
+      ? '/favicon.svg'
+      : resolvedTheme === 'dark'
+        ? '/favicon-dark.svg'
+        : '/favicon-light.svg';
+  if (link.getAttribute('href') !== target) {
+    link.setAttribute('href', target);
+  }
+}
+
 export function useTheme() {
   const [theme, setPreference] = useState(readPreference);
 
@@ -28,12 +42,16 @@ export function useTheme() {
     // The token stylesheet takes over the early color-scheme set by index.html.
     root.style.removeProperty('color-scheme');
     if (theme !== 'system' || !window.matchMedia) {
-      root.dataset.theme = theme === 'system' ? 'dark' : theme;
+      const resolved = theme === 'system' ? 'dark' : theme;
+      root.dataset.theme = resolved;
+      syncFavicon(resolved, theme);
       return;
     }
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     const apply = ({ matches }: MediaQueryList | MediaQueryListEvent) => {
-      root.dataset.theme = matches ? 'dark' : 'light';
+      const resolved = matches ? 'dark' : 'light';
+      root.dataset.theme = resolved;
+      syncFavicon(resolved, theme);
     };
     apply(media);
     if (media.addEventListener) {

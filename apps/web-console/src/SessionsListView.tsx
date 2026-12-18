@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
-import { Play, Search, X } from 'lucide-react';
+import { Play, RefreshCw, Search, X } from 'lucide-react';
 import type { SessionSummary } from '@prooftrace/protocol';
 import { consoleApi, type SchemaResponse } from './api';
 import { formatTime } from './format';
@@ -8,7 +8,7 @@ import { formatTime } from './format';
 interface SessionsListViewProps {
   projectId: string;
   schema: SchemaResponse | null;
-  refreshVersion: number;
+  refreshVersion?: number;
   onOpenSession: (session: SessionSummary) => void;
   onSessionsCountChange?: (count: number) => void;
   onAuthExpired: (err: unknown) => void;
@@ -18,7 +18,7 @@ interface SessionsListViewProps {
 export const SessionsListView: React.FC<SessionsListViewProps> = ({
   projectId,
   schema,
-  refreshVersion,
+  refreshVersion = 0,
   onOpenSession,
   onSessionsCountChange,
   onAuthExpired,
@@ -33,6 +33,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
   const [filterQuery, setFilterQuery] = useState(urlQuery);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
+  const [localRefresh, setLocalRefresh] = useState(0);
   const reqSeqRef = useRef(0);
 
   useEffect(() => {
@@ -110,6 +111,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
     filterHasReplay,
     urlQuery,
     refreshVersion,
+    localRefresh,
     onSessionsCountChange,
     onAuthExpired,
     onLoadingChange,
@@ -203,6 +205,18 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
             <X size={13} /> 重置筛选
           </button>
         )}
+
+        <button
+          type="button"
+          className="g-btn g-btn-ghost v-icon-btn"
+          style={{ marginLeft: 'auto' }}
+          onClick={() => setLocalRefresh((v) => v + 1)}
+          disabled={loading}
+          aria-label="刷新会话列表"
+          title="刷新会话列表"
+        >
+          <RefreshCw size={14} className={loading ? 'v-spin' : undefined} />
+        </button>
       </div>
 
       <section className="g-card" style={{ overflow: 'hidden' }}>

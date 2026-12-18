@@ -1,0 +1,755 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Check,
+  Code2,
+  Copy,
+  Link2,
+  Lock,
+  RefreshCw,
+  Settings,
+  Trash2,
+  UserPlus,
+  Users,
+} from 'lucide-react';
+import type {
+  DirectoryUser,
+  ProjectConfig,
+  ProjectEnvironment,
+  ProjectInviteRecord,
+  ProjectMemberRecord,
+  ProjectMemberRole,
+  ProjectVisibility,
+  ReplayMode,
+} from '@prooftrace/protocol';
+import { consoleApi } from './api';
+import { ENV_META } from './projectMeta';
+
+type SettingsSection = 'general' | 'sdk' | 'members' | 'danger';
+
+interface ProjectSettingsViewProps {
+  project: ProjectConfig;
+  authRequired: boolean;
+  demoSiteUrl?: string;
+  onProjectsChanged: () => Promise<void>;
+  onProjectDeleted: (deletedProjectId: string) => Promise<void>;
+}
+
+function parseOrigins(raw: string): string[] {
+  const list = raw
+    .split(/[\n,]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : ['*'];
+}
+
+export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
+  project,
+  authRequired,
+  demoSiteUrl,
+  onProjectsChanged,
+  onProjectDeleted,
+}) => {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const canEdit =
+    !project.effective_role || ['owner', 'admin', 'editor'].includes(project.effective_role);
+  const canDelete = !project.effective_role || ['owner', 'admin'].includes(project.effective_role);
+
+  const rawSection = searchParams.get('section') as SettingsSection | null;
+  const activeSection: SettingsSection =
+    rawSection === 'sdk' || rawSection === 'members' || (rawSection === 'danger' && canDelete)
+      ? rawSection
+      : 'general';
+
+  const setSection = (section: SettingsSection) => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (section === 'general') next.delete('section');
+        else next.set('section', section);
+        return next;
+      },
+      { replace: true }
+    );
+  };
+
+  const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [copiedId, setCopiedId] = useState('');
+
+  // Edit Project Form
+  const [editName, setEditName] = useState(project.name);
+  const [editEnv, setEditEnv] = useState<ProjectEnvironment>(project.environment);
+  const [editVis, setEditVis] = useState<ProjectVisibility>(project.visibility);
+  const [editOrigins, setEditOrigins] = useState(project.allowed_origins.join('\n'));
+  const [editReplay, setEditReplay] = useState<ReplayMode>(project.replay_mode);
+  const [editRetention, setEditRetention] = useState(project.retention_days);
+  const [saving, setSaving] = useState(false);
+
+  // Members & Invites
+  const [members, setMembers] = useState<ProjectMemberRecord[]>([]);
+  const [invites, setInvites] = useState<ProjectInviteRecord[]>([]);
+  const [dirQuery, setDirQuery] = useState('');
+  const [dirUsers, setDirUsers] = useState<DirectoryUser[]>([]);
+  const [selectedUserId, setSelectedUserId] = useState('');
+  const [memberRole, setMemberRole] = useState<ProjectMemberRole>('viewer');
+  const [inviteRole, setInviteRole] = useState<ProjectMemberRole>('viewer');
+  const [inviteHours, setInviteHours] = useState(72);
+  const [inviteMaxUses, setInviteMaxUses] = useState(10);
+  const [freshInviteUrl, setFreshInviteUrl] = useState('');
+
+  const copyText = (id: string, value: string) => {
+    void navigator.clipboard?.writeText(value);
+    setCopiedId(id);
+    window.setTimeout(() => {
+      setCopiedId((prev) => (prev === id ? '' : prev));
+    }, 1500);
+  };
+
+  useEffect(() => {
+    setEditName(project.name);
+    setEditEnv(project.environment);
+    setEditVis(project.visibility);
+    setEditOrigins(project.allowed_origins.join('\n'));
+    setEditReplay(project.replay_mode);
+    setEditRetention(project.retention_days);
+    setFreshInviteUrl('');
+    setNotice(null);
+  }, [project]);
+
+  const loadCollab = useCallback(async () => {
+    try {
+      const memRes = await consoleApi.listProjectMembers(project.id);
+      setMembers(memRes.members);
+      if (canEdit) {
+        const invRes = await consoleApi.listProjectInvites(project.id);
+        setInvites(invRes.invites);
+      } else {
+        setInvites([]);
+      }
+    } catch {
+      // Ignore if viewer lacks invite access
+    }
+  }, [project.id, canEdit]);
+
+  const loadDir = useCallback(async () => {
+    if (!authRequired || !canEdit) return;
+    try {
+      const dirRes = await consoleApi.searchDirectory(dirQuery);
+      setDirUsers(dirRes.users);
+    } catch {
+      // Ignore
+    }
+  }, [authRequired, canEdit, dirQuery]);
+
+  useEffect(() => {
+    if (activeSection === 'members') {
+      void loadCollab();
+    }
+  }, [activeSection, loadCollab]);
+
+  useEffect(() => {
+    if (activeSection === 'members') {
+      void loadDir();
+    }
+  }, [activeSection, loadDir]);
+
+  const handleUpdateProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canEdit) return;
+    setSaving(true);
+    setNotice(null);
+    try {
+      await consoleApi.updateProject(project.id, {
+        name: editName.trim(),
+        environment: editEnv,
+        visibility: editVis,
+        allowed_origins: parseOrigins(editOrigins),
+        replay_mode: editReplay,
+        retention_days: editRetention,
+      });
+      await onProjectsChanged();
+      setNotice({ kind: 'ok', text: '项目配置已保存并立即生效。' });
+    } catch (err) {
+      setNotice({ kind: 'err', text: err instanceof Error ? err.message : '保存失败' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRotateKey = async () => {
+    if (!canEdit) return;
+    if (!window.confirm(`确认轮换「${project.name}」的上报 Key？旧 Key 将立即失效。`)) {
+      return;
+    }
+    try {
+      const { project: updated } = await consoleApi.rotateProjectKey(project.id);
+      await onProjectsChanged();
+      setNotice({ kind: 'ok', text: `已生成新上报 Key：${updated.public_api_key}` });
+    } catch (err) {
+      setNotice({ kind: 'err', text: err instanceof Error ? err.message : '轮换失败' });
+    }
+  };
+
+  const handleDeleteProject = async () => {
+    if (!canDelete) return;
+    if (
+      !window.confirm(
+        `确认永久删除项目「${project.name}」及其所有行为事件和回放数据？此操作不可恢复。`
+      )
+    ) {
+      return;
+    }
+    try {
+      await consoleApi.deleteProject(project.id);
+      await onProjectDeleted(project.id);
+    } catch (err) {
+      setNotice({ kind: 'err', text: err instanceof Error ? err.message : '删除失败' });
+    }
+  };
+
+  const handleAddMember = async () => {
+    if (!selectedUserId) return;
+    try {
+      await consoleApi.addProjectMember(project.id, {
+        user_id: selectedUserId,
+        role: memberRole,
+      });
+      setSelectedUserId('');
+      await loadCollab();
+      setNotice({ kind: 'ok', text: '协作成员已添加。' });
+    } catch (err) {
+      setNotice({ kind: 'err', text: err instanceof Error ? err.message : '添加失败' });
+    }
+  };
+
+  const handleRemoveMember = async (userId: string) => {
+    await consoleApi.removeProjectMember(project.id, userId);
+    await loadCollab();
+  };
+
+  const handleCreateInvite = async () => {
+    try {
+      const res = await consoleApi.createProjectInvite(project.id, {
+        role: inviteRole,
+        expires_in_hours: inviteHours,
+        max_uses: inviteMaxUses,
+      });
+      setFreshInviteUrl(res.invite_url);
+      await loadCollab();
+    } catch (err) {
+      setNotice({ kind: 'err', text: err instanceof Error ? err.message : '生成邀请链接失败' });
+    }
+  };
+
+  const handleRevokeInvite = async (inviteId: string) => {
+    await consoleApi.revokeProjectInvite(project.id, inviteId);
+    await loadCollab();
+  };
+
+  const ingestEndpoint =
+    (window as { __PROOFTRACE_CONFIG__?: { ingestEndpoint?: string } }).__PROOFTRACE_CONFIG__
+      ?.ingestEndpoint || window.location.origin;
+
+  const isMaskedKey = project.public_api_key.includes('••••');
+
+  const sdkSnippet = `import { createTracker } from '@prooftrace/sdk-web';
+
+export const tracker = createTracker({
+  apiKey: '${project.public_api_key}',
+  endpoint: '${ingestEndpoint}',
+  release: '${project.name}@1.0.0',
+  lifecycle: {
+    heartbeatIntervalMs: 30_000,
+    idleTimeoutMs: 60_000,
+  },
+  replay: {
+    mode: '${project.replay_mode}',
+    maskAllInputs: true,
+  },
+});`;
+
+  const envMeta = ENV_META[project.environment];
+
+  const navItems: Array<{
+    key: SettingsSection;
+    label: string;
+    icon: React.ComponentType<{ size?: number }>;
+    danger?: boolean;
+  }> = [
+    { key: 'general', label: '常规配置与密钥', icon: Settings },
+    { key: 'sdk', label: 'SDK 快速接入', icon: Code2 },
+    { key: 'members', label: '成员与协作邀请', icon: Users },
+    ...(canDelete ? [{ key: 'danger' as const, label: '危险操作', icon: AlertTriangle, danger: true }] : []),
+  ];
+
+  return (
+    <>
+      <div className="v-page-head">
+        <div>
+          <h1 className="v-page-title">项目设置</h1>
+          <p className="v-page-subtitle v-settings-subtitle">
+            <span className="geist-mono">{project.id}</span>
+            <span className={`g-badge ${envMeta.badgeClass} geist-mono`}>{envMeta.label}</span>
+            <span
+              className={`g-badge ${
+                project.visibility === 'private' ? 'g-badge-purple' : 'g-badge-green'
+              }`}
+            >
+              {project.visibility === 'private' ? 'Private' : 'Team'}
+            </span>
+            {!canEdit && (
+              <span className="g-badge g-badge-gray">
+                <Lock size={11} /> 只读权限
+              </span>
+            )}
+          </p>
+        </div>
+      </div>
+
+      {notice && (
+        <div
+          className={`v-callout ${notice.kind === 'ok' ? 'v-callout-success' : 'v-callout-error'}`}
+          role="status"
+        >
+          <span>{notice.text}</span>
+        </div>
+      )}
+
+      <div className="v-settings-layout">
+        <aside className="v-settings-nav" aria-label="项目设置分组">
+          {navItems.map(({ key, label, icon: Icon, danger }) => (
+            <button
+              key={key}
+              type="button"
+              className={`v-settings-nav-item ${activeSection === key ? 'active' : ''} ${
+                danger ? 'danger' : ''
+              }`}
+              aria-current={activeSection === key ? 'true' : undefined}
+              onClick={() => setSection(key)}
+            >
+              <Icon size={14} />
+              <span>{label}</span>
+            </button>
+          ))}
+        </aside>
+
+        <div className="v-settings-content">
+          {/* General & Keys */}
+          {activeSection === 'general' && (
+            <>
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">上报 API Key (Public Ingest Key)</span>
+                  {isMaskedKey && (
+                    <span className="g-badge g-badge-gray">
+                      <Lock size={11} /> 仅编辑者可见完整密钥
+                    </span>
+                  )}
+                </div>
+                <div className="v-card-body">
+                  <div className="v-key-box">
+                    <div className="geist-mono v-key-box-value">{project.public_api_key}</div>
+                    {canEdit && !isMaskedKey && (
+                      <div className="v-key-box-actions">
+                        <button
+                          type="button"
+                          className="g-btn g-btn-sm"
+                          onClick={() => copyText('active-key', project.public_api_key)}
+                        >
+                          {copiedId === 'active-key' ? <Check size={12} /> : <Copy size={12} />}
+                          {copiedId === 'active-key' ? '已复制' : '复制 Key'}
+                        </button>
+                        <button
+                          type="button"
+                          className="g-btn g-btn-sm"
+                          onClick={() => void handleRotateKey()}
+                        >
+                          <RefreshCw size={12} /> 轮换 Key
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">基础与采样策略</span>
+                </div>
+                <form
+                  className="v-card-body v-modal-form"
+                  onSubmit={(e) => void handleUpdateProject(e)}
+                >
+                  <div className="v-form-grid">
+                    <div className="v-form-field">
+                      <label htmlFor="edit-project-name">项目名称</label>
+                      <input
+                        id="edit-project-name"
+                        className="g-input"
+                        value={editName}
+                        disabled={!canEdit}
+                        onChange={(e) => setEditName(e.target.value)}
+                      />
+                    </div>
+                    <div className="v-form-field">
+                      <label htmlFor="edit-project-env">环境</label>
+                      <select
+                        id="edit-project-env"
+                        className="g-select"
+                        value={editEnv}
+                        disabled={!canEdit}
+                        onChange={(e) => setEditEnv(e.target.value as ProjectEnvironment)}
+                      >
+                        <option value="dev">dev</option>
+                        <option value="test">test</option>
+                        <option value="staging">staging</option>
+                        <option value="prod">prod</option>
+                      </select>
+                    </div>
+                    <div className="v-form-field">
+                      <label htmlFor="edit-project-vis">可见性</label>
+                      <select
+                        id="edit-project-vis"
+                        className="g-select"
+                        value={editVis}
+                        disabled={!canEdit}
+                        onChange={(e) => setEditVis(e.target.value as ProjectVisibility)}
+                      >
+                        <option value="private">private（仅自己与成员）</option>
+                        <option value="team">team（全企业只读）</option>
+                      </select>
+                    </div>
+                    <div className="v-form-field">
+                      <label htmlFor="edit-project-replay">录屏模式</label>
+                      <select
+                        id="edit-project-replay"
+                        className="g-select"
+                        value={editReplay}
+                        disabled={!canEdit}
+                        onChange={(e) => setEditReplay(e.target.value as ReplayMode)}
+                      >
+                        <option value="on_error">on_error（报错回溯）</option>
+                        <option value="always">always（全量录制）</option>
+                        <option value="sample">sample（按比例采样）</option>
+                        <option value="off">off（关闭录屏）</option>
+                      </select>
+                    </div>
+                    <div className="v-form-field">
+                      <label htmlFor="edit-project-retention">留存天数</label>
+                      <input
+                        id="edit-project-retention"
+                        type="number"
+                        className="g-input geist-mono"
+                        min={1}
+                        max={3650}
+                        disabled={!canEdit}
+                        value={editRetention}
+                        onChange={(e) => setEditRetention(Number(e.target.value) || 90)}
+                      />
+                    </div>
+                    <div className="v-form-field v-form-field-full">
+                      <label htmlFor="edit-project-origins">
+                        允许来源域名 allowed_origins（每行一个）
+                      </label>
+                      <textarea
+                        id="edit-project-origins"
+                        className="g-input geist-mono v-textarea"
+                        rows={3}
+                        disabled={!canEdit}
+                        value={editOrigins}
+                        onChange={(e) => setEditOrigins(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  {canEdit && (
+                    <div className="v-modal-footer">
+                      <button type="submit" className="g-btn g-btn-primary" disabled={saving}>
+                        {saving ? '保存中...' : '保存设置'}
+                      </button>
+                    </div>
+                  )}
+                </form>
+              </section>
+            </>
+          )}
+
+          {/* SDK Integration */}
+          {activeSection === 'sdk' && (
+            <section className="g-card">
+              <div className="v-card-head">
+                <span className="v-card-title">快速接入 @prooftrace/sdk-web</span>
+                {!isMaskedKey && (
+                  <button
+                    type="button"
+                    className="g-btn g-btn-sm"
+                    onClick={() => copyText('sdk-snippet', sdkSnippet)}
+                  >
+                    {copiedId === 'sdk-snippet' ? <Check size={12} /> : <Copy size={12} />}
+                    {copiedId === 'sdk-snippet' ? '已复制' : '复制代码'}
+                  </button>
+                )}
+              </div>
+              <div className="v-card-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div style={{ fontSize: 13, color: 'var(--ds-gray-900)' }}>
+                  在宿主应用入口初始化 Tracker 后，页面浏览、自定义事件、异常与会话回放会自动上报至当前项目{' '}
+                  <code className="geist-mono">{project.id}</code>。
+                </div>
+                {isMaskedKey && (
+                  <div className="v-callout">
+                    当前账号为只读权限，代码片段中的 API Key 已脱敏，请联系项目所有者或编辑者获取完整密钥。
+                  </div>
+                )}
+                <pre className="v-log-json geist-mono" style={{ margin: 0, fontSize: 12 }}>
+                  {sdkSnippet}
+                </pre>
+                {demoSiteUrl && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      paddingTop: 12,
+                      borderTop: '1px solid var(--ds-gray-alpha-200)',
+                      fontSize: 12.5,
+                      color: 'var(--ds-gray-900)',
+                    }}
+                  >
+                    <span>需要快速体验端到端上报与录屏效果？可打开内置演示站点触发事件。</span>
+                    <a
+                      href={demoSiteUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="g-btn g-btn-sm"
+                    >
+                      打开 Demo 演示站 <ArrowUpRight size={12} />
+                    </a>
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* Members & Invites */}
+          {activeSection === 'members' && (
+            <section className="g-card">
+              <div className="v-card-head">
+                <span className="v-card-title">
+                  项目成员 ({members.length}) · 创建者：{project.owner_name || 'System'}
+                </span>
+              </div>
+              <div className="v-card-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                {members.length === 0 ? (
+                  <div style={{ fontSize: 13, color: 'var(--ds-gray-800)' }}>
+                    暂无额外协作成员。
+                    {project.visibility === 'private'
+                      ? '当前为 Private，仅创建者与管理员可见。'
+                      : '当前为 Team，企业内同事默认只读可见。'}
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {members.map((m) => (
+                      <div key={m.user_id} className="v-list-row-item">
+                        <div>
+                          <strong>{m.user_name}</strong>{' '}
+                          <span className="g-badge g-badge-blue geist-mono">{m.role}</span>
+                        </div>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            className="g-btn g-btn-sm"
+                            onClick={() => void handleRemoveMember(m.user_id)}
+                          >
+                            移除
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {canEdit && authRequired && (
+                  <div className="v-settings-subblock">
+                    <div className="v-settings-subblock-title">
+                      <UserPlus size={13} /> 直接添加已登录飞书同事
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <input
+                        className="g-input"
+                        style={{ width: 150 }}
+                        placeholder="搜同事姓名..."
+                        value={dirQuery}
+                        onChange={(e) => setDirQuery(e.target.value)}
+                      />
+                      <select
+                        className="g-select"
+                        style={{ flex: 1, minWidth: 160 }}
+                        value={selectedUserId}
+                        onChange={(e) => setSelectedUserId(e.target.value)}
+                      >
+                        <option value="">选择同事...</option>
+                        {dirUsers
+                          .filter((u) => u.id !== project.owner_user_id)
+                          .map((u) => (
+                            <option key={u.id} value={u.id}>
+                              {u.name} ({u.role})
+                            </option>
+                          ))}
+                      </select>
+                      <select
+                        className="g-select"
+                        style={{ width: 110 }}
+                        value={memberRole}
+                        onChange={(e) => setMemberRole(e.target.value as ProjectMemberRole)}
+                      >
+                        <option value="viewer">viewer</option>
+                        <option value="editor">editor</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="g-btn g-btn-primary"
+                        disabled={!selectedUserId}
+                        onClick={() => void handleAddMember()}
+                      >
+                        添加
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {canEdit && (
+                  <div className="v-settings-subblock">
+                    <div className="v-settings-subblock-title">
+                      <Link2 size={13} /> 生成协作邀请链接（同事未登录过也能一键加入）
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                      <select
+                        className="g-select"
+                        value={inviteRole}
+                        onChange={(e) => setInviteRole(e.target.value as ProjectMemberRole)}
+                      >
+                        <option value="viewer">角色: viewer (只读)</option>
+                        <option value="editor">角色: editor (可改配置/Key)</option>
+                      </select>
+                      <input
+                        type="number"
+                        className="g-input geist-mono"
+                        style={{ width: 84 }}
+                        value={inviteHours}
+                        min={1}
+                        max={720}
+                        onChange={(e) => setInviteHours(Number(e.target.value) || 72)}
+                        title="有效小时数"
+                      />
+                      <span style={{ fontSize: 12, color: 'var(--ds-gray-800)' }}>小时</span>
+                      <input
+                        type="number"
+                        className="g-input geist-mono"
+                        style={{ width: 72 }}
+                        value={inviteMaxUses}
+                        min={1}
+                        max={100}
+                        onChange={(e) => setInviteMaxUses(Number(e.target.value) || 10)}
+                        title="最多可用次数"
+                      />
+                      <span style={{ fontSize: 12, color: 'var(--ds-gray-800)' }}>次</span>
+                      <button
+                        type="button"
+                        className="g-btn g-btn-primary"
+                        onClick={() => void handleCreateInvite()}
+                      >
+                        生成邀请链接
+                      </button>
+                    </div>
+
+                    {freshInviteUrl && (
+                      <div className="v-callout v-callout-success" style={{ marginTop: 10 }}>
+                        <div className="v-callout-content">
+                          <div className="v-callout-title">
+                            邀请链接已生成（仅展示一次，发到飞书群即可）：
+                          </div>
+                          <code className="geist-mono" style={{ wordBreak: 'break-all', fontSize: 12 }}>
+                            {freshInviteUrl}
+                          </code>
+                        </div>
+                        <button
+                          type="button"
+                          className="g-btn g-btn-sm"
+                          onClick={() => copyText('invite-url', freshInviteUrl)}
+                        >
+                          {copiedId === 'invite-url' ? <Check size={11} /> : <Copy size={11} />}
+                          复制
+                        </button>
+                      </div>
+                    )}
+
+                    {invites.length > 0 && (
+                      <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {invites.map((inv) => (
+                          <div key={inv.id} className="v-list-row-item">
+                            <div className="geist-mono" style={{ fontSize: 12 }}>
+                              <span className="g-badge g-badge-gray">{inv.role}</span> 已用{' '}
+                              {inv.use_count}/{inv.max_uses} · 截止{' '}
+                              {inv.expires_at.slice(0, 16).replace('T', ' ')}
+                              {inv.revoked_at && (
+                                <span className="g-badge g-badge-red" style={{ marginLeft: 6 }}>
+                                  已撤销
+                                </span>
+                              )}
+                            </div>
+                            {!inv.revoked_at && (
+                              <button
+                                type="button"
+                                className="g-btn g-btn-sm"
+                                onClick={() => void handleRevokeInvite(inv.id)}
+                              >
+                                撤销
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* Danger Zone */}
+          {activeSection === 'danger' && canDelete && (
+            <section className="g-card v-danger-card">
+              <div className="v-card-head">
+                <span className="v-card-title" style={{ color: 'var(--ds-red-900)' }}>
+                  删除项目
+                </span>
+              </div>
+              <div className="v-card-body" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>
+                    永久删除「{project.name}」
+                  </div>
+                  <div style={{ fontSize: 12.5, color: 'var(--ds-gray-900)', marginTop: 4 }}>
+                    将同时清除该项目的所有事件数据、会话回放片段、成员权限与邀请链接，操作不可撤销。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="g-btn g-btn-danger"
+                  onClick={() => void handleDeleteProject()}
+                >
+                  <Trash2 size={13} /> 永久删除项目
+                </button>
+              </div>
+            </section>
+          )}
+        </div>
+      </div>
+    </>
+  );
+};
+
+export default ProjectSettingsView;
