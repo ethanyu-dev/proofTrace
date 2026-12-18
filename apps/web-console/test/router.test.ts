@@ -600,19 +600,33 @@ describe('console frontend router integration', () => {
     const reactNav = host.querySelector<HTMLButtonElement>('[data-testid="guide-nav-react"]')!;
     await act(async () => reactNav.click());
     expect(currentPath).toBe('/guide?section=react');
-    expect(host.textContent).toContain('pnpm add @prooftrace/sdk-web');
+    expect(host.textContent).toContain('pnpm add @prooftrace/sdk-react');
+    expect(host.textContent).toContain('ProofTraceProvider');
     expect(host.textContent).toContain('ProofTraceErrorBoundary');
-    expect(host.textContent).toContain('CheckoutButton');
+    expect(host.textContent).toContain('CheckoutPanel');
     // Verify syntax highlighting tokens render inside code blocks
     expect(host.querySelectorAll('.v-code-pre .v-tok-keyword').length).toBeGreaterThan(0);
     expect(host.querySelectorAll('.v-code-pre .v-tok-string').length).toBeGreaterThan(0);
+
+    // Switch to Next.js 项目接入 section
+    const nextNav = host.querySelector<HTMLButtonElement>('[data-testid="guide-nav-nextjs"]')!;
+    await act(async () => nextNav.click());
+    expect(currentPath).toBe('/guide?section=nextjs');
+    expect(host.textContent).toContain('pnpm add @prooftrace/sdk-nextjs');
+    expect(host.textContent).toContain('withProofTrace');
+    expect(host.textContent).toContain('ProofTraceNextProvider');
+    expect(host.textContent).toContain('createNextRequestErrorHandler');
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="next-custom-tab-server"]')!.click();
+    });
+    expect(host.textContent).toContain('trackServerEvent');
 
     // Switch to 自定义事件配置 section and verify React custom event demos & tab switcher
     const customNav = host.querySelector<HTMLButtonElement>('[data-testid="guide-nav-custom-events"]')!;
     await act(async () => customNav.click());
     expect(currentPath).toBe('/guide?section=custom-events');
     expect(host.textContent).toContain('Schema-less');
-    expect(host.textContent).toContain('useProofTraceTrack');
+    expect(host.textContent).toContain('createTypedProofTraceHooks');
     expect(host.textContent).toContain('PricingCheckoutCard');
     expect(host.textContent).toContain('triggerEvents');
     expect(host.textContent).toContain('/api/projects/proj_a/catalog');
@@ -621,7 +635,7 @@ describe('console frontend router integration', () => {
       host.querySelector<HTMLButtonElement>('[data-testid="react-custom-tab-exposure"]')!.click();
     });
     expect(host.textContent).toContain('UpgradeModal');
-    expect(host.textContent).toContain('reportedOpenRef');
+    expect(host.textContent).toContain('useTrackExposure');
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-testid="react-custom-tab-mutation"]')!.click();
