@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import {
   ArrowRight,
@@ -35,6 +35,8 @@ interface IntegrationGuideViewProps {
   authRequired: boolean;
   demoSiteUrl?: string;
 }
+
+const PLACEHOLDER_PROJECT_PARAM = 'none';
 
 const VALID_SECTIONS: readonly GuideSection[] = [
   'quickstart',
@@ -191,26 +193,13 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
     rawSection && VALID_SECTIONS.includes(rawSection) ? rawSection : 'quickstart';
 
   const urlProjectId = searchParams.get('project') || '';
-  const defaultProjectId = useMemo(() => {
+  const selectedProjectId = useMemo(() => {
+    if (urlProjectId === PLACEHOLDER_PROJECT_PARAM) return '';
     if (urlProjectId && projects.some((p) => p.id === urlProjectId)) return urlProjectId;
     if (lastProjectId && projects.some((p) => p.id === lastProjectId)) return lastProjectId;
     const unmasked = projects.find((p) => !p.public_api_key.includes('••••'));
     return unmasked?.id ?? projects[0]?.id ?? '';
   }, [urlProjectId, lastProjectId, projects]);
-
-  const [selectedProjectId, setSelectedProjectId] = useState<string>(defaultProjectId);
-
-  useEffect(() => {
-    if (urlProjectId && projects.some((p) => p.id === urlProjectId)) {
-      setSelectedProjectId(urlProjectId);
-      return;
-    }
-    if (!selectedProjectId && defaultProjectId) {
-      setSelectedProjectId(defaultProjectId);
-    } else if (selectedProjectId && !projects.some((p) => p.id === selectedProjectId)) {
-      setSelectedProjectId(defaultProjectId);
-    }
-  }, [urlProjectId, projects, defaultProjectId, selectedProjectId]);
 
   const selectedProject = useMemo(
     () => projects.find((p) => p.id === selectedProjectId) ?? null,
@@ -230,12 +219,10 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
   };
 
   const handleSelectProject = (nextId: string) => {
-    setSelectedProjectId(nextId);
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
-        if (nextId) next.set('project', nextId);
-        else next.delete('project');
+        next.set('project', nextId || PLACEHOLDER_PROJECT_PARAM);
         return next;
       },
       { replace: true }

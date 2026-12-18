@@ -647,5 +647,37 @@ describe('console frontend router integration', () => {
     await mountAt('/guide?section=html&project=proj_b');
     expect(host.textContent).toContain('pk_test_beta_1234567890');
     expect(host.querySelectorAll('.v-code-pre .v-tok-tag').length).toBeGreaterThan(0);
+
+    // Selecting "使用通用占位符示例" switches cleanly to placeholder values and stays selected
+    const projectSelect = host.querySelector<HTMLSelectElement>('#guide-project-select')!;
+    expect(projectSelect.value).toBe('proj_b');
+    const setSelectValue = Object.getOwnPropertyDescriptor(
+      HTMLSelectElement.prototype,
+      'value'
+    )!.set!;
+    await act(async () => {
+      setSelectValue.call(projectSelect, '');
+      projectSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(projectSelect.value).toBe('');
+    expect(currentPath).toBe('/guide?section=html&project=none');
+    expect(host.textContent).toContain('pk_live_YOUR_PROJECT_API_KEY');
+    expect(host.textContent).not.toContain('pk_test_beta_1234567890');
+
+    // Placeholder choice persists across section switches and allows switching back to a real project
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="guide-nav-nextjs"]')!.click();
+    });
+    expect(currentPath).toBe('/guide?section=nextjs&project=none');
+    expect(host.querySelector<HTMLSelectElement>('#guide-project-select')!.value).toBe('');
+    expect(host.textContent).toContain('pk_live_YOUR_PROJECT_API_KEY');
+
+    await act(async () => {
+      setSelectValue.call(projectSelect, 'proj_a');
+      projectSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(projectSelect.value).toBe('proj_a');
+    expect(currentPath).toBe('/guide?section=nextjs&project=proj_a');
+    expect(host.textContent).toContain('pk_live_alpha_1234567890');
   });
 });
