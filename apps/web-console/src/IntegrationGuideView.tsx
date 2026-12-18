@@ -19,11 +19,13 @@ import {
   Terminal,
 } from 'lucide-react';
 import type { ProjectConfig, ReplayMode } from '@prooftrace/protocol';
+import { HighlightedCode, type CodeLanguage } from './codeHighlight';
 import { ENV_META } from './projectMeta';
 import { buildProjectSettingsPath, ROUTES } from './routes';
 
 type GuideSection = 'quickstart' | 'html' | 'react' | 'custom-events' | 'verify';
 type PkgManager = 'pnpm' | 'npm' | 'yarn';
+type ReactCustomDemoTab = 'checkout' | 'exposure' | 'mutation';
 
 interface IntegrationGuideViewProps {
   projects: ProjectConfig[];
@@ -99,10 +101,20 @@ function slugifyReleaseName(name: string): string {
   return cleaned || 'my-web-app';
 }
 
+const LANG_META: Record<CodeLanguage, { label: string; dotClass: string }> = {
+  ts: { label: 'TypeScript', dotClass: 'g-dot-blue' },
+  tsx: { label: 'TSX', dotClass: 'g-dot-blue' },
+  js: { label: 'JavaScript', dotClass: 'g-dot-amber' },
+  html: { label: 'HTML', dotClass: 'g-dot-amber' },
+  bash: { label: 'Shell', dotClass: 'g-dot-green' },
+  env: { label: 'ENV', dotClass: 'g-dot-purple' },
+  json: { label: 'JSON', dotClass: 'g-dot-blue' },
+};
+
 interface CodeBlockProps {
   id: string;
   title: string;
-  lang: string;
+  lang: CodeLanguage;
   code: string;
   copiedId: string;
   onCopy: (id: string, value: string) => void;
@@ -119,19 +131,26 @@ const CodeBlock: React.FC<CodeBlockProps> = ({
   extraAction,
 }) => {
   const isCopied = copiedId === id;
+  const meta = LANG_META[lang];
+  const lineCount = code.split('\n').length;
+
   return (
-    <div className="v-code-block">
+    <div className="v-code-block" data-testid={`code-block-${id}`}>
       <div className="v-code-head">
         <div className="v-code-meta">
-          <Terminal size={12} />
+          <span className={`g-dot ${meta.dotClass}`} aria-hidden="true" />
+          <Terminal size={12} className="v-code-icon" />
           <span className="v-code-title geist-mono">{title}</span>
-          <span className="g-badge g-badge-gray geist-mono">{lang}</span>
+          <span className="g-badge g-badge-gray geist-mono">{meta.label}</span>
+          {lineCount > 1 && (
+            <span className="v-code-line-count geist-mono">{lineCount} 行</span>
+          )}
         </div>
         <div className="v-code-actions">
           {extraAction}
           <button
             type="button"
-            className="g-btn g-btn-sm"
+            className={`g-btn g-btn-sm ${isCopied ? 'v-code-copy-done' : ''}`}
             onClick={() => onCopy(id, code)}
             data-testid={`copy-${id}`}
           >
@@ -140,9 +159,7 @@ const CodeBlock: React.FC<CodeBlockProps> = ({
           </button>
         </div>
       </div>
-      <pre className="v-code-pre geist-mono">
-        <code>{code}</code>
-      </pre>
+      <HighlightedCode code={code} lang={lang} />
     </div>
   );
 };
@@ -155,6 +172,7 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
 }) => {
   const [searchParams, setSearchParams] = useSearchParams();
   const [pkgManager, setPkgManager] = useState<PkgManager>('pnpm');
+  const [reactCustomTab, setReactCustomTab] = useState<ReactCustomDemoTab>('checkout');
   const [copiedId, setCopiedId] = useState('');
 
   const rawSection = searchParams.get('section') as GuideSection | null;
@@ -534,6 +552,275 @@ export function TelemetryProvider() {
 // 3. 宿主应用可选 1 行桥接以共享单一 rrweb 实例：
 //    import { installHostReplayBridge } from '@prooftrace/sdk-web';
 //    installHostReplayBridge({ maskAllInputs: true });`;
+
+  const reactEventHookSnippet = `// src/telemetry/useProofTrace.ts — 集中声明业务事件契约，编译期防拼写错误与动态事件名
+import { useCallback } from 'react';
+import { getProofTrace } from './prooftrace';
+
+export interface AppEventMap {
+  select_plan: { plan_id: 'starter' | 'pro' | 'enterprise'; price_usd: number; is_annual: boolean };
+  apply_coupon: { coupon_code: string; plan_id: string };
+  submit_order: { plan_id: string; amount: number; coupon_used: boolean };
+  payment_succeeded: { order_id: string; payment_method: 'card' | 'alipay'; amount: number };
+  payment_failed: { error_code: string; amount: number };
+  upgrade_modal_viewed: { source: string; current_plan: string };
+  pricing_rule_saved: { rule_id: string; tier_count: number };
+}
+
+export function useProofTraceTrack() {
+  const track = useCallback(
+    <K extends keyof AppEventMap>(eventName: K, props: AppEventMap[K]) => {
+      getProofTrace()?.track(eventName, props);
+    },
+    []
+  );
+
+  const trackAndFlush = useCallback(
+    async <K extends keyof AppEventMap>(eventName: K, props: AppEventMap[K]) => {
+      getProofTrace()?.track(eventName, props);
+      await getProofTrace()?.flush();
+    },
+    []
+  );
+
+  const setSubModule = useCallback((subModule: string) => {
+    getProofTrace()?.setSubModule(subModule);
+  }, []);
+
+  return { track, trackAndFlush, setSubModule };
+}`;
+
+  const reactCustomCheckoutSnippet = `// src/components/PricingCheckoutCard.tsx — 点击、表单提交、异步支付结果 & 回溯录屏联动
+import React, { useState } from 'react';
+import { useProofTraceTrack } from '@/telemetry/useProofTrace';
+
+const PLANS = [
+  { id: 'starter', name: 'Starter', price: 29 },
+  { id: 'pro', name: 'Pro Growth', price: 99 },
+] as const;
+
+export function PricingCheckoutCard() {
+  const { track, trackAndFlush } = useProofTraceTrack();
+  const [plan, setPlan] = useState<(typeof PLANS)[number]>(PLANS[1]);
+  const [coupon, setCoupon] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  // 1) 点击交互埋点：上报选中的套餐与价格（数值自动进入 props_num）
+  const handleSelectPlan = (next: (typeof PLANS)[number]) => {
+    setPlan(next);
+    track('select_plan', {
+      plan_id: next.id,
+      price_usd: next.price,
+      is_annual: false,
+    });
+  };
+
+  // 2) 表单提交埋点：记录优惠码应用
+  const handleApplyCoupon = (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = coupon.trim().toUpperCase();
+    if (!code) return;
+    track('apply_coupon', { coupon_code: code, plan_id: plan.id });
+  };
+
+  // 3) 异步业务链路：提交 -> 成功（立即 flush 防跳页丢数）或失败（命中 triggerEvents 触发回溯录屏）
+  const handleCheckout = async () => {
+    setSubmitting(true);
+    track('submit_order', {
+      plan_id: plan.id,
+      amount: plan.price,
+      coupon_used: Boolean(coupon.trim()),
+    });
+
+    try {
+      const res = await fetch('/api/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ planId: plan.id, coupon: coupon.trim() }),
+      });
+      const data = await res.json();
+
+      if (!res.ok || data.error) {
+        // 若 replay.triggerEvents 包含 'payment_failed'，将自动回溯上传事故前 60s 录像
+        track('payment_failed', {
+          error_code: String(data.code || res.status),
+          amount: plan.price,
+        });
+        return;
+      }
+
+      // 动态 order_id 放进 props，绝不拼进 event_name；跳往结果页前 flush 确保落盘
+      await trackAndFlush('payment_succeeded', {
+        order_id: data.orderId,
+        payment_method: 'card',
+        amount: plan.price,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <section>
+      <div>
+        {PLANS.map((item) => (
+          <button key={item.id} type="button" onClick={() => handleSelectPlan(item)}>
+            选择 {item.name} (\${item.price})
+          </button>
+        ))}
+      </div>
+
+      <form onSubmit={handleApplyCoupon}>
+        <input value={coupon} onChange={(e) => setCoupon(e.target.value)} placeholder="输入优惠码" />
+        <button type="submit">应用优惠码</button>
+      </form>
+
+      <button type="button" disabled={submitting} onClick={() => void handleCheckout()}>
+        {submitting ? '支付处理中...' : '确认支付'}
+      </button>
+    </section>
+  );
+}`;
+
+  const reactCustomExposureSnippet = `// src/components/UpgradeModal.tsx — 弹窗/模块曝光埋点（防止 render 重复与 StrictMode 双发）
+import React, { useEffect, useRef } from 'react';
+import { useProofTraceTrack } from '@/telemetry/useProofTrace';
+
+interface UpgradeModalProps {
+  open: boolean;
+  source: 'quota_banner' | 'sidebar_cta';
+  currentPlan: string;
+  onUpgrade: () => void;
+}
+
+export function UpgradeModal({ open, source, currentPlan, onUpgrade }: UpgradeModalProps) {
+  const { track } = useProofTraceTrack();
+  // 用 ref 锁住单次打开周期，避免 React 18/19 StrictMode 下 useEffect 双执行导致双倍曝光
+  const reportedOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (!open) {
+      reportedOpenRef.current = false;
+      return;
+    }
+    if (reportedOpenRef.current) return;
+    reportedOpenRef.current = true;
+
+    track('upgrade_modal_viewed', {
+      source,
+      current_plan: currentPlan,
+    });
+  }, [open, source, currentPlan, track]);
+
+  if (!open) return null;
+
+  return (
+    <div role="dialog" aria-modal="true">
+      <h3>升级至 Pro 套餐</h3>
+      <button
+        type="button"
+        onClick={() => {
+          track('select_plan', { plan_id: 'pro', price_usd: 99, is_annual: true });
+          onUpgrade();
+        }}
+      >
+        立即升级
+      </button>
+    </div>
+  );
+}`;
+
+  const reactCustomMutationSnippet = `// src/hooks/useSavePricingRule.ts — React 写操作耗时 + HTTP 200 业务错误 + 成功自定义事件
+import { useCallback, useState } from 'react';
+import { getProofTrace } from '@/telemetry/prooftrace';
+import { useProofTraceTrack } from '@/telemetry/useProofTrace';
+
+export function useSavePricingRule() {
+  const { track } = useProofTraceTrack();
+  const [saving, setSaving] = useState(false);
+
+  const saveRule = useCallback(
+    async (payload: { ruleId: string; tiers: Array<{ min: number; discount: number }> }) => {
+      setSaving(true);
+      const startedAt = Date.now();
+      try {
+        const res = await fetch('/api/v1/pricing/rules', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const body = await res.json().catch(() => ({}));
+        const bizSuccess = res.ok && !body.error && (body.code === undefined || body.code < 400);
+
+        // 1) 上报结构化写操作 $api_action（自动驱动「停留与耗时」中的首写耗时 & 写错误率）
+        getProofTrace()?.trackApiAction({
+          method: 'POST',
+          apiPath: '/api/v1/pricing/rules',
+          durationMs: Date.now() - startedAt,
+          httpStatus: res.status,
+          bizSuccess,
+          bizErrorCode: bizSuccess ? undefined : (body.code ?? res.status),
+          bizErrorMessage: bizSuccess ? undefined : (body.message || body.error),
+          isMutation: true,
+          category: 'write',
+          entityType: 'pricing_rule',
+          entityId: payload.ruleId,
+          traceId: res.headers.get('x-request-id') || undefined,
+        });
+
+        // 2) 业务成功时补充高语义自定义事件，用于转化漏斗与产品功能使用统计
+        if (bizSuccess) {
+          track('pricing_rule_saved', {
+            rule_id: payload.ruleId,
+            tier_count: payload.tiers.length,
+          });
+        }
+        return { ok: bizSuccess, data: body };
+      } finally {
+        setSaving(false);
+      }
+    },
+    [track]
+  );
+
+  return { saveRule, saving };
+}`;
+
+  const reactQuickCustomEventSnippet = `// src/components/CheckoutButton.tsx — 在 React 业务组件中直接上报自定义事件
+import React from 'react';
+import { getProofTrace } from '@/telemetry/prooftrace';
+
+export function CheckoutButton({ planId, amount }: { planId: string; amount: number }) {
+  const handleClick = async () => {
+    const tracker = getProofTrace();
+    // 1. 点击下单时上报自定义事件（无需在控制台预先建表）
+    tracker?.track('submit_order', {
+      plan_id: planId,
+      amount,
+    });
+
+    const res = await fetch('/api/checkout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId, amount }),
+    });
+    const data = await res.json();
+
+    if (res.ok) {
+      tracker?.track('payment_succeeded', { order_id: data.orderId, amount });
+      // 若下一步会立即跳转外链或整页刷新，可调用 flush() 确保事件发出
+      await tracker?.flush();
+    } else {
+      tracker?.track('payment_failed', { error_code: String(data.code || res.status), amount });
+    }
+  };
+
+  return (
+    <button type="button" onClick={() => void handleClick()}>
+      确认下单 (\${amount})
+    </button>
+  );
+}`;
 
   const customEventTrackSnippet = `import { getProofTrace } from '@/telemetry/prooftrace';
 
@@ -1081,6 +1368,34 @@ getProofTrace()?.setGlobalProperties({
 
               <section className="g-card">
                 <div className="v-card-head">
+                  <span className="v-card-title">Step 4：在 React 组件中上报自定义事件</span>
+                  <button
+                    type="button"
+                    className="g-btn g-btn-sm"
+                    onClick={() => setSection('custom-events')}
+                  >
+                    更多 React 埋点示范与规范 <ArrowRight size={12} />
+                  </button>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    在点击回调、表单提交或异步请求完成后直接调用 <code className="geist-mono">getProofTrace()?.track(eventName, props)</code>{' '}
+                    即可自动上报并收录到项目事件目录。注意<strong>不要在组件渲染（render）主体中直接调用</strong>，曝光类事件应放入{' '}
+                    <code className="geist-mono">useEffect</code> 并配合 <code className="geist-mono">useRef</code> 防重。
+                  </p>
+                  <CodeBlock
+                    id="react-custom-quick"
+                    title="src/components/CheckoutButton.tsx"
+                    lang="tsx"
+                    code={reactQuickCustomEventSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
                   <span className="v-card-title">进阶场景：页内 Tabs、Next.js (SSR) 与微前端</span>
                 </div>
                 <div className="v-card-body v-guide-stack">
@@ -1122,9 +1437,105 @@ getProofTrace()?.setGlobalProperties({
                 </div>
               </section>
 
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">2. React 项目中的自定义事件完整示范</span>
+                  <span className="g-badge g-badge-blue geist-mono">React + TypeScript</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    推荐先用一份类型安全的自定义 Hook 集中约束事件名和属性结构（编译期杜绝拼写错误和把动态 ID 拼进事件名），再在 React 组件的交互回调、曝光副作用与写操作 Hook 中复用：
+                  </p>
+
+                  <CodeBlock
+                    id="custom-react-hook"
+                    title="src/telemetry/useProofTrace.ts"
+                    lang="ts"
+                    code={reactEventHookSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+
+                  <div className="v-guide-subblock">
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <span className="v-guide-subblock-title">组件与业务场景示范</span>
+                      <div className="g-segmented" role="tablist" aria-label="React 自定义事件场景">
+                        {(
+                          [
+                            ['checkout', '点击 + 表单 + 异步支付'],
+                            ['exposure', '弹窗曝光（防 StrictMode 双发）'],
+                            ['mutation', '写操作 Hook ($api_action)'],
+                          ] as Array<[ReactCustomDemoTab, string]>
+                        ).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            role="tab"
+                            aria-selected={reactCustomTab === key}
+                            data-testid={`react-custom-tab-${key}`}
+                            className={reactCustomTab === key ? 'active' : ''}
+                            onClick={() => setReactCustomTab(key)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {reactCustomTab === 'checkout' && (
+                      <CodeBlock
+                        id="custom-react-checkout"
+                        title="src/components/PricingCheckoutCard.tsx"
+                        lang="tsx"
+                        code={reactCustomCheckoutSnippet}
+                        copiedId={copiedId}
+                        onCopy={copyText}
+                      />
+                    )}
+                    {reactCustomTab === 'exposure' && (
+                      <>
+                        <div className="v-callout">
+                          <span>
+                            <strong>避坑提示：</strong>切勿在 React 函数组件体（render 阶段）直接调用{' '}
+                            <code className="geist-mono">track()</code>，否则每次 state 更新都会重复上报；曝光事件应放在{' '}
+                            <code className="geist-mono">useEffect</code> 并配合 <code className="geist-mono">useRef</code> 去重。
+                          </span>
+                        </div>
+                        <CodeBlock
+                          id="custom-react-exposure"
+                          title="src/components/UpgradeModal.tsx"
+                          lang="tsx"
+                          code={reactCustomExposureSnippet}
+                          copiedId={copiedId}
+                          onCopy={copyText}
+                        />
+                      </>
+                    )}
+                    {reactCustomTab === 'mutation' && (
+                      <CodeBlock
+                        id="custom-react-mutation"
+                        title="src/hooks/useSavePricingRule.ts"
+                        lang="ts"
+                        code={reactCustomMutationSnippet}
+                        copiedId={copiedId}
+                        onCopy={copyText}
+                      />
+                    )}
+                  </div>
+                </div>
+              </section>
+
               <section className="g-card" style={{ overflow: 'hidden' }}>
                 <div className="v-card-head">
-                  <span className="v-card-title">2. 命名规范与平台护栏（必读）</span>
+                  <span className="v-card-title">3. 命名规范与平台护栏（必读）</span>
                   <span className="g-badge g-badge-amber">防止基数爆炸</span>
                 </div>
                 <div className="v-card-body v-guide-stack">
@@ -1191,7 +1602,7 @@ getProofTrace()?.setGlobalProperties({
 
               <section className="g-card">
                 <div className="v-card-head">
-                  <span className="v-card-title">3. 进阶自定义事件配置：触发录屏、写操作与全局属性</span>
+                  <span className="v-card-title">4. 进阶自定义事件配置：触发录屏、写操作与全局属性</span>
                 </div>
                 <div className="v-card-body v-guide-stack">
                   <p className="v-guide-text">
@@ -1212,7 +1623,7 @@ getProofTrace()?.setGlobalProperties({
 
               <section className="g-card">
                 <div className="v-card-head">
-                  <span className="v-card-title">4. 在漏斗与 AI Agent / MCP 中使用自定义事件</span>
+                  <span className="v-card-title">5. 在漏斗与 AI Agent / MCP 中使用自定义事件</span>
                   <span className="g-badge g-badge-purple">
                     <Sparkles size={11} /> Semantic Catalog
                   </span>

@@ -26,6 +26,7 @@ import type {
   ReplayMode,
 } from '@prooftrace/protocol';
 import { consoleApi } from './api';
+import { HighlightedCode } from './codeHighlight';
 import { ENV_META } from './projectMeta';
 import { ROUTES } from './routes';
 
@@ -512,9 +513,9 @@ export const tracker = createTracker({
                     当前账号为只读权限，代码片段中的 API Key 已脱敏，请联系项目所有者或编辑者获取完整密钥。
                   </div>
                 )}
-                <pre className="v-log-json geist-mono" style={{ margin: 0, fontSize: 12 }}>
-                  {sdkSnippet}
-                </pre>
+                <div className="v-code-block">
+                  <HighlightedCode code={sdkSnippet} lang="ts" />
+                </div>
                 {demoSiteUrl && (
                   <div
                     style={{
