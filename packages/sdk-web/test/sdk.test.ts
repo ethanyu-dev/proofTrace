@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gunzipSync } from 'fflate';
 import {
   createTracker,
+  DEFAULT_INGEST_ENDPOINT,
   generateUuidV7,
   ReplayPlugin,
   type BehaviorTracker,
@@ -36,7 +37,7 @@ describe('@prooftrace/sdk-web', () => {
         });
       }
 
-      if (url.startsWith('http://ingest.test')) {
+      if (url.startsWith('http://ingest.test') || url.startsWith(DEFAULT_INGEST_ENDPOINT)) {
         let parsedBody: unknown = init?.body;
         if (typeof init?.body === 'string') {
           parsedBody = JSON.parse(init.body);
@@ -71,6 +72,22 @@ describe('@prooftrace/sdk-web', () => {
     const b = generateUuidV7(1_765_856_001_000);
     expect(a).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     expect(a < b).toBe(true);
+  });
+
+  it('defaults endpoint to https://ingest.prooftrace.dev when omitted', async () => {
+    expect(DEFAULT_INGEST_ENDPOINT).toBe('https://ingest.prooftrace.dev');
+    tracker = createTracker({
+      apiKey: 'pk_live_default_endpoint',
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      replay: { enabled: false },
+    });
+
+    expect(tracker.config.endpoint).toBe('https://ingest.prooftrace.dev');
+    tracker.track('default_endpoint_check', { ok: true });
+    await tracker.flush();
+
+    expect(requests.some((r) => r.url === 'https://ingest.prooftrace.dev/v1/e')).toBe(true);
   });
 
   it('tracks SPA navigation, custom events, identify/reset, error rate-limit, and network trace_id without self-recursion', async () => {

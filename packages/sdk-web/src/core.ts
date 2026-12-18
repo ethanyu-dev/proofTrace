@@ -18,6 +18,7 @@ import type {
   Breadcrumb,
   InternalEventListener,
   ReplayRuntimeStatus,
+  ResolvedTrackerConfig,
   TrackerConfig,
   TrackerKernel,
   TrackerPlugin,
@@ -29,10 +30,11 @@ declare const __PROOFTRACE_SDK_VERSION__: string | undefined;
 export const SDK_NAME = '@prooftrace/sdk-web';
 export const SDK_VERSION: string =
   typeof __PROOFTRACE_SDK_VERSION__ === 'string' ? __PROOFTRACE_SDK_VERSION__ : '0.1.0';
+export const DEFAULT_INGEST_ENDPOINT = 'https://ingest.prooftrace.dev';
 const MAX_BREADCRUMBS = 50;
 
 export class BehaviorTracker implements TrackerKernel {
-  readonly config: Readonly<TrackerConfig>;
+  readonly config: Readonly<ResolvedTrackerConfig>;
   private readonly ids: IdentitySessionManager;
   private readonly transport: EventTransport;
   private readonly plugins: TrackerPlugin[] = [];
@@ -52,10 +54,11 @@ export class BehaviorTracker implements TrackerKernel {
   private destroyed = false;
 
   constructor(config: TrackerConfig) {
-    this.config = Object.freeze({ ...config });
+    const endpoint = config.endpoint?.trim() || DEFAULT_INGEST_ENDPOINT;
+    this.config = Object.freeze({ ...config, endpoint });
     this.ids = new IdentitySessionManager(config.sessionTimeoutMs, config.cookieDomain);
     this.transport = new EventTransport({
-      endpoint: config.endpoint,
+      endpoint,
       apiKey: config.apiKey,
       batchSize: config.batchSize ?? 15,
       flushIntervalMs: config.flushIntervalMs ?? 3_000,

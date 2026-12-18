@@ -149,7 +149,8 @@ export interface ReplayPluginConfig {
 
 export interface TrackerConfig {
   apiKey: string;
-  endpoint: string; // Base ingest URL e.g. 'http://localhost:4000'
+  /** Base ingest URL. Defaults to `DEFAULT_INGEST_ENDPOINT` (`https://ingest.prooftrace.dev`). */
+  endpoint?: string;
   release?: string;
   batchSize?: number; // default 15
   flushIntervalMs?: number; // default 3000
@@ -161,6 +162,10 @@ export interface TrackerConfig {
   network?: NetworkPluginConfig;
   replay?: ReplayPluginConfig;
   plugins?: TrackerPlugin[];
+}
+
+export interface ResolvedTrackerConfig extends TrackerConfig {
+  endpoint: string;
 }
 
 export interface ReplayRuntimeStatus {
@@ -187,7 +192,7 @@ export interface TrackerStateSnapshot {
 export type InternalEventListener = (event: RawTelemetryEvent) => void;
 
 export interface TrackerKernel {
-  readonly config: Readonly<TrackerConfig>;
+  readonly config: Readonly<ResolvedTrackerConfig>;
   getContext(): EventContext;
   getSessionId(): string;
   getTabId(): string;

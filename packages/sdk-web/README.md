@@ -17,7 +17,8 @@ import { createTracker } from '@prooftrace/sdk-web';
 
 export const tracker = createTracker({
   apiKey: 'pk_test_xxxxxxxxxxxxxxxxxxxxxxxx',
-  endpoint: 'https://your-prooftrace-console.example.com',
+  // Optional: defaults to 'https://ingest.prooftrace.dev' (override for self-hosted deployments)
+  endpoint: 'https://ingest.prooftrace.dev',
   release: 'my-app@1.0.0',
   lifecycle: {
     heartbeatIntervalMs: 30_000,

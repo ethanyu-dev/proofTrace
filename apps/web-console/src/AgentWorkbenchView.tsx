@@ -122,8 +122,12 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
   };
 
   const mcpOrigin =
+    (typeof window !== 'undefined'
+      ? (window as { __PROOFTRACE_CONFIG__?: { consoleUrl?: string } }).__PROOFTRACE_CONFIG__
+          ?.consoleUrl
+      : undefined) ||
     (import.meta.env.VITE_API_BASE as string | undefined) ||
-    (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:4000');
+    (typeof window !== 'undefined' ? window.location.origin : 'https://prooftrace.dev');
   const mcpConfigJson = JSON.stringify(
     {
       mcpServers: {
