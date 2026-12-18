@@ -712,15 +712,22 @@
 }
 
 .v-project-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   overflow: hidden;
+  cursor: pointer;
   transition: box-shadow 0.15s ease, transform 0.15s ease;
 }
 
 .v-project-card:hover {
+  transform: translateY(-1px);
   box-shadow: 0 0 0 1px var(--ds-gray-alpha-500), var(--ds-shadow-medium);
+}
+
+.v-project-card:has(.v-project-card-title-link:focus-visible) {
+  box-shadow: var(--ds-focus-ring);
 }
 
 .v-project-card.recent {
@@ -752,6 +759,17 @@
   min-width: 0;
   text-decoration: none;
   color: var(--ds-gray-1000);
+}
+
+.v-project-card-title-link::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+
+.v-project-card-title-link:focus-visible {
+  box-shadow: none;
 }
 
 .v-project-card-title {
@@ -854,6 +872,8 @@
 }
 
 .v-project-key-copy {
+  position: relative;
+  z-index: 2;
   cursor: pointer;
   transition: background-color 0.12s ease, color 0.12s ease;
 }
@@ -864,6 +884,8 @@
 }
 
 .v-project-card-links {
+  position: relative;
+  z-index: 2;
   display: flex;
   align-items: center;
   gap: 4px;

@@ -379,16 +379,21 @@ describe('console frontend router integration', () => {
     expect(headerText).not.toContain('刷新数据');
 
     // Dedicated project cards expose distinct per-project URLs
-    const cardA = host.querySelector('[data-testid="project-card-proj_a"]');
-    const cardB = host.querySelector('[data-testid="project-card-proj_b"]');
+    const cardA = host.querySelector<HTMLElement>('[data-testid="project-card-proj_a"]')!;
+    const cardB = host.querySelector<HTMLElement>('[data-testid="project-card-proj_b"]')!;
     expect(cardA).not.toBeNull();
     expect(cardB).not.toBeNull();
-    expect(cardA?.querySelector('a[href="/projects/proj_a/sessions"]')).not.toBeNull();
-    expect(cardB?.querySelector('a[href="/projects/proj_b/sessions"]')).not.toBeNull();
+    expect(cardA.querySelector('a[href="/projects/proj_a/sessions"]')).not.toBeNull();
+    expect(cardB.querySelector('a[href="/projects/proj_b/sessions"]')).not.toBeNull();
 
-    // Entering Alpha navigates to /projects/proj_a/overview and lazy-fetches overview only
-    const enterAlpha = host.querySelector<HTMLAnchorElement>('[data-testid="enter-project-proj_a"]')!;
-    await act(async () => enterAlpha.click());
+    // Clicking the copy-key button inside a card must NOT navigate away from /projects
+    const copyBtn = cardA.querySelector<HTMLButtonElement>('.v-project-key-copy')!;
+    await act(async () => copyBtn.click());
+    expect(currentPath).toBe('/projects');
+
+    // Clicking anywhere on the card body enters /projects/proj_a/overview and lazy-fetches overview only
+    const cardBody = cardA.querySelector<HTMLElement>('.v-project-card-meta')!;
+    await act(async () => cardBody.click());
     await flushLazy();
     expect(currentPath).toBe('/projects/proj_a/overview');
     expect(navLink('总览').getAttribute('aria-current')).toBe('page');
