@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import type { TimelineEvent, UserActivitySummary } from '@prooftrace/protocol';
 import { consoleApi, type ActorTimelineResponse } from './api';
-import { formatDuration } from './ModuleAnalyticsView';
+import { formatDuration } from './format';
 import { eventColor, isFailure } from './timeline';
 import './user-journey.css';
 
@@ -15,6 +15,7 @@ interface UserJourneyProps {
   refreshVersion?: number;
   canDelete: boolean;
   request: { actorId: string } | null;
+  onSelectActor?: (actorId: string | null) => void;
   onInspectEvent: (event: TimelineEvent) => void;
   onNarrative: (actorId: string) => void;
   onAuthExpired: (err: unknown) => void;
@@ -138,7 +139,7 @@ function ActivitySummary({ user }: { user: UserActivitySummary }) {
 type Profile = { timeline: ActorTimelineResponse; summary: UserActivitySummary | null };
 
 export function UserJourneyView({
-  projectId, projectName, request, canDelete, onInspectEvent, onNarrative, onExploreSessions,
+  projectId, projectName, request, canDelete, onSelectActor, onInspectEvent, onNarrative, onExploreSessions,
   onAuthExpired, onDeleted, refreshVersion,
 }: UserJourneyProps) {
   const [input, setInput] = useState('');
@@ -158,8 +159,15 @@ export function UserJourneyView({
   }, []);
 
   useEffect(() => {
-    if (request) setSelection(request);
+    if (request) {
+      setSelection((prev) => (prev?.actorId === request.actorId ? prev : request));
+    }
   }, [request]);
+
+  const selectActor = (nextActorId: string) => {
+    setSelection({ actorId: nextActorId });
+    onSelectActor?.(nextActorId);
+  };
 
   useEffect(() => {
     let active = true;
@@ -210,6 +218,7 @@ export function UserJourneyView({
       if (!mounted.current) return;
       if (!result.deleted) throw new Error('Delete failed');
       setSelection((current) => current?.actorId === id ? null : current);
+      onSelectActor?.(null);
       setQuery((current) => ({ ...current }));
       setNotice({ message: `用户 ${id} 的数据清除请求已受理。`, error: false });
       onDeleted();
@@ -249,7 +258,7 @@ export function UserJourneyView({
           <button className="g-btn" type="submit">搜索</button>
           {input.trim() && (
             <button type="button" className="g-btn g-btn-sm g-btn-ghost" title="输入完整账号 ID 或尚未绑定账号的匿名 ID"
-              onClick={() => setSelection({ actorId: input.trim() })}>
+              onClick={() => selectActor(input.trim())}>
               按 ID 直达 <ArrowUpRight size={13} />
             </button>
           )}
@@ -263,7 +272,7 @@ export function UserJourneyView({
               <div className="uj-users">
                 {users.map((user) => (
                   <button type="button" key={user.actor_id} aria-pressed={actorId === user.actor_id}
-                    onClick={() => setSelection({ actorId: user.actor_id })}>
+                    onClick={() => selectActor(user.actor_id)}>
                     <UserRound size={15} />
                     <span>
                       {user.display_name && user.display_name !== user.actor_id && <strong>{user.display_name}</strong>}

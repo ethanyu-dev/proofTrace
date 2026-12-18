@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { BookOpen, Check, Copy, Play, Sparkles, Terminal } from 'lucide-react';
 import type { ReadonlyQueryResult, SessionNarrativeResult } from '@prooftrace/protocol';
 import { consoleApi, type AgentCatalogResponse, type AgentToolsResponse } from './api';
-import { formatDuration } from './ModuleAnalyticsView';
+import { formatDuration } from './format';
 
 const PRESET_QUERIES = [
   {
@@ -44,12 +44,14 @@ ORDER BY client_ts DESC`,
 
 interface AgentWorkbenchViewProps {
   projectId: string;
+  refreshVersion?: number;
   initialNarrativeActorId?: string;
   onNavigateProjects?: () => void;
 }
 
 export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
   projectId,
+  refreshVersion = 0,
   initialNarrativeActorId = '',
   onNavigateProjects,
 }) => {
@@ -77,7 +79,7 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
       setCatalog(cat);
       setToolsInfo(tools);
     });
-  }, [projectId]);
+  }, [projectId, refreshVersion]);
 
   const fetchNarrative = useCallback(
     async (target: string, scope: 'actor' | 'session') => {

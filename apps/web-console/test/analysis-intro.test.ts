@@ -7,11 +7,21 @@ import { consoleApi } from '../src/api';
 
 vi.mock('../src/ReplayViewer', () => ({ ReplayViewer: () => null }));
 
+async function flushLazy(): Promise<void> {
+  for (let i = 0; i < 4; i++) {
+    await act(async () => {
+      await vi.dynamicImportSettled();
+      await Promise.resolve();
+    });
+  }
+}
+
 describe('analysis onboarding in the console', () => {
   let host: HTMLDivElement;
   let root: Root;
   let page = 0;
-  const open = async (userId?: string) => {
+  const open = async (userId?: string, path = '/') => {
+    window.history.replaceState({}, '', path);
     vi.mocked(consoleApi.getMe).mockResolvedValue({
       auth_required: !!userId,
       user: userId ? { id: userId, name: userId, role: 'member', provider: 'local', avatar_url: '', csrf: '' } : null,
@@ -21,24 +31,30 @@ describe('analysis onboarding in the console', () => {
     });
     // A new mount simulates reloading the app while keeping this browser's preferences.
     await act(async () => root.render(createElement(App, { key: ++page })));
+    await flushLazy();
   };
   const intro = () => host.querySelector('section[aria-label="分析入门"]');
-  const button = (name: string) => {
-    const match = Array.from(host.querySelectorAll('button')).find(
-      b => b.textContent?.trim() === name && !b.closest('[hidden]')
+  const control = (name: string) => {
+    const match = Array.from(host.querySelectorAll<HTMLElement>('button, a')).find(
+      el => el.textContent?.trim() === name && !el.closest('[hidden]')
     );
     expect(match, name).toBeDefined();
     return match!;
   };
-  const click = (name: string) => act(async () => button(name).click());
+  const click = async (name: string) => {
+    await act(async () => control(name).click());
+    await flushLazy();
+  };
   const expectStep = (step: number, mode: string) => {
     expect(intro()?.closest('[hidden]')).toBeNull();
     expect(intro()?.textContent).toContain(`0${step} / 03`);
-    expect(button(mode).getAttribute('aria-pressed')).toBe('true');
+    expect(control(mode).getAttribute('aria-current')).toBe('page');
+    expect(window.location.pathname).toBe(mode === '转化漏斗' ? '/behavior/funnel' : '/behavior/journey');
   };
 
   beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    window.history.replaceState({}, '', '/');
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
@@ -67,10 +83,12 @@ describe('analysis onboarding in the console', () => {
     vi.unstubAllGlobals();
     localStorage.clear();
     delete document.documentElement.dataset.theme;
+    window.history.replaceState({}, '', '/');
   });
 
   it('starts on entering analysis and moves between the real funnel and journey views', async () => {
     await open();
+    expect(window.location.pathname).toBe('/overview');
     expect(consoleApi.runFunnel).not.toHaveBeenCalled();
     expect(consoleApi.getUsersActivity).not.toHaveBeenCalled();
     await click('漏斗与用户旅程');
@@ -96,7 +114,7 @@ describe('analysis onboarding in the console', () => {
     await click('查看用户旅程');
     await click('完成引导');
     expect(intro()).toBeNull();
-    expect(button('用户旅程').getAttribute('aria-pressed')).toBe('true');
+    expect(control('用户旅程').getAttribute('aria-current')).toBe('page');
     await open('alice');
     await click('漏斗与用户旅程');
     expect(intro()).toBeNull();
@@ -126,7 +144,7 @@ describe('analysis onboarding in the console', () => {
     await click('使用说明');
     await click('重新开始引导');
     expectStep(1, '转化漏斗');
-    expect(button('使用说明').getAttribute('aria-expanded')).toBe('false');
+    expect(control('使用说明').getAttribute('aria-expanded')).toBe('false');
     await click('沿用当前步骤');
     await click('使用说明');
     expect(intro()).toBeNull();

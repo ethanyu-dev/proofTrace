@@ -1,49 +1,17 @@
-import { useMemo, useState } from 'react';
 import { ArrowLeft, ArrowRight, Check, LayoutTemplate, Play } from 'lucide-react';
+import {
+  useAnalysisIntro,
+  type FunnelStep,
+  type IntroNavigation,
+} from './useAnalysisIntro';
 
-type FunnelStep = 1 | 2;
-type Step = FunnelStep | 3;
-
-export function useAnalysisIntro(userId?: string) {
-  const key = 'prooftrace:analysis-intro:v1:' + (userId ? 'user:' + userId : 'local');
-  const initial = useMemo(() => {
-    let active = true;
-    try {
-      active = localStorage.getItem(key) !== 'done';
-    } catch {
-      // The tour still works within this page when storage is disabled.
-    }
-    return { key, active, step: 1 as FunnelStep };
-  }, [key]);
-  const [state, setState] = useState(initial);
-  const current = state.key === key ? state : initial;
-  return {
-    ...current,
-    start: () => setState({ key, active: true, step: 1 }),
-    setStep(step: FunnelStep) {
-      if (current.active) setState({ ...current, step });
-    },
-    dismiss() {
-      setState({ ...current, active: false });
-      try {
-        localStorage.setItem(key, 'done');
-      } catch {
-        // Keep the in-memory dismissal.
-      }
-    },
-  };
-}
+export { useAnalysisIntro, type IntroNavigation };
 
 const lessons = {
   1: ['选一个业务目标', '从业务模板开始，也可以沿用下方漏斗。展开步骤就能修改页面路径和事件名。'],
   2: ['找出流失最多的一步', '选中柱形看流失人数。若有「查看相关会话」，可点用户 ID 追踪旅程，也可以直接进入用户旅程搜索。'],
   3: ['还原一次用户操作', '选择用户，筛选「身份」核对登录前后的归并，再筛选「异常」查看详情。有录制时可点「回放」定位现场。'],
 };
-
-export interface IntroNavigation {
-  onNavigate: (step: Step) => void;
-  onDismiss: () => void;
-}
 
 type IntroProps = IntroNavigation & ({ step: 3 } | {
   step: FunnelStep;

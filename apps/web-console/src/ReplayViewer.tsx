@@ -1,7 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
-import rrwebPlayer from 'rrweb-player';
+import type rrwebPlayer from 'rrweb-player';
 import type { TimelineEvent } from '@prooftrace/protocol';
 import type { ReplayStreamResponse } from './api';
+
+type RrwebPlayerCtor = typeof rrwebPlayer;
+let rrwebPlayerLoader: Promise<RrwebPlayerCtor> | null = null;
+
+function loadRrwebPlayer(): Promise<RrwebPlayerCtor> {
+  if (!rrwebPlayerLoader) {
+    rrwebPlayerLoader = Promise.all([
+      import('rrweb-player'),
+      import('rrweb-player/dist/style.css'),
+    ]).then(([mod]) => mod.default);
+  }
+  return rrwebPlayerLoader;
+}
 
 interface ReplayViewerProps {
   stream: ReplayStreamResponse | null;
@@ -97,7 +110,10 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<rrwebPlayer | null>(null);
+  const seekTargetRef = useRef(seekTarget);
+  seekTargetRef.current = seekTarget;
   const [playerError, setPlayerError] = useState<string | null>(null);
+  const [playerLoading, setPlayerLoading] = useState(false);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -106,30 +122,51 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
     playerRef.current = null;
     setPlayerError(null);
 
-    if (!stream || stream.events.length < 2) return;
-
-    try {
-      const width = Math.max(480, Math.min(760, container.clientWidth - 4));
-      const height = Math.round(width * 0.62);
-      const instance = new rrwebPlayer({
-        target: container,
-        props: {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          events: stream.events as any,
-          width,
-          height,
-          autoPlay: false,
-          showController: true,
-          skipInactive: true,
-          UNSAFE_replayCanvas: false,
-        },
-      });
-      playerRef.current = instance;
-    } catch (err) {
-      setPlayerError(err instanceof Error ? err.message : 'Failed to initialize rrweb-player');
+    if (!stream || stream.events.length < 2) {
+      setPlayerLoading(false);
+      return;
     }
 
+    let cancelled = false;
+    setPlayerLoading(true);
+
+    void loadRrwebPlayer()
+      .then((RrwebPlayer) => {
+        if (cancelled || !mountRef.current) return;
+        const width = Math.max(480, Math.min(760, container.clientWidth - 4));
+        const height = Math.round(width * 0.62);
+        const instance = new RrwebPlayer({
+          target: container,
+          props: {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            events: stream.events as any,
+            width,
+            height,
+            autoPlay: false,
+            showController: true,
+            skipInactive: true,
+            UNSAFE_replayCanvas: false,
+          },
+        });
+        playerRef.current = instance;
+        if (seekTargetRef.current) {
+          try {
+            instance.goto(Math.max(0, seekTargetRef.current.offsetMs), true);
+          } catch {
+            // Ignore seek failure during init
+          }
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setPlayerError(err instanceof Error ? err.message : 'Failed to initialize rrweb-player');
+      })
+      .finally(() => {
+        if (!cancelled) setPlayerLoading(false);
+      });
+
     return () => {
+      cancelled = true;
       if (playerRef.current) {
         try {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -240,7 +277,12 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
             播放器错误: {playerError}
           </div>
         ) : (
-          <div ref={mountRef} className="v-player-mount" data-testid="rrweb-player-mount" />
+          <div style={{ width: '100%' }}>
+            {playerLoading && (
+              <div className="v-empty" role="status">正在按需加载 rrweb 回放播放器...</div>
+            )}
+            <div ref={mountRef} className="v-player-mount" data-testid="rrweb-player-mount" />
+          </div>
         )}
       </div>
 

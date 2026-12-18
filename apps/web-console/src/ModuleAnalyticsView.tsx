@@ -2,28 +2,20 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Clock, Layers, RefreshCw, Search, Sparkles, UserCheck, X } from 'lucide-react';
 import type { ModuleUsageReport, UserActivitySummary } from '@prooftrace/protocol';
 import { consoleApi } from './api';
+import { formatDuration } from './format';
 
-export function formatDuration(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const totalSec = Math.round(ms / 1000);
-  if (totalSec < 60) return `${totalSec}s`;
-  const min = Math.floor(totalSec / 60);
-  const sec = totalSec % 60;
-  if (min < 60) return sec > 0 ? `${min}m ${sec}s` : `${min}m`;
-  const hr = Math.floor(min / 60);
-  const remMin = min % 60;
-  return remMin > 0 ? `${hr}h ${remMin}m` : `${hr}h`;
-}
+export { formatDuration };
 
 interface ModuleAnalyticsViewProps {
   projectId: string;
+  refreshVersion?: number;
   onInspectActor: (actorId: string) => void;
   onInspectNarrative: (actorId: string) => void;
 }
 
 export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
   projectId,
+  refreshVersion = 0,
   onInspectActor,
   onInspectNarrative,
 }) => {
@@ -106,11 +98,11 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
 
   useEffect(() => {
     void loadUsers();
-  }, [loadUsers]);
+  }, [loadUsers, refreshVersion]);
 
   useEffect(() => {
     void loadModules();
-  }, [loadModules]);
+  }, [loadModules, refreshVersion]);
 
   const totalDedupedActiveMs = users.reduce((s, u) => s + u.deduped_active_ms, 0);
   const totalWrites = users.reduce((s, u) => s + u.write_action_count, 0);
