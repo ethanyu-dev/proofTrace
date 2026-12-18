@@ -1,32 +1,47 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router';
 import { KeyRound, LogIn, ShieldCheck } from 'lucide-react';
 import type { AuthConfig, CurrentUser } from '@prooftrace/protocol';
 import { BrandLogo } from './BrandLogo';
+import { AmbientBackdrop } from './AmbientBackdrop';
 import { consoleApi, setApiCsrfToken } from './api';
+import { extractInviteTokenFromPath, ROUTES, sanitizeLoginNext } from './routes';
+import { ThemeSwitcher, type useTheme } from './ThemeSwitcher';
 
 interface LoginGateProps {
   authConfig: AuthConfig;
-  authError?: string | null;
-  pendingInvite?: boolean;
-  onAuthenticated: (user: CurrentUser) => void;
+  themeState?: ReturnType<typeof useTheme>;
+  onAuthenticated: (user: CurrentUser, nextPath: string) => void;
 }
 
 export const LoginGate: React.FC<LoginGateProps> = ({
   authConfig,
-  authError,
-  pendingInvite,
+  themeState,
   onAuthenticated,
 }) => {
+  const [searchParams] = useSearchParams();
+  const safeNext = sanitizeLoginNext(searchParams.get('next'));
+  const targetPath = safeNext || ROUTES.projects;
+  const authError = searchParams.get('auth_error');
+  const pendingInvite = Boolean(
+    extractInviteTokenFromPath(safeNext) || searchParams.get('invite')
+  );
+
   const [localToken, setLocalToken] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string>(
     authError === 'login_failed' ? '飞书登录失败或当前账号不属于授权企业租户，请重试。' : ''
   );
 
+  useEffect(() => {
+    if (authError === 'login_failed') {
+      setErrorMsg('飞书登录失败或当前账号不属于授权企业租户，请重试。');
+    }
+  }, [authError]);
+
   const handleFeishuLogin = () => {
-    const returnTo = `${window.location.pathname}${window.location.search}`;
     const apiBase = (import.meta.env.VITE_API_BASE as string | undefined) || '';
-    window.location.href = `${apiBase}/api/auth/feishu?returnTo=${encodeURIComponent(returnTo)}`;
+    window.location.href = `${apiBase}/api/auth/feishu?returnTo=${encodeURIComponent(targetPath)}`;
   };
 
   const handleLocalLogin = async (e: React.FormEvent) => {
@@ -37,7 +52,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     try {
       const { user } = await consoleApi.loginLocal(localToken.trim());
       setApiCsrfToken(user.csrf);
-      onAuthenticated(user);
+      onAuthenticated(user, targetPath);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '本地令牌验证失败');
     } finally {
@@ -47,15 +62,23 @@ export const LoginGate: React.FC<LoginGateProps> = ({
 
   return (
     <div
-      className="v-shell"
+      className="v-shell v-login-shell"
       style={{
         alignItems: 'center',
         justifyContent: 'center',
         padding: 24,
       }}
     >
+      <AmbientBackdrop variant="login" />
+
+      {themeState && (
+        <div style={{ position: 'absolute', top: 18, right: 20 }}>
+          <ThemeSwitcher theme={themeState.theme} setTheme={themeState.setTheme} />
+        </div>
+      )}
+
       <div
-        className="g-card"
+        className="g-card v-login-card"
         style={{
           width: '100%',
           maxWidth: 420,
@@ -64,11 +87,14 @@ export const LoginGate: React.FC<LoginGateProps> = ({
           flexDirection: 'column',
           gap: 18,
         }}
+        data-testid="login-page"
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <BrandLogo size={28} />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <span className="v-login-logo-tile" data-testid="brand-logo">
+            <BrandLogo size={28} />
+          </span>
           <div>
-            <div style={{ fontWeight: 600, fontSize: 16 }}>ProofTrace Console</div>
+            <div style={{ fontWeight: 600, fontSize: 16, letterSpacing: '-0.02em' }}>ProofTrace Console</div>
             <div style={{ fontSize: 12, color: 'var(--ds-gray-800)' }}>
               Behavior Telemetry · Replay · Agent Analytics
             </div>
@@ -91,6 +117,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
 
         {errorMsg && (
           <div
+            role="alert"
             style={{
               padding: '10px 12px',
               borderRadius: 'var(--ds-radius-sm)',
@@ -127,17 +154,27 @@ export const LoginGate: React.FC<LoginGateProps> = ({
               borderTop: authConfig.feishu ? '1px solid var(--ds-gray-alpha-200)' : undefined,
             }}
           >
-            <label style={{ fontSize: 12, color: 'var(--ds-gray-800)', display: 'flex', alignItems: 'center', gap: 6 }}>
+            <label
+              htmlFor="local-admin-token-input"
+              style={{ fontSize: 12, color: 'var(--ds-gray-800)', display: 'flex', alignItems: 'center', gap: 6 }}
+            >
               <KeyRound size={12} /> 本地开发令牌登录
             </label>
             <input
+              id="local-admin-token-input"
               type="password"
               className="g-input geist-mono"
               placeholder="输入 PROOFTRACE_LOCAL_ADMIN_TOKEN..."
               value={localToken}
               onChange={(e) => setLocalToken(e.target.value)}
             />
-            <button type="submit" className="g-btn" disabled={submitting} style={{ justifyContent: 'center' }}>
+            <button
+              type="submit"
+              className="g-btn"
+              disabled={submitting}
+              style={{ justifyContent: 'center' }}
+              data-testid="local-login-btn"
+            >
               {submitting ? '验证中...' : '令牌登录'}
             </button>
           </form>

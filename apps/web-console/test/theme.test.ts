@@ -119,4 +119,24 @@ describe('console theme', () => {
     click('浅色');
     expect(html.dataset.theme).toBe('light');
   });
+
+  it('syncs the favicon link across light, dark, and system theme choices', () => {
+    const icon = document.createElement('link');
+    icon.rel = 'icon';
+    icon.setAttribute('href', '/favicon.svg');
+    document.head.append(icon);
+    try {
+      device(true);
+      render();
+      expect(icon.getAttribute('href')).toBe('/favicon.svg');
+      click('浅色');
+      expect(icon.getAttribute('href')).toBe('/favicon-light.svg');
+      click('深色');
+      expect(icon.getAttribute('href')).toBe('/favicon-dark.svg');
+      click('跟随设备');
+      expect(icon.getAttribute('href')).toBe('/favicon.svg');
+    } finally {
+      icon.remove();
+    }
+  });
 });

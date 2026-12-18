@@ -418,7 +418,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       return c.redirect(target, 302);
     } catch (err) {
       logger.warn('Feishu OAuth callback failed', { err });
-      return c.redirect('/?auth_error=login_failed', 302);
+      return c.redirect('/login?auth_error=login_failed', 302);
     }
   });
 

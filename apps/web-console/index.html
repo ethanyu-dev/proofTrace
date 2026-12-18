@@ -2,8 +2,9 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <script>
-      // Match useTheme before stylesheets and React load, including on the login page.
+      // Match useTheme & favicon before stylesheets and React load, including on the login page.
       (() => {
         let saved;
         try { saved = localStorage.getItem('prooftrace-theme'); } catch {}
@@ -12,11 +13,14 @@
           ? saved
           : window.matchMedia?.('(prefers-color-scheme: dark)').matches === false ? 'light' : 'dark';
         root.style.colorScheme = root.dataset.theme;
+        const icon = document.querySelector('link[rel="icon"]');
+        if (icon && (saved === 'light' || saved === 'dark')) {
+          icon.setAttribute('href', saved === 'dark' ? '/favicon-dark.svg' : '/favicon-light.svg');
+        }
       })();
     </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>ProofTrace — Behavior &amp; Session Replay</title>
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link

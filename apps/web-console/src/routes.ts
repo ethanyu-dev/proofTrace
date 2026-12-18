@@ -1,9 +1,34 @@
 import type { TimelineEvent } from '@prooftrace/protocol';
 
-export type TabKey = 'overview' | 'analytics' | 'sessions' | 'behavior' | 'agent' | 'projects';
+export type ProjectTabKey =
+  | 'overview'
+  | 'analytics'
+  | 'sessions'
+  | 'behavior'
+  | 'agent'
+  | 'settings';
+
+export type WorkspaceTabKey = 'projects' | 'tokens';
+export type TabKey = ProjectTabKey | WorkspaceTabKey | 'login';
 export type BehaviorMode = 'funnel' | 'user';
 
 export const ROUTES = {
+  login: '/login',
+  projects: '/projects',
+  tokens: '/tokens',
+  projectBase: '/projects/:projectId',
+  projectOverview: '/projects/:projectId/overview',
+  projectAnalytics: '/projects/:projectId/analytics',
+  projectSessions: '/projects/:projectId/sessions',
+  projectSessionDetail: '/projects/:projectId/sessions/:sessionId',
+  projectBehavior: '/projects/:projectId/behavior',
+  projectBehaviorFunnel: '/projects/:projectId/behavior/funnel',
+  projectBehaviorJourney: '/projects/:projectId/behavior/journey',
+  projectAgent: '/projects/:projectId/agent',
+  projectSettings: '/projects/:projectId/settings',
+} as const;
+
+export const LEGACY_ROUTES = {
   overview: '/overview',
   analytics: '/analytics',
   sessions: '/sessions',
@@ -12,67 +37,27 @@ export const ROUTES = {
   behaviorFunnel: '/behavior/funnel',
   behaviorJourney: '/behavior/journey',
   agent: '/agent',
-  projects: '/projects',
 } as const;
 
-export interface ConsoleRouteTab {
-  key: TabKey;
-  to: string;
-  matchPrefix: string;
+export interface ProjectRouteTab {
+  key: ProjectTabKey;
   label: string;
+  buildPath: (projectId: string) => string;
   testId?: string;
 }
 
-export const CONSOLE_ROUTE_TABS: readonly ConsoleRouteTab[] = [
-  {
-    key: 'overview',
-    to: ROUTES.overview,
-    matchPrefix: ROUTES.overview,
-    label: '总览看板',
-  },
-  {
-    key: 'analytics',
-    to: ROUTES.analytics,
-    matchPrefix: ROUTES.analytics,
-    label: '停留与模块耗时',
-  },
-  {
-    key: 'sessions',
-    to: ROUTES.sessions,
-    matchPrefix: ROUTES.sessions,
-    label: '会话与画面回放',
-  },
-  {
-    key: 'behavior',
-    to: ROUTES.behaviorFunnel,
-    matchPrefix: ROUTES.behavior,
-    label: '漏斗与用户旅程',
-  },
-  {
-    key: 'agent',
-    to: ROUTES.agent,
-    matchPrefix: ROUTES.agent,
-    label: 'Agent 分析台 / MCP',
-  },
-  {
-    key: 'projects',
-    to: ROUTES.projects,
-    matchPrefix: ROUTES.projects,
-    label: '项目管理与密钥',
-    testId: 'tab-projects',
-  },
-];
+export interface WorkspaceRouteTab {
+  key: WorkspaceTabKey;
+  label: string;
+  to: string;
+  testId?: string;
+}
 
 export interface BehaviorRouteTab {
   mode: BehaviorMode;
-  to: string;
   label: string;
+  buildPath: (projectId: string) => string;
 }
-
-export const BEHAVIOR_ROUTE_TABS: readonly BehaviorRouteTab[] = [
-  { mode: 'funnel', to: ROUTES.behaviorFunnel, label: '转化漏斗' },
-  { mode: 'user', to: ROUTES.behaviorJourney, label: '用户旅程' },
-];
 
 export interface SessionRouteState {
   fromAnalysis?: BehaviorMode;
@@ -81,84 +66,371 @@ export interface SessionRouteState {
   targetEvent?: TimelineEvent;
 }
 
+export interface ParsedConsoleRoute {
+  scope: 'auth' | 'workspace' | 'project';
+  projectId: string | null;
+  tab: TabKey;
+  behaviorMode: BehaviorMode | null;
+  sessionId: string | null;
+}
+
+const SAFE_INTERNAL_PATH = /^\/[A-Za-z0-9_./?=&%-]{0,1024}$/;
+
+export function sanitizeLoginNext(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    !SAFE_INTERNAL_PATH.test(trimmed)
+  ) {
+    return null;
+  }
+  const pathname = normalizePathname(trimmed.split('?')[0] ?? '/');
+  if (pathname === ROUTES.login || pathname.startsWith(`${ROUTES.login}/`)) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function buildLoginPath(opts?: { next?: string | null; authError?: string | null }): string {
+  const sp = new URLSearchParams();
+  const safeNext = sanitizeLoginNext(opts?.next);
+  if (safeNext && safeNext !== '/' && safeNext !== ROUTES.projects) {
+    sp.set('next', safeNext);
+  }
+  if (opts?.authError?.trim()) {
+    sp.set('auth_error', opts.authError.trim());
+  }
+  const qs = sp.toString();
+  return qs ? `${ROUTES.login}?${qs}` : ROUTES.login;
+}
+
+export function extractInviteTokenFromPath(pathOrSearch: string | null | undefined): string | null {
+  if (!pathOrSearch) return null;
+  const qIdx = pathOrSearch.indexOf('?');
+  const rawQuery = qIdx >= 0 ? pathOrSearch.slice(qIdx + 1) : pathOrSearch;
+  const token = new URLSearchParams(rawQuery).get('invite')?.trim();
+  return token || null;
+}
+
 function normalizePathname(pathname: string): string {
   const trimmed = pathname.replace(/\/+$/, '');
   return trimmed || '/';
 }
 
-export function isRouteTabActive(pathname: string, matchPrefix: string): boolean {
-  const normalized = normalizePathname(pathname);
-  return normalized === matchPrefix || normalized.startsWith(`${matchPrefix}/`);
+function safeDecodeURIComponent(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
 }
 
-export function resolveTabFromPathname(pathname: string): TabKey {
-  const normalized = normalizePathname(pathname);
-  for (const tab of CONSOLE_ROUTE_TABS) {
-    if (isRouteTabActive(normalized, tab.matchPrefix)) {
-      return tab.key;
-    }
-  }
-  return 'overview';
+export function buildProjectBasePath(projectId: string): string {
+  return `${ROUTES.projects}/${encodeURIComponent(projectId)}`;
 }
 
-export function resolveBehaviorModeFromPathname(pathname: string): BehaviorMode | null {
-  const normalized = normalizePathname(pathname);
-  if (normalized === ROUTES.behaviorJourney || normalized.startsWith(`${ROUTES.behaviorJourney}/`)) {
-    return 'user';
-  }
-  if (normalized === ROUTES.behavior || normalized === ROUTES.behaviorFunnel || normalized.startsWith(`${ROUTES.behaviorFunnel}/`)) {
-    return 'funnel';
-  }
-  return null;
+export function buildProjectOverviewPath(projectId: string): string {
+  return `${buildProjectBasePath(projectId)}/overview`;
 }
 
-export function getPageTitleForPathname(pathname: string): string {
-  const normalized = normalizePathname(pathname);
-  if (normalized.startsWith(`${ROUTES.sessions}/`)) {
-    return '会话回放 · ProofTrace';
-  }
-  const behaviorMode = resolveBehaviorModeFromPathname(normalized);
-  if (behaviorMode === 'funnel') return '转化漏斗 · ProofTrace';
-  if (behaviorMode === 'user') return '用户旅程 · ProofTrace';
-  const activeTab = CONSOLE_ROUTE_TABS.find((t) => isRouteTabActive(normalized, t.matchPrefix));
-  return activeTab ? `${activeTab.label} · ProofTrace` : 'ProofTrace — Behavior & Session Replay';
+export function buildProjectAnalyticsPath(projectId: string): string {
+  return `${buildProjectBasePath(projectId)}/analytics`;
 }
 
-export function buildSessionsPath(filters?: {
-  eventName?: string;
-  hasErrors?: boolean;
-  hasReplay?: boolean;
-  q?: string;
-}): string {
+export function buildProjectSessionsPath(
+  projectId: string,
+  filters?: {
+    eventName?: string;
+    hasErrors?: boolean;
+    hasReplay?: boolean;
+    q?: string;
+  }
+): string {
   const sp = new URLSearchParams();
   if (filters?.q?.trim()) sp.set('q', filters.q.trim());
   if (filters?.eventName) sp.set('event', filters.eventName);
   if (filters?.hasErrors) sp.set('errors', '1');
   if (filters?.hasReplay) sp.set('replay', '1');
   const qs = sp.toString();
-  return qs ? `${ROUTES.sessions}?${qs}` : ROUTES.sessions;
+  const base = `${buildProjectBasePath(projectId)}/sessions`;
+  return qs ? `${base}?${qs}` : base;
 }
 
-export function buildSessionDetailPath(
+export function buildProjectSessionDetailPath(
+  projectId: string,
   sessionId: string,
   opts?: { tabId?: string; eventId?: string }
 ): string {
   const sp = new URLSearchParams();
   if (opts?.tabId) sp.set('tab', opts.tabId);
   if (opts?.eventId) sp.set('event', opts.eventId);
-  const base = `${ROUTES.sessions}/${encodeURIComponent(sessionId)}`;
+  const base = `${buildProjectBasePath(projectId)}/sessions/${encodeURIComponent(sessionId)}`;
   const qs = sp.toString();
   return qs ? `${base}?${qs}` : base;
 }
 
-export function buildJourneyPath(actorId?: string): string {
-  const trimmed = actorId?.trim();
-  if (!trimmed) return ROUTES.behaviorJourney;
-  return `${ROUTES.behaviorJourney}?actor=${encodeURIComponent(trimmed)}`;
+export function buildProjectFunnelPath(projectId: string): string {
+  return `${buildProjectBasePath(projectId)}/behavior/funnel`;
 }
 
-export function buildAgentPath(actorId?: string): string {
+export function buildProjectJourneyPath(projectId: string, actorId?: string): string {
+  const base = `${buildProjectBasePath(projectId)}/behavior/journey`;
   const trimmed = actorId?.trim();
-  if (!trimmed) return ROUTES.agent;
-  return `${ROUTES.agent}?actor=${encodeURIComponent(trimmed)}`;
+  if (!trimmed) return base;
+  return `${base}?actor=${encodeURIComponent(trimmed)}`;
+}
+
+export function buildProjectAgentPath(projectId: string, actorId?: string): string {
+  const base = `${buildProjectBasePath(projectId)}/agent`;
+  const trimmed = actorId?.trim();
+  if (!trimmed) return base;
+  return `${base}?actor=${encodeURIComponent(trimmed)}`;
+}
+
+export function buildProjectSettingsPath(projectId: string, section?: string): string {
+  const base = `${buildProjectBasePath(projectId)}/settings`;
+  const trimmed = section?.trim();
+  if (!trimmed) return base;
+  return `${base}?section=${encodeURIComponent(trimmed)}`;
+}
+
+export const PROJECT_ROUTE_TABS: readonly ProjectRouteTab[] = [
+  {
+    key: 'overview',
+    label: '总览',
+    buildPath: buildProjectOverviewPath,
+    testId: 'tab-overview',
+  },
+  {
+    key: 'analytics',
+    label: '停留与耗时',
+    buildPath: buildProjectAnalyticsPath,
+    testId: 'tab-analytics',
+  },
+  {
+    key: 'sessions',
+    label: '会话回放',
+    buildPath: (pid) => buildProjectSessionsPath(pid),
+    testId: 'tab-sessions',
+  },
+  {
+    key: 'behavior',
+    label: '漏斗与旅程',
+    buildPath: buildProjectFunnelPath,
+    testId: 'tab-behavior',
+  },
+  {
+    key: 'agent',
+    label: 'Agent / MCP',
+    buildPath: (pid) => buildProjectAgentPath(pid),
+    testId: 'tab-agent',
+  },
+  {
+    key: 'settings',
+    label: '项目设置',
+    buildPath: (pid) => buildProjectSettingsPath(pid),
+    testId: 'tab-settings',
+  },
+];
+
+export const WORKSPACE_ROUTE_TABS: readonly WorkspaceRouteTab[] = [
+  {
+    key: 'projects',
+    label: '全部项目',
+    to: ROUTES.projects,
+    testId: 'tab-projects',
+  },
+  {
+    key: 'tokens',
+    label: '个人 MCP 令牌',
+    to: ROUTES.tokens,
+    testId: 'tab-tokens',
+  },
+];
+
+export const BEHAVIOR_ROUTE_TABS: readonly BehaviorRouteTab[] = [
+  {
+    mode: 'funnel',
+    label: '转化漏斗',
+    buildPath: buildProjectFunnelPath,
+  },
+  {
+    mode: 'user',
+    label: '用户旅程',
+    buildPath: (pid) => buildProjectJourneyPath(pid),
+  },
+];
+
+export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
+  const normalized = normalizePathname(pathname);
+
+  if (normalized === ROUTES.login || normalized.startsWith(`${ROUTES.login}/`)) {
+    return {
+      scope: 'auth',
+      projectId: null,
+      tab: 'login',
+      behaviorMode: null,
+      sessionId: null,
+    };
+  }
+
+  if (normalized === ROUTES.tokens || normalized.startsWith(`${ROUTES.tokens}/`)) {
+    return {
+      scope: 'workspace',
+      projectId: null,
+      tab: 'tokens',
+      behaviorMode: null,
+      sessionId: null,
+    };
+  }
+
+  if (normalized === '/' || normalized === ROUTES.projects) {
+    return {
+      scope: 'workspace',
+      projectId: null,
+      tab: 'projects',
+      behaviorMode: null,
+      sessionId: null,
+    };
+  }
+
+  const projectMatch = normalized.match(/^\/projects\/([^/]+)(?:\/(.*))?$/);
+  if (projectMatch) {
+    const projectId = safeDecodeURIComponent(projectMatch[1]);
+    const rest = projectMatch[2] ?? '';
+    const segments = rest ? rest.split('/') : [];
+    const head = segments[0] ?? 'overview';
+
+    if (head === 'analytics') {
+      return { scope: 'project', projectId, tab: 'analytics', behaviorMode: null, sessionId: null };
+    }
+    if (head === 'sessions') {
+      const sessionId = segments[1] ? safeDecodeURIComponent(segments[1]) : null;
+      return { scope: 'project', projectId, tab: 'sessions', behaviorMode: null, sessionId };
+    }
+    if (head === 'behavior') {
+      const mode: BehaviorMode = segments[1] === 'journey' ? 'user' : 'funnel';
+      return { scope: 'project', projectId, tab: 'behavior', behaviorMode: mode, sessionId: null };
+    }
+    if (head === 'agent') {
+      return { scope: 'project', projectId, tab: 'agent', behaviorMode: null, sessionId: null };
+    }
+    if (head === 'settings') {
+      return { scope: 'project', projectId, tab: 'settings', behaviorMode: null, sessionId: null };
+    }
+    return { scope: 'project', projectId, tab: 'overview', behaviorMode: null, sessionId: null };
+  }
+
+  return {
+    scope: 'workspace',
+    projectId: null,
+    tab: 'projects',
+    behaviorMode: null,
+    sessionId: null,
+  };
+}
+
+export function resolveTabFromPathname(pathname: string): TabKey {
+  return parseConsolePathname(pathname).tab;
+}
+
+export function resolveBehaviorModeFromPathname(pathname: string): BehaviorMode | null {
+  return parseConsolePathname(pathname).behaviorMode;
+}
+
+export function resolveProjectIdFromPathname(pathname: string): string | null {
+  return parseConsolePathname(pathname).projectId;
+}
+
+/**
+ * When switching from one project to another, keep the user on the equivalent
+ * feature module while cleanly dropping project-specific deep links (sessionId, actor, filters).
+ */
+export function buildSwitchProjectPath(currentPathname: string, targetProjectId: string): string {
+  const parsed = parseConsolePathname(currentPathname);
+  if (parsed.scope !== 'project') {
+    return buildProjectOverviewPath(targetProjectId);
+  }
+  switch (parsed.tab) {
+    case 'analytics':
+      return buildProjectAnalyticsPath(targetProjectId);
+    case 'sessions':
+      return buildProjectSessionsPath(targetProjectId);
+    case 'behavior':
+      return parsed.behaviorMode === 'user'
+        ? buildProjectJourneyPath(targetProjectId)
+        : buildProjectFunnelPath(targetProjectId);
+    case 'agent':
+      return buildProjectAgentPath(targetProjectId);
+    case 'settings':
+      return buildProjectSettingsPath(targetProjectId);
+    case 'overview':
+    default:
+      return buildProjectOverviewPath(targetProjectId);
+  }
+}
+
+/**
+ * Map legacy flat paths (e.g. /overview, /sessions/sess_1?tab=1, /behavior/journey?actor=u1)
+ * onto their project-scoped equivalents for backwards compatibility.
+ */
+export function buildLegacyRedirectPath(
+  legacyPathname: string,
+  search: string,
+  targetProjectId: string
+): string {
+  const normalized = normalizePathname(legacyPathname);
+  const suffix = search || '';
+  if (normalized === LEGACY_ROUTES.overview) {
+    return `${buildProjectOverviewPath(targetProjectId)}${suffix}`;
+  }
+  if (normalized === LEGACY_ROUTES.analytics) {
+    return `${buildProjectAnalyticsPath(targetProjectId)}${suffix}`;
+  }
+  if (normalized === LEGACY_ROUTES.sessions) {
+    return `${buildProjectSessionsPath(targetProjectId)}${suffix}`;
+  }
+  if (normalized.startsWith(`${LEGACY_ROUTES.sessions}/`)) {
+    const rawSessionId = normalized.slice(`${LEGACY_ROUTES.sessions}/`.length);
+    const sessionId = safeDecodeURIComponent(rawSessionId);
+    return `${buildProjectBasePath(targetProjectId)}/sessions/${encodeURIComponent(sessionId)}${suffix}`;
+  }
+  if (normalized === LEGACY_ROUTES.behavior || normalized === LEGACY_ROUTES.behaviorFunnel) {
+    return `${buildProjectFunnelPath(targetProjectId)}${suffix}`;
+  }
+  if (normalized === LEGACY_ROUTES.behaviorJourney) {
+    return `${buildProjectJourneyPath(targetProjectId)}${suffix}`;
+  }
+  if (normalized === LEGACY_ROUTES.agent) {
+    return `${buildProjectAgentPath(targetProjectId)}${suffix}`;
+  }
+  return ROUTES.projects;
+}
+
+export function getPageTitleForPathname(pathname: string, projectName?: string): string {
+  const parsed = parseConsolePathname(pathname);
+  if (parsed.scope === 'auth') {
+    return '登录 · ProofTrace';
+  }
+  if (parsed.scope === 'workspace') {
+    if (parsed.tab === 'tokens') return '个人 MCP 令牌 · ProofTrace';
+    return '项目工作台 · ProofTrace';
+  }
+
+  let sectionTitle = '总览';
+  if (parsed.tab === 'sessions' && parsed.sessionId) {
+    sectionTitle = '会话回放详情';
+  } else if (parsed.tab === 'behavior') {
+    sectionTitle = parsed.behaviorMode === 'user' ? '用户旅程' : '转化漏斗';
+  } else {
+    const matched = PROJECT_ROUTE_TABS.find((t) => t.key === parsed.tab);
+    if (matched) sectionTitle = matched.label;
+  }
+
+  return projectName
+    ? `${sectionTitle} · ${projectName} · ProofTrace`
+    : `${sectionTitle} · ProofTrace`;
 }

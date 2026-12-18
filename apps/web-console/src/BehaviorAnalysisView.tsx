@@ -154,7 +154,7 @@ export const BehaviorAnalysisView: React.FC<BehaviorAnalysisViewProps> = ({
             return (
               <NavLink
                 key={item.mode}
-                to={item.to}
+                to={item.buildPath(projectId)}
                 className={({ isActive }) => (isActive ? 'active' : '')}
                 onMouseEnter={() => preloadBehaviorSubtab(item.mode)}
                 onFocus={() => preloadBehaviorSubtab(item.mode)}

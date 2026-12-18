@@ -7,14 +7,23 @@ import type { ProjectConfig, TimelineEvent } from '@prooftrace/protocol';
 import { App } from '../src/App';
 import { consoleApi } from '../src/api';
 import {
-  buildAgentPath,
-  buildJourneyPath,
-  buildSessionDetailPath,
-  buildSessionsPath,
+  buildLegacyRedirectPath,
+  buildLoginPath,
+  buildProjectAgentPath,
+  buildProjectAnalyticsPath,
+  buildProjectFunnelPath,
+  buildProjectJourneyPath,
+  buildProjectOverviewPath,
+  buildProjectSessionDetailPath,
+  buildProjectSessionsPath,
+  buildProjectSettingsPath,
+  buildSwitchProjectPath,
   getPageTitleForPathname,
+  parseConsolePathname,
   resolveBehaviorModeFromPathname,
+  resolveProjectIdFromPathname,
   resolveTabFromPathname,
-  ROUTES,
+  sanitizeLoginNext,
 } from '../src/routes';
 
 vi.mock('../src/ReplayViewer', () => ({ ReplayViewer: () => null }));
@@ -52,7 +61,7 @@ const PROJECTS: ProjectConfig[] = [
     public_api_key: 'pk_test_beta_1234567890',
     owner_user_id: 'owner',
     owner_name: 'Owner',
-    allowed_origins: ['*'],
+    allowed_origins: ['https://beta.example.com'],
     created_at: '2026-01-01T00:00:00.000Z',
     replay_mode: 'always',
     replay_sample_rate: 1,
@@ -62,38 +71,113 @@ const PROJECTS: ProjectConfig[] = [
 ];
 
 describe('console route helpers', () => {
-  it('maps pathnames to active route tabs, behavior modes, and page titles', () => {
-    expect(resolveTabFromPathname('/')).toBe('overview');
-    expect(resolveTabFromPathname('/overview')).toBe('overview');
-    expect(resolveTabFromPathname('/analytics')).toBe('analytics');
-    expect(resolveTabFromPathname('/sessions')).toBe('sessions');
-    expect(resolveTabFromPathname('/sessions/sess_123')).toBe('sessions');
-    expect(resolveTabFromPathname('/behavior')).toBe('behavior');
-    expect(resolveTabFromPathname('/behavior/funnel')).toBe('behavior');
-    expect(resolveTabFromPathname('/behavior/journey')).toBe('behavior');
-    expect(resolveTabFromPathname('/agent')).toBe('agent');
-    expect(resolveTabFromPathname('/projects')).toBe('projects');
+  it('parses workspace and project-scoped pathnames, behavior modes, and page titles', () => {
+    expect(parseConsolePathname('/')).toEqual({
+      scope: 'workspace',
+      projectId: null,
+      tab: 'projects',
+      behaviorMode: null,
+      sessionId: null,
+    });
+    expect(parseConsolePathname('/projects')).toMatchObject({ scope: 'workspace', tab: 'projects' });
+    expect(parseConsolePathname('/tokens')).toMatchObject({ scope: 'workspace', tab: 'tokens' });
 
-    expect(resolveBehaviorModeFromPathname('/behavior')).toBe('funnel');
-    expect(resolveBehaviorModeFromPathname('/behavior/funnel')).toBe('funnel');
-    expect(resolveBehaviorModeFromPathname('/behavior/journey')).toBe('user');
-    expect(resolveBehaviorModeFromPathname('/overview')).toBeNull();
+    expect(resolveProjectIdFromPathname('/projects/proj_a/overview')).toBe('proj_a');
+    expect(resolveTabFromPathname('/projects/proj_a/overview')).toBe('overview');
+    expect(resolveTabFromPathname('/projects/proj_a/analytics')).toBe('analytics');
+    expect(resolveTabFromPathname('/projects/proj_a/sessions')).toBe('sessions');
+    expect(resolveTabFromPathname('/projects/proj_a/sessions/sess_123')).toBe('sessions');
+    expect(resolveTabFromPathname('/projects/proj_a/behavior/funnel')).toBe('behavior');
+    expect(resolveTabFromPathname('/projects/proj_a/behavior/journey')).toBe('behavior');
+    expect(resolveTabFromPathname('/projects/proj_a/agent')).toBe('agent');
+    expect(resolveTabFromPathname('/projects/proj_a/settings')).toBe('settings');
 
-    expect(getPageTitleForPathname('/sessions/sess_123')).toBe('会话回放 · ProofTrace');
-    expect(getPageTitleForPathname('/behavior/journey')).toBe('用户旅程 · ProofTrace');
-    expect(getPageTitleForPathname('/projects')).toBe('项目管理与密钥 · ProofTrace');
+    expect(resolveBehaviorModeFromPathname('/projects/proj_a/behavior')).toBe('funnel');
+    expect(resolveBehaviorModeFromPathname('/projects/proj_a/behavior/funnel')).toBe('funnel');
+    expect(resolveBehaviorModeFromPathname('/projects/proj_a/behavior/journey')).toBe('user');
+    expect(resolveBehaviorModeFromPathname('/projects/proj_a/overview')).toBeNull();
+
+    expect(parseConsolePathname('/login')).toEqual({
+      scope: 'auth',
+      projectId: null,
+      tab: 'login',
+      behaviorMode: null,
+      sessionId: null,
+    });
+    expect(getPageTitleForPathname('/login')).toBe('登录 · ProofTrace');
+    expect(buildLoginPath()).toBe('/login');
+    expect(buildLoginPath({ next: '/' })).toBe('/login');
+    expect(buildLoginPath({ next: '/projects' })).toBe('/login');
+    expect(buildLoginPath({ next: '/projects/proj_a/sessions/sess_42?event=ev_9' })).toBe(
+      '/login?next=%2Fprojects%2Fproj_a%2Fsessions%2Fsess_42%3Fevent%3Dev_9'
+    );
+    expect(buildLoginPath({ next: '/?invite=inv_1' })).toBe('/login?next=%2F%3Finvite%3Dinv_1');
+    expect(sanitizeLoginNext('//evil.com')).toBeNull();
+    expect(sanitizeLoginNext('/login?next=/projects')).toBeNull();
+
+    expect(getPageTitleForPathname('/projects')).toBe('项目工作台 · ProofTrace');
+    expect(getPageTitleForPathname('/tokens')).toBe('个人 MCP 令牌 · ProofTrace');
+    expect(getPageTitleForPathname('/projects/proj_a/sessions/sess_123', 'Alpha')).toBe(
+      '会话回放详情 · Alpha · ProofTrace'
+    );
+    expect(getPageTitleForPathname('/projects/proj_b/behavior/journey', 'Beta')).toBe(
+      '用户旅程 · Beta · ProofTrace'
+    );
+    expect(getPageTitleForPathname('/projects/proj_a/settings', 'Alpha')).toBe(
+      '项目设置 · Alpha · ProofTrace'
+    );
   });
 
-  it('builds safely encoded deep-link URLs', () => {
-    expect(buildSessionsPath({ eventName: 'submit order', hasErrors: true, hasReplay: true, q: 'u/1' })).toBe(
-      '/sessions?q=u%2F1&event=submit+order&errors=1&replay=1'
+  it('builds distinct project-scoped URLs and preserves module context on project switch', () => {
+    expect(buildProjectOverviewPath('proj_a')).not.toBe(buildProjectOverviewPath('proj_b'));
+    expect(buildProjectAnalyticsPath('proj_a')).toBe('/projects/proj_a/analytics');
+    expect(buildProjectFunnelPath('proj_b')).toBe('/projects/proj_b/behavior/funnel');
+    expect(buildProjectSettingsPath('proj_a', 'sdk')).toBe('/projects/proj_a/settings?section=sdk');
+
+    expect(
+      buildProjectSessionsPath('proj_a', {
+        eventName: 'submit order',
+        hasErrors: true,
+        hasReplay: true,
+        q: 'u/1',
+      })
+    ).toBe('/projects/proj_a/sessions?q=u%2F1&event=submit+order&errors=1&replay=1');
+    expect(
+      buildProjectSessionDetailPath('proj_a', 'sess/42', { tabId: 'tab 1', eventId: 'ev#9' })
+    ).toBe('/projects/proj_a/sessions/sess%2F42?tab=tab+1&event=ev%239');
+    expect(buildProjectJourneyPath('proj_a', 'user/8848@corp')).toBe(
+      '/projects/proj_a/behavior/journey?actor=user%2F8848%40corp'
     );
-    expect(buildSessionDetailPath('sess/42', { tabId: 'tab 1', eventId: 'ev#9' })).toBe(
-      '/sessions/sess%2F42?tab=tab+1&event=ev%239'
+    expect(buildProjectAgentPath('proj_b', 'user_8848')).toBe(
+      '/projects/proj_b/agent?actor=user_8848'
     );
-    expect(buildJourneyPath('user/8848@corp')).toBe('/behavior/journey?actor=user%2F8848%40corp');
-    expect(buildAgentPath('user_8848')).toBe('/agent?actor=user_8848');
-    expect(buildJourneyPath('')).toBe(ROUTES.behaviorJourney);
+
+    // Switching projects keeps the same feature module and drops project-specific entities
+    expect(buildSwitchProjectPath('/projects/proj_a/overview', 'proj_b')).toBe(
+      '/projects/proj_b/overview'
+    );
+    expect(buildSwitchProjectPath('/projects/proj_a/analytics', 'proj_b')).toBe(
+      '/projects/proj_b/analytics'
+    );
+    expect(buildSwitchProjectPath('/projects/proj_a/sessions/sess_42', 'proj_b')).toBe(
+      '/projects/proj_b/sessions'
+    );
+    expect(buildSwitchProjectPath('/projects/proj_a/behavior/journey', 'proj_b')).toBe(
+      '/projects/proj_b/behavior/journey'
+    );
+    expect(buildSwitchProjectPath('/projects/proj_a/settings', 'proj_b')).toBe(
+      '/projects/proj_b/settings'
+    );
+    expect(buildSwitchProjectPath('/projects', 'proj_b')).toBe('/projects/proj_b/overview');
+
+    // Legacy URL redirects map cleanly to project-scoped paths
+    expect(buildLegacyRedirectPath('/overview', '', 'proj_a')).toBe('/projects/proj_a/overview');
+    expect(buildLegacyRedirectPath('/sessions/sess_42', '?tab=tab_1', 'proj_a')).toBe(
+      '/projects/proj_a/sessions/sess_42?tab=tab_1'
+    );
+    expect(buildLegacyRedirectPath('/behavior/journey', '?actor=user_42', 'proj_b')).toBe(
+      '/projects/proj_b/behavior/journey?actor=user_42'
+    );
   });
 });
 
@@ -124,7 +208,7 @@ describe('console frontend router integration', () => {
   };
 
   const navLink = (text: string) => {
-    const match = Array.from(host.querySelectorAll<HTMLAnchorElement>('a')).find(
+    const match = Array.from(host.querySelectorAll<HTMLAnchorElement>('header nav a')).find(
       (a) => a.textContent?.includes(text) && !a.closest('[hidden]')
     );
     expect(match, text).toBeDefined();
@@ -283,81 +367,120 @@ describe('console frontend router integration', () => {
     localStorage.clear();
   });
 
-  it('redirects / to /overview, lazy-fetches only overview data, and switches routes across tabs', async () => {
+  it('lands on the dedicated /projects selection panel, keeps header clean, and enters distinct project URLs', async () => {
     await mountAt('/');
-    expect(currentPath).toBe('/overview');
-    expect(navLink('总览看板').getAttribute('aria-current')).toBe('page');
-    expect(document.title).toBe('总览看板 · ProofTrace');
-    expect(consoleApi.getOverview).toHaveBeenCalledTimes(1);
-    expect(consoleApi.listSessions).not.toHaveBeenCalled();
-    expect(consoleApi.getUsersActivity).not.toHaveBeenCalled();
-    expect(consoleApi.getAgentCatalog).not.toHaveBeenCalled();
-
-    await act(async () => navLink('停留与模块耗时').click());
-    await flushLazy();
-    expect(currentPath).toBe('/analytics');
-    expect(navLink('停留与模块耗时').getAttribute('aria-current')).toBe('page');
-    expect(consoleApi.getModuleUsage).toHaveBeenCalledTimes(1);
-
-    await act(async () => navLink('Agent 分析台 / MCP').click());
-    await flushLazy();
-    expect(currentPath).toBe('/agent');
-    expect(consoleApi.getAgentCatalog).toHaveBeenCalledTimes(1);
-
-    await act(async () => navLink('项目管理与密钥').click());
-    await flushLazy();
     expect(currentPath).toBe('/projects');
-    expect(navLink('项目管理与密钥').getAttribute('aria-current')).toBe('page');
+    expect(document.title).toBe('项目工作台 · ProofTrace');
+    expect(consoleApi.getOverview).not.toHaveBeenCalled();
+
+    // Header should not display Demo site or Refresh data top-level buttons
+    const headerText = host.querySelector('header')?.textContent ?? '';
+    expect(headerText).not.toContain('Demo 站点');
+    expect(headerText).not.toContain('刷新数据');
+
+    // Dedicated project cards expose distinct per-project URLs
+    const cardA = host.querySelector('[data-testid="project-card-proj_a"]');
+    const cardB = host.querySelector('[data-testid="project-card-proj_b"]');
+    expect(cardA).not.toBeNull();
+    expect(cardB).not.toBeNull();
+    expect(cardA?.querySelector('a[href="/projects/proj_a/sessions"]')).not.toBeNull();
+    expect(cardB?.querySelector('a[href="/projects/proj_b/sessions"]')).not.toBeNull();
+
+    // Entering Alpha navigates to /projects/proj_a/overview and lazy-fetches overview only
+    const enterAlpha = host.querySelector<HTMLAnchorElement>('[data-testid="enter-project-proj_a"]')!;
+    await act(async () => enterAlpha.click());
+    await flushLazy();
+    expect(currentPath).toBe('/projects/proj_a/overview');
+    expect(navLink('总览').getAttribute('aria-current')).toBe('page');
+    expect(document.title).toBe('总览 · Alpha · ProofTrace');
+    expect(consoleApi.getOverview).toHaveBeenCalledWith('proj_a', 24);
+    expect(consoleApi.listSessions).not.toHaveBeenCalled();
+
+    // Module tabs stay under /projects/proj_a/*
+    await act(async () => navLink('停留与耗时').click());
+    await flushLazy();
+    expect(currentPath).toBe('/projects/proj_a/analytics');
+    expect(consoleApi.getModuleUsage).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: 'proj_a' })
+    );
+
+    await act(async () => navLink('Agent / MCP').click());
+    await flushLazy();
+    expect(currentPath).toBe('/projects/proj_a/agent');
+    expect(consoleApi.getAgentCatalog).toHaveBeenCalledWith('proj_a');
+
+    await act(async () => navLink('项目设置').click());
+    await flushLazy();
+    expect(currentPath).toBe('/projects/proj_a/settings');
+    expect(navLink('项目设置').getAttribute('aria-current')).toBe('page');
   });
 
-  it('navigates from overview custom event and error rows into filtered /sessions URLs', async () => {
-    await mountAt('/overview');
+  it('navigates from overview custom event rows into project-scoped filtered sessions URL', async () => {
+    await mountAt('/projects/proj_a/overview');
     const eventRow = host.querySelector<HTMLElement>('.v-bar-row');
     expect(eventRow?.textContent).toContain('submit_order');
     await act(async () => eventRow!.click());
     await flushLazy();
 
-    expect(currentPath).toBe('/sessions?event=submit_order');
+    expect(currentPath).toBe('/projects/proj_a/sessions?event=submit_order');
     expect(consoleApi.listSessions).toHaveBeenLastCalledWith(
       expect.objectContaining({ projectId: 'proj_a', eventName: 'submit_order' })
     );
   });
 
-  it('supports deep-linking to /sessions/:sessionId and resets cleanly on project switch', async () => {
-    await mountAt('/sessions/sess_42?tab=tab_1&event=ev_9');
-    expect(currentPath).toBe('/sessions/sess_42?tab=tab_1&event=ev_9');
-    expect(navLink('会话与画面回放').getAttribute('aria-current')).toBe('page');
+  it('supports project-scoped session deep links and switches project via ProjectSwitcher panel', async () => {
+    await mountAt('/projects/proj_a/sessions/sess_42?tab=tab_1&event=ev_9');
+    expect(currentPath).toBe('/projects/proj_a/sessions/sess_42?tab=tab_1&event=ev_9');
+    expect(navLink('会话回放').getAttribute('aria-current')).toBe('page');
     expect(consoleApi.getSessionTimeline).toHaveBeenCalledWith('proj_a', 'sess_42');
     expect(consoleApi.getReplayStream).toHaveBeenCalledWith('proj_a', 'sess_42', 'tab_1');
     expect(host.textContent).toContain('Actor: user_42');
 
-    // Switching projects leaves the old project's session detail URL
-    const projectSelect = host.querySelector<HTMLSelectElement>('select[aria-label="Project selector"]')!;
-    await act(async () => {
-      projectSelect.value = 'proj_b';
-      projectSelect.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    // Open the floating Project Switcher panel and switch to Beta
+    const trigger = host.querySelector<HTMLButtonElement>('[data-testid="project-switcher-trigger"]')!;
+    await act(async () => trigger.click());
+    expect(host.querySelector('[data-testid="project-switcher-panel"]')).not.toBeNull();
+
+    const betaItem = host.querySelector<HTMLButtonElement>('[data-testid="switcher-project-proj_b"]')!;
+    await act(async () => betaItem.click());
     await flushLazy();
-    expect(currentPath).toBe('/sessions');
-  });
 
-  it('supports deep-linking directly to /behavior/journey?actor=... and /agent?actor=...', async () => {
-    await mountAt('/behavior/journey?actor=user_42');
-    expect(currentPath).toBe('/behavior/journey?actor=user_42');
-    expect(navLink('漏斗与用户旅程').getAttribute('aria-current')).toBe('page');
-    expect(consoleApi.getActorTimeline).toHaveBeenCalledWith('proj_a', 'user_42');
-    expect(consoleApi.runFunnel).not.toHaveBeenCalled();
-
-    await mountAt('/agent?actor=user_42');
-    expect(currentPath).toBe('/agent?actor=user_42');
-    expect(consoleApi.getAgentNarrative).toHaveBeenCalledWith(
-      expect.objectContaining({ projectId: 'proj_a', actorId: 'user_42' })
+    // Switches cleanly to Beta's sessions list, leaving Alpha's session detail behind
+    expect(currentPath).toBe('/projects/proj_b/sessions');
+    expect(consoleApi.listSessions).toHaveBeenLastCalledWith(
+      expect.objectContaining({ projectId: 'proj_b' })
     );
   });
 
-  it('redirects unknown paths to /overview while keeping deep links intact behind LoginGate', async () => {
+  it('supports project-scoped deep links for journey and agent, plus legacy URL redirects', async () => {
+    await mountAt('/projects/proj_b/behavior/journey?actor=user_42');
+    expect(currentPath).toBe('/projects/proj_b/behavior/journey?actor=user_42');
+    expect(navLink('漏斗与旅程').getAttribute('aria-current')).toBe('page');
+    expect(consoleApi.getActorTimeline).toHaveBeenCalledWith('proj_b', 'user_42');
+    expect(consoleApi.runFunnel).not.toHaveBeenCalled();
+
+    await mountAt('/projects/proj_a/agent?actor=user_42');
+    expect(currentPath).toBe('/projects/proj_a/agent?actor=user_42');
+    expect(consoleApi.getAgentNarrative).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: 'proj_a', actorId: 'user_42' })
+    );
+
+    // Legacy URL /overview redirects to last visited project's overview
+    await mountAt('/overview');
+    expect(currentPath).toBe('/projects/proj_a/overview');
+  });
+
+  it('handles unknown projects, redirects unknown paths to /projects, and routes unauthenticated access through /login', async () => {
+    await mountAt('/projects/nonexistent/overview');
+    expect(currentPath).toBe('/projects/nonexistent/overview');
+    expect(host.textContent).toContain('找不到该项目或暂无访问权限');
+
     await mountAt('/does-not-exist');
-    expect(currentPath).toBe('/overview');
+    expect(currentPath).toBe('/projects');
+
+    // Open local mode (no auth required) visiting /login redirects straight to /projects
+    await mountAt('/login');
+    expect(currentPath).toBe('/projects');
 
     vi.mocked(consoleApi.getAuthConfig).mockResolvedValue({
       auth_required: true,
@@ -366,8 +489,58 @@ describe('console frontend router integration', () => {
     });
     vi.mocked(consoleApi.getMe).mockResolvedValue({ auth_required: true, user: null });
 
-    await mountAt('/sessions/sess_42?event=ev_9');
-    expect(currentPath).toBe('/sessions/sess_42?event=ev_9');
+    // Unauthenticated root visit lands cleanly on /login
+    await mountAt('/');
+    expect(currentPath).toBe('/login');
+    expect(document.title).toBe('登录 · ProofTrace');
     expect(host.querySelector('[data-testid="feishu-login-btn"]')).not.toBeNull();
+
+    // Unauthenticated deep link redirects to /login?next=...
+    await mountAt('/projects/proj_a/sessions/sess_42?event=ev_9');
+    expect(currentPath).toBe(
+      '/login?next=%2Fprojects%2Fproj_a%2Fsessions%2Fsess_42%3Fevent%3Dev_9'
+    );
+    expect(host.querySelector('[data-testid="feishu-login-btn"]')).not.toBeNull();
+
+    // Logging in with local token navigates back to the preserved deep link
+    vi.spyOn(consoleApi, 'loginLocal').mockResolvedValue({
+      ok: true,
+      user: {
+        id: 'u_admin',
+        name: 'Local Admin',
+        avatar_url: '',
+        role: 'admin',
+        provider: 'local',
+        csrf: 'csrf_tok',
+      },
+    });
+    vi.spyOn(consoleApi, 'logout').mockResolvedValue({ ok: true });
+
+    const tokenInput = host.querySelector<HTMLInputElement>('#local-admin-token-input')!;
+    const setNativeValue = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      'value'
+    )!.set!;
+    await act(async () => {
+      setNativeValue.call(tokenInput, 'secret_token');
+      tokenInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="local-login-btn"]')!.click();
+    });
+    await flushLazy();
+    expect(currentPath).toBe('/projects/proj_a/sessions/sess_42?event=ev_9');
+
+    // Explicit logout resets URL directly to /login (no stale project path or next param)
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="account-menu-trigger"]')!.click();
+    });
+    const logoutBtn = Array.from(host.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')).find(
+      (b) => b.textContent?.includes('退出登录')
+    )!;
+    await act(async () => logoutBtn.click());
+    await flushLazy();
+    expect(currentPath).toBe('/login');
+    expect(host.querySelector('[data-testid="login-page"]')).not.toBeNull();
   });
 });
