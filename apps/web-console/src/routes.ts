@@ -8,7 +8,7 @@ export type ProjectTabKey =
   | 'agent'
   | 'settings';
 
-export type WorkspaceTabKey = 'projects' | 'tokens';
+export type WorkspaceTabKey = 'projects' | 'tokens' | 'guide';
 export type TabKey = ProjectTabKey | WorkspaceTabKey | 'login';
 export type BehaviorMode = 'funnel' | 'user';
 
@@ -16,6 +16,7 @@ export const ROUTES = {
   login: '/login',
   projects: '/projects',
   tokens: '/tokens',
+  guide: '/guide',
   projectBase: '/projects/:projectId',
   projectOverview: '/projects/:projectId/overview',
   projectAnalytics: '/projects/:projectId/analytics',
@@ -249,6 +250,12 @@ export const WORKSPACE_ROUTE_TABS: readonly WorkspaceRouteTab[] = [
     to: ROUTES.tokens,
     testId: 'tab-tokens',
   },
+  {
+    key: 'guide',
+    label: '接入说明',
+    to: ROUTES.guide,
+    testId: 'tab-guide',
+  },
 ];
 
 export const BEHAVIOR_ROUTE_TABS: readonly BehaviorRouteTab[] = [
@@ -282,6 +289,16 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
       scope: 'workspace',
       projectId: null,
       tab: 'tokens',
+      behaviorMode: null,
+      sessionId: null,
+    };
+  }
+
+  if (normalized === ROUTES.guide || normalized.startsWith(`${ROUTES.guide}/`)) {
+    return {
+      scope: 'workspace',
+      projectId: null,
+      tab: 'guide',
       behaviorMode: null,
       sessionId: null,
     };
@@ -417,6 +434,7 @@ export function getPageTitleForPathname(pathname: string, projectName?: string):
   }
   if (parsed.scope === 'workspace') {
     if (parsed.tab === 'tokens') return '个人 MCP 令牌 · ProofTrace';
+    if (parsed.tab === 'guide') return '接入说明 · ProofTrace';
     return '项目工作台 · ProofTrace';
   }
 

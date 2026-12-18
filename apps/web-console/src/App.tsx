@@ -42,6 +42,7 @@ import {
   type BehaviorMode,
   type ProjectTabKey,
   type SessionRouteState,
+  type WorkspaceTabKey,
 } from './routes';
 
 const loadLoginGate = () => import('./LoginGate').then((m) => ({ default: m.LoginGate }));
@@ -49,6 +50,8 @@ const loadProjectsPanelView = () =>
   import('./ProjectsPanelView').then((m) => ({ default: m.ProjectsPanelView }));
 const loadPersonalTokensView = () =>
   import('./PersonalTokensView').then((m) => ({ default: m.PersonalTokensView }));
+const loadIntegrationGuideView = () =>
+  import('./IntegrationGuideView').then((m) => ({ default: m.IntegrationGuideView }));
 const loadOverviewView = () => import('./OverviewView').then((m) => ({ default: m.OverviewView }));
 const loadModuleAnalyticsView = () =>
   import('./ModuleAnalyticsView').then((m) => ({ default: m.ModuleAnalyticsView }));
@@ -66,6 +69,7 @@ const loadProjectSettingsView = () =>
 const LazyLoginGate = lazy(loadLoginGate);
 const LazyProjectsPanelView = lazy(loadProjectsPanelView);
 const LazyPersonalTokensView = lazy(loadPersonalTokensView);
+const LazyIntegrationGuideView = lazy(loadIntegrationGuideView);
 const LazyOverviewView = lazy(loadOverviewView);
 const LazyModuleAnalyticsView = lazy(loadModuleAnalyticsView);
 const LazySessionsListView = lazy(loadSessionsListView);
@@ -94,6 +98,20 @@ function preloadProjectTab(tabKey: ProjectTabKey): void {
       break;
     case 'settings':
       void loadProjectSettingsView();
+      break;
+  }
+}
+
+function preloadWorkspaceTab(tabKey: WorkspaceTabKey): void {
+  switch (tabKey) {
+    case 'projects':
+      void loadProjectsPanelView();
+      break;
+    case 'tokens':
+      void loadPersonalTokensView();
+      break;
+    case 'guide':
+      void loadIntegrationGuideView();
       break;
   }
 }
@@ -619,6 +637,7 @@ const ConsoleApp: React.FC = () => {
         onOpenProjectsPanel={() => navigate(ROUTES.projects)}
         onCreateProject={() => navigate(`${ROUTES.projects}?create=1`)}
         onPreloadProjectTab={preloadProjectTab}
+        onPreloadWorkspaceTab={preloadWorkspaceTab}
         onStartIntro={activeProject ? startIntro : undefined}
         onLogout={() => void handleLogout()}
       />
@@ -668,6 +687,17 @@ const ConsoleApp: React.FC = () => {
                   <LazyPersonalTokensView
                     currentUser={currentUser}
                     authRequired={Boolean(authConfig?.auth_required)}
+                  />
+                }
+              />
+              <Route
+                path={ROUTES.guide}
+                element={
+                  <LazyIntegrationGuideView
+                    projects={projects}
+                    lastProjectId={lastProjectId}
+                    authRequired={Boolean(authConfig?.auth_required)}
+                    demoSiteUrl={demoSiteUrl || undefined}
                   />
                 }
               />
