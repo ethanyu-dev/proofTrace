@@ -151,22 +151,56 @@ export function installHostReplayBridge(options: HostReplayBridgeOptions = {}): 
     }
   };
 
-  const startUnderlyingRecorder = (seedOpts: HostBridgeRecordOptions) => {
-    if (activeStop) return;
+  let activePrivacySignature = '';
+
+  const computeMergedPrivacy = (fallbackSeed: HostBridgeRecordOptions) => {
+    const allOpts: HostBridgeRecordOptions[] =
+      subscribers.size > 0
+        ? Array.from(subscribers.values()).map((s) => s.options)
+        : [fallbackSeed];
 
     const excludeWujie =
       options.excludeWujieSandboxIframe !== false &&
-      seedOpts.excludeWujieSandboxIframe !== false;
+      allOpts.every((o) => o.excludeWujieSandboxIframe !== false);
 
-    const combinedBlockSelector = mergeSelectors(
-      mergeSelectors(options.blockSelector, seedOpts.blockSelector),
-      excludeWujie ? WUJIE_SANDBOX_IFRAME_SELECTOR : undefined
-    );
+    // Privacy-strict merge: if ANY subscriber or host requests maskAllInputs (or leaves undefined -> default true),
+    // enforce maskAllInputs: true across the shared recorder so no earlier sub-app can downgrade later sub-apps!
+    const maskAllInputs =
+      options.maskAllInputs === true ||
+      allOpts.some((o) => o.maskAllInputs !== false);
+
+    let blockSelector = options.blockSelector;
+    let maskTextSelector: string | undefined;
+    let ignoreSelector: string | undefined;
+    for (const o of allOpts) {
+      blockSelector = mergeSelectors(blockSelector, o.blockSelector);
+      maskTextSelector = mergeSelectors(maskTextSelector, o.maskTextSelector);
+      ignoreSelector = mergeSelectors(ignoreSelector, o.ignoreSelector);
+    }
+    if (excludeWujie) {
+      blockSelector = mergeSelectors(blockSelector, WUJIE_SANDBOX_IFRAME_SELECTOR);
+    }
+
+    const signature = JSON.stringify({
+      maskAllInputs,
+      blockSelector: blockSelector ?? '',
+      maskTextSelector: maskTextSelector ?? '',
+      ignoreSelector: ignoreSelector ?? '',
+    });
+
+    return { maskAllInputs, blockSelector, maskTextSelector, ignoreSelector, signature };
+  };
+
+  const startUnderlyingRecorder = (seedOpts: HostBridgeRecordOptions) => {
+    if (activeStop) return;
+
+    const merged = computeMergedPrivacy(seedOpts);
+    activePrivacySignature = merged.signature;
 
     const recordOpts: Record<string, unknown> = {
       emit: (ev: RrwebEventLike, isCheckout?: boolean) => broadcast(ev, isCheckout),
       checkoutEveryNms: seedOpts.checkoutEveryNms ?? 60_000,
-      maskAllInputs: options.maskAllInputs ?? seedOpts.maskAllInputs ?? true,
+      maskAllInputs: merged.maskAllInputs,
       blockClass: options.blockClass ?? seedOpts.blockClass ?? 'rr-block',
       maskTextClass: options.maskTextClass ?? seedOpts.maskTextClass ?? 'rr-mask',
       ignoreClass: options.ignoreClass ?? seedOpts.ignoreClass ?? 'rr-ignore',
@@ -189,9 +223,9 @@ export function installHostReplayBridge(options: HostReplayBridgeOptions = {}): 
         }),
     };
 
-    if (combinedBlockSelector) recordOpts.blockSelector = combinedBlockSelector;
-    if (seedOpts.maskTextSelector) recordOpts.maskTextSelector = seedOpts.maskTextSelector;
-    if (seedOpts.ignoreSelector) recordOpts.ignoreSelector = seedOpts.ignoreSelector;
+    if (merged.blockSelector) recordOpts.blockSelector = merged.blockSelector;
+    if (merged.maskTextSelector) recordOpts.maskTextSelector = merged.maskTextSelector;
+    if (merged.ignoreSelector) recordOpts.ignoreSelector = merged.ignoreSelector;
     if (options.slimDOMOptions !== undefined || seedOpts.slimDOMOptions !== undefined) {
       recordOpts.slimDOMOptions = options.slimDOMOptions ?? seedOpts.slimDOMOptions;
     }
@@ -249,16 +283,31 @@ export function installHostReplayBridge(options: HostReplayBridgeOptions = {}): 
           throw err;
         }
       } else {
-        // Trigger a fresh checkout keyframe so the newly joined sub-app immediately has Meta + FullSnapshot
-        const triggered = invokeTakeFullSnapshot(true);
-        if (!triggered && lastMetaEvent && lastFullSnapshotEvent) {
-          // Fallback if underlying custom recorder does not expose takeFullSnapshot
-          subscriber.needsKeyframe = false;
+        const merged = computeMergedPrivacy(subOpts);
+        if (merged.signature !== activePrivacySignature && activeStop) {
+          // A newly joined sub-app introduced stricter privacy selectors/masking -> restart underlying recorder
           try {
-            subOpts.emit({ ...lastMetaEvent, timestamp: Date.now() }, true);
-            subOpts.emit({ ...lastFullSnapshotEvent, timestamp: Date.now() }, true);
+            activeStop();
           } catch {
-            // ignore
+            // ignore stop errors
+          }
+          activeStop = null;
+          for (const s of subscribers.values()) {
+            s.needsKeyframe = true;
+          }
+          startUnderlyingRecorder(subOpts);
+        } else {
+          // Trigger a fresh checkout keyframe so the newly joined sub-app immediately has Meta + FullSnapshot
+          const triggered = invokeTakeFullSnapshot(true);
+          if (!triggered && lastMetaEvent && lastFullSnapshotEvent) {
+            // Fallback if underlying custom recorder does not expose takeFullSnapshot
+            subscriber.needsKeyframe = false;
+            try {
+              subOpts.emit({ ...lastMetaEvent, timestamp: Date.now() }, true);
+              subOpts.emit({ ...lastFullSnapshotEvent, timestamp: Date.now() }, true);
+            } catch {
+              // ignore
+            }
           }
         }
       }

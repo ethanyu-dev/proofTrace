@@ -5,7 +5,20 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { FunnelRequest, FunnelResult, SessionSummary } from '@prooftrace/protocol';
 import { consoleApi } from '../src/api';
 import { FunnelView } from '../src/FunnelView';
-import { buildFunnelRequest, dropCount, largestDrop, templateDraft, templates, validateDraft, windows } from '../src/funnel';
+import {
+  buildFunnelRequest,
+  decodeFunnelDraftParam,
+  deleteSavedFunnel,
+  dropCount,
+  encodeFunnelDraftParam,
+  largestDrop,
+  loadSavedFunnels,
+  saveNamedFunnel,
+  templateDraft,
+  templates,
+  validateDraft,
+  windows,
+} from '../src/funnel';
 
 const draft = { days: 7, seconds: '1800', steps: templates.checkout.steps };
 
@@ -69,6 +82,29 @@ describe('funnel configuration', () => {
     expect(largestDrop(compute(req, [60, 30, 30, 0, 0]).steps)).toBe(1);
     expect(largestDrop(compute(req, [0, 0, 0, 0, 0]).steps)).toBe(0);
   });
+
+  it('round-trips funnel drafts through URL-safe base64url share tokens and rejects invalid tokens', () => {
+    const encoded = encodeFunnelDraftParam(draft);
+    expect(encoded).toMatch(/^[A-Za-z0-9_-]+$/);
+    const decoded = decodeFunnelDraftParam(encoded);
+    expect(decoded).not.toBeNull();
+    expect(decoded?.days).toBe(7);
+    expect(decoded?.seconds).toBe('1800');
+    expect(decoded?.steps.length).toBe(5);
+    expect(decoded?.steps[0].label).toBe('访问首页');
+
+    expect(decodeFunnelDraftParam('')).toBeNull();
+    expect(decodeFunnelDraftParam('not-valid-base64!!!')).toBeNull();
+  });
+
+  it('persists, reloads, and deletes saved project funnels in localStorage', () => {
+    window.localStorage.clear();
+    const saved = saveNamedFunnel('proj_save_test', '核心支付路径', draft);
+    expect(saved.length).toBe(1);
+    expect(loadSavedFunnels('proj_save_test')[0].name).toBe('核心支付路径');
+    const afterDel = deleteSavedFunnel('proj_save_test', saved[0].id);
+    expect(afterDel.length).toBe(0);
+  });
 });
 
 describe('FunnelView', () => {
@@ -107,9 +143,23 @@ describe('FunnelView', () => {
     document.body.appendChild(host);
     root = createRoot(host);
     vi.spyOn(consoleApi, 'runFunnel').mockImplementation(async req => compute(req, [48, 39, 32, 25, 12, 4]));
-    vi.spyOn(consoleApi, 'listSessions').mockResolvedValue({
-      sessions: [{ project_id: 'proj_demo', session_id: 's1', resolved_actor_id: 'acct1' } as SessionSummary],
-    });
+    vi.spyOn(consoleApi, 'getFunnelStepSessions').mockImplementation(async (req) => ({
+      step_index: req.step_index,
+      outcome: req.outcome,
+      total_actors: req.outcome === 'dropped' ? 13 : 12,
+      sessions: [
+        {
+          project_id: 'proj_demo',
+          session_id: req.outcome === 'dropped' ? 's_drop_1' : 's_conv_1',
+          resolved_actor_id: req.outcome === 'dropped' ? 'acct_drop' : 'acct_conv',
+          entry_path: '/',
+          exit_path: '/checkout',
+          js_error_count: 0,
+          api_error_count: req.outcome === 'dropped' ? 1 : 0,
+          has_replay: true,
+        } as SessionSummary,
+      ],
+    }));
   });
   afterEach(() => {
     act(() => root.unmount());
@@ -217,22 +267,40 @@ describe('FunnelView', () => {
     expect(host.textContent).not.toContain('条件已修改');
   });
 
-  it('shows errors on the correct transition and samples the prior event only', async () => {
+  it('shows errors on the correct transition and drills into accurate dropped/converted sessions for any step type', async () => {
     await render();
     expect(host.textContent).toContain('提交订单 → 支付成功');
     expect(host.textContent).toContain('API 502');
     expect(host.textContent).toContain('流失 13 人');
-    await click('查看相关会话');
-    expect(consoleApi.listSessions).toHaveBeenCalledWith({
-      projectId: 'proj_demo', hours: 168, eventName: 'submit_order', limit: 5,
-    });
-    await click('acct1');
-    expect(props.onInspectActor).toHaveBeenCalledWith('acct1');
+    await click('查看精准流失会话');
+    expect(consoleApi.getFunnelStepSessions).toHaveBeenCalledWith(
+      expect.objectContaining({
+        project_id: 'proj_demo',
+        step_index: 5,
+        outcome: 'dropped',
+        limit: 15,
+      })
+    );
+    await click('acct_drop');
+    expect(props.onInspectActor).toHaveBeenCalledWith('acct_drop');
+
+    // Switch to converted cohort on the same step
+    await click('转化人群');
+    expect(consoleApi.getFunnelStepSessions).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        step_index: 5,
+        outcome: 'converted',
+      })
+    );
+    expect(host.textContent).toContain('acct_conv');
+
     await render(1);
-    expect(host.textContent).not.toContain('acct1');
-    await act(async () => { host.querySelectorAll<HTMLButtonElement>('.fn-column')[2].click(); });
+    expect(host.textContent).not.toContain('acct_conv');
+
+    // Step 2 (index 1, $pageview -> $pageview) also supports accurate drill-down now
+    await act(async () => { host.querySelectorAll<HTMLButtonElement>('.fn-column')[1].click(); });
     expect(host.textContent).not.toContain('API 502');
-    expect(button('查看相关会话')).toBeUndefined();
+    expect(button('查看精准流失会话')).toBeTruthy();
   });
 
   it('distinguishes no entries from a failed run and keeps the last successful result', async () => {

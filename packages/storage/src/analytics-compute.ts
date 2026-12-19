@@ -424,6 +424,18 @@ export function computeModuleUsageReport(
   rawRows: AnalyticsEventRow[],
   filter: ModuleUsageQueryFilter
 ): ModuleUsageReport {
+  return computeModuleUsageReportInternal(projectId, rawRows, filter).report;
+}
+
+function computeModuleUsageReportInternal(
+  projectId: string,
+  rawRows: AnalyticsEventRow[],
+  filter: ModuleUsageQueryFilter
+): {
+  report: ModuleUsageReport;
+  allVisitActiveSamples: number[];
+  allFirstWriteSamples: number[];
+} {
   const groupBy = filter.groupBy ?? 'module_key';
   const rows = rawRows
     .filter((r) => matchesCommonFilters(r, filter))
@@ -660,12 +672,16 @@ export function computeModuleUsageReport(
   let total_visits = 0;
   let total_write_actions = 0;
 
+  const allVisitActiveSamples: number[] = [];
+  const allFirstWriteSamples: number[] = [];
   const outRows: ModuleUsageRow[] = Array.from(buckets.values())
     .map((b) => {
       const visits = Math.max(b.visit_count, b.visitActiveSamples.length);
       total_active_ms += b.total_active_ms;
       total_visits += visits;
       total_write_actions += b.write_action_count;
+      for (const s of b.visitActiveSamples) allVisitActiveSamples.push(s);
+      for (const fw of b.firstWriteSamples) allFirstWriteSamples.push(fw);
 
       const avgFirstWrite =
         b.firstWriteSamples.length > 0
@@ -705,14 +721,18 @@ export function computeModuleUsageReport(
     .sort((a, b) => b.total_active_ms - a.total_active_ms || b.visit_count - a.visit_count);
 
   return {
-    project_id: projectId,
-    from_ts_ms: filter.fromTsMs,
-    to_ts_ms: filter.toTsMs,
-    group_by: groupBy,
-    total_active_ms,
-    total_visits,
-    total_write_actions,
-    rows: outRows,
+    report: {
+      project_id: projectId,
+      from_ts_ms: filter.fromTsMs,
+      to_ts_ms: filter.toTsMs,
+      group_by: groupBy,
+      total_active_ms,
+      total_visits,
+      total_write_actions,
+      rows: outRows,
+    },
+    allVisitActiveSamples,
+    allFirstWriteSamples,
   };
 }
 
@@ -737,14 +757,15 @@ function computeCohortSnapshot(
     fromTsMs,
     toTsMs,
   });
-  const modReport = computeModuleUsageReport(projectId, filtered, {
-    projectId,
-    fromTsMs,
-    toTsMs,
-    moduleGroup,
-    moduleKey,
-    groupBy: 'module_key',
-  });
+  const { report: modReport, allVisitActiveSamples, allFirstWriteSamples } =
+    computeModuleUsageReportInternal(projectId, filtered, {
+      projectId,
+      fromTsMs,
+      toTsMs,
+      moduleGroup,
+      moduleKey,
+      groupBy: 'module_key',
+    });
 
   const totalDeduped = users.reduce((s, u) => s + u.deduped_active_ms, 0);
   const totalSessions = users.reduce((s, u) => s + u.session_count, 0);
@@ -756,13 +777,6 @@ function computeCohortSnapshot(
     0
   );
 
-  // Aggregate visit P50/P90 and first-write across module rows
-  const visitP50s = modReport.rows.filter((r) => r.visit_count > 0).map((r) => r.p50_visit_active_ms);
-  const visitP90s = modReport.rows.filter((r) => r.visit_count > 0).map((r) => r.p90_visit_active_ms);
-  const firstWrites = modReport.rows
-    .map((r) => r.avg_first_write_ms)
-    .filter((v): v is number => v !== null);
-
   return {
     label,
     unique_actors: users.length,
@@ -771,49 +785,56 @@ function computeCohortSnapshot(
     avg_active_ms_per_actor: users.length > 0 ? Math.round(totalDeduped / users.length) : 0,
     avg_active_ms_per_session: totalSessions > 0 ? Math.round(totalDeduped / totalSessions) : 0,
     visit_count: modReport.total_visits,
-    p50_visit_active_ms: computePercentile(visitP50s, 50),
-    p90_visit_active_ms: computePercentile(visitP90s, 90),
+    p50_visit_active_ms: computePercentile(allVisitActiveSamples, 50),
+    p90_visit_active_ms: computePercentile(allVisitActiveSamples, 90),
     write_action_count: writeActions,
     write_error_rate_pct:
       writeActions > 0 ? Number(((writeErrors / writeActions) * 100).toFixed(2)) : 0,
     avg_first_write_ms:
-      firstWrites.length > 0
-        ? Math.round(firstWrites.reduce((s, v) => s + v, 0) / firstWrites.length)
+      allFirstWriteSamples.length > 0
+        ? Math.round(
+            allFirstWriteSamples.reduce((s, v) => s + v, 0) / allFirstWriteSamples.length
+          )
         : null,
     ai_tool_call_count: aiCalls,
     error_count: totalErrors,
   };
 }
 
-export function computeCohortComparison(
-  allRows: AnalyticsEventRow[],
+function filterRowsForCohortSelector(
+  rows: AnalyticsEventRow[],
+  req: CohortCompareRequest,
+  sel: CohortCompareRequest['left']
+): AnalyticsEventRow[] {
+  const start = sel.from_ts_ms ?? req.from_ts_ms;
+  const end = sel.to_ts_ms ?? req.to_ts_ms;
+  return rows.filter((r) => {
+    if (r.event_time_ms < start || r.event_time_ms > end) return false;
+    if (req.dimension === 'time_window') return true;
+    const val = (sel.value || '').toLowerCase();
+    if (!val) return true;
+    if (req.dimension === 'brand') return (r.props_str.brand || '').toLowerCase() === val;
+    if (req.dimension === 'runtime_mode') {
+      return (r.props_str.runtime_mode || '').toLowerCase() === val;
+    }
+    if (req.dimension === 'actor_id') return r.resolved_actor_id.toLowerCase() === val;
+    if (req.dimension === 'release_version') return r.release_version.toLowerCase() === val;
+    return true;
+  });
+}
+
+export function computeCohortComparisonFromSplitRows(
+  leftSourceRows: AnalyticsEventRow[],
+  rightSourceRows: AnalyticsEventRow[],
   req: CohortCompareRequest
 ): CohortCompareResult {
-  const selectRows = (sel: CohortCompareRequest['left']): AnalyticsEventRow[] => {
-    const start = sel.from_ts_ms ?? req.from_ts_ms;
-    const end = sel.to_ts_ms ?? req.to_ts_ms;
-    return allRows.filter((r) => {
-      if (r.event_time_ms < start || r.event_time_ms > end) return false;
-      if (req.dimension === 'time_window') return true;
-      const val = (sel.value || '').toLowerCase();
-      if (!val) return true;
-      if (req.dimension === 'brand') return (r.props_str.brand || '').toLowerCase() === val;
-      if (req.dimension === 'runtime_mode') {
-        return (r.props_str.runtime_mode || '').toLowerCase() === val;
-      }
-      if (req.dimension === 'actor_id') return r.resolved_actor_id.toLowerCase() === val;
-      if (req.dimension === 'release_version') return r.release_version.toLowerCase() === val;
-      return true;
-    });
-  };
-
   const leftLabel = req.left.label || req.left.value || 'Cohort A';
   const rightLabel = req.right.label || req.right.value || 'Cohort B';
 
   const left = computeCohortSnapshot(
     req.project_id,
     leftLabel,
-    selectRows(req.left),
+    filterRowsForCohortSelector(leftSourceRows, req, req.left),
     req.left.from_ts_ms ?? req.from_ts_ms,
     req.left.to_ts_ms ?? req.to_ts_ms,
     req.module_group,
@@ -822,7 +843,7 @@ export function computeCohortComparison(
   const right = computeCohortSnapshot(
     req.project_id,
     rightLabel,
-    selectRows(req.right),
+    filterRowsForCohortSelector(rightSourceRows, req, req.right),
     req.right.from_ts_ms ?? req.from_ts_ms,
     req.right.to_ts_ms ?? req.to_ts_ms,
     req.module_group,
@@ -847,6 +868,13 @@ export function computeCohortComparison(
       avg_first_write_ms_pct: pctDelta(left.avg_first_write_ms, right.avg_first_write_ms),
     },
   };
+}
+
+export function computeCohortComparison(
+  allRows: AnalyticsEventRow[],
+  req: CohortCompareRequest
+): CohortCompareResult {
+  return computeCohortComparisonFromSplitRows(allRows, allRows, req);
 }
 
 export function buildSessionNarrative(params: {

@@ -35,16 +35,15 @@ export const tracker = createTracker({
 tracker.track('submit_order', { plan: 'pro', amount: 99 });
 
 // Track sub-tabs / sub-modules inside a page
-tracker.trackSubView('pricing-discount', 'tier-rules');
+tracker.setSubModule('tier-rules', { tab: 'pricing-discount' });
 
 // Track structured API write mutations
 tracker.trackApiAction({
   method: 'POST',
-  endpoint: '/api/v1/pricing/rules',
-  status: 200,
+  apiPath: '/api/v1/pricing/rules',
+  httpStatus: 200,
   durationMs: 184,
-  moduleKey: 'pricing-discount',
-  success: true,
+  bizSuccess: true,
 });
 
 // Stitch pre-login anonymous behavior after sign-in

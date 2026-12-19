@@ -8,13 +8,14 @@ let appPromise: Promise<Hono> | null = null;
 
 function getApp(): Promise<Hono> {
   if (!appPromise) {
-    const authOptions = parseAuthOptionsFromEnv(process.env);
-    appPromise = createStorageFromEnv({
-      SERVICE_NAME: 'prooftrace-vercel',
-      ...process.env,
-      DEPLOY_MODE: 'serverless',
-      QUEUE_DRIVER: process.env.QUEUE_DRIVER ?? 'direct',
-    }).then((storage) => {
+    appPromise = (async () => {
+      const authOptions = parseAuthOptionsFromEnv(process.env);
+      const storage = await createStorageFromEnv({
+        SERVICE_NAME: 'prooftrace-vercel',
+        ...process.env,
+        DEPLOY_MODE: 'serverless',
+        QUEUE_DRIVER: process.env.QUEUE_DRIVER ?? 'direct',
+      });
       const rootApp = new Hono();
       const gateway = createIngestGatewayApp({
         storage,
@@ -30,14 +31,22 @@ function getApp(): Promise<Hono> {
       rootApp.route('/', gateway.app);
       rootApp.route('/', consoleApp);
       return rootApp;
+    })().catch((err) => {
+      // Never poison cold-start promise cache on transient startup failure
+      appPromise = null;
+      throw err;
     });
   }
   return appPromise;
 }
 
-const fetchHandler = async (req: Request): Promise<Response> => {
+const fetchHandler = async (
+  req: Request,
+  env?: unknown,
+  executionCtx?: { waitUntil: (promise: Promise<unknown>) => void }
+): Promise<Response> => {
   const app = await getApp();
-  return app.fetch(req);
+  return app.fetch(req, env as Record<string, unknown> | undefined, executionCtx as never);
 };
 
 export const GET = fetchHandler;

@@ -9,6 +9,7 @@ import {
   type StorageRuntime,
 } from '@prooftrace/storage';
 import { createIngestGatewayApp } from '../src/app.js';
+import { HybridRateLimiter } from '../src/rate-limit.js';
 
 describe('@prooftrace/ingest-gateway', () => {
   let tmpDir: string;
@@ -187,9 +188,44 @@ describe('@prooftrace/ingest-gateway', () => {
       gw.setDraining(true);
       expect((await gw.app.request('/healthz')).status).toBe(200);
       expect((await gw.app.request('/readyz')).status).toBe(503);
+
+      // High-cardinality arbitrary sdk.version values are collapsed to 'other' in Prometheus metrics
+      gw.metrics.recordEventsAccepted('proj_demo', 1, '0.3.0');
+      gw.metrics.recordEventsAccepted('proj_demo', 1, 'spoofed-random-999999-abc');
+      const promText = gw.metrics.renderPrometheus();
+      expect(promText).toContain('sdk_version="0.3.0"');
+      expect(promText).toContain('sdk_version="other"');
+      expect(promText).not.toContain('spoofed-random-999999-abc');
     } finally {
       storage.controlPlane.getProjectByApiKey = origLookup;
     }
+  });
+
+  it('uses distributed rate limit backend and gracefully falls back to local bucket on transient error', async () => {
+    let calls = 0;
+    let shouldThrow = false;
+    const fallbacks: unknown[] = [];
+    const limiter = new HybridRateLimiter(
+      {
+        async consumeRateLimit(_key, cost, _rate, burst) {
+          calls++;
+          if (shouldThrow) throw new Error('redis connection reset');
+          return cost <= burst;
+        },
+      },
+      (err) => fallbacks.push(err)
+    );
+
+    expect(await limiter.consume('proj:p1', 10, 100, 100)).toBe(true);
+    expect(calls).toBe(1);
+
+    shouldThrow = true;
+    // Falls back seamlessly to local TokenBucketLimiter without throwing
+    expect(await limiter.consume('proj:p1', 5, 10, 10)).toBe(true);
+    expect(await limiter.consume('proj:p1', 6, 10, 10)).toBe(false);
+    expect(fallbacks.length).toBe(1);
+    // Subsequent call during 5s circuit-breaker window avoids hitting failing Redis again
+    expect(calls).toBe(2);
   });
 
   it('serves remote replay sampling config via GET /v1/config and reflects updates on /v1/e and /v1/r', async () => {

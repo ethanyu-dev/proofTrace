@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 const PORT = Number(process.env.PORT ?? 8080);
 const HOST = process.env.HOST ?? '::';
@@ -10,8 +12,22 @@ const CONSOLE_API_URL = (process.env.CONSOLE_API_URL ?? '').replace(/\/+$/, '');
 const INGEST_GATEWAY_URL = (process.env.INGEST_GATEWAY_URL ?? CONSOLE_API_URL).replace(/\/+$/, '');
 const UPSTREAM_TIMEOUT_MS = Number(process.env.PROXY_TIMEOUT_MS ?? 30_000);
 const SLOW_PROXY_MS = Number(process.env.SLOW_PROXY_MS ?? 1_500);
+const MAX_PROXY_BODY_BYTES = Number(process.env.MAX_PROXY_BODY_BYTES ?? 5 * 1024 * 1024);
 const ALLOW_PUBLIC_METRICS = process.env.ALLOW_PUBLIC_METRICS === '1';
 const METRICS_BEARER_TOKEN = (process.env.METRICS_BEARER_TOKEN ?? '').trim();
+const DRAIN_DELAY_MS = Number(
+  process.env.SHUTDOWN_DRAIN_DELAY_MS ?? (process.env.NODE_ENV === 'production' ? 3_000 : 0)
+);
+
+let draining = false;
+
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self' https: http:; frame-src 'self' blob: data:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'",
+};
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -55,12 +71,38 @@ function isMetricsAllowed(req) {
   return ALLOW_PUBLIC_METRICS;
 }
 
-function readBody(req) {
+class BodyTooLargeError extends Error {
+  constructor(limit) {
+    super(`Request body exceeds ${limit} byte proxy limit`);
+  }
+}
+
+function readBody(req, maxBytes = MAX_PROXY_BODY_BYTES) {
   return new Promise((resolve, reject) => {
+    const contentLen = Number(req.headers['content-length'] || 0);
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      reject(new BodyTooLargeError(maxBytes));
+      return;
+    }
     const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    let total = 0;
+    let aborted = false;
+    req.on('data', (c) => {
+      if (aborted) return;
+      total += c.byteLength;
+      if (total > maxBytes) {
+        aborted = true;
+        reject(new BodyTooLargeError(maxBytes));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (!aborted) resolve(Buffer.concat(chunks));
+    });
+    req.on('error', (err) => {
+      if (!aborted) reject(err);
+    });
   });
 }
 
@@ -99,7 +141,25 @@ async function proxyRequest(req, res, targetBase) {
   }
 
   const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
-  const body = hasBody ? await readBody(req) : undefined;
+  let body;
+  if (hasBody) {
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        res.writeHead(413, { 'Content-Type': 'application/json', 'x-request-id': requestId });
+        res.end(JSON.stringify({ error: err.message, request_id: requestId }));
+        return;
+      }
+      throw err;
+    }
+  }
+
+  const abortController = new AbortController();
+  const timeoutId = setTimeout(() => abortController.abort(new Error('Proxy timeout')), UPSTREAM_TIMEOUT_MS);
+  res.on('close', () => {
+    if (!res.writableEnded) abortController.abort();
+  });
 
   try {
     const upstream = await fetch(targetUrl, {
@@ -107,7 +167,7 @@ async function proxyRequest(req, res, targetBase) {
       headers,
       body,
       redirect: 'manual',
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      signal: abortController.signal,
     });
 
     const outHeaders = {};
@@ -132,10 +192,18 @@ async function proxyRequest(req, res, targetBase) {
     }
     outHeaders['x-request-id'] = outHeaders['x-request-id'] || requestId;
 
-    const buf = Buffer.from(await upstream.arrayBuffer());
-    outHeaders['content-length'] = String(buf.byteLength);
     res.writeHead(upstream.status, outHeaders);
-    res.end(buf);
+    if (
+      upstream.body &&
+      req.method !== 'HEAD' &&
+      upstream.status !== 204 &&
+      upstream.status !== 304
+    ) {
+      // Stream upstream responses directly (supports SSE/MCP streaming and avoids buffering large replay blobs)
+      await pipeline(Readable.fromWeb(upstream.body), res);
+    } else {
+      res.end();
+    }
 
     const durMs = Number((performance.now() - start).toFixed(2));
     if (upstream.status >= 500) {
@@ -156,8 +224,14 @@ async function proxyRequest(req, res, targetBase) {
       });
     }
   } catch (err) {
+    const code = err && typeof err === 'object' ? err.code : undefined;
+    if (code === 'ERR_STREAM_PREMATURE_CLOSE' || (res.destroyed && res.headersSent)) {
+      return;
+    }
     const durMs = Number((performance.now() - start).toFixed(2));
-    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    const isTimeout =
+      err instanceof Error &&
+      (err.name === 'TimeoutError' || err.name === 'AbortError' || err.message === 'Proxy timeout');
     logJson('error', isTimeout ? 'Upstream proxy timeout' : 'Upstream proxy error', {
       request_id: requestId,
       method: req.method,
@@ -165,13 +239,22 @@ async function proxyRequest(req, res, targetBase) {
       duration_ms: durMs,
       error: err instanceof Error ? err.message : String(err),
     });
-    res.writeHead(isTimeout ? 504 : 502, { 'Content-Type': 'application/json', 'x-request-id': requestId });
-    res.end(
-      JSON.stringify({
-        error: isTimeout ? 'Upstream gateway timeout' : 'Upstream proxy error',
-        request_id: requestId,
-      })
-    );
+    if (!res.headersSent) {
+      res.writeHead(isTimeout ? 504 : 502, {
+        'Content-Type': 'application/json',
+        'x-request-id': requestId,
+      });
+      res.end(
+        JSON.stringify({
+          error: isTimeout ? 'Upstream gateway timeout' : 'Upstream proxy error',
+          request_id: requestId,
+        })
+      );
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
@@ -179,6 +262,7 @@ async function serveFile(res, filePath, cacheControl) {
   const data = await fs.readFile(filePath);
   const ext = path.extname(filePath).toLowerCase();
   res.writeHead(200, {
+    ...SECURITY_HEADERS,
     'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
     'Cache-Control': cacheControl,
     'Content-Length': String(data.byteLength),
@@ -195,6 +279,17 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (urlPath === '/readyz') {
+    if (draining) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'draining', ready: false }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ready', ready: true }));
+    return;
+  }
+
   if (urlPath === '/runtime-config.js') {
     const cfg = {
       demoSiteUrl: process.env.PUBLIC_DEMO_URL ?? '',
@@ -204,6 +299,7 @@ const server = http.createServer(async (req, res) => {
     };
     const js = `window.__PROOFTRACE_CONFIG__ = ${JSON.stringify(cfg)};\n`;
     res.writeHead(200, {
+      ...SECURITY_HEADERS,
       'Content-Type': 'application/javascript; charset=utf-8',
       'Cache-Control': 'no-store',
     });
@@ -239,7 +335,8 @@ const server = http.createServer(async (req, res) => {
   // Static SPA file serving with safe path resolution
   const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
   const candidate = path.resolve(DIST_DIR, rel);
-  if (candidate.startsWith(DIST_DIR)) {
+  const distPrefix = DIST_DIR.endsWith(path.sep) ? DIST_DIR : `${DIST_DIR}${path.sep}`;
+  if (candidate === DIST_DIR || candidate.startsWith(distPrefix)) {
     try {
       const st = await fs.stat(candidate);
       if (st.isFile()) {
@@ -270,10 +367,21 @@ server.listen(PORT, HOST, () => {
   });
 });
 
+let shuttingDown = false;
 const shutdown = (signal) => {
-  logJson('info', 'static-server shutting down', { signal });
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(1), 8_000).unref();
+  if (shuttingDown) return;
+  shuttingDown = true;
+  draining = true;
+  logJson('info', 'static-server shutting down', { signal, drain_delay_ms: DRAIN_DELAY_MS });
+  const closeNow = () => {
+    server.close(() => process.exit(0));
+  };
+  if (DRAIN_DELAY_MS > 0) {
+    setTimeout(closeNow, DRAIN_DELAY_MS).unref();
+  } else {
+    closeNow();
+  }
+  setTimeout(() => process.exit(1), Math.max(8_000, DRAIN_DELAY_MS + 8_000)).unref();
 };
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));

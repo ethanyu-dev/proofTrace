@@ -28,6 +28,8 @@ export type RouteResolverFn = (
 
 export interface LifecyclePluginConfig {
   enabled?: boolean;
+  /** Set false when a framework adapter (e.g. Next.js App Router) drives pageviews via `trackPageview()`. Default true. */
+  autoTrackPageviews?: boolean;
   idleTimeoutMs?: number; // default 60_000
   minRedirectMs?: number; // default 100
   heartbeatIntervalMs?: number; // default 30_000; set 0 to disable periodic active slices
@@ -236,6 +238,7 @@ export interface TrackerPlugin {
   setup(kernel: TrackerKernel): void;
   teardown?(): void;
   onReset?(): void;
+  onSessionRotated?(): void;
   onFlush?(useBeacon?: boolean): void | Promise<void>;
 }
 

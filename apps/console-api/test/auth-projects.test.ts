@@ -6,6 +6,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createStorageFromEnv, type StorageRuntime } from '@prooftrace/storage';
 import { createIngestGatewayApp } from '@prooftrace/ingest-gateway';
 import { createConsoleApiApp } from '../src/app.js';
+import { AuthService, parseAuthOptionsFromEnv } from '../src/auth.js';
+import { StructuredLogger } from '@prooftrace/storage';
 
 function extractCookies(res: Response): Record<string, string> {
   const out: Record<string, string> = {};
@@ -544,5 +546,89 @@ describe('@prooftrace/console-api Feishu SSO, user projects, invites, and scoped
         })
       ).status
     ).toBe(200);
+  });
+
+  it('enforces production fail-closed auth, blocks proxy header spoofing, validates MCP batches, and routes stdio logs to stderr', async () => {
+    // 1. Production fail-closed auth unless ALLOW_INSECURE_OPEN_AUTH=1
+    expect(() => parseAuthOptionsFromEnv({ NODE_ENV: 'production' })).toThrow(
+      /Refusing to start in production without authentication/
+    );
+    expect(() =>
+      parseAuthOptionsFromEnv({ NODE_ENV: 'production', ALLOW_INSECURE_OPEN_AUTH: '1' })
+    ).not.toThrow();
+
+    // 2. Proxy header spoofing ignored when trustProxy is false
+    const untrustedAuth = new AuthService(storage, {
+      localAdminToken: 'secret_tok',
+      trustProxy: false,
+    });
+    const fakeReq = new Request('http://internal.console:4000/api/auth/me', {
+      headers: {
+        'x-forwarded-proto': 'https',
+        'x-forwarded-host': 'evil.attacker.com',
+      },
+    });
+    const mockCtx = {
+      req: {
+        url: fakeReq.url,
+        header: (name: string) => fakeReq.headers.get(name) ?? undefined,
+      },
+    } as never;
+    expect(untrustedAuth.resolvePublicOrigin(mockCtx)).toBe('http://internal.console:4000');
+
+    // 3. MCP invalid request (missing method) & oversized batch return JSON-RPC -32600
+    const charlieLogin = await feishuLogin('code_charlie_admin');
+    const invalidMcpRes = await app.request('http://console.test/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        cookie: charlieLogin.sessionCookie,
+        origin: 'http://console.test',
+        'x-csrf-token': charlieLogin.csrf,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 99 }),
+    });
+    expect(invalidMcpRes.status).toBe(200);
+    const invalidMcpJson = (await invalidMcpRes.json()) as { error?: { code: number } };
+    expect(invalidMcpJson.error?.code).toBe(-32600);
+
+    const bigBatchRes = await app.request('http://console.test/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        cookie: charlieLogin.sessionCookie,
+        origin: 'http://console.test',
+        'x-csrf-token': charlieLogin.csrf,
+      },
+      body: JSON.stringify(Array.from({ length: 25 }, (_, i) => ({ jsonrpc: '2.0', id: i, method: 'ping' }))),
+    });
+    expect(bigBatchRes.status).toBe(400);
+
+    // 4. StructuredLogger stderrOnly keeps stdout pristine for MCP stdio framing
+    const stdoutWrites: string[] = [];
+    const stderrWrites: string[] = [];
+    const origOut = process.stdout.write.bind(process.stdout);
+    const origErr = process.stderr.write.bind(process.stderr);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      stdoutWrites.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write;
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrWrites.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const stdioLogger = new StructuredLogger({
+        service: 'mcp-stdio-test',
+        level: 'info',
+        stderrOnly: true,
+      });
+      stdioLogger.info('stdio must stay clean');
+    } finally {
+      process.stdout.write = origOut;
+      process.stderr.write = origErr;
+    }
+    expect(stdoutWrites.length).toBe(0);
+    expect(stderrWrites.some((l) => l.includes('stdio must stay clean'))).toBe(true);
   });
 });

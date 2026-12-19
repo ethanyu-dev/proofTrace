@@ -97,6 +97,10 @@ async function main() {
   });
 
   let shuttingDown = false;
+  const drainDelayMs = Number(
+    process.env.SHUTDOWN_DRAIN_DELAY_MS ??
+      (process.env.NODE_ENV === 'production' && process.env.DEPLOY_MODE !== 'serverless' ? 3_000 : 0)
+  );
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -106,13 +110,20 @@ async function main() {
       clearInterval(alertTimer);
       alertTimer = null;
     }
-    logger.info('console-api shutting down gracefully', { signal });
+    logger.info('console-api shutting down gracefully', {
+      signal,
+      drain_delay_ms: drainDelayMs,
+    });
 
     const forceTimer = setTimeout(() => {
       logger.error('console-api forced shutdown after timeout');
       process.exit(1);
-    }, 10_000);
+    }, Math.max(10_000, drainDelayMs + 10_000));
     forceTimer.unref();
+
+    if (drainDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, drainDelayMs));
+    }
 
     await new Promise<void>((resolve) => {
       server.close(() => resolve());

@@ -7,6 +7,8 @@ import type {
   DirectoryUser,
   FunnelRequest,
   FunnelResult,
+  FunnelStepSessionsRequest,
+  FunnelStepSessionsResult,
   ModuleUsageReport,
   OverviewMetrics,
   ProjectConfig,
@@ -20,6 +22,7 @@ import type {
   ReplayChunkMeta,
   ReplayMode,
   SessionNarrativeResult,
+  SessionSortBy,
   SessionSummary,
   TimelineEvent,
   UserActivitySummary,
@@ -37,20 +40,45 @@ export function setApiCsrfToken(token: string): void {
 export class ApiError extends Error {
   constructor(
     public readonly status: number,
-    message: string
+    message: string,
+    public readonly code?: string
   ) {
     super(message);
     this.name = 'ApiError';
   }
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+let csrfRefreshInFlight: Promise<string> | null = null;
+
+async function refreshCsrfTokenFromServer(): Promise<string> {
+  if (!csrfRefreshInFlight) {
+    csrfRefreshInFlight = fetch(`${API_BASE}/api/auth/me`, {
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+    })
+      .then(async (res) => {
+        if (!res.ok) return '';
+        const data = (await res.json().catch(() => null)) as { user?: { csrf?: string } | null } | null;
+        const nextCsrf = data?.user?.csrf ?? '';
+        if (nextCsrf) currentCsrfToken = nextCsrf;
+        return nextCsrf;
+      })
+      .catch(() => '')
+      .finally(() => {
+        csrfRefreshInFlight = null;
+      });
+  }
+  return csrfRefreshInFlight;
+}
+
+async function requestJson<T>(path: string, init?: RequestInit, retriedCsrf = false): Promise<T> {
   const method = (init?.method || 'GET').toUpperCase();
+  const isMutating = !['GET', 'HEAD', 'OPTIONS'].includes(method);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((init?.headers as Record<string, string> | undefined) ?? {}),
   };
-  if (currentCsrfToken && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+  if (currentCsrfToken && isMutating) {
     headers['X-CSRF-Token'] = currentCsrfToken;
   }
 
@@ -62,13 +90,25 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     let msg = text.slice(0, 200);
+    let code: string | undefined;
     try {
-      const parsed = JSON.parse(text) as { error?: string };
+      const parsed = JSON.parse(text) as { error?: string; code?: string };
       if (parsed?.error) msg = parsed.error;
+      if (parsed?.code) code = parsed.code;
     } catch {
       // keep raw text
     }
-    throw new ApiError(res.status, msg || `API ${res.status}`);
+
+    // Multi-tab session recovery: if another tab rotated the session cookie and invalidated our
+    // in-memory CSRF token, refresh /api/auth/me once and replay the request seamlessly.
+    if (res.status === 403 && code === 'CSRF_INVALID' && isMutating && !retriedCsrf) {
+      const refreshed = await refreshCsrfTokenFromServer();
+      if (refreshed) {
+        return requestJson<T>(path, init, true);
+      }
+    }
+
+    throw new ApiError(res.status, msg || `API ${res.status}`, code);
   }
   return res.json() as Promise<T>;
 }
@@ -79,6 +119,7 @@ export interface ReplayStreamResponse {
   available_tabs: string[];
   total_chunks: number;
   loaded_chunks: number;
+  truncated?: boolean;
   keyframe_chunk_index: number;
   start_client_ts: number;
   end_client_ts: number;
@@ -101,6 +142,7 @@ export interface SchemaResponse {
 }
 
 export interface AgentCatalogResponse extends ProjectSemanticCatalog {
+  sql_engine?: 'clickhouse' | 'sqlite';
   sql_tables: Array<{
     table: string;
     description: string;
@@ -257,7 +299,12 @@ export const consoleApi = {
     projectId: string;
     hours?: number;
     limit?: number;
+    offset?: number;
     eventName?: string;
+    urlPath?: string;
+    brand?: string;
+    runtimeMode?: string;
+    sortBy?: SessionSortBy;
     hasErrors?: boolean;
     hasReplay?: boolean;
     q?: string;
@@ -265,11 +312,21 @@ export const consoleApi = {
     const sp = new URLSearchParams({ projectId: params.projectId });
     if (params.hours) sp.set('hours', String(params.hours));
     if (params.limit) sp.set('limit', String(params.limit));
+    if (params.offset) sp.set('offset', String(params.offset));
     if (params.eventName) sp.set('eventName', params.eventName);
+    if (params.urlPath) sp.set('urlPath', params.urlPath);
+    if (params.brand) sp.set('brand', params.brand);
+    if (params.runtimeMode) sp.set('runtimeMode', params.runtimeMode);
+    if (params.sortBy && params.sortBy !== 'recent') sp.set('sortBy', params.sortBy);
     if (params.hasErrors) sp.set('hasErrors', '1');
     if (params.hasReplay) sp.set('hasReplay', '1');
     if (params.q) sp.set('q', params.q);
-    return requestJson<{ sessions: SessionSummary[] }>(`/api/sessions?${sp.toString()}`);
+    return requestJson<{
+      sessions: SessionSummary[];
+      has_more?: boolean;
+      limit?: number;
+      offset?: number;
+    }>(`/api/sessions?${sp.toString()}`);
   },
   getSessionTimeline: (projectId: string, sessionId: string) =>
     requestJson<{
@@ -293,6 +350,11 @@ export const consoleApi = {
   },
   runFunnel: (payload: FunnelRequest) =>
     requestJson<FunnelResult>('/api/funnel', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getFunnelStepSessions: (payload: FunnelStepSessionsRequest) =>
+    requestJson<FunnelStepSessionsResult>('/api/funnel/sessions', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

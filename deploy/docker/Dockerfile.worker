@@ -24,11 +24,18 @@ COPY apps/ingest-worker apps/ingest-worker
 
 RUN pnpm --filter @prooftrace/protocol build \
  && pnpm --filter @prooftrace/storage build \
- && pnpm --filter @prooftrace/ingest-worker build
+ && pnpm --filter @prooftrace/ingest-worker build \
+ && CI=true pnpm install --prod --offline --frozen-lockfile --ignore-scripts --filter . --filter @prooftrace/ingest-worker... \
+ && rm -rf packages/protocol/src packages/protocol/test \
+           packages/storage/test \
+           apps/ingest-worker/src apps/ingest-worker/test
 
 FROM node:26-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
-COPY --from=builder /app ./
+COPY --from=builder --chown=node:node /app ./
 
+USER node
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.WORKER_METRICS_PORT || 4002) + '/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 CMD ["node", "apps/ingest-worker/dist/index.js"]

@@ -10,14 +10,24 @@ function getApp(): Promise<Hono> {
       ...process.env,
       DEPLOY_MODE: 'serverless',
       QUEUE_DRIVER: process.env.QUEUE_DRIVER ?? 'direct',
-    }).then((storage) => createIngestGatewayApp({ storage }).app);
+    })
+      .then((storage) => createIngestGatewayApp({ storage }).app)
+      .catch((err) => {
+        // Never cache rejected cold-start initialization promises
+        appPromise = null;
+        throw err;
+      });
   }
   return appPromise;
 }
 
-const fetchHandler = async (req: Request): Promise<Response> => {
+const fetchHandler = async (
+  req: Request,
+  env?: unknown,
+  executionCtx?: { waitUntil: (promise: Promise<unknown>) => void }
+): Promise<Response> => {
   const app = await getApp();
-  return app.fetch(req);
+  return app.fetch(req, env as Record<string, unknown> | undefined, executionCtx as never);
 };
 
 export const GET = fetchHandler;

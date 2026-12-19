@@ -89,17 +89,36 @@ export function acquireSingletonTracker(config: TrackerConfig): {
 }
 
 /**
- * Parses `data-pt-event`, `data-pt-props`, and `data-pt-prop-*` attributes from a clicked DOM element.
+ * Parses `data-pt-event`, `data-pt-props`, and `data-pt-prop-*` attributes from a clicked DOM element
+ * (including elements inside ShadowDOM trees when `composedPath` is supplied).
  */
-export function parseDeclarativeClickTarget(target: EventTarget | null): {
+export function parseDeclarativeClickTarget(
+  target: EventTarget | null,
+  composedPath?: EventTarget[]
+): {
   eventName: string;
   props?: Record<string, unknown>;
   flush: boolean;
 } | null {
-  if (!target || typeof Element === 'undefined' || !(target instanceof Element)) {
-    return null;
+  let el: Element | null = null;
+  if (Array.isArray(composedPath) && composedPath.length > 0) {
+    for (const node of composedPath) {
+      if (
+        node &&
+        typeof node === 'object' &&
+        'nodeType' in node &&
+        (node as { nodeType?: number }).nodeType === 1 &&
+        typeof (node as Element).getAttribute === 'function' &&
+        (node as Element).hasAttribute?.('data-pt-event')
+      ) {
+        el = node as Element;
+        break;
+      }
+    }
   }
-  const el = target.closest('[data-pt-event]');
+  if (!el && target && typeof Element !== 'undefined' && target instanceof Element) {
+    el = target.closest('[data-pt-event]');
+  }
   if (!el) return null;
 
   const eventName = el.getAttribute('data-pt-event')?.trim() ?? '';

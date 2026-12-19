@@ -1,6 +1,6 @@
 services:
   clickhouse:
-    image: clickhouse/clickhouse-server:latest
+    image: clickhouse/clickhouse-server:24.8-alpine
     ports:
       - "8123:8123"
       - "9002:9000"
@@ -18,13 +18,18 @@ services:
       - ch_data:/var/lib/clickhouse
 
   postgres:
-    image: postgres:19-alpine
+    image: postgres:17-alpine
     ports:
       - "5432:5432"
     environment:
       POSTGRES_DB: prooftrace
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d prooftrace"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     volumes:
       - ../../packages/storage/src/migrations/postgres.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
       - pg_data:/var/lib/postgresql/data
@@ -34,11 +39,16 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     volumes:
       - redis_data:/data
 
   minio:
-    image: minio/minio:latest
+    image: minio/minio:RELEASE.2025-02-18T16-25-55Z
     command: server /data --console-address ":9001"
     ports:
       - "9000:9000"
@@ -46,13 +56,19 @@ services:
     environment:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     volumes:
       - minio_data:/data
 
   minio-init:
-    image: minio/mc:latest
+    image: minio/mc:RELEASE.2025-02-15T10-36-16Z
     depends_on:
-      - minio
+      minio:
+        condition: service_healthy
     entrypoint: >
       /bin/sh -c "
       until mc alias set local http://minio:9000 minioadmin minioadmin; do sleep 2; done;
@@ -78,13 +94,23 @@ services:
       S3_ENDPOINT: http://minio:9000
       S3_BUCKET: prooftrace-replays
       S3_REGION: us-east-1
+      S3_FORCE_PATH_STYLE: "1"
       S3_ACCESS_KEY_ID: minioadmin
       S3_SECRET_ACCESS_KEY: minioadmin
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4001/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     depends_on:
-      - clickhouse
-      - postgres
-      - redis
-      - minio-init
+      clickhouse:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
   ingest-worker:
     build:
@@ -102,14 +128,17 @@ services:
       BATCH_FLUSH_MS: "1500"
       WORKER_METRICS_PORT: "4002"
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4002/healthz"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4002/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
       timeout: 5s
       retries: 3
     depends_on:
-      - clickhouse
-      - postgres
-      - redis
+      clickhouse:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   console-api:
     build:
@@ -121,20 +150,33 @@ services:
     environment:
       PORT: "4000"
       UNIFIED_MODE: "0"
+      ALLOW_INSECURE_OPEN_AUTH: "1"
       STORAGE_DRIVER: clickhouse
-      QUEUE_DRIVER: direct
+      QUEUE_DRIVER: redis
       BLOB_DRIVER: s3
       CLICKHOUSE_URL: http://clickhouse:8123
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/prooftrace
+      REDIS_URL: redis://redis:6379
       S3_ENDPOINT: http://minio:9000
       S3_BUCKET: prooftrace-replays
       S3_REGION: us-east-1
+      S3_FORCE_PATH_STYLE: "1"
       S3_ACCESS_KEY_ID: minioadmin
       S3_SECRET_ACCESS_KEY: minioadmin
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     depends_on:
-      - clickhouse
-      - postgres
-      - minio-init
+      clickhouse:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
   web-console:
     build:
@@ -146,9 +188,16 @@ services:
       PORT: "8080"
       CONSOLE_API_URL: http://console-api:4000
       INGEST_GATEWAY_URL: http://ingest-gateway:4001
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     depends_on:
-      - console-api
-      - ingest-gateway
+      console-api:
+        condition: service_healthy
+      ingest-gateway:
+        condition: service_healthy
 
 volumes:
   ch_data:

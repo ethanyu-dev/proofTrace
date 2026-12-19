@@ -1,13 +1,34 @@
 import React, { useEffect, useState } from 'react';
 import {
-  ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, ChevronRight, Clock, Code2,
-  FileText, LayoutTemplate, MousePointer2, Play, Plus, Trash2, UserCheck,
+  ArrowDown, ArrowRight, ArrowUp, Bookmark, Check, ChevronDown, ChevronRight, Clock, Code2,
+  FileText, LayoutTemplate, Link2, MousePointer2, Play, Plus, Trash2, UserCheck,
 } from 'lucide-react';
-import type { FunnelRequest, FunnelResult, FunnelStepInput, SessionSummary } from '@prooftrace/protocol';
+import type {
+  FunnelRequest,
+  FunnelResult,
+  FunnelStepInput,
+  FunnelStepOutcome,
+  FunnelStepSessionsResult,
+  SessionSummary,
+} from '@prooftrace/protocol';
 import { consoleApi, type SchemaResponse } from './api';
 import {
-  buildFunnelRequest, dropCount, largestDrop, MAX_STEPS, stepDescription, templateDraft, templates,
-  validateDraft, windows, type FunnelDraft,
+  buildFunnelRequest,
+  decodeFunnelDraftParam,
+  deleteSavedFunnel,
+  dropCount,
+  encodeFunnelDraftParam,
+  largestDrop,
+  loadSavedFunnels,
+  MAX_STEPS,
+  saveNamedFunnel,
+  stepDescription,
+  templateDraft,
+  templates,
+  validateDraft,
+  windows,
+  type FunnelDraft,
+  type SavedFunnelItem,
 } from './funnel';
 import { AnalysisIntro, type IntroNavigation } from './AnalysisIntro';
 import { FunnelTemplates } from './FunnelTemplates';
@@ -35,6 +56,15 @@ const stepTypes = {
   custom: { icon: MousePointer2, name: '自定义事件' },
   '$identify': { icon: UserCheck, name: '绑定身份' },
 };
+
+function readInitialDraftFromUrl(fallback: FunnelDraft): FunnelDraft {
+  try {
+    const param = new URLSearchParams(window.location.search).get('f');
+    return decodeFunnelDraftParam(param) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 function StepEditor({ step, index, names, update, move, count, remove, close }: {
   step: FunnelStepInput;
@@ -110,16 +140,26 @@ export function FunnelView({
   projectId, schema, refreshVersion = 0, onAuthExpired, intro, ...links
 }: FunnelProps) {
   const defaultTemplate = projectId === 'proj_demo' ? templates.checkout : templates.login;
-  const [draft, setDraft] = useState<FunnelDraft>(() => templateDraft(defaultTemplate));
+  const [draft, setDraft] = useState<FunnelDraft>(() =>
+    readInitialDraftFromUrl(templateDraft(defaultTemplate))
+  );
   const [choosing, setChoosing] = useState(false);
   const [stepsOpen, setStepsOpen] = useState(false);
   const [editing, setEditing] = useState<number | null>(null);
-  const [customWindow, setCustomWindow] = useState(false);
+  const [customWindow, setCustomWindow] = useState(
+    () => !windows.has(Number(draft.seconds))
+  );
   const [submitted, setSubmitted] = useState<FunnelDraft>(draft);
   const [snapshot, setReport] = useState<Report | null>(null);
   const report = snapshot?.version === refreshVersion ? snapshot : null;
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [savedFunnels, setSavedFunnels] = useState<SavedFunnelItem[]>(() =>
+    loadSavedFunnels(projectId)
+  );
+  const [savingOpen, setSavingOpen] = useState(false);
+  const [saveName, setSaveName] = useState('');
+
   const { steps, days, seconds } = draft;
   const names = schema?.project_id === projectId ? schema.events.map(e => e.event_name) : null;
   const template = Object.values(templates).find(t => steps === t.steps);
@@ -127,6 +167,10 @@ export function FunnelView({
     s.event_name?.trim() && !names.includes(s.event_name.trim()));
   const invalid = validateDraft(draft);
   const dirty = report && JSON.stringify(draft) !== JSON.stringify(report.draft);
+
+  useEffect(() => {
+    setSavedFunnels(loadSavedFunnels(projectId));
+  }, [projectId]);
 
   useEffect(() => {
     let active = true;
@@ -154,6 +198,13 @@ export function FunnelView({
     setStepsOpen(false);
     setSubmitted({ ...draft });
     intro?.onNavigate(2);
+  };
+
+  const handleSaveFunnel = () => {
+    if (invalid || !saveName.trim()) return;
+    setSavedFunnels(saveNamedFunnel(projectId, saveName, draft));
+    setSaveName('');
+    setSavingOpen(false);
   };
 
   return (
@@ -190,6 +241,39 @@ export function FunnelView({
             <LayoutTemplate size={14} />业务模板<ChevronDown size={13} />
           </button>
         </div>
+
+        {savedFunnels.length > 0 && (
+          <div className="fn-saved-bar">
+            <span className="fn-saved-label">已存漏斗</span>
+            <div className="fn-actions">
+              {savedFunnels.map((item) => (
+                <span key={item.id} className="fn-saved-chip">
+                  <button
+                    type="button"
+                    className="fn-saved-load"
+                    onClick={() => {
+                      setDraft(item.draft);
+                      setCustomWindow(!windows.has(Number(item.draft.seconds)));
+                      setEditing(null);
+                      setSubmitted(item.draft);
+                    }}
+                  >
+                    {item.name}
+                  </button>
+                  <button
+                    type="button"
+                    className="fn-saved-del"
+                    aria-label={`删除已存漏斗 ${item.name}`}
+                    onClick={() => setSavedFunnels(deleteSavedFunnel(projectId, item.id))}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
         <ol className="fn-steps">
           {steps.map((step, i) => {
             const { icon: Icon, name } = stepTypes[step.event_type as keyof typeof stepTypes];
@@ -260,6 +344,44 @@ export function FunnelView({
           <button className="g-btn g-btn-primary fn-wide" disabled={loading || !!invalid}>
             <Play size={13} />{loading ? '分析中…' : '运行分析'}
           </button>
+          <div className="fn-wide fn-actions">
+            {savingOpen ? (
+              <>
+                <input
+                  className="g-input"
+                  style={{ flex: 1 }}
+                  placeholder="漏斗名称，如：支付核心路径"
+                  maxLength={64}
+                  value={saveName}
+                  onChange={(e) => setSaveName(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="g-btn g-btn-sm"
+                  disabled={!saveName.trim() || !!invalid}
+                  onClick={handleSaveFunnel}
+                >
+                  保存
+                </button>
+                <button
+                  type="button"
+                  className="g-btn g-btn-sm g-btn-ghost"
+                  onClick={() => { setSavingOpen(false); setSaveName(''); }}
+                >
+                  取消
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="g-btn g-btn-ghost g-btn-sm"
+                disabled={!!invalid}
+                onClick={() => setSavingOpen(true)}
+              >
+                <Bookmark size={13} />保存当前漏斗
+              </button>
+            )}
+          </div>
         </div>
       </form>
       <div className="fn-output" aria-busy={loading}>
@@ -288,16 +410,35 @@ export function FunnelView({
 
 type InspectionProps = Pick<FunnelProps, 'onInspectActor' | 'onInspectSession' | 'onAuthExpired'>;
 
-function RelatedSessions({ projectId, days, eventName, onInspectActor, onInspectSession, onAuthExpired }:
-  InspectionProps & { projectId: string; days: number; eventName: string }) {
-  const [sessions, setSessions] = useState<SessionSummary[] | null>(null);
+function StepSessionsPanel({
+  request,
+  stepIndex,
+  hasLosses,
+  onInspectActor,
+  onInspectSession,
+  onAuthExpired,
+}: InspectionProps & {
+  request: FunnelRequest;
+  stepIndex: number; // 1-based
+  hasLosses: boolean;
+}) {
+  const canInspectDropped = stepIndex >= 2;
+  const defaultOutcome: FunnelStepOutcome = canInspectDropped && hasLosses ? 'dropped' : 'converted';
+  const [outcome, setOutcome] = useState<FunnelStepOutcome>(defaultOutcome);
+  const [data, setData] = useState<FunnelStepSessionsResult | null>(null);
   const [status, setStatus] = useState<'idle' | 'loading' | 'error'>('idle');
 
-  async function load() {
+  async function load(targetOutcome: FunnelStepOutcome) {
+    setOutcome(targetOutcome);
     setStatus('loading');
     try {
-      const result = await consoleApi.listSessions({ projectId, eventName, hours: days * 24, limit: 5 });
-      setSessions(result.sessions);
+      const result = await consoleApi.getFunnelStepSessions({
+        ...request,
+        step_index: stepIndex,
+        outcome: targetOutcome,
+        limit: 15,
+      });
+      setData(result);
       setStatus('idle');
     } catch (err) {
       onAuthExpired(err);
@@ -305,31 +446,85 @@ function RelatedSessions({ projectId, days, eventName, onInspectActor, onInspect
     }
   }
 
+  const labelText =
+    outcome === 'dropped' ? '精准流失会话' : stepIndex === 1 ? '进入漏斗会话' : '精准转化会话';
+
   return (
-    <div className="fn-related">
+    <div className="fn-related" data-testid="funnel-step-sessions">
       <div className="fn-actions">
-        <code className="geist-mono">{eventName}</code>
-        <button type="button" className="g-btn g-btn-sm fn-end" disabled={status === 'loading'}
-          aria-expanded={!!sessions} onClick={() => sessions ? setSessions(null) : void load()}>
-          {sessions ? '收起会话' : status === 'loading' ? '查询中…' : '查看相关会话'}
+        {canInspectDropped ? (
+          <div className="g-segmented">
+            <button
+              type="button"
+              className={outcome === 'dropped' ? 'active' : ''}
+              onClick={() => {
+                if (data) void load('dropped');
+                else setOutcome('dropped');
+              }}
+            >
+              流失人群
+            </button>
+            <button
+              type="button"
+              className={outcome === 'converted' ? 'active' : ''}
+              onClick={() => {
+                if (data) void load('converted');
+                else setOutcome('converted');
+              }}
+            >
+              转化人群
+            </button>
+          </div>
+        ) : (
+          <span className="g-badge g-badge-blue">进入人群</span>
+        )}
+        <button
+          type="button"
+          className="g-btn g-btn-sm fn-end"
+          disabled={status === 'loading'}
+          aria-expanded={!!data}
+          onClick={() => (data ? setData(null) : void load(outcome))}
+        >
+          {data ? '收起会话' : status === 'loading' ? '查询中…' : `查看${labelText}`}
           <ChevronDown size={13} />
         </button>
       </div>
-      {status === 'error' && <p role="alert">查询会话失败，请重试。</p>}
-      {sessions && (
+      {status === 'error' && <p role="alert">查询精准人群会话失败，请重试。</p>}
+      {data && (
         <>
-          <p>仅按此事件名查询近 {days} 天的会话，最多 5 条，可能包含已完成转化的用户。</p>
-          {sessions.length === 0 && <p role="status">暂未找到相关会话。</p>}
-          {sessions.map(s => (
+          <p>
+            复用当前漏斗时间窗与身份归并口径：共匹配 <strong>{data.total_actors}</strong> 位
+            {data.outcome === 'dropped' ? '在此步流失的' : '到达此步的'}用户
+            {data.sessions.length > 0 ? `，展示最近 ${data.sessions.length} 条会话。` : '。'}
+          </p>
+          {data.sessions.length === 0 && <p role="status">暂未找到匹配的会话记录。</p>}
+          {data.sessions.map((s) => (
             <div key={s.session_id} className="fn-actions fn-sample">
-              <button type="button" disabled={!s.resolved_actor_id} className="fn-actor geist-mono"
-                onClick={() => onInspectActor(s.resolved_actor_id)}>
-                <UserCheck size={14} />{s.resolved_actor_id || '未知用户'}
+              <button
+                type="button"
+                disabled={!s.resolved_actor_id}
+                className="fn-actor geist-mono"
+                onClick={() => onInspectActor(s.resolved_actor_id)}
+              >
+                <UserCheck size={14} />
+                {s.resolved_actor_id || '未知用户'}
               </button>
-              {s.js_error_count + s.api_error_count > 0 && <span className="g-badge g-badge-amber">有异常</span>}
-              <button type="button" className="g-btn g-btn-ghost g-btn-sm fn-end"
-                title={s.session_id} onClick={() => onInspectSession(s)}>
-                {s.has_replay ? '查看回放' : '查看会话'}<ArrowRight size={13} />
+              <span className="geist-mono" style={{ fontSize: 11, color: 'var(--ds-gray-700)' }}>
+                {s.entry_path} → {s.exit_path}
+              </span>
+              {s.js_error_count + s.api_error_count > 0 && (
+                <span className="g-badge g-badge-amber">
+                  {s.js_error_count + s.api_error_count} 异常
+                </span>
+              )}
+              <button
+                type="button"
+                className="g-btn g-btn-ghost g-btn-sm fn-end"
+                title={s.session_id}
+                onClick={() => onInspectSession(s)}
+              >
+                {s.has_replay ? '查看回放' : '查看会话'}
+                <ArrowRight size={13} />
               </button>
             </div>
           ))}
@@ -344,20 +539,55 @@ function FunnelReport({ report, editFirst, ...links }: InspectionProps & { repor
   const biggest = largestDrop(steps);
   const [selected, select] = useState(biggest || steps.length - 1);
   const [showRequest, setShowRequest] = useState(false);
+  const [copiedShare, setCopiedShare] = useState(false);
   const first = steps[0];
   const last = steps[steps.length - 1];
   const prev = steps[selected - 1];
   const current = steps[selected];
-  const eventName = request.steps[prev ? selected - 1 : selected]?.event_name;
   const losses = dropCount(steps, selected);
   const windowText = windows.get(window_seconds) ?? `${window_seconds} 秒`;
+
+  const copyShareUrl = () => {
+    const encoded = encodeFunnelDraftParam(draft);
+    if (!encoded) return;
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('f', encoded);
+      window.history.replaceState(null, '', url.toString());
+      if (navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(url.toString());
+      }
+      setCopiedShare(true);
+      window.setTimeout(() => setCopiedShare(false), 1800);
+    } catch {
+      // ignore in non-browser envs
+    }
+  };
+
   return (
     <section className="g-card fn-report" data-testid="funnel-results">
       <div className="v-card-head">
         <span className="v-card-title">转化概览</span>
         <span className="fn-context"><Clock size={13} />近 {draft.days} 天 · {windowText}内完成</span>
-        <button className="g-btn g-btn-sm g-btn-ghost fn-end" aria-expanded={showRequest}
-          onClick={() => setShowRequest(!showRequest)}><Code2 size={14} />请求参数</button>
+        <div className="fn-actions fn-end">
+          <button
+            type="button"
+            className="g-btn g-btn-sm g-btn-ghost"
+            onClick={copyShareUrl}
+            title="复制包含当前漏斗配置的分享链接"
+          >
+            {copiedShare ? <Check size={13} /> : <Link2 size={13} />}
+            {copiedShare ? '已复制链接' : '分享漏斗'}
+          </button>
+          <button
+            type="button"
+            className="g-btn g-btn-sm g-btn-ghost"
+            aria-expanded={showRequest}
+            onClick={() => setShowRequest(!showRequest)}
+          >
+            <Code2 size={14} />请求参数
+          </button>
+        </div>
       </div>
       {showRequest && <pre className="v-log-json geist-mono">POST /api/funnel{'\n'}{JSON.stringify(request, null, 2)}</pre>}
       {!first?.actors_reached ? (
@@ -420,10 +650,15 @@ function FunnelReport({ report, editFirst, ...links }: InspectionProps & { repor
                     </div>
                   ))}
                 </>
-              ) : <p>接口未返回这段流失的关联异常。</p>
+              ) : <p>该流失窗口内未检测到关联异常。</p>
             )}
-            {eventName && <RelatedSessions key={selected} {...links} eventName={eventName}
-              projectId={request.project_id} days={draft.days} />}
+            <StepSessionsPanel
+              key={`${selected}:${losses}`}
+              {...links}
+              request={request}
+              stepIndex={selected + 1}
+              hasLosses={losses > 0}
+            />
           </div>
         </>
       )}

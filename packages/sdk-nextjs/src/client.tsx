@@ -1,8 +1,9 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { useParams, usePathname } from 'next/navigation';
 import {
   ProofTraceErrorBoundary,
   ProofTraceProvider,
+  useProofTrace,
   type ProofTraceErrorBoundaryProps,
   type ProofTraceProviderProps,
 } from '@prooftrace/sdk-react';
@@ -24,7 +25,7 @@ export const NEXTJS_SDK_NAME = '@prooftrace/sdk-nextjs';
 export const NEXTJS_SDK_VERSION: string =
   typeof __PROOFTRACE_NEXTJS_SDK_VERSION__ === 'string'
     ? __PROOFTRACE_NEXTJS_SDK_VERSION__
-    : '0.2.1';
+    : '0.3.0';
 
 const VALID_REPLAY_MODES = new Set<ReplayMode>(['off', 'sample', 'on_error', 'always']);
 
@@ -82,6 +83,30 @@ export interface ProofTraceNextProviderProps
    */
   errorBoundaryFallback?: ProofTraceErrorBoundaryProps['fallback'];
 }
+
+/**
+ * Emits pageviews AFTER React commits Next.js App Router `usePathname()` + `useParams()`,
+ * eliminating the race where `history.pushState` fires before dynamic route params update.
+ */
+const NextAppRouterRouteSync: React.FC<{
+  pathname: string | null;
+  paramsSignature: string;
+}> = ({ pathname, paramsSignature }) => {
+  const { tracker } = useProofTrace();
+
+  useEffect(() => {
+    if (!tracker || typeof window === 'undefined') return;
+    // Construct href aligned with committed Next.js pathname (preserves query/hash)
+    const search = window.location.search || '';
+    const hash = window.location.hash || '';
+    const href = pathname
+      ? `${window.location.origin}${pathname.startsWith('/') ? pathname : `/${pathname}`}${search}${hash}`
+      : window.location.href;
+    tracker.trackPageview(href);
+  }, [tracker, pathname, paramsSignature]);
+
+  return null;
+};
 
 export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
   apiKey,
@@ -152,13 +177,23 @@ export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
           if (custom) return custom;
           const snap = routeSnapshotRef.current;
           if (!snap.params || Object.keys(snap.params).length === 0) return null;
-          // Only apply active Next.js params when the pathname matches the active Next.js route
-          if (snap.pathname && snap.pathname !== ctx.pathname && snap.pathname !== ctx.normalizedPath) {
+          // Match exact pathname or Next.js basePath-prefixed pathname
+          const targetPath =
+            snap.pathname &&
+            (snap.pathname === ctx.pathname ||
+              snap.pathname === ctx.normalizedPath ||
+              ctx.pathname.endsWith(snap.pathname))
+              ? snap.pathname
+              : null;
+          if (snap.pathname && !targetPath) {
             return null;
           }
-          return resolveNextModule(ctx.normalizedPath, snap.params);
+          return resolveNextModule(targetPath || ctx.normalizedPath, snap.params);
         }
       : config?.lifecycle?.routeResolver;
+
+    const useNextRouterSync =
+      normalizeDynamicRoutes && config?.lifecycle?.autoTrackPageviews !== true;
 
     return {
       ...config,
@@ -166,6 +201,7 @@ export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
         heartbeatIntervalMs: 30_000,
         idleTimeoutMs: 60_000,
         ...(config?.lifecycle ?? {}),
+        ...(useNextRouterSync ? { autoTrackPageviews: false } : {}),
         routeResolver: nextRouteResolver,
       },
       replay: {
@@ -177,6 +213,16 @@ export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
       },
     };
   }, [config, replayMode, replaySampleRate, envReplayMode, envReplaySampleRate, normalizeDynamicRoutes]);
+
+  const useNextRouterSync =
+    normalizeDynamicRoutes && config?.lifecycle?.autoTrackPageviews !== true;
+  const paramsSignature = useMemo(() => {
+    try {
+      return params ? JSON.stringify(params) : '';
+    } catch {
+      return '';
+    }
+  }, [params]);
 
   const mergedGlobalProps = useMemo(
     () => ({
@@ -203,6 +249,9 @@ export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
       globalProperties={mergedGlobalProps}
       autoTrackDeclarativeEvents={autoTrackDeclarativeEvents}
     >
+      {useNextRouterSync ? (
+        <NextAppRouterRouteSync pathname={pathname} paramsSignature={paramsSignature} />
+      ) : null}
       {content}
     </ProofTraceProvider>
   );

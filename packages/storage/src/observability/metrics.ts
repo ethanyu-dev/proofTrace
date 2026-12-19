@@ -299,6 +299,7 @@ export class MetricsRegistry {
   private readonly scrapeCallbacks = new Set<() => void>();
   private readonly customRenderers = new Set<() => string>();
   private elMonitor: ReturnType<typeof monitorEventLoopDelay> | null = null;
+  private elMonitorLastResetMs = 0;
   private runtimeMetricsBound = false;
 
   counter(name: string, help: string, maxSeries = 2000): CounterMetric {
@@ -350,6 +351,7 @@ export class MetricsRegistry {
     try {
       this.elMonitor = monitorEventLoopDelay({ resolution: 20 });
       this.elMonitor.enable();
+      this.elMonitorLastResetMs = Date.now();
     } catch {
       this.elMonitor = null;
     }
@@ -387,6 +389,12 @@ export class MetricsRegistry {
       uptimeGauge.set(snap.uptimeSeconds);
       elP99Gauge.set(snap.eventLoopLagP99Ms / 1000);
       elMaxGauge.set(snap.eventLoopLagMaxMs / 1000);
+      // Periodically reset event-loop histogram so cold-start spikes do not permanently pin P99/max
+      const now = Date.now();
+      if (this.elMonitor && now - this.elMonitorLastResetMs >= 60_000) {
+        this.elMonitor.reset();
+        this.elMonitorLastResetMs = now;
+      }
     });
   }
 
@@ -420,6 +428,7 @@ export class MetricsRegistry {
 
   resetEventLoopMonitor(): void {
     this.elMonitor?.reset();
+    this.elMonitorLastResetMs = Date.now();
   }
 
   renderPrometheus(): string {
@@ -489,4 +498,22 @@ export function isMetricsAuthorized(
   if (!supplied) return false;
 
   return crypto.timingSafeEqual(sha256Buffer(supplied), sha256Buffer(expected));
+}
+
+/**
+ * Strips raw backend error strings from unauthenticated `/readyz` probes in production
+ * so internal DB hostnames or driver messages are never exposed publicly.
+ */
+export function sanitizeDependenciesForProbe<T extends { ok: boolean; latency_ms: number; error?: string }>(
+  dependencies: Record<string, T>,
+  includeDetails: boolean
+): Record<string, { ok: boolean; latency_ms: number; error?: string }> {
+  if (includeDetails) return dependencies;
+  const sanitized: Record<string, { ok: boolean; latency_ms: number; error?: string }> = {};
+  for (const [k, v] of Object.entries(dependencies)) {
+    sanitized[k] = v.ok
+      ? { ok: true, latency_ms: v.latency_ms }
+      : { ok: false, latency_ms: v.latency_ms, error: 'unavailable' };
+  }
+  return sanitized;
 }

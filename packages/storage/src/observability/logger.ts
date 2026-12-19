@@ -109,6 +109,7 @@ export function parseLogLevel(raw?: string, env: Record<string, string | undefin
 export interface StructuredLoggerOptions {
   service: string;
   level?: LogLevel;
+  stderrOnly?: boolean;
   sink?: (line: string, level: LogLevel) => void;
 }
 
@@ -120,10 +121,11 @@ export class StructuredLogger {
   constructor(options: StructuredLoggerOptions) {
     this.service = options.service;
     this.level = options.level ?? parseLogLevel();
+    const forceStderr = options.stderrOnly ?? process.env.PROOFTRACE_LOG_TO_STDERR === '1';
     this.sink =
       options.sink ??
       ((line, level) => {
-        if (level === 'error' || level === 'warn') {
+        if (forceStderr || level === 'error' || level === 'warn') {
           process.stderr.write(`${line}\n`);
         } else {
           process.stdout.write(`${line}\n`);

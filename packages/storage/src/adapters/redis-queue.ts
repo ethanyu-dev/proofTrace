@@ -209,6 +209,8 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
     return out;
   }
 
+  private readonly fallbackDeliveryCounts = new Map<string, number>();
+
   /**
    * Reclaims idle messages stuck in the Consumer Group PEL (Pending Entries List) via XAUTOCLAIM.
    * Messages exceeding `maxDeliveries` are routed to `${streamKey}:dlq` and ACKed so poison pills
@@ -221,6 +223,7 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
     maxDeliveries = 5
   ): Promise<ReclaimPendingResult> {
     const deliveryCounts = new Map<string, number>();
+    let xpendingSucceeded = false;
     try {
       const pendingRaw = (await this.redis.xpending(
         this.streamKey,
@@ -231,13 +234,14 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
         '+',
         count
       )) as Array<[string, string, number, number]>;
+      xpendingSucceeded = true;
       for (const item of pendingRaw ?? []) {
         if (Array.isArray(item) && typeof item[0] === 'string') {
           deliveryCounts.set(item[0], Number(item[3] ?? 1));
         }
       }
     } catch {
-      // Fallback: proceed with XAUTOCLAIM even if XPENDING extended form isn't available
+      // Fallback: track reclaim attempts locally so poison pills still reach DLQ
     }
 
     if (deliveryCounts.size === 0) {
@@ -266,8 +270,14 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
         dlqAckIds.push(id);
         continue;
       }
-      const prevDeliveries = deliveryCounts.get(id) ?? 1;
+      const prevDeliveries = xpendingSucceeded
+        ? (deliveryCounts.get(id) ?? 1)
+        : (this.fallbackDeliveryCounts.get(id) ?? 1);
       const nextDeliveries = prevDeliveries + 1;
+      if (!xpendingSucceeded) {
+        if (this.fallbackDeliveryCounts.size > 10_000) this.fallbackDeliveryCounts.clear();
+        this.fallbackDeliveryCounts.set(id, nextDeliveries);
+      }
       const payloadIdx = fields.indexOf('payload');
       const rawPayload = payloadIdx >= 0 ? fields[payloadIdx + 1] : undefined;
 
@@ -278,6 +288,7 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
           rawPayload: JSON.stringify(fields),
           deliveries: nextDeliveries,
         });
+        this.fallbackDeliveryCounts.delete(id);
         dlqAckIds.push(id);
         continue;
       }
@@ -288,12 +299,22 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
           deliveries: prevDeliveries,
           max_deliveries: maxDeliveries,
         });
+        // Preserve full JSON up to 512KB (gateway max batch size); wrap safely if oversized
+        const safeDlqPayload =
+          rawPayload.length <= 524_288
+            ? rawPayload
+            : JSON.stringify({
+                truncated: true,
+                original_bytes: rawPayload.length,
+                preview: rawPayload.slice(0, 65_536),
+              });
         await this.enqueueDlq({
           originalId: id,
           reason: `max_deliveries_exceeded (${prevDeliveries})`,
-          rawPayload: rawPayload.slice(0, 65_536),
+          rawPayload: safeDlqPayload,
           deliveries: prevDeliveries,
         });
+        this.fallbackDeliveryCounts.delete(id);
         dlqAckIds.push(id);
         continue;
       }
@@ -412,6 +433,67 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
         error: err instanceof Error ? err.message : String(err),
       };
     }
+  }
+
+  /**
+   * Atomic distributed Token Bucket rate limiter backed by Redis Lua script.
+   * Ensures multi-replica Kubernetes gateways share per-project, per-IP, and per-session quotas.
+   */
+  async consumeRateLimit(
+    key: string,
+    cost: number,
+    ratePerSec: number,
+    burstCapacity: number,
+    nowMs = Date.now()
+  ): Promise<boolean> {
+    const safeCost = Math.max(0, cost);
+    const safeRate = Math.max(0.01, ratePerSec);
+    const safeBurst = Math.max(1, burstCapacity);
+    const ttlMs = Math.max(10_000, Math.min(600_000, Math.ceil((safeBurst / safeRate) * 2000)));
+    const redisKey = `prooftrace:rl:${key}`;
+
+    const lua = `
+      local data = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+      local tokens = tonumber(data[1])
+      local ts = tonumber(data[2])
+      local cost = tonumber(ARGV[1])
+      local rate = tonumber(ARGV[2])
+      local burst = tonumber(ARGV[3])
+      local now = tonumber(ARGV[4])
+      local ttl = tonumber(ARGV[5])
+
+      if not tokens or not ts then
+        tokens = burst
+        ts = now
+      else
+        local elapsed = math.max(0, now - ts) / 1000.0
+        tokens = math.min(burst, tokens + elapsed * rate)
+        ts = now
+      end
+
+      if tokens < cost then
+        redis.call('HMSET', KEYS[1], 'tokens', tokens, 'ts', ts)
+        redis.call('PEXPIRE', KEYS[1], ttl)
+        return 0
+      end
+
+      tokens = tokens - cost
+      redis.call('HMSET', KEYS[1], 'tokens', tokens, 'ts', ts)
+      redis.call('PEXPIRE', KEYS[1], ttl)
+      return 1
+    `;
+
+    const res = await this.redis.eval(
+      lua,
+      1,
+      redisKey,
+      String(safeCost),
+      String(safeRate),
+      String(safeBurst),
+      String(Math.floor(nowMs)),
+      String(ttlMs)
+    );
+    return Number(res) === 1;
   }
 
   async close(): Promise<void> {

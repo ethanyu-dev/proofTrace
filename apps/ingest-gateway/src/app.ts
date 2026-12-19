@@ -22,12 +22,13 @@ import {
   isMetricsAuthorized,
   runWithRequestContext,
   safeGunzipStreamWithLimit,
+  sanitizeDependenciesForProbe,
   updateRequestContext,
   type ProjectMetricsSignal,
   type StorageRuntime,
 } from '@prooftrace/storage';
 import { IngestMetrics } from './metrics.js';
-import { TokenBucketLimiter } from './rate-limit.js';
+import { HybridRateLimiter } from './rate-limit.js';
 import { extractGeoFromHeaders, parseUserAgent } from './ua.js';
 
 export interface IngestGatewayOptions {
@@ -65,6 +66,42 @@ function isOriginAllowed(origin: string | undefined, allowedOrigins: string[]): 
   });
 }
 
+async function readRequestBodyWithLimit(req: Request, maxBytes: number): Promise<Uint8Array | null> {
+  const contentLen = Number(req.headers.get('content-length') || 0);
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    return null;
+  }
+  if (!req.body) {
+    const buf = new Uint8Array(await req.arrayBuffer());
+    return buf.byteLength > maxBytes ? null : buf;
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const ch of chunks) {
+    merged.set(ch, offset);
+    offset += ch.byteLength;
+  }
+  return merged;
+}
+
 function buildRemoteSdkConfig(project: ProjectConfig): RemoteSdkConfig {
   const rate =
     project.replay_mode === 'always'
@@ -86,7 +123,11 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
 
   const metrics = new IngestMetrics(storage.metrics);
   const logger = storage.logger.child('ingest-gateway');
-  const limiter = new TokenBucketLimiter();
+  const limiter = new HybridRateLimiter(storage.redisQueue, (err) => {
+    logger.warn('Redis distributed rate limiter failed; falling back to local token bucket', {
+      err,
+    });
+  });
 
   let draining = false;
 
@@ -237,12 +278,16 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         return c.json({ status: 'draining', ready: false }, 503);
       }
       const health = await storage.checkHealth();
+      const includeDetails =
+        process.env.NODE_ENV !== 'production' ||
+        (Boolean(process.env.METRICS_BEARER_TOKEN?.trim()) &&
+          isMetricsAuthorized((n) => c.req.header(n)));
       return c.json(
         {
           status: health.ok ? 'ready' : 'degraded',
           ready: health.ok,
           queue_mode: storage.queue.mode,
-          dependencies: health.dependencies,
+          dependencies: sanitizeDependenciesForProbe(health.dependencies, includeDetails),
           timestamp: new Date().toISOString(),
         },
         health.ok ? 200 : 503
@@ -330,10 +375,28 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
     metrics.recordRequestStart('/v1/e');
 
     try {
-      const rawBuf = new Uint8Array(await c.req.arrayBuffer());
-      if (rawBuf.byteLength === 0 || rawBuf.byteLength > MAX_EVENT_BATCH_BYTES) {
+      // Fast-path pre-authentication when X-Api-Key header is provided (avoids gunzip/JSON CPU on bogus traffic)
+      const headerApiKey = c.req.header('x-api-key')?.trim();
+      let preAuthedProject: ProjectConfig | null = null;
+      if (headerApiKey) {
+        preAuthedProject = await resolveProject(headerApiKey);
+        if (!preAuthedProject) {
+          statusCode = 401;
+          metrics.recordAuthRejected('unknown', 'invalid_api_key', 1);
+          return c.json({ error: 'Invalid api_key' }, 401);
+        }
+        const preOrigin = c.req.header('origin');
+        if (!isOriginAllowed(preOrigin, preAuthedProject.allowed_origins)) {
+          statusCode = 403;
+          metrics.recordAuthRejected(preAuthedProject.id, 'origin_not_allowed', 1);
+          return c.json({ error: 'Origin not allowed for project' }, 403);
+        }
+      }
+
+      const rawBuf = await readRequestBodyWithLimit(c.req.raw, MAX_EVENT_BATCH_BYTES);
+      if (!rawBuf || rawBuf.byteLength === 0) {
         statusCode = 413;
-        metrics.recordEventsDropped('unknown', 1, 'payload_too_large');
+        metrics.recordEventsDropped(preAuthedProject?.id ?? 'unknown', 1, 'payload_too_large');
         return c.json({ error: 'Payload empty or exceeds 512KB limit' }, 413);
       }
 
@@ -376,7 +439,10 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       const envelope = parsed.data;
       metrics.recordEventsReceived(envelope.events.length);
 
-      const project = await resolveProject(envelope.api_key);
+      const project =
+        preAuthedProject && preAuthedProject.public_api_key === envelope.api_key
+          ? preAuthedProject
+          : await resolveProject(envelope.api_key);
       if (!project) {
         statusCode = 401;
         metrics.recordAuthRejected('unknown', 'invalid_api_key', envelope.events.length);
@@ -405,19 +471,21 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
           '127.0.0.1';
         const maskedIp = maskIpAddress(rawIp);
 
-        const projectAllowed = limiter.consume(
-          `proj:${project.id}`,
-          envelope.events.length,
-          project.rate_limit_qps,
-          project.rate_limit_qps * 3
-        );
-        const sessionAllowed = limiter.consume(
-          `sess:${project.id}:${envelope.context.session_id}`,
-          envelope.events.length,
-          25,
-          100
-        );
-        const ipAllowed = limiter.consume(`ip:${maskedIp}`, 1, 50, 150);
+        const [projectAllowed, sessionAllowed, ipAllowed] = await Promise.all([
+          limiter.consume(
+            `proj:${project.id}`,
+            envelope.events.length,
+            project.rate_limit_qps,
+            project.rate_limit_qps * 3
+          ),
+          limiter.consume(
+            `sess:${project.id}:${envelope.context.session_id}`,
+            envelope.events.length,
+            25,
+            100
+          ),
+          limiter.consume(`ip:${maskedIp}`, 1, 50, 150),
+        ]);
 
         if (!projectAllowed || !sessionAllowed || !ipAllowed) {
           statusCode = 429;
@@ -692,19 +760,36 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         return c.json({ error: 'Origin not allowed' }, 403);
       }
 
+      if (project.replay_mode === 'off') {
+        statusCode = 403;
+        metrics.recordReplayRejected(project.id, 'replay_disabled');
+        return c.json({ error: 'Session replay is disabled for this project' }, 403);
+      }
+
       if (!options.disableRateLimit) {
-        const allowed = limiter.consume(`replay:${project.id}:${meta.session_id}`, 1, 0.5, 25);
-        if (!allowed) {
+        const rawIp =
+          c.req.header('cf-connecting-ip') ||
+          c.req.header('x-forwarded-for') ||
+          c.req.header('x-real-ip') ||
+          '127.0.0.1';
+        const maskedIp = maskIpAddress(rawIp);
+        const [sessionAllowed, projectReplayAllowed, ipReplayAllowed] = await Promise.all([
+          limiter.consume(`replay:${project.id}:${meta.session_id}`, 1, 0.5, 25),
+          limiter.consume(`replay_proj:${project.id}`, 1, 20, 100),
+          limiter.consume(`replay_ip:${maskedIp}`, 1, 5, 30),
+        ]);
+        if (!sessionAllowed || !projectReplayAllowed || !ipReplayAllowed) {
           statusCode = 429;
-          metrics.recordRateLimited(project.id, 'replay');
+          const dim = !projectReplayAllowed ? 'project' : !sessionAllowed ? 'replay' : 'ip';
+          metrics.recordRateLimited(project.id, dim);
           metrics.recordReplayRejected(project.id, 'rate_limited');
           c.header('Retry-After', '5');
-          return c.json({ error: 'Replay rate limit exceeded' }, 429);
+          return c.json({ error: 'Replay rate limit exceeded', dimension: dim }, 429);
         }
       }
 
-      const gzipBytes = new Uint8Array(await c.req.arrayBuffer());
-      if (gzipBytes.byteLength === 0 || gzipBytes.byteLength > MAX_REPLAY_CHUNK_BYTES) {
+      const gzipBytes = await readRequestBodyWithLimit(c.req.raw, MAX_REPLAY_CHUNK_BYTES);
+      if (!gzipBytes || gzipBytes.byteLength === 0) {
         statusCode = 413;
         metrics.recordReplayRejected(project.id, 'payload_too_large');
         return c.json({ error: 'Replay chunk empty or exceeds 2MB limit' }, 413);
@@ -727,8 +812,8 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
 
       const nowIso = new Date().toISOString();
       const dateStr = nowIso.slice(0, 10);
-      const safeSession = meta.session_id.replace(/[^a-zA-Z0-9_-]/g, '');
-      const safeTab = meta.tab_id.replace(/[^a-zA-Z0-9_-]/g, '');
+      const safeSession = meta.session_id.replace(/[^a-zA-Z0-9_-]/g, '') || 'session';
+      const safeTab = meta.tab_id.replace(/[^a-zA-Z0-9_-]/g, '') || 'default';
       const objectKey = `replays/${project.id}/${dateStr}/${safeSession}/${safeTab}_${meta.chunk_index}_${Math.floor(meta.start_client_ts)}.json.gz`;
 
       const s3Start = performance.now();

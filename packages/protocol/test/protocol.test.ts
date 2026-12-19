@@ -70,6 +70,36 @@ describe('@prooftrace/protocol', () => {
 
     expect(maskIpAddress('203.0.113.42, 10.0.0.1')).toBe('203.0.113.0');
     expect(maskIpAddress('2001:0db8:85a3:0000:0000:8a2e:0370:7334')).toBe('2001:0db8:85a3::');
+
+    // Phase 0 privacy regressions: OAuth #hash, userinfo, invite param, compressed IPv6, PII props
+    const oauthHash = sanitizeUrl('https://alice:hunter2@app.example.com/cb?invite=inv_abc123#access_token=jwt_xyz&state=ok');
+    expect(oauthHash.url).not.toContain('alice');
+    expect(oauthHash.url).not.toContain('hunter2');
+    expect(oauthHash.url).not.toContain('inv_abc123');
+    expect(oauthHash.url).not.toContain('jwt_xyz');
+    expect(oauthHash.url).toContain('state=ok');
+
+    const hashRouter = sanitizeUrl('https://app.example.com/#/reset?token=supersecret&step=2');
+    expect(hashRouter.url).not.toContain('supersecret');
+    expect(hashRouter.url).toContain('step=2');
+
+    expect(maskIpAddress('::1')).toBe('::');
+    expect(maskIpAddress('2001:db8::1')).toBe('2001:db8:0::');
+    expect(maskIpAddress('[2001:db8::1]:443')).toBe('2001:db8:0::');
+    expect(maskIpAddress('203.0.113.42:8080')).toBe('203.0.113.0');
+
+    const scrubbed = sanitizeProperties({
+      password: 'plain_password',
+      authorization: 'Bearer secret',
+      token_count: 150,
+      bad_num: Number.NaN,
+      __proto__: { polluted: true },
+    });
+    expect(scrubbed.props_str.password).toBe('[REDACTED]');
+    expect(scrubbed.props_str.authorization).toBe('[REDACTED]');
+    expect(scrubbed.props_num.token_count).toBe(150);
+    expect(scrubbed.props_str.bad_num).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(scrubbed.props_str, '__proto__')).toBe(false);
   });
 
   it('splits custom properties into props_str/props_num and enforces 64-key guardrail', () => {

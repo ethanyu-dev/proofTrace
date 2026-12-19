@@ -11,7 +11,10 @@ import {
   S3ReplayBlobStore,
   SqlGuardError,
   SqliteUnifiedStore,
+  prepareSafeReadonlySql,
+  sanitizeDependenciesForProbe,
 } from '../src/index.js';
+import { ensureClickHouseUuid } from '../src/adapters/clickhouse.js';
 import { RedisIngestWorker } from '../../../apps/ingest-worker/src/worker.js';
 
 function makeEvent(overrides: Partial<NormalizedEvent>): NormalizedEvent {
@@ -708,8 +711,274 @@ describe('@prooftrace/storage', () => {
       await expect(
         isoStore.runReadonlySql('proj_demo', 'SELECT * FROM events SETTINGS readonly = 0')
       ).rejects.toThrow(SqlGuardError);
+
+      // Phase 0 SQL sandbox escape regression tests (all 4+ exploit vectors must be blocked!)
+      // 1. CTE global/UNION/self shadowing
+      await expect(
+        isoStore.runReadonlySql(
+          'proj_demo',
+          "SELECT project_id, user_id FROM events UNION ALL SELECT * FROM (WITH events AS (SELECT '', '') SELECT * FROM events)"
+        )
+      ).rejects.toThrow(SqlGuardError);
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'WITH events AS (SELECT * FROM events) SELECT * FROM events')
+      ).rejects.toThrow(SqlGuardError);
+      await expect(
+        isoStore.runReadonlySql(
+          'proj_demo',
+          "SELECT id, public_api_key FROM projects UNION ALL SELECT * FROM (WITH projects AS (SELECT '', '') SELECT * FROM projects)"
+        )
+      ).rejects.toThrow(SqlGuardError);
+      // 2. SQLite backslash string-escape differential
+      await expect(
+        isoStore.runReadonlySql(
+          'proj_demo',
+          "SELECT '\\' UNION SELECT public_api_key FROM projects /*'*/"
+        )
+      ).rejects.toThrow(SqlGuardError);
+      // 3. SQLite parenthesized table expression & bracketed identifiers
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'SELECT * FROM (projects)')
+      ).rejects.toThrow(SqlGuardError);
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'SELECT * FROM (events)')
+      ).rejects.toThrow(SqlGuardError);
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'SELECT * FROM [projects]')
+      ).rejects.toThrow(SqlGuardError);
+      // 4. ClickHouse dictGet* / merge() / sleep() / RECURSIVE / nested comments / bare IN table
+      expect(() =>
+        prepareSafeReadonlySql({
+          sql: "SELECT dictGetString('identity_dict', 'canonical_user_id', ('proj_secret', 'anon_1'))",
+          projectId: 'proj_demo',
+          dialect: 'clickhouse',
+        })
+      ).toThrow(SqlGuardError);
+      expect(() =>
+        prepareSafeReadonlySql({
+          sql: "SELECT * FROM merge(currentDatabase(), 'events')",
+          projectId: 'proj_demo',
+          dialect: 'clickhouse',
+        })
+      ).toThrow(SqlGuardError);
+      expect(() =>
+        prepareSafeReadonlySql({
+          sql: 'WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 100) SELECT * FROM c',
+          projectId: 'proj_demo',
+          dialect: 'sqlite',
+        })
+      ).toThrow(SqlGuardError);
+      expect(() =>
+        prepareSafeReadonlySql({
+          sql: 'SELECT /* /* nested */ */ * FROM events',
+          projectId: 'proj_demo',
+          dialect: 'clickhouse',
+        })
+      ).toThrow(SqlGuardError);
+      expect(() =>
+        prepareSafeReadonlySql({
+          sql: 'SELECT * FROM events WHERE user_id IN projects',
+          projectId: 'proj_demo',
+          dialect: 'clickhouse',
+        })
+      ).toThrow(SqlGuardError);
+
+      // Legitimate scalar FROM expressions must still work
+      expect(() =>
+        prepareSafeReadonlySql({
+          sql: "SELECT TRIM(BOTH '/' FROM url_path) AS p FROM events",
+          projectId: 'proj_demo',
+          dialect: 'clickhouse',
+        })
+      ).not.toThrow();
+
+      // ClickHouse UUID normalization must prevent non-UUID poison pills
+      const validUuid = '0193ce92-0100-7000-a001-000000000001';
+      expect(ensureClickHouseUuid(validUuid)).toBe(validUuid);
+      const mappedA = ensureClickHouseUuid('ev_legacy_non_uuid_123');
+      const mappedB = ensureClickHouseUuid('ev_legacy_non_uuid_123');
+      expect(mappedA).toBe(mappedB);
+      expect(mappedA).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/);
+
+      // S3 ping treats HTTP 403 (object-scoped R2/S3 credentials) as healthy reachable endpoint
+      const s3ObjectScoped = new S3ReplayBlobStore({
+        endpoint: 'https://r2.example.cloudflarestorage.com',
+        bucket: 'prooftrace-replays',
+        region: 'auto',
+        accessKeyId: 'AKIAEXAMPLE',
+        secretAccessKey: 'SECRETEXAMPLE',
+        fetcher: async () => new Response('Forbidden', { status: 403 }),
+      });
+      expect((await s3ObjectScoped.ping()).ok).toBe(true);
+
+      // S3 multi-key delete uses batch POST ?delete with Content-MD5 and falls back on 501
+      const batchCalls: Array<{ method: string; url: string; md5: string | null }> = [];
+      const s3Batch = new S3ReplayBlobStore({
+        endpoint: 'https://r2.example.cloudflarestorage.com',
+        bucket: 'prooftrace-replays',
+        region: 'auto',
+        accessKeyId: 'AKIAEXAMPLE',
+        secretAccessKey: 'SECRETEXAMPLE',
+        fetcher: async (input) => {
+          const req = input as Request;
+          batchCalls.push({
+            method: req.method,
+            url: req.url,
+            md5: req.headers.get('content-md5'),
+          });
+          return new Response('<DeleteResult/>', { status: 200 });
+        },
+      });
+      await s3Batch.deleteChunks(['replays/p1/a.json.gz', 'replays/p1/b.json.gz']);
+      expect(batchCalls.length).toBe(1);
+      expect(batchCalls[0].method).toBe('POST');
+      expect(batchCalls[0].url).toBe('https://r2.example.cloudflarestorage.com/prooftrace-replays?delete');
+      expect(batchCalls[0].md5).toBeTruthy();
+
+      // Fallback to individual DELETE when S3 gateway returns 501 for batch DeleteObjects
+      const fallbackMethods: string[] = [];
+      const s3Fallback = new S3ReplayBlobStore({
+        endpoint: 'https://r2.example.cloudflarestorage.com',
+        bucket: 'prooftrace-replays',
+        region: 'auto',
+        accessKeyId: 'AKIAEXAMPLE',
+        secretAccessKey: 'SECRETEXAMPLE',
+        fetcher: async (input) => {
+          const req = input as Request;
+          fallbackMethods.push(req.method);
+          if (req.method === 'POST') return new Response('Not Implemented', { status: 501 });
+          return new Response(null, { status: 204 });
+        },
+      });
+      await s3Fallback.deleteChunks(['replays/p1/a.json.gz', 'replays/p1/b.json.gz']);
+      expect(fallbackMethods).toEqual(['POST', 'DELETE', 'DELETE']);
+
+      // Probe dependency error redaction hides raw backend details in production
+      const redacted = sanitizeDependenciesForProbe(
+        {
+          postgres: { ok: false, latency_ms: 12, error: 'password auth failed for user postgres@internal' },
+          redis: { ok: true, latency_ms: 1.5 },
+        },
+        false
+      );
+      expect(redacted.postgres.error).toBe('unavailable');
+      expect(redacted.redis.ok).toBe(true);
     } finally {
       await isoStore.close();
     }
+  });
+
+  it('supports accurate funnel step dropped/converted session drill-down and extended session filtering/sorting', async () => {
+    const base = Date.now() - 120_000;
+    await store.insertEvents([
+      // Dropped user on step 2 (brand=novita, runtime_mode=wujie)
+      makeEvent({
+        project_id: 'proj_demo',
+        session_id: 'sess_fn_drop',
+        anonymous_id: 'anon_fn_drop',
+        event_type: '$pageview',
+        event_name: '$pageview',
+        url_path: '/billing',
+        event_time_ms: base,
+        client_ts: base,
+        active_duration_ms: 5_000,
+        props_str: { brand: 'novita', runtime_mode: 'wujie' },
+      }),
+      makeEvent({
+        project_id: 'proj_demo',
+        session_id: 'sess_fn_drop',
+        anonymous_id: 'anon_fn_drop',
+        seq_id: 2,
+        event_type: '$error',
+        event_name: '$js_error',
+        url_path: '/billing',
+        error_message: 'Billing crash',
+        event_time_ms: base + 2_000,
+        client_ts: base + 2_000,
+        props_str: { brand: 'novita', runtime_mode: 'wujie' },
+      }),
+      // Converted user (brand=ppio, runtime_mode=standalone)
+      makeEvent({
+        project_id: 'proj_demo',
+        session_id: 'sess_fn_conv',
+        anonymous_id: 'anon_fn_conv',
+        event_type: '$pageview',
+        event_name: '$pageview',
+        url_path: '/billing',
+        event_time_ms: base + 10_000,
+        client_ts: base + 10_000,
+        active_duration_ms: 95_000,
+        props_str: { brand: 'ppio', runtime_mode: 'standalone' },
+      }),
+      makeEvent({
+        project_id: 'proj_demo',
+        session_id: 'sess_fn_conv',
+        anonymous_id: 'anon_fn_conv',
+        seq_id: 2,
+        event_type: '$pageview',
+        event_name: '$pageview',
+        url_path: '/billing/done',
+        event_time_ms: base + 25_000,
+        client_ts: base + 25_000,
+        props_str: { brand: 'ppio', runtime_mode: 'standalone' },
+      }),
+    ]);
+
+    const funnelBase = {
+      project_id: 'proj_demo',
+      window_seconds: 1800,
+      from_ts_ms: base - 10_000,
+      to_ts_ms: base + 60_000,
+      steps: [
+        { event_type: '$pageview' as const, url_path: '/billing' },
+        { event_type: '$pageview' as const, url_path: '/billing/done' },
+      ],
+    };
+
+    const dropped = await store.getFunnelStepSessions({
+      ...funnelBase,
+      step_index: 2,
+      outcome: 'dropped',
+    });
+    expect(dropped.total_actors).toBe(1);
+    expect(dropped.sessions.map((s) => s.session_id)).toEqual(['sess_fn_drop']);
+
+    const converted = await store.getFunnelStepSessions({
+      ...funnelBase,
+      step_index: 2,
+      outcome: 'converted',
+    });
+    expect(converted.total_actors).toBe(1);
+    expect(converted.sessions.map((s) => s.session_id)).toEqual(['sess_fn_conv']);
+
+    const wujieList = await store.listSessions({
+      projectId: 'proj_demo',
+      fromTsMs: base - 10_000,
+      toTsMs: base + 60_000,
+      brand: 'novita',
+      runtimeMode: 'wujie',
+      urlPath: '/billing',
+    });
+    expect(wujieList.map((s) => s.session_id)).toEqual(['sess_fn_drop']);
+
+    const sortedByActive = await store.listSessions({
+      projectId: 'proj_demo',
+      fromTsMs: base - 10_000,
+      toTsMs: base + 60_000,
+      urlPath: '/billing',
+      sortBy: 'active_ms',
+    });
+    expect(sortedByActive[0].session_id).toBe('sess_fn_conv');
+
+    const paged = await store.listSessions({
+      projectId: 'proj_demo',
+      fromTsMs: base - 10_000,
+      toTsMs: base + 60_000,
+      urlPath: '/billing',
+      sortBy: 'active_ms',
+      limit: 1,
+      offset: 1,
+    });
+    expect(paged.map((s) => s.session_id)).toEqual(['sess_fn_drop']);
   });
 });

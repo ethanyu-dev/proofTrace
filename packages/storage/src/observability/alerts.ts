@@ -621,6 +621,28 @@ export class AlertDispatcher {
       });
       if (!res.ok) {
         this.logger.warn('Feishu alert webhook returned non-2xx status', { status: res.status });
+        return;
+      }
+      // Feishu bot webhooks often return HTTP 200 with `{ code: <non-zero>, msg: "..." }` on sign/token errors
+      const rawText = await res.text().catch(() => '');
+      if (rawText) {
+        try {
+          const parsed = JSON.parse(rawText) as {
+            code?: number;
+            StatusCode?: number;
+            msg?: string;
+            StatusMessage?: string;
+          };
+          const code = parsed.code ?? parsed.StatusCode ?? 0;
+          if (code !== 0) {
+            this.logger.warn('Feishu alert webhook rejected payload', {
+              feishu_code: code,
+              feishu_msg: parsed.msg ?? parsed.StatusMessage ?? 'unknown',
+            });
+          }
+        } catch {
+          // Non-JSON 200 body; ignore
+        }
       }
     } catch (err) {
       this.logger.warn('Failed to send Feishu alert webhook', { err });

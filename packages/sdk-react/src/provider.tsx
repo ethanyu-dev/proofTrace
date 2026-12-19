@@ -12,6 +12,15 @@ import type {
   ProofTraceProviderProps,
 } from './types.js';
 
+function safeSignature(obj: unknown): string {
+  if (!obj) return '';
+  try {
+    return JSON.stringify(obj, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
+  } catch {
+    return String(Date.now());
+  }
+}
+
 export const ProofTraceContext = createContext<ProofTraceContextValue>({
   tracker: null,
   isReady: false,
@@ -39,6 +48,7 @@ export const ProofTraceProvider: React.FC<ProofTraceProviderProps> = ({
   onReadyRef.current = onTrackerReady;
   const notifiedTrackerRef = useRef<BehaviorTracker | null>(null);
   const lastIdentifiedUserRef = useRef<string | null>(null);
+  const lastIdentifiedTraitsRef = useRef<string>('');
 
   // 1. Acquire StrictMode- & HMR-safe tracker instance on client mount
   useEffect(() => {
@@ -59,7 +69,11 @@ export const ProofTraceProvider: React.FC<ProofTraceProviderProps> = ({
         notifiedTrackerRef.current = externalTracker;
         onReadyRef.current?.(externalTracker);
       }
-      return;
+      return () => {
+        if (getActiveProofTraceTracker() === externalTracker) {
+          setActiveProofTraceTracker(null);
+        }
+      };
     }
 
     const trimmedKey = apiKey?.trim();
@@ -91,37 +105,43 @@ export const ProofTraceProvider: React.FC<ProofTraceProviderProps> = ({
   }, [apiKey, endpoint, release, enabled, externalTracker]);
 
   // 2. Sync global properties whenever they change
-  const globalPropsSignature = globalProperties ? JSON.stringify(globalProperties) : '';
+  const globalPropsSignature = safeSignature(globalProperties);
   useEffect(() => {
     if (!tracker || !globalProperties) return;
     tracker.setGlobalProperties(globalProperties);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tracker, globalPropsSignature]);
 
-  // 3. Automatic identity stitching & logout reset
+  // 3. Automatic identity stitching & logout reset (StrictMode-safe traits comparison)
   const userId = user?.id?.trim() || '';
-  const userTraitsSignature = user?.traits ? JSON.stringify(user.traits) : '';
+  const userTraitsSignature = safeSignature(user?.traits);
   useEffect(() => {
     if (!tracker) return;
 
     if (userId) {
-      if (lastIdentifiedUserRef.current !== userId || userTraitsSignature) {
+      if (
+        lastIdentifiedUserRef.current !== userId ||
+        lastIdentifiedTraitsRef.current !== userTraitsSignature
+      ) {
         lastIdentifiedUserRef.current = userId;
+        lastIdentifiedTraitsRef.current = userTraitsSignature;
         tracker.identify(userId, user?.traits);
       }
     } else if (user === null && lastIdentifiedUserRef.current) {
       lastIdentifiedUserRef.current = null;
+      lastIdentifiedTraitsRef.current = '';
       void tracker.reset();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tracker, userId, userTraitsSignature, user === null]);
 
-  // 4. Optional document-level declarative click tracking (`data-pt-event`)
+  // 4. Optional document-level declarative click tracking (`data-pt-event`, including ShadowDOM via composedPath)
   useEffect(() => {
     if (!tracker || !autoTrackDeclarativeEvents || typeof document === 'undefined') return;
 
     const handleClick = (ev: MouseEvent) => {
-      const parsed = parseDeclarativeClickTarget(ev.target);
+      const path = typeof ev.composedPath === 'function' ? ev.composedPath() : undefined;
+      const parsed = parseDeclarativeClickTarget(ev.target, path);
       if (!parsed) return;
       tracker.track(parsed.eventName, parsed.props);
       if (parsed.flush) {

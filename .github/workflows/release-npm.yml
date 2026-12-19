@@ -77,6 +77,13 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - name: Verify main branch package.json versions match release version before production publish
+        if: ${{ !inputs.dry_run }}
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_DIST_TAG: ${{ inputs.dist_tag }}
+        run: node scripts/prepare-npm-release.mjs --check --version "$RELEASE_VERSION" --dist-tag "$RELEASE_DIST_TAG"
+
       - name: Sync lockstep package versions & validate dist-tag
         env:
           RELEASE_VERSION: ${{ inputs.version }}
@@ -105,6 +112,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BookOpen, Check, Copy, Play, Sparkles, Terminal } from 'lucide-react';
 import type { ReadonlyQueryResult, SessionNarrativeResult } from '@prooftrace/protocol';
 import { consoleApi, type AgentCatalogResponse, type AgentToolsResponse } from './api';
@@ -47,6 +47,7 @@ interface AgentWorkbenchViewProps {
   refreshVersion?: number;
   initialNarrativeActorId?: string;
   onNavigateTokens?: () => void;
+  onAuthExpired?: (err: unknown) => void;
 }
 
 export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
@@ -54,9 +55,11 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
   refreshVersion = 0,
   initialNarrativeActorId = '',
   onNavigateTokens,
+  onAuthExpired,
 }) => {
   const [catalog, setCatalog] = useState<AgentCatalogResponse | null>(null);
   const [toolsInfo, setToolsInfo] = useState<AgentToolsResponse | null>(null);
+  const [catalogError, setCatalogError] = useState<string>('');
   const [copiedMcp, setCopiedMcp] = useState(false);
 
   // Read-only SQL sandbox state
@@ -69,34 +72,60 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
   const [narrativeTarget, setNarrativeTarget] = useState(initialNarrativeActorId);
   const [narrativeScope, setNarrativeScope] = useState<'actor' | 'session'>('actor');
   const [narrative, setNarrative] = useState<SessionNarrativeResult | null>(null);
+  const [narrativeError, setNarrativeError] = useState<string>('');
   const [narrativeLoading, setNarrativeLoading] = useState(false);
+  const narrativeSeqRef = useRef(0);
 
   useEffect(() => {
+    let active = true;
+    setCatalogError('');
     void Promise.all([
       consoleApi.getAgentCatalog(projectId),
       consoleApi.getAgentTools(),
-    ]).then(([cat, tools]) => {
-      setCatalog(cat);
-      setToolsInfo(tools);
-    });
-  }, [projectId, refreshVersion]);
+    ])
+      .then(([cat, tools]) => {
+        if (!active) return;
+        setCatalog(cat);
+        setToolsInfo(tools);
+      })
+      .catch((err) => {
+        if (!active) return;
+        onAuthExpired?.(err);
+        setCatalogError(err instanceof Error ? err.message : '加载 Semantic Catalog 失败');
+      });
+    return () => {
+      active = false;
+    };
+  }, [projectId, refreshVersion, onAuthExpired]);
 
   const fetchNarrative = useCallback(
     async (target: string, scope: 'actor' | 'session') => {
       if (!target.trim()) return;
+      const seq = ++narrativeSeqRef.current;
       setNarrativeLoading(true);
+      setNarrativeError('');
       try {
         const res = await consoleApi.getAgentNarrative(
           scope === 'session'
             ? { projectId, sessionId: target.trim() }
             : { projectId, actorId: target.trim(), hours: 24 * 30 }
         );
-        setNarrative(res);
+        if (seq === narrativeSeqRef.current) {
+          setNarrative(res);
+        }
+      } catch (err) {
+        if (seq === narrativeSeqRef.current) {
+          onAuthExpired?.(err);
+          setNarrative(null);
+          setNarrativeError(err instanceof Error ? err.message : '加载行为叙事失败');
+        }
       } finally {
-        setNarrativeLoading(false);
+        if (seq === narrativeSeqRef.current) {
+          setNarrativeLoading(false);
+        }
       }
     },
-    [projectId]
+    [projectId, onAuthExpired]
   );
 
   useEffect(() => {
@@ -163,6 +192,11 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
           </p>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {catalog?.sql_engine && (
+            <span className="g-badge g-badge-gray geist-mono">
+              SQL Engine: {catalog.sql_engine}
+            </span>
+          )}
           {toolsInfo?.auth_required && onNavigateTokens && (
             <button type="button" className="g-btn" onClick={onNavigateTokens}>
               前往签发个人 MCP Token
@@ -174,6 +208,12 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
           </button>
         </div>
       </div>
+
+      {catalogError && (
+        <div className="v-callout v-callout-error" role="alert" style={{ marginBottom: 14 }}>
+          <span>语义目录加载失败：{catalogError}</span>
+        </div>
+      )}
 
       {/* MCP Tools Inventory */}
       <section className="g-card" style={{ marginBottom: 18 }}>
@@ -365,6 +405,12 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
               {narrativeLoading ? '压缩中...' : '生成压缩叙事'}
             </button>
           </div>
+
+          {narrativeError && (
+            <div className="v-callout v-callout-error" role="alert" style={{ marginBottom: 10 }}>
+              <span>{narrativeError}</span>
+            </div>
+          )}
 
           {narrative && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>

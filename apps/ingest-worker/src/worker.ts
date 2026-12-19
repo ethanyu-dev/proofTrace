@@ -80,6 +80,10 @@ export class RedisIngestWorker {
 
   private running = false;
   private draining = false;
+  private pendingMessages: Array<{
+    id: string;
+    batch: { events: NormalizedEvent[]; identities: IdentityMapping[]; schemas: EventSchemaEntry[] };
+  }> = [];
   private pendingIds: string[] = [];
   private pendingEvents: NormalizedEvent[] = [];
   private pendingIdentities = new Map<string, IdentityMapping>();
@@ -239,6 +243,7 @@ export class RedisIngestWorker {
 
   private enqueueMessageToBuffer(msg: { id: string; batch: { events: NormalizedEvent[]; identities: IdentityMapping[]; schemas: EventSchemaEntry[] } }): void {
     const now = Date.now();
+    this.pendingMessages.push(msg);
     this.pendingIds.push(msg.id);
     for (const ev of msg.batch.events) {
       this.pendingEvents.push(ev);
@@ -286,7 +291,7 @@ export class RedisIngestWorker {
       this.cDlq.inc(undefined, result.movedToDlq);
       void this.alerts?.emitImmediate({
         code: 'REDIS_DLQ_NON_EMPTY',
-        fingerprint: 'REDIS_DLQ_NON_EMPTY:worker',
+        fingerprint: 'REDIS_DLQ_NON_EMPTY:global',
         severity: 'warning',
         service: 'ingest-worker',
         title: 'Ingest Worker 已将多次失败批次转入死信队列 (DLQ)',
@@ -380,6 +385,7 @@ export class RedisIngestWorker {
 
     // Drain local buffers to keep memory bounded; Redis PEL durably holds unacked IDs
     // so if any stage fails, XAUTOCLAIM will recover & retry (up to maxDeliveries -> DLQ).
+    const messages = this.pendingMessages.splice(0);
     const ids = this.pendingIds.splice(0);
     const events = this.pendingEvents.splice(0);
     const identities = Array.from(this.pendingIdentities.values());
@@ -391,6 +397,41 @@ export class RedisIngestWorker {
 
     const totalStart = performance.now();
     let activeStage = 'clickhouse_events';
+
+    const recordSuccessMetrics = (persistedEvents: NormalizedEvent[]) => {
+      const totalSec = (performance.now() - totalStart) / 1000;
+      this.hFlushDuration.observe(totalSec, { stage: 'total' });
+      this.hBatchRows.observe(persistedEvents.length);
+
+      this.processedEventsTotal += persistedEvents.length;
+      this.flushedBatchesTotal += 1;
+      this.consecutiveErrors = 0;
+
+      this.cEventsProcessed.inc(undefined, persistedEvents.length);
+      this.cBatchesFlushed.inc({ reason });
+      this.gConsecutiveErrors.set(0);
+      this.gLastFlushTs.set(Math.floor(Date.now() / 1000));
+
+      const nowMs = Date.now();
+      const countsByProject = new Map<string, number>();
+      const maxLagByProject = new Map<string, number>();
+      for (const ev of persistedEvents) {
+        countsByProject.set(ev.project_id, (countsByProject.get(ev.project_id) ?? 0) + 1);
+        const ingestedMs = Date.parse(ev.ingested_at);
+        if (Number.isFinite(ingestedMs)) {
+          const lagSec = Math.max(0, (nowMs - ingestedMs) / 1000);
+          const prevMax = maxLagByProject.get(ev.project_id) ?? 0;
+          if (lagSec > prevMax) maxLagByProject.set(ev.project_id, lagSec);
+        }
+      }
+      for (const [pid, cnt] of countsByProject.entries()) {
+        this.cProjectEventsProcessed.inc({ project_id: pid }, cnt);
+        const maxLag = maxLagByProject.get(pid);
+        if (maxLag !== undefined) {
+          this.hE2eLag.observe(maxLag, { project_id: pid });
+        }
+      }
+    };
 
     try {
       if (events.length > 0) {
@@ -411,9 +452,19 @@ export class RedisIngestWorker {
       if (schemas.length > 0) {
         activeStage = 'pg_schemas';
         const s = performance.now();
-        await this.opts.controlPlane.upsertEventSchemas(schemas);
-        this.hFlushDuration.observe((performance.now() - s) / 1000, { stage: 'pg_schemas' });
-        this.markSchemasPersisted(schemas, Date.now());
+        try {
+          await this.opts.controlPlane.upsertEventSchemas(schemas);
+          this.hFlushDuration.observe((performance.now() - s) / 1000, { stage: 'pg_schemas' });
+          this.markSchemasPersisted(schemas, Date.now());
+        } catch (schemaErr) {
+          // Events are already persisted in analytics store; do not replay & duplicate them for schema registry glitches
+          this.cFlushErrors.inc({ stage: 'pg_schemas' });
+          this.logger.warn('Schema registry upsert failed after analytics persistence (continuing to ACK)', {
+            consumer: this.consumerName,
+            schemas_count: schemas.length,
+            err: schemaErr,
+          });
+        }
       }
 
       activeStage = 'redis_ack';
@@ -421,42 +472,60 @@ export class RedisIngestWorker {
       await this.opts.redisQueue.ack(ids);
       this.hFlushDuration.observe((performance.now() - ackStart) / 1000, { stage: 'redis_ack' });
 
-      const totalSec = (performance.now() - totalStart) / 1000;
-      this.hFlushDuration.observe(totalSec, { stage: 'total' });
-      this.hBatchRows.observe(events.length);
-
-      this.processedEventsTotal += events.length;
-      this.flushedBatchesTotal += 1;
-      this.consecutiveErrors = 0;
-
-      this.cEventsProcessed.inc(undefined, events.length);
-      this.cBatchesFlushed.inc({ reason });
-      this.gConsecutiveErrors.set(0);
-      this.gLastFlushTs.set(Math.floor(Date.now() / 1000));
-
-      // Per-project throughput & end-to-end ingest lag tracking
-      const nowMs = Date.now();
-      const countsByProject = new Map<string, number>();
-      const maxLagByProject = new Map<string, number>();
-      for (const ev of events) {
-        countsByProject.set(ev.project_id, (countsByProject.get(ev.project_id) ?? 0) + 1);
-        const ingestedMs = Date.parse(ev.ingested_at);
-        if (Number.isFinite(ingestedMs)) {
-          const lagSec = Math.max(0, (nowMs - ingestedMs) / 1000);
-          const prevMax = maxLagByProject.get(ev.project_id) ?? 0;
-          if (lagSec > prevMax) maxLagByProject.set(ev.project_id, lagSec);
-        }
-      }
-      for (const [pid, cnt] of countsByProject.entries()) {
-        this.cProjectEventsProcessed.inc({ project_id: pid }, cnt);
-        const maxLag = maxLagByProject.get(pid);
-        if (maxLag !== undefined) {
-          this.hE2eLag.observe(maxLag, { project_id: pid });
-        }
-      }
-
+      recordSuccessMetrics(events);
       return events.length;
     } catch (err) {
+      // Poison-pill isolation: if a combined multi-message analytics batch failed, retry per message
+      // so one malformed message never drags unrelated projects' healthy messages into PEL/DLQ.
+      if (
+        messages.length > 1 &&
+        (activeStage === 'clickhouse_events' || activeStage === 'clickhouse_identities')
+      ) {
+        const persistedEvents: NormalizedEvent[] = [];
+        let isolatedFailures = 0;
+        let lastIsolatedErr: unknown = err;
+
+        for (const msg of messages) {
+          try {
+            if (msg.batch.events.length > 0) {
+              await this.opts.analytics.insertEvents(msg.batch.events, { asyncInsert: false });
+            }
+            if (msg.batch.identities.length > 0) {
+              await this.opts.analytics.upsertIdentityMappings(msg.batch.identities);
+            }
+            if (msg.batch.schemas.length > 0) {
+              await this.opts.controlPlane.upsertEventSchemas(msg.batch.schemas).catch((se) => {
+                this.cFlushErrors.inc({ stage: 'pg_schemas' });
+                this.logger.warn('Isolated schema upsert failed after analytics write', { err: se });
+              });
+              this.markSchemasPersisted(msg.batch.schemas, Date.now());
+            }
+            await this.opts.redisQueue.ack([msg.id]);
+            for (const ev of msg.batch.events) persistedEvents.push(ev);
+          } catch (singleErr) {
+            isolatedFailures++;
+            lastIsolatedErr = singleErr;
+            this.logger.error('Isolated poison-pill message failed (left in Redis PEL)', {
+              consumer: this.consumerName,
+              stream_id: msg.id,
+              events_count: msg.batch.events.length,
+              err: singleErr,
+            });
+          }
+        }
+
+        if (persistedEvents.length > 0) {
+          recordSuccessMetrics(persistedEvents);
+        }
+        if (isolatedFailures === 0) {
+          return persistedEvents.length;
+        }
+        this.consecutiveErrors += 1;
+        this.gConsecutiveErrors.set(this.consecutiveErrors);
+        this.cFlushErrors.inc({ stage: activeStage });
+        throw lastIsolatedErr;
+      }
+
       this.consecutiveErrors += 1;
       this.gConsecutiveErrors.set(this.consecutiveErrors);
       this.cFlushErrors.inc({ stage: activeStage });

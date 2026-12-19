@@ -144,3 +144,149 @@ export function dropCount(steps: FunnelStepResult[], index: number) {
 export function largestDrop(steps: FunnelStepResult[]) {
   return steps.reduce((best, _, i) => dropCount(steps, i) > dropCount(steps, best) ? i : best, 0);
 }
+
+export interface SavedFunnelItem {
+  id: string;
+  name: string;
+  draft: FunnelDraft;
+  savedAt: number;
+}
+
+const VALID_STEP_TYPES = new Set(['$pageview', 'custom', '$identify']);
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(raw: string): Uint8Array {
+  const padded = raw.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (raw.length % 4)) % 4);
+  const bin = atob(padded);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+/**
+ * Encodes a funnel draft into a compact URL-safe base64url query parameter (`?f=...`).
+ */
+export function encodeFunnelDraftParam(draft: FunnelDraft): string {
+  try {
+    const payload = {
+      d: draft.days,
+      s: draft.seconds,
+      st: draft.steps.map((step) => ({
+        t: step.event_type,
+        ...(step.label?.trim() ? { l: step.label.trim() } : {}),
+        ...(step.event_name?.trim() ? { n: step.event_name.trim() } : {}),
+        ...(step.url_path?.trim() ? { p: step.url_path.trim() } : {}),
+      })),
+    };
+    const encoded = new TextEncoder().encode(JSON.stringify(payload));
+    return bytesToBase64Url(encoded);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Decodes and validates a funnel draft from `?f=...`. Returns null if invalid or tampered.
+ */
+export function decodeFunnelDraftParam(raw: string | null | undefined): FunnelDraft | null {
+  if (!raw || raw.length > 4096) return null;
+  try {
+    const text = new TextDecoder().decode(base64UrlToBytes(raw.trim()));
+    const parsed = JSON.parse(text) as {
+      d?: unknown;
+      s?: unknown;
+      st?: unknown;
+    };
+    const days = Number(parsed?.d);
+    if (![1, 7, 30].includes(days)) return null;
+    const seconds = String(parsed?.s ?? '');
+    if (!Array.isArray(parsed?.st) || parsed.st.length === 0 || parsed.st.length > MAX_STEPS) {
+      return null;
+    }
+    const steps: FunnelStepInput[] = [];
+    for (const item of parsed.st) {
+      if (!item || typeof item !== 'object') return null;
+      const obj = item as { t?: unknown; l?: unknown; n?: unknown; p?: unknown };
+      if (typeof obj.t !== 'string' || !VALID_STEP_TYPES.has(obj.t)) return null;
+      const step: FunnelStepInput = { event_type: obj.t as FunnelStepInput['event_type'] };
+      if (typeof obj.l === 'string' && obj.l.trim()) step.label = obj.l.trim().slice(0, 128);
+      if (obj.t === 'custom' && typeof obj.n === 'string') {
+        step.event_name = obj.n.trim().slice(0, 128);
+      }
+      if (obj.t === '$pageview' && typeof obj.p === 'string' && obj.p.trim()) {
+        step.url_path = obj.p.trim().slice(0, 512);
+      }
+      steps.push(step);
+    }
+    const draft: FunnelDraft = { days, seconds, steps };
+    if (validateDraft(draft)) return null;
+    return draft;
+  } catch {
+    return null;
+  }
+}
+
+function savedFunnelsStorageKey(projectId: string): string {
+  return `prooftrace.saved_funnels.v1.${projectId}`;
+}
+
+export function loadSavedFunnels(projectId: string): SavedFunnelItem[] {
+  try {
+    const raw = window.localStorage.getItem(savedFunnelsStorageKey(projectId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (x): x is SavedFunnelItem =>
+        Boolean(x) &&
+        typeof x.id === 'string' &&
+        typeof x.name === 'string' &&
+        x.draft &&
+        Array.isArray(x.draft.steps)
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveNamedFunnel(
+  projectId: string,
+  name: string,
+  draft: FunnelDraft
+): SavedFunnelItem[] {
+  const trimmed = name.trim().slice(0, 64);
+  if (!trimmed) return loadSavedFunnels(projectId);
+  const existing = loadSavedFunnels(projectId);
+  const nextItem: SavedFunnelItem = {
+    id: `fn_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    name: trimmed,
+    draft: {
+      days: draft.days,
+      seconds: draft.seconds,
+      steps: draft.steps.map((s) => ({ ...s })),
+    },
+    savedAt: Date.now(),
+  };
+  const next = [nextItem, ...existing.filter((x) => x.name !== trimmed)].slice(0, 20);
+  try {
+    window.localStorage.setItem(savedFunnelsStorageKey(projectId), JSON.stringify(next));
+  } catch {
+    // ignore quota errors
+  }
+  return next;
+}
+
+export function deleteSavedFunnel(projectId: string, id: string): SavedFunnelItem[] {
+  const next = loadSavedFunnels(projectId).filter((x) => x.id !== id);
+  try {
+    window.localStorage.setItem(savedFunnelsStorageKey(projectId), JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+  return next;
+}

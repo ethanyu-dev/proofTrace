@@ -2,6 +2,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .Release.Name }}-gateway
+  labels:
+    {{- include "prooftrace.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: ingest-gateway
 spec:
   replicas: {{ .Values.gateway.replicas }}
   selector:
@@ -11,22 +14,40 @@ spec:
     metadata:
       labels:
         app: {{ .Release.Name }}-gateway
+        {{- include "prooftrace.commonLabels" . | nindent 8 }}
+        app.kubernetes.io/component: ingest-gateway
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/path: "/metrics"
         prometheus.io/port: "{{ .Values.gateway.port }}"
     spec:
-      terminationGracePeriodSeconds: 30
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 35
+      securityContext:
+        {{- include "prooftrace.podSecurityContext" . | nindent 8 }}
       containers:
         - name: ingest-gateway
           image: {{ .Values.gateway.image }}
+          imagePullPolicy: {{ .Values.gateway.imagePullPolicy }}
+          securityContext:
+            {{- include "prooftrace.containerSecurityContext" . | nindent 12 }}
           ports:
-            - containerPort: {{ .Values.gateway.port }}
+            - name: http
+              containerPort: {{ .Values.gateway.port }}
           env:
+            - name: NODE_ENV
+              value: "production"
             - name: PORT
               value: "{{ .Values.gateway.port }}"
             - name: DEPLOY_MODE
               value: "container"
+            - name: LOG_LEVEL
+              value: "{{ .Values.config.logLevel }}"
+            - name: SHUTDOWN_DRAIN_DELAY_MS
+              value: "{{ .Values.config.shutdownDrainDelayMs }}"
             - name: STORAGE_DRIVER
               value: "{{ .Values.config.storageDriver }}"
             - name: QUEUE_DRIVER
@@ -35,49 +56,85 @@ spec:
               value: "{{ .Values.config.blobDriver }}"
             - name: CLICKHOUSE_URL
               value: "{{ .Values.config.clickhouseUrl }}"
+            - name: CLICKHOUSE_USER
+              value: "{{ .Values.config.clickhouseUser }}"
+            - name: CLICKHOUSE_DATABASE
+              value: "{{ .Values.config.clickhouseDatabase }}"
             - name: REDIS_URL
               value: "{{ .Values.config.redisUrl }}"
+            - name: REDIS_STREAM_KEY
+              value: "{{ .Values.config.redisStreamKey }}"
+            - name: REDIS_MAX_STREAM_LEN
+              value: "{{ .Values.config.redisMaxStreamLen }}"
+            - name: PG_POOL_MAX
+              value: "{{ .Values.config.pgPoolMax }}"
             - name: S3_ENDPOINT
               value: "{{ .Values.config.s3Endpoint }}"
             - name: S3_BUCKET
               value: "{{ .Values.config.s3Bucket }}"
             - name: S3_REGION
               value: "{{ .Values.config.s3Region }}"
+            - name: S3_FORCE_PATH_STYLE
+              value: "{{ .Values.config.s3ForcePathStyle }}"
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Release.Name }}-secrets
+                  name: {{ include "prooftrace.secretName" . }}
                   key: databaseUrl
             - name: S3_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Release.Name }}-secrets
+                  name: {{ include "prooftrace.secretName" . }}
                   key: s3AccessKeyId
             - name: S3_SECRET_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Release.Name }}-secrets
+                  name: {{ include "prooftrace.secretName" . }}
                   key: s3SecretAccessKey
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "prooftrace.secretName" . }}
+                  key: clickhousePassword
+                  optional: true
+            - name: METRICS_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "prooftrace.secretName" . }}
+                  key: metricsBearerToken
+                  optional: true
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            failureThreshold: 30
+            periodSeconds: 2
           livenessProbe:
             httpGet:
               path: /healthz
-              port: {{ .Values.gateway.port }}
+              port: http
             initialDelaySeconds: 5
             periodSeconds: 15
           readinessProbe:
             httpGet:
               path: /readyz
-              port: {{ .Values.gateway.port }}
+              port: http
             initialDelaySeconds: 3
             periodSeconds: 10
           resources:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
----
 {{- if .Values.gateway.autoscaling.enabled }}
+---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
   name: {{ .Release.Name }}-gateway-hpa
+  labels:
+    {{- include "prooftrace.commonLabels" . | nindent 4 }}
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
@@ -93,14 +150,33 @@ spec:
           type: Utilization
           averageUtilization: {{ .Values.gateway.autoscaling.targetCPUUtilizationPercentage }}
 {{- end }}
+{{- if .Values.gateway.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-gateway-pdb
+  labels:
+    {{- include "prooftrace.commonLabels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.gateway.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-gateway
+{{- end }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ .Release.Name }}-gateway
+  labels:
+    {{- include "prooftrace.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: ingest-gateway
+    prooftrace.io/scrape-metrics: "true"
 spec:
   selector:
     app: {{ .Release.Name }}-gateway
   ports:
-    - port: 80
-      targetPort: {{ .Values.gateway.port }}
+    - name: http
+      port: 80
+      targetPort: http

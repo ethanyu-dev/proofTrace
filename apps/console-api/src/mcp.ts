@@ -159,6 +159,16 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
 ];
 
+const KNOWN_MCP_TOOL_NAMES = new Set(MCP_TOOL_DEFINITIONS.map((t) => t.name));
+const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05', '2025-06-18']);
+const MAX_MCP_TEXT_CHARS = 128_000;
+
+function serializeMcpText(data: unknown): string {
+  const compact = JSON.stringify(data);
+  if (compact.length <= MAX_MCP_TEXT_CHARS) return compact;
+  return `${compact.slice(0, MAX_MCP_TEXT_CHARS)}\n... [truncated ${compact.length - MAX_MCP_TEXT_CHARS} chars; narrow your query window or limit]`;
+}
+
 function resolveTimeWindow(hoursRaw: unknown, defaultHours = 24 * 7): { fromTsMs: number; toTsMs: number } {
   const hours = Math.min(24 * 90, Math.max(1, Number(hoursRaw ?? defaultHours) || defaultHours));
   const now = Date.now();
@@ -188,14 +198,16 @@ export async function executeMcpTool(
   );
   updateRequestContext({ projectId });
 
+  const metricToolName = KNOWN_MCP_TOOL_NAMES.has(toolName) ? toolName : 'unknown';
+
   const finish = (
     status: 'ok' | 'sql_guard_blocked' | 'error',
     result: { data: unknown; isError?: boolean },
     err?: unknown
   ) => {
     const durMs = performance.now() - start;
-    callsCounter.inc({ tool: toolName || 'unknown', project_id: projectId, status });
-    durHist.observe(durMs / 1000, { tool: toolName || 'unknown' });
+    callsCounter.inc({ tool: metricToolName, project_id: projectId, status });
+    durHist.observe(durMs / 1000, { tool: metricToolName });
     if (status === 'sql_guard_blocked') {
       logger.warn('MCP SQL Guard blocked query', {
         tool: toolName,
@@ -268,6 +280,17 @@ export async function executeMcpTool(
           moduleKey: args.module_key ? String(args.module_key) : undefined,
           groupBy,
         });
+        const maxRows = Math.min(500, Math.max(1, Number(args.limit ?? 100) || 100));
+        if (report.rows.length > maxRows) {
+          return finish('ok', {
+            data: {
+              ...report,
+              rows: report.rows.slice(0, maxRows),
+              truncated: true,
+              total_rows: report.rows.length,
+            },
+          });
+        }
         return finish('ok', { data: report });
       }
 
@@ -345,22 +368,36 @@ export async function handleMcpJsonRpc(
   req: JsonRpcRequest,
   access?: McpAccessContext
 ): Promise<JsonRpcResponse | null> {
+  if (!req || typeof req !== 'object' || typeof req.method !== 'string' || !req.method.trim()) {
+    return {
+      jsonrpc: '2.0',
+      id: req && typeof req === 'object' && (typeof req.id === 'string' || typeof req.id === 'number') ? req.id : null,
+      error: {
+        code: -32600,
+        message: 'Invalid Request: method must be a non-empty string',
+      },
+    };
+  }
+
+  const isNotification = req.id === undefined;
   const id = req.id ?? null;
   const method = req.method;
-  const params = req.params ?? {};
+  const params = req.params && typeof req.params === 'object' ? req.params : {};
 
   // JSON-RPC notifications have no id and expect no response body
-  if (method === 'notifications/initialized' || method.startsWith('notifications/')) {
+  if (isNotification && (method === 'notifications/initialized' || method.startsWith('notifications/'))) {
     return null;
   }
 
   if (method === 'ping') {
-    return { jsonrpc: '2.0', id, result: {} };
+    return isNotification ? null : { jsonrpc: '2.0', id, result: {} };
   }
 
   if (method === 'initialize') {
     const requestedVersion =
-      typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26';
+      typeof params.protocolVersion === 'string' && SUPPORTED_MCP_PROTOCOL_VERSIONS.has(params.protocolVersion)
+        ? params.protocolVersion
+        : '2025-03-26';
     return {
       jsonrpc: '2.0',
       id,
@@ -390,8 +427,12 @@ export async function handleMcpJsonRpc(
 
   if (method === 'tools/call') {
     const toolName = String(params.name || '');
-    const toolArgs = (params.arguments as Record<string, unknown>) ?? {};
+    const toolArgs =
+      params.arguments && typeof params.arguments === 'object'
+        ? (params.arguments as Record<string, unknown>)
+        : {};
     const outcome = await executeMcpTool(storage, toolName, toolArgs, access);
+    if (isNotification) return null;
     return {
       jsonrpc: '2.0',
       id,
@@ -399,7 +440,7 @@ export async function handleMcpJsonRpc(
         content: [
           {
             type: 'text',
-            text: JSON.stringify(outcome.data, null, 2),
+            text: serializeMcpText(outcome.data),
           },
         ],
         structuredContent: outcome.data,

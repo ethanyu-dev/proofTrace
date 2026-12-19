@@ -1,0 +1,36 @@
+{{- if .Values.monitoring.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ .Release.Name }}-metrics
+  labels:
+    {{- include "prooftrace.commonLabels" . | nindent 4 }}
+    {{- with .Values.monitoring.serviceMonitor.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prooftrace
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      prooftrace.io/scrape-metrics: "true"
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
+      {{- if .Values.monitoring.serviceMonitor.useBearerTokenSecret }}
+      bearerTokenSecret:
+        name: {{ include "prooftrace.secretName" . }}
+        key: metricsBearerToken
+      {{- end }}
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
+      {{- if .Values.monitoring.serviceMonitor.useBearerTokenSecret }}
+      bearerTokenSecret:
+        name: {{ include "prooftrace.secretName" . }}
+        key: metricsBearerToken
+      {{- end }}
+{{- end }}

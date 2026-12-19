@@ -1639,6 +1639,80 @@
   z-index: 5;
 }
 
+.v-anchor-tick.active {
+  transform: translate(-50%, -50%) scale(1.65);
+  box-shadow: 0 0 0 2px var(--ds-gray-1000);
+  z-index: 6;
+}
+
+.v-anchor-playhead {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  background: var(--ds-green-700);
+  border-radius: 1px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 4;
+  transition: left 0.12s linear;
+}
+
+.v-replay-shortcuts {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--ds-gray-700);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.v-replay-shortcuts kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  font-size: 10.5px;
+  border-radius: 4px;
+  background: var(--ds-background-200);
+  box-shadow: inset 0 0 0 1px var(--ds-gray-alpha-300);
+  color: var(--ds-gray-1000);
+}
+
+.v-session-meta-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-background-100);
+  box-shadow: var(--ds-shadow-border-small);
+  font-size: 12px;
+  color: var(--ds-gray-900);
+}
+
+.v-breadcrumbs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--ds-radius-xs);
+  background: var(--ds-background-200);
+  box-shadow: inset 0 0 0 1px var(--ds-gray-alpha-200);
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.v-breadcrumb-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ds-gray-1000);
+}
+
 /* Vercel Runtime Logs-inspired Timeline List */
 .v-log-list {
   max-height: 620px;
@@ -1663,6 +1737,15 @@
 .v-log-row.selected {
   background: var(--ds-gray-100);
   box-shadow: inset 2px 0 0 0 var(--ds-gray-1000);
+}
+
+.v-log-row.playing {
+  background: var(--ds-green-100, rgba(46, 160, 67, 0.08));
+  box-shadow: inset 3px 0 0 0 var(--ds-green-700);
+}
+
+.v-log-row.selected.playing {
+  box-shadow: inset 3px 0 0 0 var(--ds-blue-700);
 }
 
 .v-log-top {

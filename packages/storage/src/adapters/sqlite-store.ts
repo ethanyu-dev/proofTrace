@@ -20,6 +20,8 @@ import {
   type FunnelRequest,
   type FunnelResult,
   type FunnelStepResult,
+  type FunnelStepSessionsRequest,
+  type FunnelStepSessionsResult,
   type IdentityMapping,
   type ModuleUsageReport,
   type NormalizedEvent,
@@ -1253,7 +1255,8 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
   async listSessions(filter: SessionFilter): Promise<SessionSummary[]> {
     const fromMs = filter.fromTsMs ?? Date.now() - 30 * 86_400_000;
     const toMs = filter.toTsMs ?? Date.now() + 86_400_000;
-    const limit = Math.min(filter.limit ?? 50, 200);
+    const limit = Math.min(Math.max(1, filter.limit ?? 50), 201);
+    const offset = Math.max(0, Math.floor(filter.offset ?? 0));
 
     const rows = this.db
       .prepare(
@@ -1278,8 +1281,17 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
 
     const bySession = new Map<
       string,
-      SessionSummary & { _eventSet: Set<string>; _startMs: number; _endMs: number }
+      SessionSummary & {
+        _eventSet: Set<string>;
+        _paths: Set<string>;
+        _brands: Set<string>;
+        _runtimeModes: Set<string>;
+        _startMs: number;
+        _endMs: number;
+      }
     >();
+
+    const needsPropsFilter = Boolean(filter.brand || filter.runtimeMode);
 
     for (const r of rows) {
       const sid = String(r.session_id);
@@ -1287,9 +1299,31 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       const existing = bySession.get(sid);
       const userId = String(r.user_id ?? '');
       const resolvedActor = String(r.resolved_actor_id);
+      const urlPath = String(r.url_path || '/');
+      const isApiErr =
+        r.event_type === '$network' &&
+        (Number(r.http_status) >= 400 ||
+          (Number(r.http_status) === 0 && r.event_name === '$api_error'));
+
+      let rowBrand = '';
+      let rowRuntime = '';
+      if (needsPropsFilter && typeof r.props_str === 'string' && r.props_str.length > 2) {
+        try {
+          const parsedProps = JSON.parse(r.props_str) as Record<string, string>;
+          if (parsedProps.brand) rowBrand = String(parsedProps.brand);
+          if (parsedProps.runtime_mode) rowRuntime = String(parsedProps.runtime_mode);
+        } catch {
+          // ignore malformed props json
+        }
+      }
 
       if (!existing) {
         const eventSet = new Set<string>([String(r.event_name)]);
+        const paths = new Set<string>([urlPath]);
+        const brands = new Set<string>();
+        const runtimeModes = new Set<string>();
+        if (rowBrand) brands.add(rowBrand);
+        if (rowRuntime) runtimeModes.add(rowRuntime);
         const chunkCount = replayCountMap.get(sid) ?? 0;
         bySession.set(sid, {
           project_id: filter.projectId,
@@ -1299,20 +1333,23 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
           resolved_actor_id: resolvedActor,
           start_time: String(r.event_time),
           end_time: String(r.event_time),
-          entry_path: String(r.url_path || '/'),
-          exit_path: String(r.url_path || '/'),
+          entry_path: urlPath,
+          exit_path: urlPath,
           country: String(r.country || ''),
           device_type: String(r.device_type || 'desktop'),
           browser_name: String(r.browser_name || 'Unknown'),
           pv_count: r.event_type === '$pageview' ? 1 : 0,
           custom_event_count: r.event_type === 'custom' ? 1 : 0,
           js_error_count: r.event_type === '$error' ? 1 : 0,
-          api_error_count: r.event_type === '$network' && Number(r.http_status) >= 400 ? 1 : 0,
+          api_error_count: isApiErr ? 1 : 0,
           total_active_ms: Number(r.active_duration_ms ?? 0),
           triggered_events: [],
           has_replay: chunkCount > 0,
           replay_chunk_count: chunkCount,
           _eventSet: eventSet,
+          _paths: paths,
+          _brands: brands,
+          _runtimeModes: runtimeModes,
           _startMs: tMs,
           _endMs: tMs,
         });
@@ -1324,16 +1361,23 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         if (tMs >= existing._endMs) {
           existing._endMs = tMs;
           existing.end_time = String(r.event_time);
-          existing.exit_path = String(r.url_path || existing.exit_path);
+          existing.exit_path = urlPath || existing.exit_path;
         }
         if (r.event_type === '$pageview') existing.pv_count++;
         if (r.event_type === 'custom') existing.custom_event_count++;
         if (r.event_type === '$error') existing.js_error_count++;
-        if (r.event_type === '$network' && Number(r.http_status) >= 400) existing.api_error_count++;
+        if (isApiErr) existing.api_error_count++;
         existing.total_active_ms += Number(r.active_duration_ms ?? 0);
         existing._eventSet.add(String(r.event_name));
+        existing._paths.add(urlPath);
+        if (rowBrand) existing._brands.add(rowBrand);
+        if (rowRuntime) existing._runtimeModes.add(rowRuntime);
       }
     }
+
+    const urlPathNeedle = filter.urlPath?.trim().toLowerCase() || '';
+    const brandFilter = filter.brand?.trim() || '';
+    const runtimeFilter = filter.runtimeMode?.trim() || '';
 
     const results: SessionSummary[] = [];
     for (const s of bySession.values()) {
@@ -1341,6 +1385,18 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       if (filter.eventName && !s._eventSet.has(filter.eventName)) continue;
       if (filter.hasErrors && s.js_error_count === 0 && s.api_error_count === 0) continue;
       if (filter.hasReplay && !s.has_replay) continue;
+      if (urlPathNeedle) {
+        let matchedPath = false;
+        for (const p of s._paths) {
+          if (p.toLowerCase().includes(urlPathNeedle)) {
+            matchedPath = true;
+            break;
+          }
+        }
+        if (!matchedPath) continue;
+      }
+      if (brandFilter && !s._brands.has(brandFilter)) continue;
+      if (runtimeFilter && !s._runtimeModes.has(runtimeFilter)) continue;
       if (filter.actorQuery) {
         const q = filter.actorQuery.toLowerCase();
         const match =
@@ -1351,13 +1407,33 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         if (!match) continue;
       }
 
-      const { _eventSet: _es, _startMs: _sm, _endMs: _em, ...clean } = s;
+      const {
+        _eventSet: _es,
+        _paths: _ps,
+        _brands: _bs,
+        _runtimeModes: _rs,
+        _startMs: _sm,
+        _endMs: _em,
+        ...clean
+      } = s;
       clean.triggered_events = triggered;
       results.push(clean);
     }
 
-    results.sort((a, b) => b.start_time.localeCompare(a.start_time));
-    return results.slice(0, limit);
+    if (filter.sortBy === 'active_ms') {
+      results.sort(
+        (a, b) => b.total_active_ms - a.total_active_ms || b.start_time.localeCompare(a.start_time)
+      );
+    } else if (filter.sortBy === 'errors') {
+      results.sort(
+        (a, b) =>
+          b.js_error_count + b.api_error_count - (a.js_error_count + a.api_error_count) ||
+          b.start_time.localeCompare(a.start_time)
+      );
+    } else {
+      results.sort((a, b) => b.start_time.localeCompare(a.start_time));
+    }
+    return results.slice(offset, offset + limit);
   }
 
   async getSessionTimeline(projectId: string, sessionId: string): Promise<TimelineEvent[]> {
@@ -1403,11 +1479,11 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     return rows.map((r) => this.mapTimelineRow(r));
   }
 
-  async runFunnel(req: FunnelRequest): Promise<FunnelResult> {
-    if (req.steps.length === 0) {
-      return { steps: [], window_seconds: req.window_seconds };
-    }
-
+  private evaluateFunnelActors(req: FunnelRequest): {
+    rows: Array<Record<string, unknown>>;
+    eventsByActor: Map<string, Array<Record<string, unknown>>>;
+    actorResults: Map<string, { bestStep: number; bestLastTs: number; bestSessionId: string }>;
+  } {
     const rows = this.db
       .prepare(
         `SELECT e.*,
@@ -1437,22 +1513,22 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       return true;
     };
 
-    const reachedCounts = new Array<number>(req.steps.length).fill(0);
-    // Track errors seen by actors who dropped off AFTER step i (failed to reach step i+1)
-    const dropoffErrorsByStep = req.steps.map(
-      () => new Map<string, { event_type: string; event_name: string; message: string; actors: Set<string> }>()
-    );
+    const actorResults = new Map<
+      string,
+      { bestStep: number; bestLastTs: number; bestSessionId: string }
+    >();
 
     for (const [actor, evs] of eventsByActor.entries()) {
-      // Exact ClickHouse windowFunnel semantics: find maximum step reached within windowMs of step 0
       let bestStep = 0;
       let bestLastTs = 0;
+      let bestSessionId = '';
 
       for (let i = 0; i < evs.length; i++) {
         if (!stepMatches(evs[i], 0)) continue;
         const startTs = Number(evs[i].event_time_ms);
         let curStep = 1;
         let lastTs = startTs;
+        let lastSessionId = String(evs[i].session_id);
 
         for (let j = i + 1; j < evs.length && curStep < req.steps.length; j++) {
           const ts = Number(evs[j].event_time_ms);
@@ -1460,16 +1536,40 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
           if (stepMatches(evs[j], curStep)) {
             curStep++;
             lastTs = ts;
+            lastSessionId = String(evs[j].session_id);
           }
         }
 
-        if (curStep > bestStep) {
+        if (curStep > bestStep || (curStep === bestStep && curStep > 0 && lastTs > bestLastTs)) {
           bestStep = curStep;
           bestLastTs = lastTs;
+          bestSessionId = lastSessionId;
         }
         if (bestStep === req.steps.length) break;
       }
 
+      if (bestStep > 0) {
+        actorResults.set(actor, { bestStep, bestLastTs, bestSessionId });
+      }
+    }
+
+    return { rows, eventsByActor, actorResults };
+  }
+
+  async runFunnel(req: FunnelRequest): Promise<FunnelResult> {
+    if (req.steps.length === 0) {
+      return { steps: [], window_seconds: req.window_seconds };
+    }
+
+    const { eventsByActor, actorResults } = this.evaluateFunnelActors(req);
+    const windowMs = Math.max(1, req.window_seconds) * 1000;
+    const reachedCounts = new Array<number>(req.steps.length).fill(0);
+    // Track errors seen by actors who dropped off AFTER step i (failed to reach step i+1)
+    const dropoffErrorsByStep = req.steps.map(
+      () => new Map<string, { event_type: string; event_name: string; message: string; actors: Set<string> }>()
+    );
+
+    for (const [actor, { bestStep, bestLastTs }] of actorResults.entries()) {
       for (let s = 0; s < bestStep; s++) {
         reachedCounts[s]++;
       }
@@ -1477,13 +1577,16 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       // Drop-off attribution: if actor reached step `bestStep` (< total steps), inspect errors occurring
       // within windowMs after `bestLastTs`
       if (bestStep > 0 && bestStep < req.steps.length) {
+        const evs = eventsByActor.get(actor) ?? [];
         const dropMap = dropoffErrorsByStep[bestStep - 1];
         for (const ev of evs) {
           const ts = Number(ev.event_time_ms);
           if (ts < bestLastTs || ts > bestLastTs + windowMs) continue;
           const isErr =
             ev.event_type === '$error' ||
-            (ev.event_type === '$network' && Number(ev.http_status) >= 400);
+            (ev.event_type === '$network' &&
+              (Number(ev.http_status) >= 400 ||
+                (Number(ev.http_status) === 0 && ev.event_name === '$api_error')));
           if (!isErr) continue;
           const key = `${ev.event_type}:${ev.error_fingerprint || ev.event_name}`;
           const entry = dropMap.get(key) ?? {
@@ -1525,6 +1628,143 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     });
 
     return { steps, window_seconds: req.window_seconds };
+  }
+
+  async getFunnelStepSessions(req: FunnelStepSessionsRequest): Promise<FunnelStepSessionsResult> {
+    const limit = Math.max(1, Math.min(50, req.limit ?? 15));
+    if (
+      req.steps.length === 0 ||
+      req.step_index < 1 ||
+      req.step_index > req.steps.length ||
+      (req.outcome === 'dropped' && req.step_index < 2)
+    ) {
+      return {
+        step_index: req.step_index,
+        outcome: req.outcome,
+        total_actors: 0,
+        sessions: [],
+      };
+    }
+
+    const { rows, actorResults } = this.evaluateFunnelActors(req);
+    const matchedEntries: Array<{ actor: string; sessionId: string; lastTs: number }> = [];
+    for (const [actor, res] of actorResults.entries()) {
+      const matches =
+        req.outcome === 'dropped'
+          ? res.bestStep === req.step_index - 1
+          : res.bestStep >= req.step_index;
+      if (matches && res.bestSessionId) {
+        matchedEntries.push({ actor, sessionId: res.bestSessionId, lastTs: res.bestLastTs });
+      }
+    }
+
+    matchedEntries.sort((a, b) => b.lastTs - a.lastTs);
+    const targetSessionIds = new Set<string>();
+    const orderedSessionIds: string[] = [];
+    for (const entry of matchedEntries) {
+      if (!targetSessionIds.has(entry.sessionId)) {
+        targetSessionIds.add(entry.sessionId);
+        orderedSessionIds.push(entry.sessionId);
+        if (orderedSessionIds.length >= limit) break;
+      }
+    }
+
+    if (orderedSessionIds.length === 0) {
+      return {
+        step_index: req.step_index,
+        outcome: req.outcome,
+        total_actors: matchedEntries.length,
+        sessions: [],
+      };
+    }
+
+    const replayCountsRaw = this.db
+      .prepare(
+        `SELECT session_id, COUNT(*) AS cnt
+         FROM replay_chunks_meta
+         WHERE project_id = ?
+         GROUP BY session_id`
+      )
+      .all(req.project_id) as Array<{ session_id: string; cnt: number }>;
+    const replayCountMap = new Map(replayCountsRaw.map((r) => [r.session_id, Number(r.cnt)]));
+
+    const bySession = new Map<
+      string,
+      SessionSummary & { _eventSet: Set<string>; _endMs: number }
+    >();
+
+    for (const r of rows) {
+      const sid = String(r.session_id);
+      if (!targetSessionIds.has(sid)) continue;
+      const tMs = Number(r.event_time_ms);
+      const userId = String(r.user_id ?? '');
+      const resolvedActor = String(r.resolved_actor_id);
+      const isApiErr =
+        r.event_type === '$network' &&
+        (Number(r.http_status) >= 400 ||
+          (Number(r.http_status) === 0 && r.event_name === '$api_error'));
+      const existing = bySession.get(sid);
+
+      if (!existing) {
+        const chunkCount = replayCountMap.get(sid) ?? 0;
+        bySession.set(sid, {
+          project_id: req.project_id,
+          session_id: sid,
+          anonymous_id: String(r.anonymous_id),
+          user_id: userId,
+          resolved_actor_id: resolvedActor,
+          start_time: String(r.event_time),
+          end_time: String(r.event_time),
+          entry_path: String(r.url_path || '/'),
+          exit_path: String(r.url_path || '/'),
+          country: String(r.country || ''),
+          device_type: String(r.device_type || 'desktop'),
+          browser_name: String(r.browser_name || 'Unknown'),
+          pv_count: r.event_type === '$pageview' ? 1 : 0,
+          custom_event_count: r.event_type === 'custom' ? 1 : 0,
+          js_error_count: r.event_type === '$error' ? 1 : 0,
+          api_error_count: isApiErr ? 1 : 0,
+          total_active_ms: Number(r.active_duration_ms ?? 0),
+          triggered_events: [],
+          has_replay: chunkCount > 0,
+          replay_chunk_count: chunkCount,
+          _eventSet: new Set<string>([String(r.event_name)]),
+          _endMs: tMs,
+        });
+      } else {
+        if (userId) existing.user_id = userId;
+        if (resolvedActor && resolvedActor !== existing.anonymous_id) {
+          existing.resolved_actor_id = resolvedActor;
+        }
+        if (tMs >= existing._endMs) {
+          existing._endMs = tMs;
+          existing.end_time = String(r.event_time);
+          existing.exit_path = String(r.url_path || existing.exit_path);
+        }
+        if (r.event_type === '$pageview') existing.pv_count++;
+        if (r.event_type === 'custom') existing.custom_event_count++;
+        if (r.event_type === '$error') existing.js_error_count++;
+        if (isApiErr) existing.api_error_count++;
+        existing.total_active_ms += Number(r.active_duration_ms ?? 0);
+        existing._eventSet.add(String(r.event_name));
+      }
+    }
+
+    const sessions: SessionSummary[] = [];
+    for (const sid of orderedSessionIds) {
+      const s = bySession.get(sid);
+      if (!s) continue;
+      const { _eventSet, _endMs: _em, ...clean } = s;
+      clean.triggered_events = Array.from(_eventSet);
+      sessions.push(clean);
+    }
+
+    return {
+      step_index: req.step_index,
+      outcome: req.outcome,
+      total_actors: matchedEntries.length,
+      sessions,
+    };
   }
 
   async listReplayChunks(
@@ -1702,6 +1942,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       sql,
       projectId,
       maxRows: options?.limit,
+      dialect: 'sqlite',
     });
 
     this.db.exec('PRAGMA query_only = ON;');

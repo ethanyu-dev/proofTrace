@@ -1,0 +1,124 @@
+{{- if .Values.console.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-console
+  labels:
+    {{- include "prooftrace.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: web-console
+spec:
+  replicas: {{ .Values.console.replicas }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-console
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-console
+        {{- include "prooftrace.commonLabels" . | nindent 8 }}
+        app.kubernetes.io/component: web-console
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 25
+      securityContext:
+        {{- include "prooftrace.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: web-console
+          image: {{ .Values.console.image }}
+          imagePullPolicy: {{ .Values.console.imagePullPolicy }}
+          securityContext:
+            {{- include "prooftrace.containerSecurityContext" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.console.port }}
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: PORT
+              value: "{{ .Values.console.port }}"
+            - name: SHUTDOWN_DRAIN_DELAY_MS
+              value: "{{ .Values.config.shutdownDrainDelayMs }}"
+            - name: CONSOLE_API_URL
+              value: "http://{{ .Release.Name }}-console-api:80"
+            - name: INGEST_GATEWAY_URL
+              value: "http://{{ .Release.Name }}-gateway:80"
+            - name: METRICS_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "prooftrace.secretName" . }}
+                  key: metricsBearerToken
+                  optional: true
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.console.resources | nindent 12 }}
+{{- if .Values.console.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ .Release.Name }}-console-hpa
+  labels:
+    {{- include "prooftrace.commonLabels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ .Release.Name }}-console
+  minReplicas: {{ .Values.console.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.console.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.console.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- if .Values.console.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-console-pdb
+  labels:
+    {{- include "prooftrace.commonLabels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.console.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-console
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-console
+  labels:
+    {{- include "prooftrace.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: web-console
+spec:
+  selector:
+    app: {{ .Release.Name }}-console
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+{{- end }}

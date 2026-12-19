@@ -180,6 +180,14 @@ describe('console route helpers', () => {
     expect(buildLegacyRedirectPath('/behavior/journey', '?actor=user_42', 'proj_b')).toBe(
       '/projects/proj_b/behavior/journey?actor=user_42'
     );
+
+    // Login redirect sanitizer must preserve '+' and '@' produced by ProofTrace URL builders
+    expect(sanitizeLoginNext('/projects/proj_a/sessions?event=submit+order&errors=1')).toBe(
+      '/projects/proj_a/sessions?event=submit+order&errors=1'
+    );
+    expect(sanitizeLoginNext('/projects/proj_a/behavior/journey?actor=alice@corp.com')).toBe(
+      '/projects/proj_a/behavior/journey?actor=alice@corp.com'
+    );
   });
 });
 

@@ -1,9 +1,33 @@
-const ALLOWED_TABLES = new Set([
+const CLICKHOUSE_ALLOWED_TABLES = new Set([
   'events',
   'identity_mappings',
   'replay_chunks_meta',
   'sessions_agg',
   'module_hourly_agg',
+]);
+
+const SQLITE_ALLOWED_TABLES = new Set([
+  'events',
+  'identity_mappings',
+  'replay_chunks_meta',
+]);
+
+// Physical / control-plane table names that a CTE is never permitted to shadow
+const RESERVED_PHYSICAL_TABLES = new Set([
+  ...CLICKHOUSE_ALLOWED_TABLES,
+  'projects',
+  'users',
+  'user_sessions',
+  'user_api_tokens',
+  'project_members',
+  'project_invites',
+  'oauth_login_states',
+  'event_schema_registry',
+  'project_semantic_catalogs',
+  'sqlite_master',
+  'sqlite_schema',
+  'sqlite_temp_master',
+  'sqlite_temp_schema',
 ]);
 
 const FORBIDDEN_KEYWORDS = new Set([
@@ -42,27 +66,77 @@ const FORBIDDEN_KEYWORDS = new Set([
   'SHOW',
   'USE',
   'SET',
+  'RECURSIVE',
 ]);
 
+// All entries strictly lowercase so case-insensitive lookups can never be bypassed
 const FORBIDDEN_FUNCTIONS = new Set([
   'url',
   'file',
   'remote',
-  'remoteSecure',
+  'remotesecure',
   's3',
-  's3Cluster',
+  's3cluster',
+  'gcs',
+  'hdfs',
+  'hdfscluster',
+  'azureblobstorage',
   'mysql',
   'postgresql',
-  'hdfs',
+  'mongodb',
+  'redis',
   'odbc',
   'jdbc',
+  'sqlite',
   'input',
+  'merge',
+  'dictionary',
+  'cluster',
+  'clusterallreplicas',
+  'executable',
+  'executablepool',
+  'iceberg',
+  'icebergs3',
+  'hudi',
+  'deltalake',
+  'view',
+  'viewifpermitted',
+  'values',
+  'format',
+  'generaterandom',
+  'numbers',
+  'numbers_mt',
+  'zeros',
+  'zeros_mt',
+  'one',
+  'sleep',
+  'sleepeachrow',
+  'throwif',
   'load_extension',
   'sqlite_master',
   'sqlite_schema',
   'sqlite_temp_master',
   'sqlite_temp_schema',
+  'sqlite_version',
+  'sqlite_source_id',
+  'sqlite_compileoption_used',
+  'sqlite_compileoption_get',
+  'hostname',
+  'getmacro',
+  'getsetting',
+  'currentuser',
+  'tcpport',
+  'uptime',
+  'queryid',
+  'filesystemavailable',
+  'filesystemcapacity',
+  'filesystemunreserved',
 ]);
+
+const FORBIDDEN_FUNCTION_PREFIX_RE = /^(dict(get|has|is)|sqlite_|pragma_)/;
+
+// Scalar SQL functions whose internal syntax includes the keyword FROM (e.g. EXTRACT(HOUR FROM event_time))
+const SCALAR_FROM_FUNCTIONS = new Set(['EXTRACT', 'TRIM', 'SUBSTRING', 'OVERLAY', 'POSITION']);
 
 const NON_ALIAS_SQL_KEYWORDS = new Set([
   'WHERE',
@@ -99,6 +173,8 @@ const NON_ALIAS_SQL_KEYWORDS = new Set([
   'ANTI',
 ]);
 
+export type SafeSqlDialect = 'sqlite' | 'clickhouse' | 'generic';
+
 export class SqlGuardError extends Error {
   constructor(message: string) {
     super(message);
@@ -111,10 +187,16 @@ interface SqlToken {
   raw: string;
 }
 
+function isForbiddenFunctionName(rawName: string): boolean {
+  const lower = unquoteIdentifier(rawName).toLowerCase();
+  return FORBIDDEN_FUNCTIONS.has(lower) || FORBIDDEN_FUNCTION_PREFIX_RE.test(lower);
+}
+
 /**
- * Strips SQL comments outside quoted string literals and tokenizes cleanly.
+ * Strips SQL comments outside quoted string literals and tokenizes cleanly
+ * according to dialect-specific string escaping rules to prevent lexer differentials.
  */
-function tokenizeSql(sql: string): SqlToken[] {
+function tokenizeSql(sql: string, dialect: SafeSqlDialect): SqlToken[] {
   const tokens: SqlToken[] = [];
   let i = 0;
   const n = sql.length;
@@ -131,10 +213,15 @@ function tokenizeSql(sql: string): SqlToken[] {
       continue;
     }
 
-    // Block comment /* ... */
+    // Block comment /* ... */ (reject nested /* to avoid ClickHouse vs standard parser drift)
     if (ch === '/' && next === '*') {
       i += 2;
-      while (i < n && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
+      while (i < n && !(sql[i] === '*' && sql[i + 1] === '/')) {
+        if (sql[i] === '/' && sql[i + 1] === '*') {
+          throw new SqlGuardError('Nested block comments are not allowed');
+        }
+        i++;
+      }
       if (i >= n) throw new SqlGuardError('Unterminated block comment');
       i += 2;
       tokens.push({ type: 'space', raw: ' ' });
@@ -145,10 +232,23 @@ function tokenizeSql(sql: string): SqlToken[] {
     if (ch === "'") {
       let s = "'";
       i++;
+      let closed = false;
       while (i < n) {
-        if (sql[i] === '\\' && i + 1 < n) {
-          s += sql[i] + sql[i + 1];
-          i += 2;
+        if (sql[i] === '\\') {
+          if (dialect === 'clickhouse') {
+            if (i + 1 >= n) throw new SqlGuardError('Unterminated string escape');
+            s += sql[i] + sql[i + 1];
+            i += 2;
+            continue;
+          }
+          if (dialect === 'generic' && sql[i + 1] === "'") {
+            throw new SqlGuardError(
+              'Backslash-escaped quotes are not allowed; use doubled single quotes (\'\') instead'
+            );
+          }
+          // SQLite treats backslash as an ordinary literal character
+          s += sql[i];
+          i++;
           continue;
         }
         if (sql[i] === "'" && sql[i + 1] === "'") {
@@ -159,27 +259,40 @@ function tokenizeSql(sql: string): SqlToken[] {
         s += sql[i];
         if (sql[i] === "'") {
           i++;
+          closed = true;
           break;
         }
         i++;
       }
+      if (!closed) throw new SqlGuardError('Unterminated string literal');
       tokens.push({ type: 'string', raw: s });
       continue;
     }
 
-    // Double-quoted or backtick identifier
+    // Double-quoted or backtick identifier (handle doubled quote escapes)
     if (ch === '"' || ch === '`') {
       const quote = ch;
       let s = quote;
       i++;
+      let closed = false;
       while (i < n) {
+        if (sql[i] === quote && sql[i + 1] === quote) {
+          s += quote + quote;
+          i += 2;
+          continue;
+        }
+        if (dialect === 'clickhouse' && sql[i] === '\\') {
+          throw new SqlGuardError('Backslash escapes inside quoted identifiers are not allowed');
+        }
         s += sql[i];
         if (sql[i] === quote) {
           i++;
+          closed = true;
           break;
         }
         i++;
       }
+      if (!closed) throw new SqlGuardError('Unterminated quoted identifier');
       tokens.push({ type: 'word', raw: s });
       continue;
     }
@@ -195,7 +308,7 @@ function tokenizeSql(sql: string): SqlToken[] {
       continue;
     }
 
-    // Identifier / keyword / number (allow dots inside schema.table so we can reject system.xxx)
+    // Identifier / keyword / number
     if (/[A-Za-z0-9_$]/.test(ch)) {
       let s = '';
       while (i < n && /[A-Za-z0-9_$]/.test(sql[i])) {
@@ -215,7 +328,8 @@ function tokenizeSql(sql: string): SqlToken[] {
 
 function unquoteIdentifier(raw: string): string {
   if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith('`') && raw.endsWith('`'))) {
-    return raw.slice(1, -1);
+    const q = raw[0];
+    return raw.slice(1, -1).replaceAll(q + q, q);
   }
   return raw;
 }
@@ -231,15 +345,37 @@ function nextSignificantIndex(tokens: SqlToken[], from: number): number {
   return -1;
 }
 
+function prevSignificantIndex(tokens: SqlToken[], from: number): number {
+  for (let i = from; i >= 0; i--) {
+    if (tokens[i].type !== 'space') return i;
+  }
+  return -1;
+}
+
+function findMatchingCloseParen(tokens: SqlToken[], openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type === 'punct' && t.raw === '(') depth++;
+    else if (t.type === 'punct' && t.raw === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  throw new SqlGuardError('Unbalanced parentheses in SQL query');
+}
+
 /**
  * Validates that an Agent-supplied SQL query is strictly read-only, references only allowed
- * analytics tables, rewrites every physical table reference into a project-scoped subquery,
- * and wraps the query with a hard row limit.
+ * analytics tables, lexically scopes CTEs without allowing table shadowing, rewrites every
+ * physical table reference into a project-scoped subquery, and wraps the query with a hard
+ * row limit.
  */
 export function prepareSafeReadonlySql(params: {
   sql: string;
   projectId: string;
   maxRows?: number;
+  dialect?: SafeSqlDialect;
 }): {
   wrappedSql: string;
   rewrittenInnerSql: string;
@@ -249,8 +385,12 @@ export function prepareSafeReadonlySql(params: {
   if (!raw) throw new SqlGuardError('SQL query cannot be empty');
   if (raw.length > 16_000) throw new SqlGuardError('SQL query exceeds 16KB safety limit');
 
+  const dialect: SafeSqlDialect = params.dialect ?? 'generic';
+  const allowedTables =
+    dialect === 'sqlite' ? SQLITE_ALLOWED_TABLES : CLICKHOUSE_ALLOWED_TABLES;
+
   const limit = Math.min(500, Math.max(1, Math.floor(params.maxRows ?? 100)));
-  const tokens = tokenizeSql(raw);
+  const tokens = tokenizeSql(raw, dialect);
 
   // Strip trailing single semicolon if present; reject any remaining semicolon (multi-statement)
   let lastSig = tokens.length - 1;
@@ -264,73 +404,196 @@ export function prepareSafeReadonlySql(params: {
     }
   }
 
+  // Verify balanced parentheses up front
+  let balance = 0;
+  for (const tok of tokens) {
+    if (tok.type === 'punct' && tok.raw === '(') balance++;
+    else if (tok.type === 'punct' && tok.raw === ')') {
+      balance--;
+      if (balance < 0) throw new SqlGuardError('Unbalanced parentheses in SQL query');
+    }
+  }
+  if (balance !== 0) throw new SqlGuardError('Unbalanced parentheses in SQL query');
+
   const firstSigIdx = nextSignificantIndex(tokens, 0);
   if (firstSigIdx === -1) throw new SqlGuardError('SQL query cannot be empty');
-  const firstWord = tokens[firstSigIdx].raw.toUpperCase();
+  const firstWord = unquoteIdentifier(tokens[firstSigIdx].raw).toUpperCase();
   if (firstWord !== 'SELECT' && firstWord !== 'WITH') {
     throw new SqlGuardError('Only read-only SELECT / WITH queries are allowed');
   }
 
-  // First pass: check forbidden keywords, forbidden table functions, and collect CTE names
-  const cteNames = new Set<string>();
+  // Pass 1: reject forbidden keywords, forbidden functions, and bare ClickHouse `IN table` references
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (tok.type !== 'word') continue;
     const upper = unquoteIdentifier(tok.raw).toUpperCase();
-    const lower = unquoteIdentifier(tok.raw).toLowerCase();
 
     if (FORBIDDEN_KEYWORDS.has(upper)) {
       throw new SqlGuardError(`Forbidden SQL keyword: ${upper}`);
     }
 
-    // Check forbidden table functions like url(...), s3(...), file(...), load_extension(...)
     const nextIdx = nextSignificantIndex(tokens, i + 1);
     if (nextIdx !== -1 && tokens[nextIdx].type === 'punct' && tokens[nextIdx].raw === '(') {
-      if (FORBIDDEN_FUNCTIONS.has(lower) || FORBIDDEN_FUNCTIONS.has(unquoteIdentifier(tok.raw))) {
+      if (isForbiddenFunctionName(tok.raw)) {
         throw new SqlGuardError(`Forbidden SQL function: ${tok.raw}`);
       }
     }
 
-    // Collect CTE names: WITH cte1 AS (...), cte2 AS (...)
-    if (upper === 'WITH') {
-      let cur = nextSignificantIndex(tokens, i + 1);
-      if (cur !== -1 && tokens[cur].type === 'word' && tokens[cur].raw.toUpperCase() === 'RECURSIVE') {
-        cur = nextSignificantIndex(tokens, cur + 1);
-      }
-      let parenDepth = 0;
-      while (cur !== -1 && cur < tokens.length) {
-        const t = tokens[cur];
-        if (t.type === 'punct' && t.raw === '(') parenDepth++;
-        else if (t.type === 'punct' && t.raw === ')') parenDepth = Math.max(0, parenDepth - 1);
-        else if (parenDepth === 0 && t.type === 'word') {
-          const wUpper = t.raw.toUpperCase();
-          if (wUpper === 'SELECT') break;
-          const after = nextSignificantIndex(tokens, cur + 1);
-          if (after !== -1 && tokens[after].type === 'word' && tokens[after].raw.toUpperCase() === 'AS') {
-            cteNames.add(unquoteIdentifier(t.raw).toLowerCase());
+    // Reject bare table references after IN / GLOBAL IN (e.g. `WHERE x IN projects`),
+    // while allowing standard scalar POSITION(sub IN str) syntax.
+    if (upper === 'IN' && nextIdx !== -1) {
+      const nextTok = tokens[nextIdx];
+      const isAllowedInTarget =
+        nextTok.type === 'punct' && (nextTok.raw === '(' || nextTok.raw === '[');
+      if (!isAllowedInTarget) {
+        // Check if inside POSITION(... IN ...)
+        let insidePosition = false;
+        let scanDepth = 0;
+        for (let k = i - 1; k >= 0; k--) {
+          const tk = tokens[k];
+          if (tk.type === 'punct' && tk.raw === ')') scanDepth++;
+          else if (tk.type === 'punct' && tk.raw === '(') {
+            if (scanDepth === 0) {
+              const fnIdx = prevSignificantIndex(tokens, k - 1);
+              if (
+                fnIdx !== -1 &&
+                tokens[fnIdx].type === 'word' &&
+                unquoteIdentifier(tokens[fnIdx].raw).toUpperCase() === 'POSITION'
+              ) {
+                insidePosition = true;
+              }
+              break;
+            }
+            scanDepth--;
           }
         }
-        cur++;
+        if (!insidePosition) {
+          throw new SqlGuardError(
+            'Bare table or identifier after IN is not allowed; use IN (...) subquery or list'
+          );
+        }
       }
     }
   }
 
-  // Second pass: validate and scope every physical table reference after FROM / JOIN
-  // including comma-separated FROM lists (e.g. `FROM events e, projects p`).
+  // Pass 2: lexical CTE scoping + strict FROM/JOIN physical table rewriting
   const escapedProjectId = escapeSqlString(params.projectId);
   const out: string[] = [];
 
-  const rewriteTableTarget = (startIdx: number): number => {
+  // Map from parenthesis depth -> set of CTE names active at that depth (cleared when exiting that depth)
+  const cteScopesByDepth: Array<Set<string>> = [new Set()];
+  // Map from closing ')' index of a CTE body -> { depth, name } to activate AFTER the body closes
+  const cteActivationsAtCloseIdx = new Map<number, { depth: number; name: string }>();
+
+  const isVisibleCte = (name: string, currentDepth: number): boolean => {
+    for (let d = currentDepth; d >= 0; d--) {
+      if (cteScopesByDepth[d]?.has(name)) return true;
+    }
+    return false;
+  };
+
+  // Register a WITH clause starting at token index `withIdx` at parenthesis depth `withDepth`.
+  // Each CTE name becomes active at `withDepth` ONLY after its own `AS (...)` body closes,
+  // and can never shadow reserved/physical tables or forbidden functions.
+  const registerWithClause = (withIdx: number, withDepth: number): void => {
+    let cur = nextSignificantIndex(tokens, withIdx + 1);
+    while (cur !== -1 && cur < tokens.length) {
+      const nameTok = tokens[cur];
+      if (nameTok.type !== 'word') {
+        throw new SqlGuardError('Invalid CTE declaration after WITH');
+      }
+      const cteName = unquoteIdentifier(nameTok.raw).toLowerCase();
+      if (RESERVED_PHYSICAL_TABLES.has(cteName) || isForbiddenFunctionName(cteName)) {
+        throw new SqlGuardError(
+          `CTE name "${cteName}" cannot shadow a physical table or restricted function`
+        );
+      }
+
+      let afterName = nextSignificantIndex(tokens, cur + 1);
+      // Optional column list: WITH cte (col1, col2) AS (...)
+      if (afterName !== -1 && tokens[afterName].type === 'punct' && tokens[afterName].raw === '(') {
+        const closeCols = findMatchingCloseParen(tokens, afterName);
+        afterName = nextSignificantIndex(tokens, closeCols + 1);
+      }
+
+      if (
+        afterName === -1 ||
+        tokens[afterName].type !== 'word' ||
+        unquoteIdentifier(tokens[afterName].raw).toUpperCase() !== 'AS'
+      ) {
+        throw new SqlGuardError(`Expected AS after CTE name "${cteName}"`);
+      }
+
+      // Support optional SQLite/PG MATERIALIZED / NOT MATERIALIZED hint before '('
+      let bodyOpen = nextSignificantIndex(tokens, afterName + 1);
+      if (
+        bodyOpen !== -1 &&
+        tokens[bodyOpen].type === 'word' &&
+        unquoteIdentifier(tokens[bodyOpen].raw).toUpperCase() === 'NOT'
+      ) {
+        bodyOpen = nextSignificantIndex(tokens, bodyOpen + 1);
+      }
+      if (
+        bodyOpen !== -1 &&
+        tokens[bodyOpen].type === 'word' &&
+        unquoteIdentifier(tokens[bodyOpen].raw).toUpperCase() === 'MATERIALIZED'
+      ) {
+        bodyOpen = nextSignificantIndex(tokens, bodyOpen + 1);
+      }
+
+      if (bodyOpen === -1 || tokens[bodyOpen].type !== 'punct' || tokens[bodyOpen].raw !== '(') {
+        throw new SqlGuardError(`Expected subquery (...) for CTE "${cteName}"`);
+      }
+
+      const bodyFirst = nextSignificantIndex(tokens, bodyOpen + 1);
+      const bodyFirstWord =
+        bodyFirst !== -1 && tokens[bodyFirst].type === 'word'
+          ? unquoteIdentifier(tokens[bodyFirst].raw).toUpperCase()
+          : '';
+      if (bodyFirstWord !== 'SELECT' && bodyFirstWord !== 'WITH') {
+        throw new SqlGuardError(`CTE "${cteName}" body must start with SELECT or WITH`);
+      }
+
+      const bodyClose = findMatchingCloseParen(tokens, bodyOpen);
+      cteActivationsAtCloseIdx.set(bodyClose, { depth: withDepth, name: cteName });
+
+      const afterBody = nextSignificantIndex(tokens, bodyClose + 1);
+      if (afterBody !== -1 && tokens[afterBody].type === 'punct' && tokens[afterBody].raw === ',') {
+        cur = nextSignificantIndex(tokens, afterBody + 1);
+        continue;
+      }
+      break;
+    }
+  };
+
+  const rewriteTableTarget = (startIdx: number, currentDepth: number): number => {
     const targetIdx = nextSignificantIndex(tokens, startIdx);
-    if (targetIdx === -1) return startIdx - 1;
+    if (targetIdx === -1) {
+      throw new SqlGuardError('Missing table or subquery after FROM/JOIN');
+    }
     const targetTok = tokens[targetIdx];
 
-    // Subquery FROM (...) — emit up to '(' and let main loop process inner FROMs
+    // Subquery FROM (...) — MUST start with SELECT or WITH (blocks SQLite `FROM (projects)` / `FROM ((events))`)
     if (targetTok.type === 'punct' && targetTok.raw === '(') {
+      let innerIdx = nextSignificantIndex(tokens, targetIdx + 1);
+      while (innerIdx !== -1 && tokens[innerIdx].type === 'punct' && tokens[innerIdx].raw === '(') {
+        innerIdx = nextSignificantIndex(tokens, innerIdx + 1);
+      }
+      const innerWord =
+        innerIdx !== -1 && tokens[innerIdx].type === 'word'
+          ? unquoteIdentifier(tokens[innerIdx].raw).toUpperCase()
+          : '';
+      if (innerWord !== 'SELECT' && innerWord !== 'WITH') {
+        throw new SqlGuardError(
+          'Parenthesized table expressions are not allowed after FROM/JOIN; only subqueries starting with SELECT or WITH are permitted'
+        );
+      }
       return startIdx - 1;
     }
+
+    // Reject bracketed identifiers like SQLite `FROM [projects]` or any non-word token
     if (targetTok.type !== 'word') {
-      return startIdx - 1;
+      throw new SqlGuardError(`Unexpected token "${targetTok.raw}" after FROM/JOIN`);
     }
 
     // Reject qualified schema.table references like system.tables or main.projects
@@ -343,22 +606,31 @@ export function prepareSafeReadonlySql(params: {
       throw new SqlGuardError(`Qualified table reference is not allowed: ${targetTok.raw}.*`);
     }
 
+    // Reject table-valued function calls after FROM/JOIN (e.g., `FROM merge(...)`)
+    if (
+      afterTargetIdx !== -1 &&
+      tokens[afterTargetIdx].type === 'punct' &&
+      tokens[afterTargetIdx].raw === '('
+    ) {
+      throw new SqlGuardError(`Table-valued function "${targetTok.raw}(...)" is not allowed`);
+    }
+
     const tableName = unquoteIdentifier(targetTok.raw).toLowerCase();
 
-    // Emit any whitespace between preceding keyword/comma and tableName
+    // Emit whitespace between preceding keyword/comma and tableName
     for (let k = startIdx; k < targetIdx; k++) {
       out.push(tokens[k].raw);
     }
 
-    // If it's a CTE defined by the query itself, preserve as-is
-    if (cteNames.has(tableName)) {
+    // If it's a lexically active CTE, preserve as-is
+    if (isVisibleCte(tableName, currentDepth)) {
       out.push(targetTok.raw);
       return targetIdx;
     }
 
-    if (!ALLOWED_TABLES.has(tableName)) {
+    if (!allowedTables.has(tableName)) {
       throw new SqlGuardError(
-        `Table "${tableName}" is not queryable. Allowed tables: ${Array.from(ALLOWED_TABLES).join(', ')}`
+        `Table "${tableName}" is not queryable. Allowed tables: ${Array.from(allowedTables).join(', ')}`
       );
     }
 
@@ -382,45 +654,90 @@ export function prepareSafeReadonlySql(params: {
     return targetIdx;
   };
 
-  // Track whether we are inside a FROM table list at each parenthesis depth so comma joins
-  // (`FROM events e, projects p` or `FROM (SELECT 1) a, projects`) are always checked.
+  // Track whether we are inside a FROM table list or inside a scalar FROM function (EXTRACT/TRIM/SUBSTRING)
   const inFromClauseByDepth: boolean[] = [false];
+  const inScalarFromFnByDepth: boolean[] = [false];
   let depth = 0;
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
 
     if (tok.type === 'punct' && tok.raw === '(') {
+      const prevIdx = prevSignificantIndex(tokens, i - 1);
+      const prevWord =
+        prevIdx !== -1 && tokens[prevIdx].type === 'word'
+          ? unquoteIdentifier(tokens[prevIdx].raw).toUpperCase()
+          : '';
       out.push(tok.raw);
       depth++;
       inFromClauseByDepth[depth] = false;
+      inScalarFromFnByDepth[depth] = SCALAR_FROM_FUNCTIONS.has(prevWord);
+      cteScopesByDepth[depth] = new Set();
       continue;
     }
 
     if (tok.type === 'punct' && tok.raw === ')') {
       out.push(tok.raw);
+      // Discard CTEs declared inside the closing parenthesized scope
+      cteScopesByDepth[depth]?.clear();
+      inFromClauseByDepth[depth] = false;
+      inScalarFromFnByDepth[depth] = false;
       depth = Math.max(0, depth - 1);
+
+      // If this ')' ended a CTE body, activate that CTE name in its owning depth now
+      const activation = cteActivationsAtCloseIdx.get(i);
+      if (activation) {
+        if (!cteScopesByDepth[activation.depth]) {
+          cteScopesByDepth[activation.depth] = new Set();
+        }
+        cteScopesByDepth[activation.depth].add(activation.name);
+      }
       continue;
     }
 
     if (tok.type === 'punct' && tok.raw === ',' && inFromClauseByDepth[depth]) {
       out.push(tok.raw);
-      i = rewriteTableTarget(i + 1);
+      i = rewriteTableTarget(i + 1, depth);
       continue;
     }
 
     out.push(tok.raw);
     if (tok.type !== 'word') continue;
 
-    const upper = tok.raw.toUpperCase();
+    const upper = unquoteIdentifier(tok.raw).toUpperCase();
+
+    if (upper === 'WITH') {
+      // Only treat WITH as a CTE header when starting a query/subquery (not GROUP BY ... WITH TOTALS / ROLLUP / CUBE / TIES)
+      const prevIdx = prevSignificantIndex(tokens, i - 1);
+      const isCtePosition =
+        prevIdx === -1 || (tokens[prevIdx].type === 'punct' && tokens[prevIdx].raw === '(');
+      if (isCtePosition) {
+        registerWithClause(i, depth);
+      }
+      continue;
+    }
+
     if (upper === 'FROM') {
+      // Ignore FROM inside scalar expressions like EXTRACT(HOUR FROM event_time) or TRIM(BOTH '/' FROM url_path)
+      if (inScalarFromFnByDepth[depth]) {
+        continue;
+      }
       inFromClauseByDepth[depth] = true;
-      i = rewriteTableTarget(i + 1);
+      i = rewriteTableTarget(i + 1, depth);
       continue;
     }
 
     if (upper === 'JOIN') {
-      i = rewriteTableTarget(i + 1);
+      // Allow ClickHouse `ARRAY JOIN col` (not a physical table join)
+      const prevIdx = prevSignificantIndex(tokens, i - 1);
+      const prevUpper =
+        prevIdx !== -1 && tokens[prevIdx].type === 'word'
+          ? unquoteIdentifier(tokens[prevIdx].raw).toUpperCase()
+          : '';
+      if (prevUpper === 'ARRAY' && dialect === 'clickhouse') {
+        continue;
+      }
+      i = rewriteTableTarget(i + 1, depth);
       continue;
     }
 

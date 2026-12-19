@@ -92,7 +92,10 @@ function applyProofTraceToConfig<T extends NextConfigLike>(
     .trim()
     .replace(/\/+$/, '');
 
-  const proxyEnabled = options.proxyPath !== false;
+  // Static exports (`output: 'export'`) do not support Next.js rewrites
+  const isStaticExport = nextConfig.output === 'export';
+  const proxyEnabled =
+    options.proxyPath !== false && (!isStaticExport || typeof options.proxyPath === 'string');
   const proxyPrefix = proxyEnabled
     ? normalizeProxyPath(typeof options.proxyPath === 'string' ? options.proxyPath : DEFAULT_PROXY_PATH)
     : '';
@@ -117,6 +120,8 @@ function applyProofTraceToConfig<T extends NextConfigLike>(
   const proxyRule: NextRewriteRule = {
     source: `${proxyPrefix}/v1/:path*`,
     destination: `${ingestEndpoint}/v1/:path*`,
+    ...(nextConfig.basePath ? { basePath: false } : {}),
+    ...(nextConfig.i18n ? { locale: false } : {}),
   };
 
   const originalRewrites = nextConfig.rewrites;

@@ -3,6 +3,7 @@ import {
   createStorageFromEnv,
   evaluateOperationalAlerts,
   isMetricsAuthorized,
+  sanitizeDependenciesForProbe,
 } from '@prooftrace/storage';
 import { RedisIngestWorker } from './worker.js';
 
@@ -15,90 +16,105 @@ function startWorkerOpsServer(params: {
 }): http.Server {
   const { port, hostname, worker, checkHealth, logger } = params;
 
-  const server = http.createServer(async (req, res) => {
-    const urlPath = (req.url ?? '/').split('?')[0];
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      const urlPath = (req.url ?? '/').split('?')[0];
 
-    if (urlPath === '/healthz') {
-      const status = worker.getStatus();
-      const healthy = status.last_tick_age_ms < 60_000;
-      res.writeHead(healthy ? 200 : 503, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          status: healthy ? 'ok' : 'stalled',
-          service: 'ingest-worker',
-          last_tick_age_ms: status.last_tick_age_ms,
-          timestamp: new Date().toISOString(),
-        })
-      );
-      return;
-    }
-
-    if (urlPath === '/readyz') {
-      const status = worker.getStatus();
-      if (!status.running || status.draining) {
-        res.writeHead(503, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: status.draining ? 'draining' : 'starting', ready: false }));
+      if (urlPath === '/healthz') {
+        const status = worker.getStatus();
+        const healthy = status.last_tick_age_ms < 60_000;
+        res.writeHead(healthy ? 200 : 503, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: healthy ? 'ok' : 'stalled',
+            service: 'ingest-worker',
+            last_tick_age_ms: status.last_tick_age_ms,
+            timestamp: new Date().toISOString(),
+          })
+        );
         return;
       }
-      const depHealth = await checkHealth();
-      const ready = depHealth.ok && status.consecutive_errors < 10;
-      res.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          status: ready ? 'ready' : 'degraded',
-          ready,
-          dependencies: depHealth.dependencies,
-          worker: status,
-          timestamp: new Date().toISOString(),
-        })
-      );
-      return;
-    }
 
-    if (urlPath === '/health') {
-      const status = worker.getStatus();
-      const depHealth = await checkHealth();
-      const alerts = evaluateOperationalAlerts({
-        service: 'ingest-worker',
-        runtime: worker.metrics.getNodeRuntimeSnapshot(),
-        dependencies: depHealth.dependencies,
-        queue: status.queue,
-        workerConsecutiveErrors: status.consecutive_errors,
-        workerLastTickAgeMs: status.last_tick_age_ms,
-      });
-      res.writeHead(depHealth.ok ? 200 : 503, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          status: depHealth.ok ? 'ok' : 'degraded',
-          service: 'ingest-worker',
-          worker: status,
-          dependencies: depHealth.dependencies,
-          alerts,
-          timestamp: new Date().toISOString(),
-        })
-      );
-      return;
-    }
-
-    if (urlPath === '/metrics') {
-      const getHeader = (name: string) => {
-        const val = req.headers[name.toLowerCase()];
-        return Array.isArray(val) ? val[0] : val;
-      };
-      if (!isMetricsAuthorized(getHeader)) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Unauthorized metrics scrape' }));
+      if (urlPath === '/readyz') {
+        const status = worker.getStatus();
+        if (!status.running || status.draining) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: status.draining ? 'draining' : 'starting', ready: false }));
+          return;
+        }
+        const depHealth = await checkHealth();
+        const ready = depHealth.ok && status.consecutive_errors < 10;
+        const getHeader = (name: string) => {
+          const val = req.headers[name.toLowerCase()];
+          return Array.isArray(val) ? val[0] : val;
+        };
+        const includeDetails =
+          process.env.NODE_ENV !== 'production' ||
+          (Boolean(process.env.METRICS_BEARER_TOKEN?.trim()) && isMetricsAuthorized(getHeader));
+        res.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: ready ? 'ready' : 'degraded',
+            ready,
+            dependencies: sanitizeDependenciesForProbe(depHealth.dependencies, includeDetails),
+            worker: status,
+            timestamp: new Date().toISOString(),
+          })
+        );
         return;
       }
-      await worker.refreshQueueHealth(false);
-      const body = worker.metrics.renderPrometheus();
-      res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
-      res.end(body);
-      return;
-    }
 
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Not Found' }));
+      if (urlPath === '/health') {
+        const status = worker.getStatus();
+        const depHealth = await checkHealth();
+        const alerts = evaluateOperationalAlerts({
+          service: 'ingest-worker',
+          runtime: worker.metrics.getNodeRuntimeSnapshot(),
+          dependencies: depHealth.dependencies,
+          queue: status.queue,
+          workerConsecutiveErrors: status.consecutive_errors,
+          workerLastTickAgeMs: status.last_tick_age_ms,
+        });
+        res.writeHead(depHealth.ok ? 200 : 503, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: depHealth.ok ? 'ok' : 'degraded',
+            service: 'ingest-worker',
+            worker: status,
+            dependencies: depHealth.dependencies,
+            alerts,
+            timestamp: new Date().toISOString(),
+          })
+        );
+        return;
+      }
+
+      if (urlPath === '/metrics') {
+        const getHeader = (name: string) => {
+          const val = req.headers[name.toLowerCase()];
+          return Array.isArray(val) ? val[0] : val;
+        };
+        if (!isMetricsAuthorized(getHeader)) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Unauthorized metrics scrape' }));
+          return;
+        }
+        await worker.refreshQueueHealth(false);
+        const body = worker.metrics.renderPrometheus();
+        res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
+        res.end(body);
+        return;
+      }
+
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not Found' }));
+    })().catch((err) => {
+      logger.error('Worker ops HTTP handler failed', { url: req.url, err });
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Internal ops server error' }));
+      }
+    });
   });
 
   server.listen(port, hostname, () => {
@@ -167,7 +183,19 @@ async function main() {
   await worker.start();
 
   if (opsServer) {
-    await new Promise<void>((resolve) => opsServer!.close(() => resolve()));
+    const srv = opsServer;
+    await Promise.race([
+      new Promise<void>((resolve) => {
+        srv.close(() => resolve());
+        srv.closeIdleConnections?.();
+      }),
+      new Promise<void>((resolve) =>
+        setTimeout(() => {
+          srv.closeAllConnections?.();
+          resolve();
+        }, 5_000).unref()
+      ),
+    ]);
   }
   await storage.close();
   logger.info('ingest-worker stopped cleanly');

@@ -2,6 +2,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .Release.Name }}-worker
+  labels:
+    {{- include "prooftrace.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: ingest-worker
 spec:
   replicas: {{ .Values.worker.replicas }}
   selector:
@@ -11,19 +14,36 @@ spec:
     metadata:
       labels:
         app: {{ .Release.Name }}-worker
+        {{- include "prooftrace.commonLabels" . | nindent 8 }}
+        app.kubernetes.io/component: ingest-worker
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/path: "/metrics"
         prometheus.io/port: "{{ .Values.worker.metricsPort }}"
     spec:
-      terminationGracePeriodSeconds: 30
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        {{- include "prooftrace.podSecurityContext" . | nindent 8 }}
       containers:
         - name: ingest-worker
           image: {{ .Values.worker.image }}
+          imagePullPolicy: {{ .Values.worker.imagePullPolicy }}
+          securityContext:
+            {{- include "prooftrace.containerSecurityContext" . | nindent 12 }}
           ports:
             - name: metrics
               containerPort: {{ .Values.worker.metricsPort }}
           env:
+            - name: NODE_ENV
+              value: "production"
+            - name: DEPLOY_MODE
+              value: "container"
+            - name: LOG_LEVEL
+              value: "{{ .Values.config.logLevel }}"
             - name: WORKER_METRICS_PORT
               value: "{{ .Values.worker.metricsPort }}"
             - name: STORAGE_DRIVER
@@ -32,38 +52,123 @@ spec:
               value: "redis"
             - name: CLICKHOUSE_URL
               value: "{{ .Values.config.clickhouseUrl }}"
+            - name: CLICKHOUSE_USER
+              value: "{{ .Values.config.clickhouseUser }}"
+            - name: CLICKHOUSE_DATABASE
+              value: "{{ .Values.config.clickhouseDatabase }}"
             - name: REDIS_URL
               value: "{{ .Values.config.redisUrl }}"
+            - name: REDIS_STREAM_KEY
+              value: "{{ .Values.config.redisStreamKey }}"
+            - name: REDIS_MAX_STREAM_LEN
+              value: "{{ .Values.config.redisMaxStreamLen }}"
+            - name: PG_POOL_MAX
+              value: "{{ .Values.config.pgPoolMax }}"
             - name: BATCH_FLUSH_SIZE
               value: "{{ .Values.worker.batchFlushSize }}"
             - name: BATCH_FLUSH_MS
               value: "{{ .Values.worker.batchFlushMs }}"
+            - name: WORKER_MAX_DELIVERIES
+              value: "{{ .Values.worker.maxDeliveries }}"
+            - name: WORKER_RECLAIM_IDLE_MS
+              value: "{{ .Values.worker.reclaimIdleMs }}"
+            {{- if .Values.config.alertFeishuWebhook }}
+            - name: PROOFTRACE_ALERT_FEISHU_WEBHOOK
+              value: "{{ .Values.config.alertFeishuWebhook }}"
+            {{- end }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Release.Name }}-secrets
+                  name: {{ include "prooftrace.secretName" . }}
                   key: databaseUrl
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "prooftrace.secretName" . }}
+                  key: clickhousePassword
+                  optional: true
+            - name: METRICS_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "prooftrace.secretName" . }}
+                  key: metricsBearerToken
+                  optional: true
+            - name: PROOFTRACE_ALERT_FEISHU_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "prooftrace.secretName" . }}
+                  key: alertFeishuSecret
+                  optional: true
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            failureThreshold: 30
+            periodSeconds: 2
           livenessProbe:
             httpGet:
               path: /healthz
-              port: {{ .Values.worker.metricsPort }}
+              port: metrics
             initialDelaySeconds: 10
             periodSeconds: 15
           readinessProbe:
             httpGet:
               path: /readyz
-              port: {{ .Values.worker.metricsPort }}
+              port: metrics
             initialDelaySeconds: 5
             periodSeconds: 10
           resources:
             {{- toYaml .Values.worker.resources | nindent 12 }}
+{{- if .Values.worker.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ .Release.Name }}-worker-hpa
+  labels:
+    {{- include "prooftrace.commonLabels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ .Release.Name }}-worker
+  minReplicas: {{ .Values.worker.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.worker.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.worker.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- if .Values.worker.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-worker-pdb
+  labels:
+    {{- include "prooftrace.commonLabels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.worker.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-worker
+{{- end }}
 ---
 apiVersion: v1
-kind: Secret
+kind: Service
 metadata:
-  name: {{ .Release.Name }}-secrets
-type: Opaque
-stringData:
-  databaseUrl: {{ .Values.secrets.databaseUrl | quote }}
-  s3AccessKeyId: {{ .Values.secrets.s3AccessKeyId | quote }}
-  s3SecretAccessKey: {{ .Values.secrets.s3SecretAccessKey | quote }}
+  name: {{ .Release.Name }}-worker
+  labels:
+    {{- include "prooftrace.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: ingest-worker
+    prooftrace.io/scrape-metrics: "true"
+spec:
+  selector:
+    app: {{ .Release.Name }}-worker
+  ports:
+    - name: metrics
+      port: {{ .Values.worker.metricsPort }}
+      targetPort: metrics
