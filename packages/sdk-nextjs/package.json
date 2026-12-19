@@ -1,6 +1,6 @@
 {
   "name": "@prooftrace/sdk-nextjs",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Zero-boilerplate Next.js App Router, first-party ingest proxy (next.config), Server Actions/Route Handlers, and instrumentation.ts SDK for ProofTrace.",
   "license": "MIT",
   "type": "module",
