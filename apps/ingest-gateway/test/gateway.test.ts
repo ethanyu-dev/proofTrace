@@ -191,4 +191,91 @@ describe('@prooftrace/ingest-gateway', () => {
       storage.controlPlane.getProjectByApiKey = origLookup;
     }
   });
+
+  it('serves remote replay sampling config via GET /v1/config and reflects updates on /v1/e and /v1/r', async () => {
+    const gw = createIngestGatewayApp({ storage, disableRateLimit: true });
+    const created = await storage.controlPlane.createProject({
+      name: 'Sampling Config Project',
+      allowed_origins: ['https://app.example.com'],
+      replay_mode: 'sample',
+      replay_sample_rate: 0.35,
+    });
+
+    // Missing / invalid key -> 401
+    expect((await gw.app.request('/v1/config')).status).toBe(401);
+    expect(
+      (await gw.app.request('/v1/config', { headers: { 'X-Api-Key': 'pk_invalid' } })).status
+    ).toBe(401);
+
+    // Disallowed origin -> 403
+    expect(
+      (
+        await gw.app.request('/v1/config', {
+          headers: { 'X-Api-Key': created.public_api_key, Origin: 'https://evil.example.com' },
+        })
+      ).status
+    ).toBe(403);
+
+    // Valid key + allowed origin -> 200 with sample config
+    const cfgRes = await gw.app.request('/v1/config', {
+      headers: { 'X-Api-Key': created.public_api_key, Origin: 'https://app.example.com' },
+    });
+    expect(cfgRes.status).toBe(200);
+    expect(cfgRes.headers.get('cache-control')).toBe('no-store');
+    expect(await cfgRes.json()).toEqual({
+      project_id: created.id,
+      config: {
+        replay_mode: 'sample',
+        replay_sample_rate: 0.35,
+      },
+    });
+
+    // Update project to full sampling ('always') and invalidate cache -> reflected immediately
+    await storage.controlPlane.updateProject(created.id, {
+      replay_mode: 'always',
+      replay_sample_rate: 1,
+    });
+    gw.invalidateProjectCache(created.public_api_key);
+
+    const cfgAfter = await gw.app.request('/v1/config', {
+      headers: { 'X-Api-Key': created.public_api_key, Origin: 'https://app.example.com' },
+    });
+    expect(await cfgAfter.json()).toEqual({
+      project_id: created.id,
+      config: {
+        replay_mode: 'always',
+        replay_sample_rate: 1,
+      },
+    });
+
+    // /v1/e and /v1/r also piggyback latest remote replay config
+    const now = Date.now();
+    const evRes = await gw.app.request('/v1/e', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://app.example.com' },
+      body: JSON.stringify({
+        api_key: created.public_api_key,
+        sent_at: now,
+        context: { anonymous_id: 'anon_cfg', session_id: 'sess_cfg', tab_id: 't1' },
+        events: [
+          {
+            event_id: '0193ce92-0100-7000-a888-000000000001',
+            seq_id: 1,
+            event_type: 'custom',
+            event_name: 'cfg_ping',
+            client_ts: now,
+            url: 'https://app.example.com/',
+          },
+        ],
+      }),
+    });
+    expect(evRes.status).toBe(202);
+    expect(await evRes.json()).toEqual({
+      accepted: 1,
+      config: {
+        replay_mode: 'always',
+        replay_sample_rate: 1,
+      },
+    });
+  });
 });

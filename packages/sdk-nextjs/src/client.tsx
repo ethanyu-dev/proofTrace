@@ -34,6 +34,14 @@ function parseReplayMode(raw: string | undefined): ReplayMode | undefined {
   return VALID_REPLAY_MODES.has(trimmed) ? trimmed : undefined;
 }
 
+function parseSampleRate(raw: string | undefined): number | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) return undefined;
+  return Math.max(0, Math.min(1, num));
+}
+
 function normalizeProxyPath(raw: string | undefined): string {
   if (!raw) return '';
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -58,8 +66,10 @@ export interface ProofTraceNextProviderProps
   useProxy?: boolean;
   /** Defaults to `process.env.NEXT_PUBLIC_PROOFTRACE_RELEASE`. */
   release?: string;
-  /** Shorthand for `config.replay.mode` (defaults to `NEXT_PUBLIC_PROOFTRACE_REPLAY_MODE` or `'on_error'`). */
+  /** Shorthand for `config.replay.mode` (defaults to `NEXT_PUBLIC_PROOFTRACE_REPLAY_MODE` or `'on_error'`; overridden by Project Settings when `remoteConfig !== false`). */
   replayMode?: ReplayMode;
+  /** Shorthand for `config.replay.sampleRate` (`0..1`, defaults to `NEXT_PUBLIC_PROOFTRACE_REPLAY_SAMPLE_RATE`). */
+  replaySampleRate?: number;
   /**
    * Automatically normalize Next.js dynamic route segments (e.g. `/blog/launch` -> `/blog/[slug]`)
    * via `usePathname()` + `useParams()` without calling `useSearchParams()` (preserves SSG/ISR).
@@ -80,6 +90,7 @@ export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
   useProxy = true,
   release,
   replayMode,
+  replaySampleRate,
   normalizeDynamicRoutes = true,
   errorBoundaryFallback,
   config,
@@ -99,6 +110,10 @@ export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
     typeof process !== 'undefined' ? process.env.NEXT_PUBLIC_PROOFTRACE_RELEASE : undefined;
   const envReplayMode =
     typeof process !== 'undefined' ? process.env.NEXT_PUBLIC_PROOFTRACE_REPLAY_MODE : undefined;
+  const envReplaySampleRate =
+    typeof process !== 'undefined'
+      ? process.env.NEXT_PUBLIC_PROOFTRACE_REPLAY_SAMPLE_RATE
+      : undefined;
 
   // Deliberately avoids `useSearchParams()` so root `app/layout.tsx` remains SSG/ISR friendly without <Suspense>
   const pathname = usePathname();
@@ -128,6 +143,8 @@ export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
   const mergedConfig = useMemo<Omit<TrackerConfig, 'apiKey' | 'endpoint' | 'release'>>(() => {
     const effectiveReplayMode =
       replayMode ?? config?.replay?.mode ?? parseReplayMode(envReplayMode) ?? 'on_error';
+    const effectiveSampleRate =
+      replaySampleRate ?? config?.replay?.sampleRate ?? parseSampleRate(envReplaySampleRate);
 
     const nextRouteResolver = normalizeDynamicRoutes
       ? (ctx: RouteResolverContext) => {
@@ -154,11 +171,12 @@ export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
       replay: {
         maskAllInputs: true,
         ...(config?.replay ?? {}),
-        enabled: config?.replay?.enabled ?? effectiveReplayMode !== 'off',
+        ...(config?.replay?.enabled !== undefined ? { enabled: config.replay.enabled } : {}),
         mode: effectiveReplayMode,
+        ...(effectiveSampleRate !== undefined ? { sampleRate: effectiveSampleRate } : {}),
       },
     };
-  }, [config, replayMode, envReplayMode, normalizeDynamicRoutes]);
+  }, [config, replayMode, replaySampleRate, envReplayMode, envReplaySampleRate, normalizeDynamicRoutes]);
 
   const mergedGlobalProps = useMemo(
     () => ({
@@ -216,6 +234,7 @@ export type {
   ProofTraceProviderProps,
   ProofTraceUser,
   RawTelemetryEvent,
+  RemoteSdkConfig,
   ReplayMode,
   TrackClickProps,
   TrackExposureOptions,

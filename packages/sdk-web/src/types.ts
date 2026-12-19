@@ -3,6 +3,7 @@ import type {
   EventType,
   ModuleResolution,
   RawTelemetryEvent,
+  RemoteSdkConfig,
   ReplayMode,
 } from '@prooftrace/protocol';
 
@@ -157,6 +158,12 @@ export interface TrackerConfig {
   sessionTimeoutMs?: number; // default 30 * 60 * 1000
   cookieDomain?: string;
   debug?: boolean;
+  /**
+   * Sync project-level replay settings (`replay_mode`, `replay_sample_rate`) from ingest gateway
+   * (`GET /v1/config` and `/v1/e` responses) so Project Settings changes take effect automatically.
+   * Defaults to `true` when replay is enabled (`replay.enabled !== false`).
+   */
+  remoteConfig?: boolean;
   lifecycle?: LifecyclePluginConfig;
   error?: ErrorPluginConfig;
   network?: NetworkPluginConfig;
@@ -170,6 +177,7 @@ export interface ResolvedTrackerConfig extends TrackerConfig {
 
 export interface ReplayRuntimeStatus {
   mode: ReplayMode;
+  sampleRate?: number;
   active: boolean;
   triggered: boolean;
   bufferedChunks: number;
@@ -231,4 +239,4 @@ export interface TrackerPlugin {
   onFlush?(useBeacon?: boolean): void | Promise<void>;
 }
 
-export type { EventType, ModuleResolution, RawTelemetryEvent, ReplayMode };
+export type { EventType, ModuleResolution, RawTelemetryEvent, RemoteSdkConfig, ReplayMode };
