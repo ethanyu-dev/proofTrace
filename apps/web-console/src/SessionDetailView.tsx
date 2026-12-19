@@ -45,6 +45,9 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
   const [timelineFilter, setTimelineFilter] = useState<TimelineFilter>('all');
   const [replayStream, setReplayStream] = useState<ReplayStreamResponse | null>(null);
   const [replayLoading, setReplayLoading] = useState(true);
+  const [expandedEventProps, setExpandedEventProps] = useState<Record<string, boolean>>({});
+  const [timelineError, setTimelineError] = useState<string | null>(null);
+  const [replayError, setReplayError] = useState<string | null>(null);
   const [localRefresh, setLocalRefresh] = useState(0);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(initialEventParam);
   const [seekTarget, setSeekTarget] = useState<{ offsetMs: number; nonce: number } | null>(null);
@@ -70,6 +73,9 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     setTimelineFilter('all');
     setSeekTarget(null);
     setReplayStream(null);
+    setTimelineError(null);
+    setReplayError(null);
+    setExpandedEventProps({});
     setReplayLoading(true);
     onLoadingChange?.(true);
 
@@ -85,6 +91,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
         setSessionEvents(loadedEvents);
       } else {
         onAuthExpired(tlRes.reason);
+        setTimelineError(tlRes.reason instanceof Error ? tlRes.reason.message : '加载事件时间轴失败');
       }
 
       if (rpRes.status === 'fulfilled') {
@@ -108,6 +115,10 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
       } else {
         onAuthExpired(rpRes.reason);
         setReplayStream(null);
+        const status = (rpRes.reason as { status?: number } | null)?.status;
+        if (status && status !== 404) {
+          setReplayError(rpRes.reason instanceof Error ? rpRes.reason.message : '加载回放录像失败');
+        }
       }
       setReplayLoading(false);
       onLoadingChange?.(false);
@@ -126,10 +137,11 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     }
   }, [replayLoading, selectedEventId]);
 
-  const handleSwitchReplayTab = async (tabId: string) => {
+  const handleSwitchReplayTab = async (tabId: string, seekEventClientTs?: number) => {
     if (!sessionId) return;
     const id = ++sessionRequestRef.current;
     setReplayLoading(true);
+    setReplayError(null);
     setSeekTarget(null);
     setSearchParams(
       (prev) => {
@@ -141,9 +153,25 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     );
     try {
       const stream = await consoleApi.getReplayStream(projectId, sessionId, tabId);
-      if (id === sessionRequestRef.current) setReplayStream(stream);
+      if (id === sessionRequestRef.current) {
+        setReplayStream(stream);
+        if (
+          seekEventClientTs !== undefined &&
+          stream.events.length >= 2 &&
+          seekEventClientTs >= stream.start_client_ts &&
+          seekEventClientTs <= stream.end_client_ts
+        ) {
+          setSeekTarget({
+            offsetMs: Math.max(0, seekEventClientTs - stream.start_client_ts - 2000),
+            nonce: Date.now(),
+          });
+        }
+      }
     } catch (err) {
-      if (id === sessionRequestRef.current) onAuthExpired(err);
+      if (id === sessionRequestRef.current) {
+        onAuthExpired(err);
+        setReplayError(err instanceof Error ? err.message : '切换录像标签页失败');
+      }
     } finally {
       if (id === sessionRequestRef.current) setReplayLoading(false);
     }
@@ -151,9 +179,26 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
 
   const handleSelectTimelineEvent = (ev: TimelineEvent) => {
     setSelectedEventId(ev.event_id);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set('event', ev.event_id);
+        if (ev.tab_id) next.set('tab', ev.tab_id);
+        return next;
+      },
+      { replace: true }
+    );
     if (replayStream && ev.tab_id === replayStream.tab_id) {
       const offsetMs = Math.max(0, ev.client_ts - replayStream.start_client_ts - 2000);
       setSeekTarget({ offsetMs, nonce: Date.now() });
+    } else if (
+      replayStream &&
+      ev.tab_id &&
+      ev.tab_id !== replayStream.tab_id &&
+      replayStream.available_tabs.includes(ev.tab_id)
+    ) {
+      // Automatically switch to the matching tab before seeking so cross-tab events jump accurately
+      void handleSwitchReplayTab(ev.tab_id, ev.client_ts);
     } else if (ev.seek_replay_offset_ms >= 0) {
       setSeekTarget({ offsetMs: ev.seek_replay_offset_ms, nonce: Date.now() });
     }
@@ -238,6 +283,19 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
           </button>
         </div>
       </div>
+
+      {(timelineError || replayError) && (
+        <div className="v-callout v-callout-error" role="alert" style={{ marginBottom: 14 }}>
+          <span>{timelineError || replayError}</span>
+          <button
+            type="button"
+            className="g-btn g-btn-sm"
+            onClick={() => setLocalRefresh((n) => n + 1)}
+          >
+            重试
+          </button>
+        </div>
+      )}
 
       <div className="v-replay-split">
         <ReplayViewer
@@ -381,18 +439,73 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
                     </div>
                   )}
 
-                  {hasProps && (
-                    <pre className="v-log-json geist-mono">
-                      {JSON.stringify(
-                        { ...ev.props_str, ...ev.props_num },
-                        (k, v) =>
-                          k === 'breadcrumbs' || k === 'stack'
-                            ? `${String(v).slice(0, 120)}...`
-                            : v,
-                        2
-                      )}
-                    </pre>
-                  )}
+                  {hasProps && (() => {
+                    const stackText = typeof ev.props_str.stack === 'string' ? ev.props_str.stack : '';
+                    const breadcrumbsRaw =
+                      typeof ev.props_str.breadcrumbs === 'string' ? ev.props_str.breadcrumbs : '';
+                    const hasLongDebug = stackText.length > 120 || breadcrumbsRaw.length > 120;
+                    const isExpanded = Boolean(expandedEventProps[ev.event_id]);
+
+                    const displayProps: Record<string, unknown> = { ...ev.props_str, ...ev.props_num };
+                    if (isExpanded && stackText) {
+                      // Rendered cleanly in the dedicated multi-line stack block above
+                      delete displayProps.stack;
+                    } else if (!isExpanded) {
+                      if (stackText.length > 120) {
+                        displayProps.stack = `${stackText.slice(0, 120)}... (点击展开完整堆栈)`;
+                      }
+                      if (breadcrumbsRaw.length > 120) {
+                        displayProps.breadcrumbs = `${breadcrumbsRaw.slice(0, 120)}... (点击展开完整面包屑)`;
+                      }
+                    }
+
+                    return (
+                      <div style={{ marginTop: 6 }}>
+                        {isExpanded && stackText && (
+                          <div style={{ marginBottom: 6 }}>
+                            <div
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 600,
+                                color: 'var(--ds-red-900)',
+                                marginBottom: 3,
+                              }}
+                            >
+                              完整异常堆栈 (Stack Trace)
+                            </div>
+                            <pre
+                              className="v-log-json geist-mono"
+                              style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 280, overflowY: 'auto' }}
+                            >
+                              {stackText}
+                            </pre>
+                          </div>
+                        )}
+                        <pre
+                          className="v-log-json geist-mono"
+                          style={isExpanded ? { whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 320, overflowY: 'auto' } : undefined}
+                        >
+                          {JSON.stringify(displayProps, null, 2)}
+                        </pre>
+                        {hasLongDebug && (
+                          <button
+                            type="button"
+                            className="g-btn g-btn-sm"
+                            style={{ marginTop: 6 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedEventProps((prev) => ({
+                                ...prev,
+                                [ev.event_id]: !prev[ev.event_id],
+                              }));
+                            }}
+                          >
+                            {isExpanded ? '收起堆栈与面包屑' : '展开完整堆栈与面包屑'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })}

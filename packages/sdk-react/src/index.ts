@@ -4,7 +4,7 @@ export const REACT_SDK_NAME = '@prooftrace/sdk-react';
 export const REACT_SDK_VERSION: string =
   typeof __PROOFTRACE_REACT_SDK_VERSION__ === 'string'
     ? __PROOFTRACE_REACT_SDK_VERSION__
-    : '0.2.1';
+    : '0.3.0';
 
 export {
   ProofTraceContext,

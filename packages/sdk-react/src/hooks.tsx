@@ -10,6 +10,15 @@ import type {
   UseTrackReturn,
 } from './types.js';
 
+function safeSignature(obj: unknown): string {
+  if (!obj) return '';
+  try {
+    return JSON.stringify(obj, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
+  } catch {
+    return String(Date.now());
+  }
+}
+
 /**
  * Returns the active ProofTrace tracker instance and readiness flag from `ProofTraceProvider`.
  */
@@ -29,7 +38,7 @@ export function useTrack<
   const track = useCallback(
     <K extends keyof TEventMap & string>(
       eventName: K,
-      ...args: TEventMap[K] extends undefined ? [props?: TEventMap[K]] : [props: TEventMap[K]]
+      ...args: [undefined] extends [TEventMap[K]] ? [props?: TEventMap[K]] : [props: TEventMap[K]]
     ) => {
       if (!tracker) return null;
       return tracker.track(eventName, args[0] as Record<string, unknown> | undefined);
@@ -40,7 +49,7 @@ export function useTrack<
   const trackAndFlush = useCallback(
     async <K extends keyof TEventMap & string>(
       eventName: K,
-      ...args: TEventMap[K] extends undefined ? [props?: TEventMap[K]] : [props: TEventMap[K]]
+      ...args: [undefined] extends [TEventMap[K]] ? [props?: TEventMap[K]] : [props: TEventMap[K]]
     ) => {
       if (!tracker) return null;
       const ev = tracker.track(eventName, args[0] as Record<string, unknown> | undefined);
@@ -159,11 +168,14 @@ export function useSubModule(
   meta?: Record<string, unknown>
 ): void {
   const { tracker } = useProofTrace();
-  const metaSignature = meta ? JSON.stringify(meta) : '';
+  const metaSignature = safeSignature(meta);
 
   useEffect(() => {
     if (!tracker || !subModule?.trim()) return;
     tracker.setSubModule(subModule, meta);
+    return () => {
+      tracker.setSubModule('');
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tracker, subModule, metaSignature]);
 }
@@ -175,18 +187,21 @@ export function useSubModule(
 export function useProofTraceIdentity(user: ProofTraceUser | null | undefined): void {
   const { tracker } = useProofTrace();
   const lastIdRef = useRef<string | null>(null);
+  const lastTraitsRef = useRef<string>('');
   const userId = user?.id?.trim() || '';
-  const traitsSignature = user?.traits ? JSON.stringify(user.traits) : '';
+  const traitsSignature = safeSignature(user?.traits);
 
   useEffect(() => {
     if (!tracker) return;
     if (userId) {
-      if (lastIdRef.current !== userId || traitsSignature) {
+      if (lastIdRef.current !== userId || lastTraitsRef.current !== traitsSignature) {
         lastIdRef.current = userId;
+        lastTraitsRef.current = traitsSignature;
         tracker.identify(userId, user?.traits);
       }
     } else if (user === null && lastIdRef.current) {
       lastIdRef.current = null;
+      lastTraitsRef.current = '';
       void tracker.reset();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps

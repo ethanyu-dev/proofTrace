@@ -92,9 +92,13 @@ export const ReplayChunkHeadersSchema = z.object({
   events_count: z.coerce.number().int().min(1).max(50_000),
 });
 
+const DANGEROUS_PROP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const SENSITIVE_PROP_KEY_RE =
+  /^(password|passwd|pwd|secret|api_?key|access_?token|refresh_?token|id_?token|session_?token|auth_?token|authorization|cookie|set_cookie|credit_?card|card_?number|cvv|cvc|ssn|private_?key|client_?secret)$/i;
+
 /**
  * Splits arbitrary dynamic properties into ClickHouse-optimized typed maps
- * (`props_str` and `props_num`) while enforcing cardinality & string length guardrails.
+ * (`props_str` and `props_num`) while enforcing cardinality, PII redaction, & string length guardrails.
  */
 export function sanitizeProperties(rawProps?: Record<string, unknown>): {
   props_str: Record<string, string>;
@@ -103,10 +107,10 @@ export function sanitizeProperties(rawProps?: Record<string, unknown>): {
 } {
   const props_str: Record<string, string> = {};
   const props_num: Record<string, number> = {};
-  const discovered: Array<{ key: string; value_type: 'string' | 'number' | 'boolean' }> = [];
+  const discoveredMap = new Map<string, 'string' | 'number' | 'boolean'>();
 
   if (!rawProps || typeof rawProps !== 'object') {
-    return { props_str, props_num, discovered };
+    return { props_str, props_num, discovered: [] };
   }
 
   let count = 0;
@@ -115,32 +119,46 @@ export function sanitizeProperties(rawProps?: Record<string, unknown>): {
     if (val === undefined || val === null) continue;
 
     const key = rawKey.trim().slice(0, 128);
-    if (!key) continue;
+    if (!key || DANGEROUS_PROP_KEYS.has(key)) continue;
 
-    if (typeof val === 'number' && Number.isFinite(val)) {
+    if (SENSITIVE_PROP_KEY_RE.test(key)) {
+      props_str[key] = '[REDACTED]';
+      if (!discoveredMap.has(key)) count++;
+      discoveredMap.set(key, 'string');
+      continue;
+    }
+
+    if (typeof val === 'number') {
+      if (!Number.isFinite(val)) continue;
       props_num[key] = val;
-      discovered.push({ key, value_type: 'number' });
-      count++;
+      if (!discoveredMap.has(key)) count++;
+      discoveredMap.set(key, 'number');
     } else if (typeof val === 'boolean') {
       props_str[key] = val ? 'true' : 'false';
       props_num[key] = val ? 1 : 0;
-      discovered.push({ key, value_type: 'boolean' });
-      count++;
+      if (!discoveredMap.has(key)) count++;
+      discoveredMap.set(key, 'boolean');
     } else if (typeof val === 'string') {
       props_str[key] = truncateString(val, MAX_PROP_STRING_LENGTH);
-      discovered.push({ key, value_type: 'string' });
-      count++;
+      if (!discoveredMap.has(key)) count++;
+      discoveredMap.set(key, 'string');
     } else {
       try {
-        props_str[key] = truncateString(JSON.stringify(val), MAX_PROP_STRING_LENGTH);
-        discovered.push({ key, value_type: 'string' });
-        count++;
+        const serialized = JSON.stringify(val);
+        if (serialized === undefined) continue;
+        props_str[key] = truncateString(serialized, MAX_PROP_STRING_LENGTH);
+        if (!discoveredMap.has(key)) count++;
+        discoveredMap.set(key, 'string');
       } catch {
         // Ignore unserializable objects
       }
     }
   }
 
+  const discovered = Array.from(discoveredMap.entries()).map(([key, value_type]) => ({
+    key,
+    value_type,
+  }));
   return { props_str, props_num, discovered };
 }
 

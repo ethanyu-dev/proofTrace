@@ -7,6 +7,7 @@ import {
 import type { StorageRuntime } from '@prooftrace/storage';
 
 export interface MergedSemanticCatalog extends ProjectSemanticCatalog {
+  sql_engine: 'clickhouse' | 'sqlite';
   sql_tables: Array<{
     table: string;
     description: string;
@@ -132,6 +133,7 @@ export async function buildMergedSemanticCatalog(
     events: Array.from(eventMap.values()),
     metrics_glossary: Array.from(glossaryMap.values()),
     notes: stored?.notes,
+    sql_engine: storage.storageDriver,
     sql_tables: SQL_TABLES_GUIDE,
   };
 }

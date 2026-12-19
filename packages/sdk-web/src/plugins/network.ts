@@ -32,6 +32,22 @@ export class NetworkPlugin implements TrackerPlugin {
   private origFetch: typeof window.fetch | null = null;
   private origXhrOpen: typeof XMLHttpRequest.prototype.open | null = null;
   private origXhrSend: typeof XMLHttpRequest.prototype.send | null = null;
+  private readonly pendingInspections = new Set<Promise<void>>();
+
+  private trackInspection(task: Promise<void>): void {
+    this.pendingInspections.add(task);
+    void task.finally(() => {
+      this.pendingInspections.delete(task);
+    });
+  }
+
+  async onFlush(useBeacon = false): Promise<void> {
+    if (this.pendingInspections.size === 0) return;
+    await Promise.race([
+      Promise.all(Array.from(this.pendingInspections)),
+      new Promise<void>((resolve) => setTimeout(resolve, useBeacon ? 50 : 250)),
+    ]);
+  }
 
   constructor(config: NetworkPluginConfig = {}) {
     this.slowThresholdMs = config.slowThresholdMs ?? 2_000;
@@ -104,61 +120,129 @@ export class NetworkPlugin implements TrackerPlugin {
 
       try {
         const res = await origFetch(input, init);
-        const durationMs = Date.now() - startTs;
+        const durationMs = Math.min(3_600_000, Math.max(0, Date.now() - startTs));
         const traceId = extractTraceIdFromHeaders((n) => res.headers.get(n));
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        const isStreaming =
+          contentType.includes('text/event-stream') ||
+          contentType.includes('application/x-ndjson') ||
+          contentType.includes('application/stream+json');
 
-        let errorBody = '';
-        let jsonBizError: JsonErrorInspectionResult | null = null;
-        const contentType = res.headers.get('content-type') || '';
-
-        if (res.status >= 400) {
+        // Inspect response bodies asynchronously on a clone so we NEVER block returning `res`
+        // to the application or hang streaming/SSE responses.
+        if (res.status >= 400 && !isStreaming) {
+          let cloned: Response | null = null;
           try {
-            const cloned = res.clone();
-            errorBody = truncateString(await cloned.text(), 512);
+            cloned = res.clone();
           } catch {
-            // Opaque/non-readable body
+            cloned = null;
           }
-        } else if (this.inspectJsonError && contentType.includes('application/json')) {
-          try {
-            const cloned = res.clone();
-            const body = await cloned.json();
-            const absoluteUrl = new URL(rawUrl, window.location.origin).toString();
-            const { url: cleanUrl, path: apiPath } = sanitizeUrl(absoluteUrl);
-            const inspected = this.inspectJsonError(body, {
+          if (cloned) {
+            this.trackInspection(
+              cloned
+                .text()
+                .then((txt) => truncateString(txt, 512))
+                .catch(() => '')
+                .then((errorBody) => {
+                  this.recordRequest({
+                    method,
+                    rawUrl,
+                    status: res.status,
+                    durationMs,
+                    traceId,
+                    errorBody,
+                    jsonBizError: null,
+                  });
+                })
+            );
+          } else {
+            this.recordRequest({
               method,
-              url: cleanUrl,
-              path: apiPath,
+              rawUrl,
               status: res.status,
+              durationMs,
+              traceId,
+              errorBody: '',
+              jsonBizError: null,
             });
-            if (inspected?.isError) {
-              jsonBizError = inspected;
-            }
-          } catch {
-            // Non-JSON or unreadable response
           }
+        } else if (this.inspectJsonError && contentType.includes('application/json') && !isStreaming) {
+          let cloned: Response | null = null;
+          try {
+            cloned = res.clone();
+          } catch {
+            cloned = null;
+          }
+          if (cloned) {
+            this.trackInspection(
+              cloned
+                .json()
+                .then((body) => {
+                  const absoluteUrl = new URL(rawUrl, window.location.origin).toString();
+                  const { url: cleanUrl, path: apiPath } = sanitizeUrl(absoluteUrl);
+                  const inspected = this.inspectJsonError?.(body, {
+                    method,
+                    url: cleanUrl,
+                    path: apiPath,
+                    status: res.status,
+                  });
+                  return inspected?.isError ? inspected : null;
+                })
+                .catch(() => null)
+                .then((jsonBizError) => {
+                  this.recordRequest({
+                    method,
+                    rawUrl,
+                    status: res.status,
+                    durationMs,
+                    traceId,
+                    errorBody: '',
+                    jsonBizError,
+                  });
+                })
+            );
+          } else {
+            this.recordRequest({
+              method,
+              rawUrl,
+              status: res.status,
+              durationMs,
+              traceId,
+              errorBody: '',
+              jsonBizError: null,
+            });
+          }
+        } else {
+          this.recordRequest({
+            method,
+            rawUrl,
+            status: res.status,
+            durationMs,
+            traceId,
+            errorBody: '',
+            jsonBizError: null,
+          });
         }
 
-        this.recordRequest({
-          method,
-          rawUrl,
-          status: res.status,
-          durationMs,
-          traceId,
-          errorBody,
-          jsonBizError,
-        });
         return res;
       } catch (err: unknown) {
-        const durationMs = Date.now() - startTs;
-        this.recordRequest({
-          method,
-          rawUrl,
-          status: 0,
-          durationMs,
-          traceId: '',
-          errorBody: err instanceof Error ? err.message : 'Network error',
-          jsonBizError: null,
-        });
+        // Ignore intentional request cancellations (AbortController / React Query route switches)
+        const isAbort =
+          init?.signal?.aborted ||
+          (err instanceof Error && err.name === 'AbortError') ||
+          (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError');
+        if (!isAbort) {
+          const durationMs = Math.min(3_600_000, Math.max(0, Date.now() - startTs));
+          this.recordRequest({
+            method,
+            rawUrl,
+            status: 0,
+            durationMs,
+            traceId: '',
+            errorBody: err instanceof Error ? err.message : 'Network error',
+            jsonBizError: null,
+          });
+        }
         throw err;
       }
     };
@@ -197,52 +281,78 @@ export class NetworkPlugin implements TrackerPlugin {
       const meta = this.__pt_meta;
       if (meta && !plugin.shouldIgnore(meta.url)) {
         meta.startTs = Date.now();
-        this.addEventListener('loadend', () => {
-          const durationMs = Date.now() - meta.startTs;
-          const traceId = extractTraceIdFromHeaders((name) => {
-            try {
-              return this.getResponseHeader(name);
-            } catch {
-              return null;
-            }
-          });
-          let errorBody = '';
-          let jsonBizError: JsonErrorInspectionResult | null = null;
-          if (this.status === 0 || this.status >= 400) {
-            try {
-              errorBody = truncateString(String(this.responseText || ''), 512);
-            } catch {
-              // Binary responseType
-            }
-          } else if (plugin.inspectJsonError) {
-            try {
-              const ct = this.getResponseHeader('content-type') || '';
-              if (ct.includes('application/json') && this.responseText) {
-                const parsed = JSON.parse(this.responseText);
-                const absoluteUrl = new URL(meta.url, window.location.origin).toString();
-                const { url: cleanUrl, path: apiPath } = sanitizeUrl(absoluteUrl);
-                const inspected = plugin.inspectJsonError(parsed, {
-                  method: meta.method,
-                  url: cleanUrl,
-                  path: apiPath,
-                  status: this.status,
-                });
-                if (inspected?.isError) jsonBizError = inspected;
+        let wasAborted = false;
+        this.addEventListener(
+          'abort',
+          () => {
+            wasAborted = true;
+          },
+          { once: true }
+        );
+        this.addEventListener(
+          'loadend',
+          () => {
+            if (wasAborted) return;
+            const durationMs = Math.min(3_600_000, Math.max(0, Date.now() - meta.startTs));
+            const traceId = extractTraceIdFromHeaders((name) => {
+              try {
+                return this.getResponseHeader(name);
+              } catch {
+                return null;
               }
-            } catch {
-              // Ignore non-JSON
+            });
+            let errorBody = '';
+            let jsonBizError: JsonErrorInspectionResult | null = null;
+            if (this.status === 0 || this.status >= 400) {
+              try {
+                const rawText =
+                  this.responseType === '' || this.responseType === 'text'
+                    ? String(this.responseText || '')
+                    : this.responseType === 'json' && this.response !== null
+                      ? JSON.stringify(this.response)
+                      : '';
+                errorBody = truncateString(rawText, 512);
+              } catch {
+                // Binary responseType
+              }
+            } else if (plugin.inspectJsonError) {
+              try {
+                const ct = this.getResponseHeader('content-type') || '';
+                if (ct.includes('application/json')) {
+                  const parsed =
+                    this.responseType === 'json'
+                      ? this.response
+                      : (this.responseType === '' || this.responseType === 'text') && this.responseText
+                        ? JSON.parse(this.responseText)
+                        : null;
+                  if (parsed !== null && parsed !== undefined) {
+                    const absoluteUrl = new URL(meta.url, window.location.origin).toString();
+                    const { url: cleanUrl, path: apiPath } = sanitizeUrl(absoluteUrl);
+                    const inspected = plugin.inspectJsonError(parsed, {
+                      method: meta.method,
+                      url: cleanUrl,
+                      path: apiPath,
+                      status: this.status,
+                    });
+                    if (inspected?.isError) jsonBizError = inspected;
+                  }
+                }
+              } catch {
+                // Ignore non-JSON
+              }
             }
-          }
-          plugin.recordRequest({
-            method: meta.method,
-            rawUrl: meta.url,
-            status: this.status,
-            durationMs,
-            traceId,
-            errorBody,
-            jsonBizError,
-          });
-        });
+            plugin.recordRequest({
+              method: meta.method,
+              rawUrl: meta.url,
+              status: this.status,
+              durationMs,
+              traceId,
+              errorBody,
+              jsonBizError,
+            });
+          },
+          { once: true }
+        );
       }
       return origSend.call(this, body);
     };
@@ -321,10 +431,14 @@ export class NetworkPlugin implements TrackerPlugin {
       return;
     }
 
-    const eventName = isHttpError ? '$api_error' : '$api_slow';
-    const fingerprint = isHttpError
-      ? `net_${info.method}_${info.status}_${apiPath}`
-      : `net_slow_${info.method}_${apiPath}`;
+    const eventName = isHttpError ? '$api_error' : isSlow ? '$api_slow' : '$api_request';
+    const fingerprint = (
+      isHttpError
+        ? `net_${info.method}_${info.status}_${apiPath}`
+        : isSlow
+          ? `net_slow_${info.method}_${apiPath}`
+          : `net_ok_${info.method}_${apiPath}`
+    ).slice(0, 128);
 
     this.kernel.enqueueEvent({
       event_type: '$network',
@@ -337,7 +451,9 @@ export class NetworkPlugin implements TrackerPlugin {
       error_fingerprint: fingerprint,
       error_message: isHttpError
         ? `${info.method} ${apiPath} failed (${info.status})`
-        : `${info.method} ${apiPath} slow (${info.durationMs}ms)`,
+        : isSlow
+          ? `${info.method} ${apiPath} slow (${info.durationMs}ms)`
+          : `${info.method} ${apiPath} (${info.status}, ${info.durationMs}ms)`,
       props: {
         method: info.method,
         api_url: cleanApiUrl,

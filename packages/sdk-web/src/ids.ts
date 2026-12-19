@@ -42,7 +42,12 @@ export function generateUuidV7(nowMs = Date.now()): string {
 function readCookie(name: string): string {
   if (typeof document === 'undefined') return '';
   const match = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
-  return match ? decodeURIComponent(match[1]) : '';
+  if (!match) return '';
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
 }
 
 function writeCookie(name: string, value: string, maxAgeSec: number, domain?: string): void {
@@ -54,6 +59,9 @@ function writeCookie(name: string, value: string, maxAgeSec: number, domain?: st
       `Max-Age=${maxAgeSec}`,
       'SameSite=Lax',
     ];
+    if (typeof location !== 'undefined' && location.protocol === 'https:') {
+      parts.push('Secure');
+    }
     if (domain) parts.push(`Domain=${domain}`);
     document.cookie = parts.join('; ');
   } catch {
@@ -131,11 +139,11 @@ export function extractUtmParams(href?: string): UtmParams | undefined {
     const c = sp.get('utm_campaign');
     const t = sp.get('utm_term');
     const co = sp.get('utm_content');
-    if (s) utm.source = s;
-    if (m) utm.medium = m;
-    if (c) utm.campaign = c;
-    if (t) utm.term = t;
-    if (co) utm.content = co;
+    if (s) utm.source = s.slice(0, 128);
+    if (m) utm.medium = m.slice(0, 128);
+    if (c) utm.campaign = c.slice(0, 128);
+    if (t) utm.term = t.slice(0, 128);
+    if (co) utm.content = co.slice(0, 128);
     return Object.keys(utm).length > 0 ? utm : undefined;
   } catch {
     return undefined;
@@ -202,9 +210,13 @@ export class IdentitySessionManager {
 
   private isSessionExpired(lastTs: number, now: number): boolean {
     if (now - lastTs > this.sessionTimeoutMs) return true;
-    const prevDay = new Date(lastTs).toISOString().slice(0, 10);
-    const curDay = new Date(now).toISOString().slice(0, 10);
-    return prevDay !== curDay;
+    const prev = new Date(lastTs);
+    const cur = new Date(now);
+    return (
+      prev.getFullYear() !== cur.getFullYear() ||
+      prev.getMonth() !== cur.getMonth() ||
+      prev.getDate() !== cur.getDate()
+    );
   }
 
   private persistAnonymousId(id: string): void {
@@ -242,7 +254,21 @@ export class IdentitySessionManager {
    */
   touchAndNextSeq(now = Date.now()): { sessionId: string; seqId: number; rotated: boolean } {
     let rotated = false;
-    if (this.lastActivityTs > 0 && this.isSessionExpired(this.lastActivityTs, now)) {
+    // Synchronize with other open tabs via localStorage before checking idle expiration
+    const sharedSid = safeLocalGet(SESSION_KEY);
+    const sharedLastTs = Number(safeLocalGet(SESSION_LAST_KEY) || 0);
+    const effectiveLastTs = Math.max(this.lastActivityTs, Number.isFinite(sharedLastTs) ? sharedLastTs : 0);
+
+    if (sharedSid && sharedSid !== this.sessionId && effectiveLastTs > 0 && !this.isSessionExpired(effectiveLastTs, now)) {
+      // Also sync cross-tab anonymous_id & user_id so a logout/reset in Tab A never leaks User A into Tab B's new session
+      const sharedAnon = safeLocalGet(ANON_KEY);
+      if (sharedAnon) this.anonymousId = sharedAnon;
+      this.userId = safeLocalGet(USER_KEY) || '';
+      this.sessionId = sharedSid;
+      this.seqId = 0;
+      rotated = true;
+      this.touchSession(now);
+    } else if (effectiveLastTs > 0 && this.isSessionExpired(effectiveLastTs, now)) {
       this.startNewSession(now);
       rotated = true;
     } else {

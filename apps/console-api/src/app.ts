@@ -55,8 +55,60 @@ export interface ConsoleApiOptions {
   slowQueryMs?: number;
 }
 
+const KNOWN_STATIC_API_ROUTES = new Set([
+  '/api/auth/config',
+  '/api/auth/feishu',
+  '/api/auth/feishu/callback',
+  '/api/auth/local',
+  '/api/auth/me',
+  '/api/auth/logout',
+  '/api/auth/tokens',
+  '/api/users/directory',
+  '/api/admin/users',
+  '/api/admin/ops/health',
+  '/api/admin/ops/alerts/check',
+  '/api/projects',
+  '/api/invites/redeem',
+  '/api/schema',
+  '/api/overview',
+  '/api/sessions',
+  '/api/funnel',
+  '/api/analytics/users',
+  '/api/analytics/modules',
+  '/api/analytics/compare',
+  '/api/agent/catalog',
+  '/api/agent/narrative',
+  '/api/agent/query',
+  '/api/agent/tools',
+  '/demo-api/checkout',
+  '/demo-api/checkout-fail',
+  '/demo-api/slow-inventory',
+]);
+
+function parseBoundedInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(parsed)));
+}
+
+function safeDecodeParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+const MAX_REPLAY_STREAM_CHUNKS = 40;
+const MAX_REPLAY_STREAM_TOTAL_BYTES = 40 * 1024 * 1024;
+const MAX_MCP_BATCH_SIZE = 20;
+
 function normalizeConsoleRoute(pathname: string): string {
   if (pathname === '/health' || pathname === '/healthz' || pathname === '/readyz' || pathname === '/metrics' || pathname === '/mcp') {
+    return pathname;
+  }
+  if (KNOWN_STATIC_API_ROUTES.has(pathname)) {
     return pathname;
   }
   if (pathname.startsWith('/api/projects/')) {
@@ -64,7 +116,10 @@ function normalizeConsoleRoute(pathname: string): string {
     if (rest.length === 1) return '/api/projects/:projectId';
     if (rest[1] === 'members' && rest.length >= 3) return '/api/projects/:projectId/members/:userId';
     if (rest[1] === 'invites' && rest.length >= 3) return '/api/projects/:projectId/invites/:inviteId';
-    return `/api/projects/:projectId/${rest[1] || ''}`;
+    if (['members', 'invites', 'rotate-key', 'catalog'].includes(rest[1] || '')) {
+      return `/api/projects/:projectId/${rest[1]}`;
+    }
+    return '/api/projects/:projectId/other';
   }
   if (/^\/api\/sessions\/[^/]+\/timeline$/.test(pathname)) return '/api/sessions/:sessionId/timeline';
   if (/^\/api\/users\/[^/]+\/timeline$/.test(pathname)) return '/api/users/:actorId/timeline';
@@ -76,9 +131,8 @@ function normalizeConsoleRoute(pathname: string): string {
   if (/^\/api\/admin\/users\/[^/]+\/(role|status)$/.test(pathname)) {
     return pathname.endsWith('/role') ? '/api/admin/users/:userId/role' : '/api/admin/users/:userId/status';
   }
-  if (pathname.startsWith('/api/') || pathname.startsWith('/demo-api/')) {
-    return pathname.slice(0, 64);
-  }
+  if (pathname.startsWith('/api/')) return '/api/unknown';
+  if (pathname.startsWith('/demo-api/')) return '/demo-api/unknown';
   return '/other';
 }
 
@@ -212,7 +266,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       err,
     });
     return c.json(
-      { error: err instanceof Error ? err.message : 'Internal server error' },
+      { error: 'Internal server error', code: 'INTERNAL_ERROR' },
       500
     );
   });
@@ -231,7 +285,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       'Access-Control-Allow-Headers',
       'Content-Type, Authorization, X-CSRF-Token, X-Request-Id, traceparent, Mcp-Session-Id, Accept'
     );
-    c.header('Access-Control-Expose-Headers', 'x-request-id, traceparent, x-trace-id');
+    c.header('Access-Control-Expose-Headers', 'x-request-id, traceparent, x-trace-id, Mcp-Session-Id');
     if (c.req.method === 'OPTIONS') return c.body(null, 204);
 
     const route = normalizeConsoleRoute(c.req.path);
@@ -873,7 +927,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
     await auth.assertProjectAccess(principal, projectId, 'read');
-    const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24)));
+    const hours = parseBoundedInt(c.req.query('hours'), 24, 1, 24 * 90);
     const toTsMs = Date.now() + 60_000;
     const fromTsMs = Date.now() - hours * 3_600_000;
     const metrics = await storage.analytics.getOverviewMetrics(projectId, fromTsMs, toTsMs);
@@ -884,12 +938,12 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
     await auth.assertProjectAccess(principal, projectId, 'read');
-    const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24 * 7)));
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
     const eventName = c.req.query('eventName') || undefined;
     const hasErrors = c.req.query('hasErrors') === '1' || c.req.query('hasErrors') === 'true';
     const hasReplay = c.req.query('hasReplay') === '1' || c.req.query('hasReplay') === 'true';
     const actorQuery = c.req.query('q') || undefined;
-    const limit = Number(c.req.query('limit') || 50);
+    const limit = parseBoundedInt(c.req.query('limit'), 50, 1, 200);
 
     const sessions = await storage.analytics.listSessions({
       projectId,
@@ -924,8 +978,8 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
     await auth.assertProjectAccess(principal, projectId, 'read');
-    const actorId = decodeURIComponent(c.req.param('actorId'));
-    const days = Math.min(180, Math.max(1, Number(c.req.query('days') || 30)));
+    const actorId = safeDecodeParam(c.req.param('actorId'));
+    const days = parseBoundedInt(c.req.query('days'), 30, 1, 180);
     const events = await storage.analytics.getActorTimeline(
       projectId,
       actorId,
@@ -1011,7 +1065,9 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       }
     }
 
-    const selectedChunks = tabChunks.slice(startIdx);
+    const allRemainingChunks = tabChunks.slice(startIdx);
+    const selectedChunks = allRemainingChunks.slice(0, MAX_REPLAY_STREAM_CHUNKS);
+    let streamTruncated = allRemainingChunks.length > selectedChunks.length;
     replayStreamChunks.observe(selectedChunks.length);
     const mergedEvents: Array<Record<string, unknown>> = [];
     const decoder = new TextDecoder();
@@ -1019,6 +1075,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     // Bounded-concurrency S3 fetch + off-main-thread streaming gunzip (avoids serial RTT & Event Loop stall)
     const FETCH_CONCURRENCY = 6;
     const chunkEventsByIdx: Array<Array<Record<string, unknown>>> = new Array(selectedChunks.length);
+    const chunkBytesByIdx: number[] = new Array(selectedChunks.length).fill(0);
     let cursor = 0;
 
     const worker = async () => {
@@ -1032,6 +1089,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
           const parsed = JSON.parse(decoder.decode(rawBytes)) as Array<Record<string, unknown>>;
           if (Array.isArray(parsed)) {
             chunkEventsByIdx[idx] = parsed;
+            chunkBytesByIdx[idx] = rawBytes.byteLength;
           }
         } catch (err) {
           logger.warn('Skipped corrupt replay chunk during stream decode', {
@@ -1048,8 +1106,17 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       Array.from({ length: Math.min(FETCH_CONCURRENCY, selectedChunks.length) }, () => worker())
     );
 
-    for (const chunkEvents of chunkEventsByIdx) {
+    let totalDecodedBytes = 0;
+    let loadedChunks = 0;
+    for (let idx = 0; idx < chunkEventsByIdx.length; idx++) {
+      const chunkEvents = chunkEventsByIdx[idx];
       if (!chunkEvents) continue;
+      if (loadedChunks > 0 && totalDecodedBytes + chunkBytesByIdx[idx] > MAX_REPLAY_STREAM_TOTAL_BYTES) {
+        streamTruncated = true;
+        break;
+      }
+      totalDecodedBytes += chunkBytesByIdx[idx];
+      loadedChunks++;
       for (const ev of chunkEvents) {
         mergedEvents.push(ev);
       }
@@ -1062,7 +1129,8 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       tab_id: activeTab,
       available_tabs: availableTabs,
       total_chunks: tabChunks.length,
-      loaded_chunks: selectedChunks.length,
+      loaded_chunks: loadedChunks,
+      truncated: streamTruncated,
       keyframe_chunk_index: selectedChunks[0]?.chunk_index ?? 0,
       start_client_ts: mergedEvents[0]?.timestamp ?? tabChunks[0]?.start_client_ts ?? 0,
       end_client_ts:
@@ -1077,7 +1145,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
     await auth.assertProjectAccess(principal, projectId, 'delete');
-    const actorId = decodeURIComponent(c.req.param('actorId'));
+    const actorId = safeDecodeParam(c.req.param('actorId'));
     const { deletedObjectKeys } = await storage.analytics.deleteActorData(projectId, actorId);
     if (deletedObjectKeys.length > 0) {
       await storage.blobs.deleteChunks(deletedObjectKeys);
@@ -1094,11 +1162,11 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
     await auth.assertProjectAccess(principal, projectId, 'read');
-    const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24 * 7)));
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
     const brand = c.req.query('brand') || undefined;
     const runtimeMode = c.req.query('runtimeMode') || undefined;
     const actorQuery = c.req.query('q') || undefined;
-    const limit = Math.min(200, Math.max(1, Number(c.req.query('limit') || 50)));
+    const limit = parseBoundedInt(c.req.query('limit'), 50, 1, 200);
     const now = Date.now();
 
     const users = await storage.analytics.getUserActivitySummaries({
@@ -1117,8 +1185,8 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
     await auth.assertProjectAccess(principal, projectId, 'read');
-    const actorId = decodeURIComponent(c.req.param('actorId'));
-    const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24 * 30)));
+    const actorId = safeDecodeParam(c.req.param('actorId'));
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 30, 1, 24 * 90);
     const brand = c.req.query('brand') || undefined;
     const runtimeMode = c.req.query('runtimeMode') || undefined;
     const now = Date.now();
@@ -1144,7 +1212,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
     await auth.assertProjectAccess(principal, projectId, 'read');
-    const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24 * 7)));
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
     const actorId = c.req.query('actorId') || undefined;
     const brand = c.req.query('brand') || undefined;
     const runtimeMode = c.req.query('runtimeMode') || undefined;
@@ -1233,8 +1301,8 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     if (!sessionId && !actorId) {
       return c.json({ error: 'Query parameter sessionId or actorId is required' }, 400);
     }
-    const hours = Math.min(24 * 90, Math.max(1, Number(c.req.query('hours') || 24 * 7)));
-    const maxSteps = Math.min(200, Math.max(10, Number(c.req.query('maxSteps') || 80)));
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
+    const maxSteps = parseBoundedInt(c.req.query('maxSteps'), 80, 10, 200);
     const now = Date.now();
     const narrative = await storage.analytics.getSessionNarrative(projectId, {
       sessionId,
@@ -1302,6 +1370,25 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     }
 
     if (Array.isArray(body)) {
+      if (body.length === 0) {
+        return c.json(
+          { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: empty batch' } },
+          400
+        );
+      }
+      if (body.length > MAX_MCP_BATCH_SIZE) {
+        return c.json(
+          {
+            jsonrpc: '2.0',
+            id: null,
+            error: {
+              code: -32600,
+              message: `Invalid Request: batch size exceeds limit (${MAX_MCP_BATCH_SIZE})`,
+            },
+          },
+          400
+        );
+      }
       const responses = (
         await Promise.all(
           body.map((item) => handleMcpJsonRpc(storage, item as JsonRpcRequest, accessCtx))

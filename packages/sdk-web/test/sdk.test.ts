@@ -324,4 +324,71 @@ describe('@prooftrace/sdk-web', () => {
       vi.useRealTimers();
     }
   });
+
+  it('ignores AbortError, labels fast captureAll requests as $api_request, and fires sendBeacon synchronously on unload flush', async () => {
+    const eventsSent: Array<Record<string, unknown>> = [];
+    const callOrder: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/aborted')) {
+        const err = new Error('The user aborted a request.');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (url.endsWith('/api/fast-ok')) {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ accepted: 1 }), { status: 202 });
+    });
+    window.fetch = fetchMock as unknown as typeof fetch;
+
+    const beaconMock = vi.fn((url: string, data?: BodyInit | null) => {
+      callOrder.push(`beacon:${url}`);
+      return true;
+    });
+    Object.defineProperty(navigator, 'sendBeacon', {
+      value: beaconMock,
+      configurable: true,
+      writable: true,
+    });
+
+    const slowPlugin = {
+      name: 'slow-unload-plugin',
+      setup() {},
+      async onFlush() {
+        await new Promise((r) => setTimeout(r, 20));
+        callOrder.push('plugin:done');
+      },
+    };
+
+    const tracker = createTracker({
+      apiKey: 'pk_test_phase0_sdk',
+      endpoint: 'https://ingest.test.local',
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      network: { enabled: true, captureAll: true, slowThresholdMs: 2_000 },
+      replay: { enabled: false, mode: 'off' },
+      plugins: [slowPlugin],
+    });
+    tracker.onEvent((ev) => eventsSent.push(ev as unknown as Record<string, unknown>));
+
+    await expect(window.fetch('https://app.test.local/api/aborted')).rejects.toThrow('aborted');
+    await window.fetch('https://app.test.local/api/fast-ok');
+
+    expect(eventsSent.some((e) => e.event_name === '$api_error')).toBe(false);
+    const fastOk = eventsSent.find((e) => e.event_name === '$api_request');
+    expect(fastOk?.http_status).toBe(200);
+
+    // Unload flush(true) must fire sendBeacon BEFORE slowPlugin resolves
+    tracker.track('before_unload_evt');
+    await tracker.flush(true);
+    expect(callOrder[0]).toBe('beacon:https://ingest.test.local/v1/e');
+    expect(callOrder[1]).toBe('plugin:done');
+
+    tracker.destroy();
+  });
 });

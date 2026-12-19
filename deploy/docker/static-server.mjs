@@ -10,8 +10,17 @@ const CONSOLE_API_URL = (process.env.CONSOLE_API_URL ?? '').replace(/\/+$/, '');
 const INGEST_GATEWAY_URL = (process.env.INGEST_GATEWAY_URL ?? CONSOLE_API_URL).replace(/\/+$/, '');
 const UPSTREAM_TIMEOUT_MS = Number(process.env.PROXY_TIMEOUT_MS ?? 30_000);
 const SLOW_PROXY_MS = Number(process.env.SLOW_PROXY_MS ?? 1_500);
+const MAX_PROXY_BODY_BYTES = Number(process.env.MAX_PROXY_BODY_BYTES ?? 5 * 1024 * 1024);
 const ALLOW_PUBLIC_METRICS = process.env.ALLOW_PUBLIC_METRICS === '1';
 const METRICS_BEARER_TOKEN = (process.env.METRICS_BEARER_TOKEN ?? '').trim();
+
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self' https: http:; frame-src 'self' blob: data:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'",
+};
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -55,12 +64,38 @@ function isMetricsAllowed(req) {
   return ALLOW_PUBLIC_METRICS;
 }
 
-function readBody(req) {
+class BodyTooLargeError extends Error {
+  constructor(limit) {
+    super(`Request body exceeds ${limit} byte proxy limit`);
+  }
+}
+
+function readBody(req, maxBytes = MAX_PROXY_BODY_BYTES) {
   return new Promise((resolve, reject) => {
+    const contentLen = Number(req.headers['content-length'] || 0);
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      reject(new BodyTooLargeError(maxBytes));
+      return;
+    }
     const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    let total = 0;
+    let aborted = false;
+    req.on('data', (c) => {
+      if (aborted) return;
+      total += c.byteLength;
+      if (total > maxBytes) {
+        aborted = true;
+        reject(new BodyTooLargeError(maxBytes));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (!aborted) resolve(Buffer.concat(chunks));
+    });
+    req.on('error', (err) => {
+      if (!aborted) reject(err);
+    });
   });
 }
 
@@ -99,7 +134,19 @@ async function proxyRequest(req, res, targetBase) {
   }
 
   const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
-  const body = hasBody ? await readBody(req) : undefined;
+  let body;
+  if (hasBody) {
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        res.writeHead(413, { 'Content-Type': 'application/json', 'x-request-id': requestId });
+        res.end(JSON.stringify({ error: err.message, request_id: requestId }));
+        return;
+      }
+      throw err;
+    }
+  }
 
   try {
     const upstream = await fetch(targetUrl, {
@@ -179,6 +226,7 @@ async function serveFile(res, filePath, cacheControl) {
   const data = await fs.readFile(filePath);
   const ext = path.extname(filePath).toLowerCase();
   res.writeHead(200, {
+    ...SECURITY_HEADERS,
     'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
     'Cache-Control': cacheControl,
     'Content-Length': String(data.byteLength),
@@ -239,7 +287,8 @@ const server = http.createServer(async (req, res) => {
   // Static SPA file serving with safe path resolution
   const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
   const candidate = path.resolve(DIST_DIR, rel);
-  if (candidate.startsWith(DIST_DIR)) {
+  const distPrefix = DIST_DIR.endsWith(path.sep) ? DIST_DIR : `${DIST_DIR}${path.sep}`;
+  if (candidate === DIST_DIR || candidate.startsWith(distPrefix)) {
     try {
       const st = await fs.stat(candidate);
       if (st.isFile()) {

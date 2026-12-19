@@ -28,11 +28,11 @@ export function normalizeNextRoutePath(pathname: string, params?: NextRouteParam
   const output: string[] = [...rawSegments];
   const consumed = new Set<number>();
 
-  // 1. Handle multi-segment catch-all params (`string[]`) first
+  // 1. Handle multi-segment catch-all params (`string[]`) first (right-to-left avoids matching static parent prefix)
   for (const [key, value] of Object.entries(params)) {
     if (!Array.isArray(value) || value.length === 0) continue;
     const decodedValues = value.map(safeDecode);
-    for (let i = 0; i <= decodedSegments.length - decodedValues.length; i++) {
+    for (let i = decodedSegments.length - decodedValues.length; i >= 0; i--) {
       let match = true;
       for (let j = 0; j < decodedValues.length; j++) {
         if (consumed.has(i + j) || decodedSegments[i + j] !== decodedValues[j]) {
@@ -52,11 +52,11 @@ export function normalizeNextRoutePath(pathname: string, params?: NextRouteParam
     }
   }
 
-  // 2. Handle single-segment dynamic params (`string`)
+  // 2. Handle single-segment dynamic params (`string`) right-to-left so `/blog/blog` + { slug: 'blog' } -> `/blog/[slug]`
   for (const [key, value] of Object.entries(params)) {
     if (typeof value !== 'string' || !value) continue;
     const decodedValue = safeDecode(value);
-    for (let i = 0; i < decodedSegments.length; i++) {
+    for (let i = decodedSegments.length - 1; i >= 0; i--) {
       if (consumed.has(i)) continue;
       if (decodedSegments[i] === decodedValue || rawSegments[i] === value) {
         output[i] = `[${key}]`;

@@ -4,7 +4,9 @@ import type { BatchEnvelope, RawTelemetryEvent } from '@prooftrace/protocol';
 const IDB_NAME = 'prooftrace_offline_v1';
 const IDB_STORE = 'pending_batches';
 const MAX_OFFLINE_BATCHES = 50;
-const BEACON_MAX_BYTES = 60 * 1024; // Safe ceiling under 64KB browser limit
+const MAX_EVENTS_PER_ENVELOPE = 200;
+const BEACON_MAX_BYTES = 60 * 1024; // Safe ceiling under 64KB UTF-8 browser limit
+const MAX_RETRY_BACKOFF_MS = 60_000;
 
 export interface TransportConfig {
   endpoint: string;
@@ -25,8 +27,12 @@ export async function compressGzipAsync(data: string | Uint8Array): Promise<Uint
     try {
       const cs = new CompressionStream('gzip');
       const writer = cs.writable.getWriter();
-      void writer.write(bytes as unknown as BufferSource);
-      void writer.close();
+      const writePromise = writer
+        .write(bytes as unknown as BufferSource)
+        .then(() => writer.close())
+        .catch(() => {
+          // Handled by stream reader failure fallback
+        });
       const chunks: Uint8Array[] = [];
       const reader = cs.readable.getReader();
       let totalLen = 0;
@@ -38,6 +44,7 @@ export async function compressGzipAsync(data: string | Uint8Array): Promise<Uint
           totalLen += value.byteLength;
         }
       }
+      await writePromise;
       const out = new Uint8Array(totalLen);
       let offset = 0;
       for (const c of chunks) {
@@ -50,6 +57,11 @@ export async function compressGzipAsync(data: string | Uint8Array): Promise<Uint
     }
   }
   return gzipSync(bytes, { level: 6 });
+}
+
+interface StoredOfflineBatch {
+  id: IDBValidKey;
+  payload: BatchEnvelope;
 }
 
 class OfflineIdbQueue {
@@ -102,22 +114,49 @@ class OfflineIdbQueue {
     });
   }
 
-  async drainAll(): Promise<BatchEnvelope[]> {
+  /**
+   * Non-destructively reads all queued batches with their IDB keys so entries are only
+   * deleted AFTER confirmed server delivery (prevents dropping batches #2..N on failure).
+   */
+  async peekAll(): Promise<StoredOfflineBatch[]> {
     const db = await this.open();
     if (!db) return [];
     return new Promise((resolve) => {
       try {
-        const tx = db.transaction(IDB_STORE, 'readwrite');
+        const tx = db.transaction(IDB_STORE, 'readonly');
         const store = tx.objectStore(IDB_STORE);
-        const getAllReq = store.getAll();
-        getAllReq.onsuccess = () => {
-          const rows = (getAllReq.result ?? []) as Array<{ payload: BatchEnvelope }>;
-          store.clear();
-          resolve(rows.map((r) => r.payload));
+        const rows: StoredOfflineBatch[] = [];
+        const cursorReq = store.openCursor();
+        cursorReq.onsuccess = () => {
+          const cursor = cursorReq.result;
+          if (cursor) {
+            const val = cursor.value as { payload?: BatchEnvelope };
+            if (val?.payload) {
+              rows.push({ id: cursor.key, payload: val.payload });
+            }
+            cursor.continue();
+          } else {
+            resolve(rows);
+          }
         };
-        getAllReq.onerror = () => resolve([]);
+        cursorReq.onerror = () => resolve([]);
       } catch {
         resolve([]);
+      }
+    });
+  }
+
+  async deleteKey(id: IDBValidKey): Promise<void> {
+    const db = await this.open();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).delete(id);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
       }
     });
   }
@@ -126,10 +165,12 @@ class OfflineIdbQueue {
 export class EventTransport {
   private queue: RawTelemetryEvent[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly offlineQueue = new OfflineIdbQueue();
   private readonly nativeFetch: typeof fetch;
   private onlineListener: (() => void) | null = null;
   private retryAttempts = 0;
+  private drainingOffline = false;
   private inFlightFlushes = new Set<Promise<void>>();
 
   constructor(private readonly config: TransportConfig) {
@@ -141,27 +182,30 @@ export class EventTransport {
   }
 
   start(): void {
-    if (this.timer) return;
+    if (this.timer || typeof window === 'undefined') return;
     this.timer = setInterval(() => {
       if (this.queue.length > 0) {
         void this.flush(false);
       }
     }, this.config.flushIntervalMs);
 
-    if (typeof window !== 'undefined') {
-      this.onlineListener = () => {
-        void this.drainOffline();
-      };
-      window.addEventListener('online', this.onlineListener);
-      // Opportunistically drain leftover batches from previous sessions
+    this.onlineListener = () => {
+      this.retryAttempts = 0;
       void this.drainOffline();
-    }
+    };
+    window.addEventListener('online', this.onlineListener);
+    // Opportunistically drain leftover batches from previous sessions
+    void this.drainOffline();
   }
 
   stop(): void {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
     }
     if (this.onlineListener && typeof window !== 'undefined') {
       window.removeEventListener('online', this.onlineListener);
@@ -180,6 +224,17 @@ export class EventTransport {
     }
   }
 
+  private scheduleRetry(retryAfterMs?: number): void {
+    if (typeof window === 'undefined' || this.retryTimer) return;
+    const expDelay = Math.min(MAX_RETRY_BACKOFF_MS, 2_000 * 2 ** Math.min(this.retryAttempts, 5));
+    const jitter = Math.floor(Math.random() * 500);
+    const delay = Math.max(expDelay + jitter, retryAfterMs ?? 0);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.drainOffline();
+    }, delay);
+  }
+
   async flush(useBeacon = false): Promise<void> {
     if (this.queue.length === 0) {
       if (this.inFlightFlushes.size > 0) {
@@ -188,18 +243,29 @@ export class EventTransport {
       return;
     }
 
-    const batch = this.queue.splice(0, this.queue.length);
+    const allEvents = this.queue.splice(0, this.queue.length);
     const base = this.config.getEnvelopeBase();
-    const envelope: BatchEnvelope = {
-      ...base,
-      sent_at: Date.now(),
-      events: batch,
-    };
+
+    // Respect protocol MAX_EVENTS_PER_BATCH (200) per envelope
+    const slices: RawTelemetryEvent[][] = [];
+    for (let i = 0; i < allEvents.length; i += MAX_EVENTS_PER_ENVELOPE) {
+      slices.push(allEvents.slice(i, i + MAX_EVENTS_PER_ENVELOPE));
+    }
 
     const delivery = (async () => {
-      const ok = await this.deliverEnvelope(envelope, useBeacon);
-      if (!ok && !useBeacon) {
-        await this.offlineQueue.push(envelope);
+      for (const batch of slices) {
+        const envelope: BatchEnvelope = {
+          ...base,
+          sent_at: Date.now(),
+          events: batch,
+        };
+        const res = await this.deliverEnvelope(envelope, useBeacon);
+        if (!res.ok) {
+          await this.offlineQueue.push(envelope);
+          if (!useBeacon) {
+            this.scheduleRetry(res.retryAfterMs);
+          }
+        }
       }
     })();
 
@@ -215,62 +281,92 @@ export class EventTransport {
   }
 
   private async drainOffline(): Promise<void> {
+    if (this.drainingOffline) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-    const pending = await this.offlineQueue.drainAll();
-    for (const env of pending) {
-      const ok = await this.deliverEnvelope({ ...env, sent_at: Date.now() }, false);
-      if (!ok) {
-        await this.offlineQueue.push(env);
-        break;
+    this.drainingOffline = true;
+    try {
+      const pending = await this.offlineQueue.peekAll();
+      for (const item of pending) {
+        const res = await this.deliverEnvelope({ ...item.payload, sent_at: Date.now() }, false);
+        if (res.ok) {
+          await this.offlineQueue.deleteKey(item.id);
+        } else {
+          // Leave this and all remaining items intact in IDB and retry with backoff
+          this.scheduleRetry(res.retryAfterMs);
+          break;
+        }
       }
+    } finally {
+      this.drainingOffline = false;
     }
   }
 
-  private async deliverEnvelope(envelope: BatchEnvelope, useBeacon: boolean): Promise<boolean> {
+  private async deliverEnvelope(
+    envelope: BatchEnvelope,
+    useBeacon: boolean
+  ): Promise<{ ok: boolean; retryAfterMs?: number }> {
     const url = `${this.config.endpoint.replace(/\/+$/, '')}/v1/e`;
     const jsonStr = JSON.stringify(envelope);
+    const utf8Bytes = strToU8(jsonStr);
+    const fitsKeepalive = utf8Bytes.byteLength <= BEACON_MAX_BYTES;
 
     // On pagehide/visibilitychange: sendBeacon with text/plain avoids CORS preflight!
-    if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+    if (
+      useBeacon &&
+      fitsKeepalive &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.sendBeacon === 'function'
+    ) {
       const blob = new Blob([jsonStr], { type: 'text/plain;charset=UTF-8' });
       if (blob.size <= BEACON_MAX_BYTES) {
         const sent = navigator.sendBeacon(url, blob);
-        if (sent) return true;
+        if (sent) return { ok: true };
       }
     }
 
     try {
-      const shouldGzip = !useBeacon && jsonStr.length > 1024;
+      const shouldGzip = !useBeacon && utf8Bytes.byteLength > 1024;
       let body: BodyInit = jsonStr;
+      let bodyByteLength = utf8Bytes.byteLength;
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
+        'X-Api-Key': this.config.apiKey,
       };
 
       if (shouldGzip) {
-        const gz = await compressGzipAsync(jsonStr);
+        const gz = await compressGzipAsync(utf8Bytes);
         body = gz as unknown as BodyInit;
+        bodyByteLength = gz.byteLength;
         headers['Content-Encoding'] = 'gzip';
       }
 
+      // Never pass keepalive: true when body exceeds 60KB UTF-8 (browsers throw TypeError >64KB)
+      const canKeepalive = bodyByteLength <= BEACON_MAX_BYTES;
       const res = await this.nativeFetch(url, {
         method: 'POST',
         headers,
         body,
-        keepalive: useBeacon || jsonStr.length <= BEACON_MAX_BYTES,
+        keepalive: canKeepalive,
       });
 
       if (res.ok || res.status === 202) {
         this.retryAttempts = 0;
-        return true;
+        return { ok: true };
       }
       if (res.status >= 400 && res.status < 500 && res.status !== 429) {
         // Non-retriable validation error
-        return true;
+        return { ok: true };
       }
+      this.retryAttempts++;
+      const retryAfterSec = Number(res.headers?.get?.('retry-after') || 0);
+      return {
+        ok: false,
+        retryAfterMs: Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec * 1000 : undefined,
+      };
     } catch {
       this.retryAttempts++;
+      return { ok: false };
     }
-    return false;
   }
 
   async sendReplayChunk(

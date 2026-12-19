@@ -9,6 +9,7 @@ import type { LifecyclePluginConfig, TrackerKernel, TrackerPlugin } from '../typ
 export class LifecyclePlugin implements TrackerPlugin {
   readonly name = 'lifecycle';
   private kernel!: TrackerKernel;
+  private readonly autoTrackPageviews: boolean;
   private readonly idleTimeoutMs: number;
   private readonly minRedirectMs: number;
   private readonly heartbeatIntervalMs: number;
@@ -18,6 +19,7 @@ export class LifecyclePlugin implements TrackerPlugin {
 
   private currentUrl = '';
   private currentPath = '/';
+  private lastLeaveFlushedAt = 0;
   private currentModule: ModuleResolution = {
     normalized_path: '/',
     module_group: 'root',
@@ -40,6 +42,7 @@ export class LifecyclePlugin implements TrackerPlugin {
   private cleanups: Array<() => void> = [];
 
   constructor(config: LifecyclePluginConfig = {}) {
+    this.autoTrackPageviews = config.autoTrackPageviews !== false;
     this.idleTimeoutMs = config.idleTimeoutMs ?? 60_000;
     this.minRedirectMs = config.minRedirectMs ?? 100;
     this.heartbeatIntervalMs = config.heartbeatIntervalMs ?? 30_000;
@@ -53,28 +56,30 @@ export class LifecyclePlugin implements TrackerPlugin {
     this.kernel = kernel;
     this.unmounted = false;
 
-    this.enterPage(window.location.href, document.referrer || '');
+    if (this.autoTrackPageviews) {
+      this.enterPage(window.location.href, document.referrer || '');
 
-    // Patch SPA History API
-    this.origPushState = history.pushState.bind(history);
-    this.origReplaceState = history.replaceState.bind(history);
+      // Patch SPA History API
+      this.origPushState = history.pushState.bind(history);
+      this.origReplaceState = history.replaceState.bind(history);
 
-    history.pushState = (...args: Parameters<History['pushState']>) => {
-      this.origPushState!(...args);
-      this.handleRouteChange();
-    };
-    history.replaceState = (...args: Parameters<History['replaceState']>) => {
-      this.origReplaceState!(...args);
-      this.handleRouteChange();
-    };
+      history.pushState = (...args: Parameters<History['pushState']>) => {
+        this.origPushState!(...args);
+        this.handleRouteChange();
+      };
+      history.replaceState = (...args: Parameters<History['replaceState']>) => {
+        this.origReplaceState!(...args);
+        this.handleRouteChange();
+      };
 
-    const onPopOrHash = () => this.handleRouteChange();
-    window.addEventListener('popstate', onPopOrHash);
-    window.addEventListener('hashchange', onPopOrHash);
-    this.cleanups.push(() => {
-      window.removeEventListener('popstate', onPopOrHash);
-      window.removeEventListener('hashchange', onPopOrHash);
-    });
+      const onPopOrHash = () => this.handleRouteChange();
+      window.addEventListener('popstate', onPopOrHash);
+      window.addEventListener('hashchange', onPopOrHash);
+      this.cleanups.push(() => {
+        window.removeEventListener('popstate', onPopOrHash);
+        window.removeEventListener('hashchange', onPopOrHash);
+      });
+    }
 
     // User interaction signals for true active dwell time
     let lastSignalTs = 0;
@@ -137,7 +142,13 @@ export class LifecyclePlugin implements TrackerPlugin {
     };
 
     const onPageHide = () => {
-      this.flushPageLeave('pagehide', Date.now());
+      const now = Date.now();
+      // Skip duplicate 0ms $pageleave when visibilitychange(hidden) just fired during tab close
+      if (now - this.lastLeaveFlushedAt < 250 && this.activeSegmentStart === null && this.activeAccumMs === 0) {
+        void this.kernel.flush(true);
+        return;
+      }
+      this.flushPageLeave('pagehide', now);
       void this.kernel.flush(true);
     };
 
@@ -246,6 +257,7 @@ export class LifecyclePlugin implements TrackerPlugin {
       },
     });
 
+    this.lastLeaveFlushedAt = now;
     this.sliceWallStartTs = now;
     this.pageEnterTs = now;
     if (reason === 'unmount' || reason.endsWith('_unmount')) {
@@ -310,10 +322,24 @@ export class LifecyclePlugin implements TrackerPlugin {
     return props;
   }
 
-  private handleRouteChange(): void {
-    const nextHref = window.location.href;
+  /**
+   * Explicitly records a pageview for the current (or provided) URL.
+   * Used by framework adapters (e.g. Next.js App Router) after route params have committed.
+   */
+  trackPageview(rawHref?: string): void {
+    if (typeof window === 'undefined') return;
+    const href = rawHref ?? window.location.href;
+    if (!this.currentUrl) {
+      this.enterPage(href, typeof document !== 'undefined' ? document.referrer || '' : '');
+      return;
+    }
+    this.handleRouteChange(href);
+  }
+
+  private handleRouteChange(explicitHref?: string): void {
+    const nextHref = explicitHref ?? window.location.href;
     const { url: cleanNext, module: nextModule } = this.resolveModule(nextHref);
-    if (cleanNext === this.currentUrl) return;
+    if (cleanNext === this.currentUrl && nextModule.normalized_path === this.currentPath) return;
 
     const now = Date.now();
     // Filter instantaneous redirect bounce < minRedirectMs

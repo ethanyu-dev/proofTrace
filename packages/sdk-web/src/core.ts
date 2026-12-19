@@ -29,7 +29,7 @@ declare const __PROOFTRACE_SDK_VERSION__: string | undefined;
 
 export const SDK_NAME = '@prooftrace/sdk-web';
 export const SDK_VERSION: string =
-  typeof __PROOFTRACE_SDK_VERSION__ === 'string' ? __PROOFTRACE_SDK_VERSION__ : '0.1.0';
+  typeof __PROOFTRACE_SDK_VERSION__ === 'string' ? __PROOFTRACE_SDK_VERSION__ : '0.3.0';
 export const DEFAULT_INGEST_ENDPOINT = 'https://ingest.prooftrace.dev';
 const MAX_BREADCRUMBS = 50;
 
@@ -119,7 +119,10 @@ export class BehaviorTracker implements TrackerKernel {
         typeof Intl !== 'undefined'
           ? Intl.DateTimeFormat().resolvedOptions().timeZone
           : '',
-      referrer: typeof document !== 'undefined' ? document.referrer : '',
+      referrer:
+        typeof document !== 'undefined' && document.referrer
+          ? truncateString(sanitizeUrl(document.referrer).url, 2048)
+          : '',
       screen:
         typeof window !== 'undefined'
           ? (() => {
@@ -168,10 +171,18 @@ export class BehaviorTracker implements TrackerKernel {
   }
 
   /**
+   * Explicitly records a pageview (flushing the prior route's `$pageleave`).
+   * Used by framework adapters such as `@prooftrace/sdk-nextjs` after React commits route params.
+   */
+  trackPageview(rawHref?: string): void {
+    this.lifecyclePlugin?.trackPageview(rawHref);
+  }
+
+  /**
    * Reports a custom business event correlated with the current session, module, identity, and replay timeline.
    */
   track(eventName: string, props?: Record<string, unknown>): RawTelemetryEvent {
-    const cleanName = eventName.trim().slice(0, 128);
+    const cleanName = eventName.trim().slice(0, 128) || 'unnamed_event';
     const { url, path } = sanitizeUrl(typeof location !== 'undefined' ? location.href : '');
     const normalizedPath = this.lifecyclePlugin?.getCurrentModule().normalized_path || path;
     this.addBreadcrumb({
@@ -207,7 +218,7 @@ export class BehaviorTracker implements TrackerKernel {
       url,
       path: normalizedPath,
       http_status: input.httpStatus,
-      net_duration_ms: Math.max(0, Math.round(input.durationMs)),
+      net_duration_ms: Math.min(3_600_000, Math.max(0, Math.round(input.durationMs || 0))),
       trace_id: input.traceId,
       error_message: !input.bizSuccess && input.bizErrorMessage
         ? truncateString(input.bizErrorMessage, 512)
@@ -240,7 +251,7 @@ export class BehaviorTracker implements TrackerKernel {
    * Immediately flushes an `$identify` event so historical pre-login events are linked server-side.
    */
   identify(userId: string, traits?: Record<string, unknown>): RawTelemetryEvent {
-    const cleanId = userId.trim();
+    const cleanId = userId.trim().slice(0, 128);
     this.ids.identify(cleanId);
     const { url, path } = sanitizeUrl(typeof location !== 'undefined' ? location.href : '');
     const normalizedPath = this.lifecyclePlugin?.getCurrentModule().normalized_path || path;
@@ -325,7 +336,25 @@ export class BehaviorTracker implements TrackerKernel {
     }
   ): RawTelemetryEvent {
     const now = input.client_ts ?? Date.now();
-    const { seqId } = this.ids.touchAndNextSeq(now);
+    if (this.destroyed) {
+      return {
+        ...input,
+        event_id: input.event_id ?? generateUuidV7(now),
+        seq_id: this.ids.getCurrentSeqId(),
+        client_ts: now,
+      };
+    }
+
+    const { seqId, rotated } = this.ids.touchAndNextSeq(now);
+    if (rotated) {
+      for (const p of this.plugins) {
+        try {
+          p.onSessionRotated?.();
+        } catch {
+          // Isolate plugin errors during session rotation
+        }
+      }
+    }
 
     const mod = this.lifecyclePlugin?.getCurrentModule();
     const autoModuleProps: Record<string, unknown> = mod
@@ -345,11 +374,28 @@ export class BehaviorTracker implements TrackerKernel {
         ? { ...this.globalProps, ...autoModuleProps, ...input.props }
         : undefined;
 
+    const cleanEventName = (input.event_name || '').trim().slice(0, 128) || 'unnamed_event';
+    const clampedNetDur =
+      input.net_duration_ms !== undefined
+        ? Math.min(3_600_000, Math.max(0, Math.round(input.net_duration_ms)))
+        : undefined;
+    const clampedActiveDur =
+      input.active_duration_ms !== undefined
+        ? Math.min(86_400_000, Math.max(0, Math.round(input.active_duration_ms)))
+        : undefined;
+
     const event: RawTelemetryEvent = {
       ...input,
+      event_name: cleanEventName,
       event_id: input.event_id ?? generateUuidV7(now),
       seq_id: seqId,
       client_ts: now,
+      ...(clampedNetDur !== undefined ? { net_duration_ms: clampedNetDur } : {}),
+      ...(clampedActiveDur !== undefined ? { active_duration_ms: clampedActiveDur } : {}),
+      ...(input.error_fingerprint
+        ? { error_fingerprint: input.error_fingerprint.slice(0, 128) }
+        : {}),
+      ...(input.error_message ? { error_message: truncateString(input.error_message, 2048) } : {}),
       props: mergedProps,
     };
 
@@ -402,8 +448,22 @@ export class BehaviorTracker implements TrackerKernel {
   }
 
   async flush(useBeacon = false): Promise<void> {
-    await Promise.all(this.plugins.map((p) => p.onFlush?.(useBeacon)));
-    await this.transport.flush(useBeacon);
+    if (useBeacon) {
+      // On pagehide/unload: fire event sendBeacon FIRST synchronously before awaiting
+      // async replay gzip + upload so the browser cannot abort already-queued event telemetry!
+      const transportPromise = this.transport.flush(true);
+      await Promise.all([
+        transportPromise,
+        ...this.plugins.map((p) => p.onFlush?.(true)),
+      ]);
+      // If any plugin enqueued final events during onFlush (e.g. settled body inspections on unmount), flush them too
+      if (this.transport.getQueuedCount() > 0) {
+        await this.transport.flush(true);
+      }
+      return;
+    }
+    await Promise.all(this.plugins.map((p) => p.onFlush?.(false)));
+    await this.transport.flush(false);
   }
 
   setReplayStatus(status: ReplayRuntimeStatus): void {

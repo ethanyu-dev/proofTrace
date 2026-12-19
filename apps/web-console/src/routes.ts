@@ -75,7 +75,7 @@ export interface ParsedConsoleRoute {
   sessionId: string | null;
 }
 
-const SAFE_INTERNAL_PATH = /^\/[A-Za-z0-9_./?=&%-]{0,1024}$/;
+const SAFE_INTERNAL_PATH = /^\/[A-Za-z0-9_./?=&%+@:-]{0,1024}$/;
 
 export function sanitizeLoginNext(raw: string | null | undefined): string | null {
   if (!raw) return null;

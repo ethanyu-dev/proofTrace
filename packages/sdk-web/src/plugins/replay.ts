@@ -587,9 +587,12 @@ export class ReplayPlugin implements TrackerPlugin {
     this.publishStatus();
   }
 
+  private retroactiveFlushChain: Promise<void> = Promise.resolve();
+
   /**
    * Triggered in `on_error` mode: flushes the rolling 60s historical ring buffer
    * and activates continuous uploading for the next `postTriggerMs` (default 30s).
+   * Serialized so concurrent error triggers never upload chunks out of order.
    */
   async triggerRetroactiveFlush(): Promise<void> {
     this.triggered = true;
@@ -597,14 +600,19 @@ export class ReplayPlugin implements TrackerPlugin {
     this.isUploadingActive = true;
     this.publishStatus();
 
-    // Flush historical ring buffer first in chronological order
-    const historical = this.ringBuffer.splice(0, this.ringBuffer.length);
-    for (const chunk of historical) {
-      await this.uploadChunk(chunk);
-    }
+    const run = async () => {
+      // Flush historical ring buffer first in chronological order
+      const historical = this.ringBuffer.splice(0, this.ringBuffer.length);
+      for (const chunk of historical) {
+        await this.uploadChunk(chunk);
+      }
 
-    // Also flush current in-progress buffer immediately so the triggering moment is captured
-    await this.sealAndProcessCurrentChunk();
+      // Also flush current in-progress buffer immediately so the triggering moment is captured
+      await this.sealAndProcessCurrentChunk();
+    };
+
+    this.retroactiveFlushChain = this.retroactiveFlushChain.then(run, run);
+    return this.retroactiveFlushChain;
   }
 
   private async sealAndProcessCurrentChunk(): Promise<void> {
@@ -641,8 +649,10 @@ export class ReplayPlugin implements TrackerPlugin {
 
   private pruneRingBuffer(now: number): void {
     const cutoff = now - this.bufferWindowMs;
-    // Drop old chunks ONLY when a newer keyframe (hasFullSnapshot) exists after them,
-    // guaranteeing the head of the ring buffer is always playable by rrweb-player!
+    const MAX_RING_CHUNKS = 20;
+    const MAX_RING_EVENTS = 25_000;
+
+    // 1. Prefer dropping expired chunks only when a newer keyframe (hasFullSnapshot) exists
     while (this.ringBuffer.length > 1) {
       const oldest = this.ringBuffer[0];
       if (oldest.endClientTs >= cutoff) break;
@@ -652,6 +662,22 @@ export class ReplayPlugin implements TrackerPlugin {
         this.ringBuffer.splice(0, nextKeyframeIdx);
       } else {
         break;
+      }
+    }
+
+    // 2. Hard memory safety cap so stalled checkouts can never OOM the browser tab
+    let totalEvents = this.ringBuffer.reduce((sum, c) => sum + c.eventsCount, 0);
+    while (
+      this.ringBuffer.length > 1 &&
+      (this.ringBuffer.length > MAX_RING_CHUNKS || totalEvents > MAX_RING_EVENTS)
+    ) {
+      const nextKeyframeIdx = this.ringBuffer.findIndex((c, idx) => idx > 0 && c.hasFullSnapshot);
+      if (nextKeyframeIdx > 0) {
+        const dropped = this.ringBuffer.splice(0, nextKeyframeIdx);
+        for (const d of dropped) totalEvents -= d.eventsCount;
+      } else {
+        const dropped = this.ringBuffer.shift()!;
+        totalEvents -= dropped.eventsCount;
       }
     }
   }
@@ -679,6 +705,10 @@ export class ReplayPlugin implements TrackerPlugin {
     if (this.isUploadingActive) {
       await this.sealAndProcessCurrentChunk();
     }
+  }
+
+  onSessionRotated(): void {
+    this.onReset();
   }
 
   onReset(): void {

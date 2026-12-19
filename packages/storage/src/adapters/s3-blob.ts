@@ -182,9 +182,9 @@ export class S3ReplayBlobStore implements ReplayBlobStore {
       const signed = await this.aws.sign(this.buildBucketUrl(), { method: 'HEAD' });
       const res = await this.fetchWithTimeout(signed, 5_000);
       const latency_ms = Number((performance.now() - start).toFixed(2));
-      if (res.ok || res.status === 403 || res.status === 404) {
-        // 403 on bucket HEAD can happen with object-scoped keys while endpoint is reachable
-        return { ok: res.ok, latency_ms, ...(res.ok ? {} : { error: `HTTP ${res.status}` }) };
+      if (res.ok || res.status === 403) {
+        // 403 on bucket HEAD is expected for object-scoped R2/S3 credentials while endpoint is healthy
+        return { ok: true, latency_ms };
       }
       return { ok: false, latency_ms, error: `HTTP ${res.status}` };
     } catch (err) {

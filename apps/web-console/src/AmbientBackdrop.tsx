@@ -415,29 +415,56 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({ variant = 'con
 
     if (reducedMotion) {
       renderFrame(elapsed);
-    } else {
-      const loop = (now: number) => {
-        const dt = Math.min(0.05, Math.max(0, (now - lastTs) / 1000));
-        lastTs = now;
-
-        if (!document.hidden) {
-          elapsed += dt;
-          mouseX += (targetMouseX - mouseX) * Math.min(1, dt * 4);
-          mouseY += (targetMouseY - mouseY) * Math.min(1, dt * 4);
-
-          for (const pulse of pulses) {
-            pulse.t += pulse.speed * dt;
-            if (pulse.t >= 1) {
-              pulse.t = 0;
-              pulse.index = (pulse.index + 3) % (pulse.isRow ? rows : cols);
-            }
-          }
-
-          renderFrame(elapsed);
-        }
-
-        rafId = window.requestAnimationFrame(loop);
+      window.addEventListener('resize', resize);
+      window.addEventListener('pointermove', onPointerMove, { passive: true });
+      return () => {
+        window.cancelAnimationFrame(rafId);
+        window.removeEventListener('resize', resize);
+        window.removeEventListener('pointermove', onPointerMove);
+        themeObserver.disconnect();
       };
+    }
+
+    const targetFrameIntervalMs = variant === 'login' ? 16 : 50; // ~20fps on dense console views to save GPU/battery
+    let lastDrawAt = 0;
+
+    const loop = (now: number) => {
+      if (document.hidden) {
+        rafId = 0;
+        return;
+      }
+      const dt = Math.min(0.05, Math.max(0, (now - lastTs) / 1000));
+      lastTs = now;
+
+      elapsed += dt;
+      mouseX += (targetMouseX - mouseX) * Math.min(1, dt * 4);
+      mouseY += (targetMouseY - mouseY) * Math.min(1, dt * 4);
+
+      for (const pulse of pulses) {
+        pulse.t += pulse.speed * dt;
+        if (pulse.t >= 1) {
+          pulse.t = 0;
+          pulse.index = (pulse.index + 3) % (pulse.isRow ? rows : cols);
+        }
+      }
+
+      if (now - lastDrawAt >= targetFrameIntervalMs) {
+        lastDrawAt = now;
+        renderFrame(elapsed);
+      }
+
+      rafId = window.requestAnimationFrame(loop);
+    };
+
+    const onVisibilityChange = () => {
+      if (!document.hidden && rafId === 0) {
+        lastTs = performance.now();
+        rafId = window.requestAnimationFrame(loop);
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    if (!document.hidden) {
       rafId = window.requestAnimationFrame(loop);
     }
 
@@ -446,6 +473,7 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({ variant = 'con
 
     return () => {
       window.cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('resize', resize);
       window.removeEventListener('pointermove', onPointerMove);
       themeObserver.disconnect();

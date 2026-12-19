@@ -24,17 +24,20 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 }) => {
   const [overview, setOverview] = useState<OverviewMetrics | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [localRefresh, setLocalRefresh] = useState(0);
   const reqSeqRef = useRef(0);
 
   useEffect(() => {
     setOverview(null);
+    setError(null);
   }, [projectId]);
 
   useEffect(() => {
     let active = true;
     const seq = ++reqSeqRef.current;
     setLoading(true);
+    setError(null);
     onLoadingChange?.(true);
 
     void consoleApi
@@ -46,6 +49,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       .catch((err) => {
         if (!active || seq !== reqSeqRef.current) return;
         onAuthExpired(err);
+        setError(err instanceof Error ? err.message : '加载总览数据失败');
       })
       .finally(() => {
         if (!active || seq !== reqSeqRef.current) return;
@@ -60,6 +64,23 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   }, [projectId, refreshVersion, localRefresh, onAuthExpired, onLoadingChange]);
 
   if (!overview) {
+    if (error) {
+      return (
+        <section className="g-card">
+          <div className="v-empty" role="alert">
+            <div>加载总览指标失败：{error}</div>
+            <button
+              type="button"
+              className="g-btn g-btn-sm"
+              style={{ marginTop: 10 }}
+              onClick={() => setLocalRefresh((n) => n + 1)}
+            >
+              重试
+            </button>
+          </div>
+        </section>
+      );
+    }
     return loading ? (
       <section className="g-card">
         <div className="v-empty" role="status">正在加载总览指标...</div>

@@ -177,19 +177,23 @@ function AgentRouteView({
   projectId,
   refreshVersion,
   onNavigateTokens,
+  onAuthExpired,
 }: {
   projectId: string;
   refreshVersion: number;
   onNavigateTokens: () => void;
+  onAuthExpired: (err: unknown) => void;
 }) {
   const [searchParams] = useSearchParams();
   const actor = searchParams.get('actor') ?? '';
   return (
     <LazyAgentWorkbenchView
+      key={projectId}
       projectId={projectId}
       refreshVersion={refreshVersion}
       initialNarrativeActorId={actor}
       onNavigateTokens={onNavigateTokens}
+      onAuthExpired={onAuthExpired}
     />
   );
 }
@@ -735,6 +739,7 @@ const ConsoleApp: React.FC = () => {
                     refreshVersion={refreshVersions.analytics}
                     onInspectActor={openActorProfile}
                     onInspectNarrative={openAgentNarrative}
+                    onAuthExpired={handleAuthExpired}
                   />
                 ))}
               />
@@ -780,9 +785,11 @@ const ConsoleApp: React.FC = () => {
                 path={ROUTES.projectAgent}
                 element={renderProjectView((proj) => (
                   <AgentRouteView
+                    key={proj.id}
                     projectId={proj.id}
                     refreshVersion={refreshVersions.agent}
                     onNavigateTokens={() => navigate(ROUTES.tokens)}
+                    onAuthExpired={handleAuthExpired}
                   />
                 ))}
               />
@@ -867,6 +874,7 @@ const ConsoleApp: React.FC = () => {
                     overview: v.overview + 1,
                     sessions: v.sessions + 1,
                     funnel: v.funnel + 1,
+                    schema: v.schema + 1,
                   }));
                 }}
                 onExploreSessions={() => navigate(buildProjectSessionsPath(activeProject.id))}

@@ -18,3 +18,16 @@ export function formatTime(iso: string): string {
     return iso;
   }
 }
+
+export function formatDateTime(iso: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const time = d.toLocaleTimeString('zh-CN', { hour12: false });
+    return `${mm}-${dd} ${time}`;
+  } catch {
+    return iso;
+  }
+}

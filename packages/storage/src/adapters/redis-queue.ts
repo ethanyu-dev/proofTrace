@@ -209,6 +209,8 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
     return out;
   }
 
+  private readonly fallbackDeliveryCounts = new Map<string, number>();
+
   /**
    * Reclaims idle messages stuck in the Consumer Group PEL (Pending Entries List) via XAUTOCLAIM.
    * Messages exceeding `maxDeliveries` are routed to `${streamKey}:dlq` and ACKed so poison pills
@@ -221,6 +223,7 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
     maxDeliveries = 5
   ): Promise<ReclaimPendingResult> {
     const deliveryCounts = new Map<string, number>();
+    let xpendingSucceeded = false;
     try {
       const pendingRaw = (await this.redis.xpending(
         this.streamKey,
@@ -231,13 +234,14 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
         '+',
         count
       )) as Array<[string, string, number, number]>;
+      xpendingSucceeded = true;
       for (const item of pendingRaw ?? []) {
         if (Array.isArray(item) && typeof item[0] === 'string') {
           deliveryCounts.set(item[0], Number(item[3] ?? 1));
         }
       }
     } catch {
-      // Fallback: proceed with XAUTOCLAIM even if XPENDING extended form isn't available
+      // Fallback: track reclaim attempts locally so poison pills still reach DLQ
     }
 
     if (deliveryCounts.size === 0) {
@@ -266,8 +270,14 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
         dlqAckIds.push(id);
         continue;
       }
-      const prevDeliveries = deliveryCounts.get(id) ?? 1;
+      const prevDeliveries = xpendingSucceeded
+        ? (deliveryCounts.get(id) ?? 1)
+        : (this.fallbackDeliveryCounts.get(id) ?? 1);
       const nextDeliveries = prevDeliveries + 1;
+      if (!xpendingSucceeded) {
+        if (this.fallbackDeliveryCounts.size > 10_000) this.fallbackDeliveryCounts.clear();
+        this.fallbackDeliveryCounts.set(id, nextDeliveries);
+      }
       const payloadIdx = fields.indexOf('payload');
       const rawPayload = payloadIdx >= 0 ? fields[payloadIdx + 1] : undefined;
 
@@ -278,6 +288,7 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
           rawPayload: JSON.stringify(fields),
           deliveries: nextDeliveries,
         });
+        this.fallbackDeliveryCounts.delete(id);
         dlqAckIds.push(id);
         continue;
       }
@@ -288,12 +299,22 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
           deliveries: prevDeliveries,
           max_deliveries: maxDeliveries,
         });
+        // Preserve full JSON up to 512KB (gateway max batch size); wrap safely if oversized
+        const safeDlqPayload =
+          rawPayload.length <= 524_288
+            ? rawPayload
+            : JSON.stringify({
+                truncated: true,
+                original_bytes: rawPayload.length,
+                preview: rawPayload.slice(0, 65_536),
+              });
         await this.enqueueDlq({
           originalId: id,
           reason: `max_deliveries_exceeded (${prevDeliveries})`,
-          rawPayload: rawPayload.slice(0, 65_536),
+          rawPayload: safeDlqPayload,
           deliveries: prevDeliveries,
         });
+        this.fallbackDeliveryCounts.delete(id);
         dlqAckIds.push(id);
         continue;
       }

@@ -1697,6 +1697,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       sql,
       projectId,
       maxRows: options?.limit,
+      dialect: 'sqlite',
     });
 
     this.db.exec('PRAGMA query_only = ON;');

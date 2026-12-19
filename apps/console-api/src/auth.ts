@@ -21,7 +21,10 @@ export const LOGIN_COOKIE = 'pt_login';
 export const SESSION_TTL_SEC = 8 * 60 * 60; // 8 hours
 export const LOGIN_STATE_TTL_SEC = 5 * 60; // 5 minutes
 const FEISHU_TIMEOUT_MS = 10_000;
-const SAFE_RETURN_TO = /^\/[A-Za-z0-9_./?=&%-]{0,511}$/;
+const SAFE_RETURN_TO = /^\/[A-Za-z0-9_./?=&%+@:-]{0,1024}$/;
+const SAFE_HOST_RE = /^[A-Za-z0-9.-]+(?::\d{1,5})?$/;
+const LOCAL_LOGIN_WINDOW_MS = 60_000;
+const LOCAL_LOGIN_MAX_ATTEMPTS = 10;
 
 export interface FeishuSsoConfig {
   appId: string;
@@ -34,6 +37,7 @@ export interface AuthServiceOptions {
   feishuSso?: FeishuSsoConfig;
   localAdminToken?: string;
   publicUrl?: string;
+  trustProxy?: boolean;
   fetcher?: typeof fetch;
 }
 
@@ -65,7 +69,7 @@ export type AuthPrincipal =
 
 export class AuthHttpError extends Error {
   constructor(
-    public readonly status: 400 | 401 | 403 | 404 | 409 | 503,
+    public readonly status: 400 | 401 | 403 | 404 | 409 | 429 | 503,
     public readonly code: string,
     message: string
   ) {
@@ -138,6 +142,10 @@ export function parseAuthOptionsFromEnv(
     .filter(Boolean);
   const localAdminToken = env.PROOFTRACE_LOCAL_ADMIN_TOKEN?.trim() || undefined;
   const publicUrl = env.PROOFTRACE_PUBLIC_URL?.trim() || undefined;
+  const trustProxy =
+    env.TRUST_PROXY === '1' ||
+    env.VERCEL === '1' ||
+    Boolean(env.RAILWAY_ENVIRONMENT?.trim());
 
   let feishuSso: FeishuSsoConfig | undefined;
   if (tenantKey || appId || appSecret) {
@@ -149,7 +157,15 @@ export function parseAuthOptionsFromEnv(
     feishuSso = { appId, appSecret, tenantKey, adminOpenIds };
   }
 
-  return { feishuSso, localAdminToken, publicUrl };
+  // Fail closed in production environments unless explicitly opted into open local mode
+  const isProdRuntime = env.NODE_ENV === 'production' || env.VERCEL === '1';
+  if (isProdRuntime && !feishuSso && !localAdminToken && env.ALLOW_INSECURE_OPEN_AUTH !== '1') {
+    throw new Error(
+      'Refusing to start in production without authentication. Configure Feishu SSO (PROOFTRACE_FEISHU_*) or PROOFTRACE_LOCAL_ADMIN_TOKEN, or explicitly set ALLOW_INSECURE_OPEN_AUTH=1 for isolated local/demo stacks.'
+    );
+  }
+
+  return { feishuSso, localAdminToken, publicUrl, trustProxy };
 }
 
 export function maskApiKeyForViewer(key: string): string {
@@ -161,8 +177,10 @@ export class AuthService {
   private readonly feishuSso?: FeishuSsoConfig;
   private readonly localAdminToken?: string;
   private readonly configuredPublicOrigin?: string;
+  private readonly trustProxy: boolean;
   private readonly fetcher: typeof fetch;
   private lastCleanupAt = 0;
+  private readonly localLoginAttempts = new Map<string, { count: number; resetAt: number }>();
   private readonly tokenTouchAt = new Map<string, number>();
   private readonly projectCache = new Map<string, { value: ProjectConfig | null; expiresAt: number }>();
   private readonly membershipCache = new Map<
@@ -182,6 +200,7 @@ export class AuthService {
     this.configuredPublicOrigin = options.publicUrl
       ? new URL(options.publicUrl).origin
       : undefined;
+    this.trustProxy = Boolean(options.trustProxy);
     this.fetcher = options.fetcher ?? fetch;
   }
 
@@ -253,10 +272,16 @@ export class AuthService {
 
   resolvePublicOrigin(c: Context): string {
     if (this.configuredPublicOrigin) return this.configuredPublicOrigin;
-    const forwardedProto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim();
-    const forwardedHost = c.req.header('x-forwarded-host')?.split(',')[0]?.trim();
-    if (forwardedProto && forwardedHost) {
-      return `${forwardedProto}://${forwardedHost}`;
+    if (this.trustProxy) {
+      const forwardedProto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+      const forwardedHost = c.req.header('x-forwarded-host')?.split(',')[0]?.trim();
+      if (
+        (forwardedProto === 'http' || forwardedProto === 'https') &&
+        forwardedHost &&
+        SAFE_HOST_RE.test(forwardedHost)
+      ) {
+        return `${forwardedProto}://${forwardedHost}`;
+      }
     }
     try {
       return new URL(c.req.url).origin;
@@ -452,10 +477,28 @@ export class AuthService {
     if (!this.localAdminToken) {
       throw new AuthHttpError(403, 'LOCAL_AUTH_DISABLED', 'Local dev token login is not enabled');
     }
+
+    // Per-client brute-force rate limit for local admin token login
+    const clientKey = this.trustProxy
+      ? (c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || c.req.header('x-real-ip') || 'direct')
+      : 'direct';
+    const now = Date.now();
+    const rec = this.localLoginAttempts.get(clientKey);
+    if (rec && rec.resetAt > now && rec.count >= LOCAL_LOGIN_MAX_ATTEMPTS) {
+      throw new AuthHttpError(429, 'RATE_LIMITED', 'Too many local login attempts; retry in 1 minute');
+    }
+
     const token = rawToken.trim();
     if (!token || token.length > 512 || !constantTimeEqual(token, this.localAdminToken)) {
+      if (this.localLoginAttempts.size > 1000) this.localLoginAttempts.clear();
+      const nextCount = rec && rec.resetAt > now ? rec.count + 1 : 1;
+      this.localLoginAttempts.set(clientKey, {
+        count: nextCount,
+        resetAt: rec && rec.resetAt > now ? rec.resetAt : now + LOCAL_LOGIN_WINDOW_MS,
+      });
       throw new AuthHttpError(401, 'INVALID_LOCAL_TOKEN', 'Invalid local admin token');
     }
+    this.localLoginAttempts.delete(clientKey);
     const user = await this.storage.controlPlane.upsertUser({
       provider: 'local',
       subject: 'local-admin',
@@ -607,17 +650,28 @@ export class AuthService {
   async logout(c: Context): Promise<void> {
     const cookies = parseCookieHeader(c.req.header('cookie'));
     const sessionToken = cookies[SESSION_COOKIE];
+    const clearCookie = () => {
+      c.header(
+        'Set-Cookie',
+        serializeCookie(SESSION_COOKIE, '', { maxAge: 0, secure: this.isSecureOrigin(c) }),
+        { append: true }
+      );
+    };
     if (this.isAuthRequired()) {
-      await this.authenticateRequest(c, { requireSessionOnly: true });
+      try {
+        await this.authenticateRequest(c, { requireSessionOnly: true });
+      } catch (err) {
+        // Still clear stale/expired cookie on 401 so browser stops sending dead sessions
+        if (err instanceof AuthHttpError && err.status === 401) {
+          clearCookie();
+        }
+        throw err;
+      }
     }
     if (sessionToken) {
       await this.storage.controlPlane.deleteSessionByDigest(sha256Hex(sessionToken));
     }
-    c.header(
-      'Set-Cookie',
-      serializeCookie(SESSION_COOKIE, '', { maxAge: 0, secure: this.isSecureOrigin(c) }),
-      { append: true }
-    );
+    clearCookie();
   }
 
   private async feishuJson(

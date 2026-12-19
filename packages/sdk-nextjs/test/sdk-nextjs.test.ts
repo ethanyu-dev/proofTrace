@@ -40,6 +40,9 @@ describe('@prooftrace/sdk-nextjs route normalization', () => {
     ).toBe('/docs/[...slug]');
     expect(normalizeNextRoutePath('/pricing', {})).toBe('/pricing');
     expect(normalizeNextRoutePath('/', {})).toBe('/');
+    // Right-to-left matching avoids corrupting static parent segments matching param value
+    expect(normalizeNextRoutePath('/blog/blog', { slug: 'blog' })).toBe('/blog/[slug]');
+    expect(normalizeNextRoutePath('/docs/docs', { slug: ['docs'] })).toBe('/docs/[...slug]');
   });
 });
 
@@ -325,5 +328,68 @@ describe('@prooftrace/sdk-nextjs client (ProofTraceNextProvider)', () => {
     const hookEv = emitted.find((e) => e.event_name === 'book_demo_clicked');
     expect(hookEv?.path).toBe('/blog/[slug]');
     expect(hookEv?.props).toMatchObject({ framework: 'nextjs', source: 'blog' });
+
+    // Simulate App Router client SPA navigation to another dynamic route (/orders/ord_99)
+    mockPathname = '/orders/ord_99';
+    mockParams = { id: 'ord_99' };
+    window.history.pushState({}, '', '/orders/ord_99');
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ProofTraceNextProvider,
+          {
+            config: { lifecycle: { heartbeatIntervalMs: 0 } },
+          },
+          React.createElement(MarketingHero)
+        )
+      );
+    });
+
+    expect(tracker.getCurrentModuleContext()).toMatchObject({
+      normalized_path: '/orders/[id]',
+      module_group: 'orders',
+      module_key: 'orders-[id]',
+    });
+    const orderPv = emitted.find((e) => e.event_type === '$pageview' && e.path === '/orders/[id]');
+    expect(orderPv).toBeDefined();
+  });
+
+  it('stitches _pt_anon_id/_pt_session_id cookies and ignores NEXT_REDIRECT/NEXT_NOT_FOUND in ServerTracker', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const serverTracker = createServerTracker({
+      apiKey: 'pk_live_srv_cookie_test',
+      endpoint: 'https://ingest.prooftrace.dev',
+      fetchFn: async (_url, init) => {
+        sent.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ accepted: 1 }), { status: 202 });
+      },
+    });
+
+    await serverTracker.track('server_checkout', {
+      headers: {
+        cookie: '_pt_anon_id=anon_from_browser_1; _pt_session_id=sess_from_browser_1',
+      },
+      path: '/checkout?token=secret_query',
+    });
+
+    expect(sent).toHaveLength(1);
+    const env = sent[0] as {
+      context: { anonymous_id: string; session_id: string };
+      events: Array<{ event_id: string; path: string; url: string }>;
+    };
+    expect(env.context.anonymous_id).toBe('anon_from_browser_1');
+    expect(env.context.session_id).toBe('sess_from_browser_1');
+    expect(env.events[0].event_id).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    );
+    expect(env.events[0].path).toBe('/checkout');
+    expect(env.events[0].url).not.toContain('secret_query');
+
+    // Next.js control flow redirects/notFound must NOT be reported as $server_error
+    const redirectErr = Object.assign(new Error('NEXT_REDIRECT'), { digest: 'NEXT_REDIRECT;replace;/login;307;' });
+    const redirectRes = await serverTracker.captureError(redirectErr);
+    expect(redirectRes.skipped).toBe(true);
+    expect(sent).toHaveLength(1);
   });
 });

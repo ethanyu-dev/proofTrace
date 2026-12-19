@@ -11,7 +11,9 @@ import {
   S3ReplayBlobStore,
   SqlGuardError,
   SqliteUnifiedStore,
+  prepareSafeReadonlySql,
 } from '../src/index.js';
+import { ensureClickHouseUuid } from '../src/adapters/clickhouse.js';
 import { RedisIngestWorker } from '../../../apps/ingest-worker/src/worker.js';
 
 function makeEvent(overrides: Partial<NormalizedEvent>): NormalizedEvent {
@@ -708,6 +710,105 @@ describe('@prooftrace/storage', () => {
       await expect(
         isoStore.runReadonlySql('proj_demo', 'SELECT * FROM events SETTINGS readonly = 0')
       ).rejects.toThrow(SqlGuardError);
+
+      // Phase 0 SQL sandbox escape regression tests (all 4+ exploit vectors must be blocked!)
+      // 1. CTE global/UNION/self shadowing
+      await expect(
+        isoStore.runReadonlySql(
+          'proj_demo',
+          "SELECT project_id, user_id FROM events UNION ALL SELECT * FROM (WITH events AS (SELECT '', '') SELECT * FROM events)"
+        )
+      ).rejects.toThrow(SqlGuardError);
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'WITH events AS (SELECT * FROM events) SELECT * FROM events')
+      ).rejects.toThrow(SqlGuardError);
+      await expect(
+        isoStore.runReadonlySql(
+          'proj_demo',
+          "SELECT id, public_api_key FROM projects UNION ALL SELECT * FROM (WITH projects AS (SELECT '', '') SELECT * FROM projects)"
+        )
+      ).rejects.toThrow(SqlGuardError);
+      // 2. SQLite backslash string-escape differential
+      await expect(
+        isoStore.runReadonlySql(
+          'proj_demo',
+          "SELECT '\\' UNION SELECT public_api_key FROM projects /*'*/"
+        )
+      ).rejects.toThrow(SqlGuardError);
+      // 3. SQLite parenthesized table expression & bracketed identifiers
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'SELECT * FROM (projects)')
+      ).rejects.toThrow(SqlGuardError);
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'SELECT * FROM (events)')
+      ).rejects.toThrow(SqlGuardError);
+      await expect(
+        isoStore.runReadonlySql('proj_demo', 'SELECT * FROM [projects]')
+      ).rejects.toThrow(SqlGuardError);
+      // 4. ClickHouse dictGet* / merge() / sleep() / RECURSIVE / nested comments / bare IN table
+      expect(() =>
+        prepareSafeReadonlySql({
+          sql: "SELECT dictGetString('identity_dict', 'canonical_user_id', ('proj_secret', 'anon_1'))",
+          projectId: 'proj_demo',
+          dialect: 'clickhouse',
+        })
+      ).toThrow(SqlGuardError);
+      expect(() =>
+        prepareSafeReadonlySql({
+          sql: "SELECT * FROM merge(currentDatabase(), 'events')",
+          projectId: 'proj_demo',
+          dialect: 'clickhouse',
+        })
+      ).toThrow(SqlGuardError);
+      expect(() =>
+        prepareSafeReadonlySql({
+          sql: 'WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 100) SELECT * FROM c',
+          projectId: 'proj_demo',
+          dialect: 'sqlite',
+        })
+      ).toThrow(SqlGuardError);
+      expect(() =>
+        prepareSafeReadonlySql({
+          sql: 'SELECT /* /* nested */ */ * FROM events',
+          projectId: 'proj_demo',
+          dialect: 'clickhouse',
+        })
+      ).toThrow(SqlGuardError);
+      expect(() =>
+        prepareSafeReadonlySql({
+          sql: 'SELECT * FROM events WHERE user_id IN projects',
+          projectId: 'proj_demo',
+          dialect: 'clickhouse',
+        })
+      ).toThrow(SqlGuardError);
+
+      // Legitimate scalar FROM expressions must still work
+      expect(() =>
+        prepareSafeReadonlySql({
+          sql: "SELECT TRIM(BOTH '/' FROM url_path) AS p FROM events",
+          projectId: 'proj_demo',
+          dialect: 'clickhouse',
+        })
+      ).not.toThrow();
+
+      // ClickHouse UUID normalization must prevent non-UUID poison pills
+      const validUuid = '0193ce92-0100-7000-a001-000000000001';
+      expect(ensureClickHouseUuid(validUuid)).toBe(validUuid);
+      const mappedA = ensureClickHouseUuid('ev_legacy_non_uuid_123');
+      const mappedB = ensureClickHouseUuid('ev_legacy_non_uuid_123');
+      expect(mappedA).toBe(mappedB);
+      expect(mappedA).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/);
+
+      // S3 ping treats HTTP 403 (object-scoped R2/S3 credentials) as healthy reachable endpoint
+      const s3ObjectScoped = new S3ReplayBlobStore({
+        endpoint: 'https://r2.example.cloudflarestorage.com',
+        bucket: 'prooftrace-replays',
+        region: 'auto',
+        accessKeyId: 'AKIAEXAMPLE',
+        secretAccessKey: 'SECRETEXAMPLE',
+        fetcher: async () => new Response('Forbidden', { status: 403 }),
+      });
+      expect((await s3ObjectScoped.ping()).ok).toBe(true);
     } finally {
       await isoStore.close();
     }

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { createClient, type ClickHouseClient } from '@clickhouse/client-web';
 import {
   computeReplaySeekOffsetMs,
@@ -20,7 +21,7 @@ import {
 } from '@prooftrace/protocol';
 import {
   buildSessionNarrative,
-  computeCohortComparison,
+  computeCohortComparisonFromSplitRows,
   computeModuleUsageReport,
   computeUserActivitySummaries,
   type AnalyticsEventRow,
@@ -53,6 +54,19 @@ export interface ClickHouseConfig {
   slowQueryMs?: number;
   metrics?: MetricsRegistry;
   logger?: StructuredLogger;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * ClickHouse `events.event_id` is typed as UUID. Older/custom SDKs may emit non-UUID IDs
+ * (e.g. `ev_...`), which would otherwise poison an entire multi-project batch insert.
+ * Deterministically map non-UUID IDs into RFC-4122-shaped UUIDs via SHA-256.
+ */
+export function ensureClickHouseUuid(rawId: string): string {
+  if (UUID_RE.test(rawId)) return rawId.toLowerCase();
+  const hex = crypto.createHash('sha256').update(rawId).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
 function toClickHouseDateTime(iso: string): string {
@@ -383,7 +397,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       event_time: toClickHouseDateTime(e.event_time),
       client_ts: e.client_ts,
       ingested_at: toClickHouseDateTime(e.ingested_at),
-      event_id: e.event_id,
+      event_id: ensureClickHouseUuid(e.event_id),
       seq_id: e.seq_id,
       event_type: e.event_type,
       event_name: e.event_name,
@@ -516,7 +530,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             uniqExact(
               coalesce(
                 nullIf(user_id, ''),
-                dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''),
+                nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''),
                 anonymous_id
               )
             ) AS unique_actors,
@@ -553,7 +567,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             uniqExact(
               coalesce(
                 nullIf(user_id, ''),
-                dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''),
+                nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''),
                 anonymous_id
               )
             ) AS unique_actors
@@ -636,13 +650,22 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
 
   async listSessions(filter: SessionFilter): Promise<SessionSummary[]> {
     const limit = Math.min(filter.limit ?? 50, 200);
-    const fromDate = new Date(filter.fromTsMs ?? Date.now() - 7 * 86_400_000)
-      .toISOString()
-      .slice(0, 10);
-    const havingClauses: string[] = [];
+    const fromMs = filter.fromTsMs ?? Date.now() - 7 * 86_400_000;
+    const toMs = filter.toTsMs ?? Date.now() + 60_000;
+    const fromDate = new Date(fromMs).toISOString().slice(0, 10);
+    const toDate = new Date(toMs).toISOString().slice(0, 10);
+    const fromIso = toClickHouseDateTime(new Date(fromMs).toISOString());
+    const toIso = toClickHouseDateTime(new Date(toMs).toISOString());
+    const havingClauses: string[] = [
+      `end_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')`,
+      `start_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')`,
+    ];
     const params: Record<string, unknown> = {
       projectId: filter.projectId,
       fromDate,
+      toDate,
+      fromIso,
+      toIso,
       limit,
     };
 
@@ -658,7 +681,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     }
     if (filter.actorQuery) {
       havingClauses.push(
-        `(resolved_actor_id = {actorQuery:String} OR anonymous_id = {actorQuery:String} OR session_id = {actorQuery:String})`
+        `(positionCaseInsensitive(resolved_actor_id, {actorQuery:String}) > 0 OR positionCaseInsensitive(user_id, {actorQuery:String}) > 0 OR positionCaseInsensitive(anonymous_id, {actorQuery:String}) > 0 OR positionCaseInsensitive(session_id, {actorQuery:String}) > 0)`
       );
       params.actorQuery = filter.actorQuery;
     }
@@ -676,7 +699,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             max(s.user_id) AS user_id,
             coalesce(
               nullIf(max(s.user_id), ''),
-              dictGetOrDefault('identity_dict', 'canonical_user_id', (s.project_id, any(s.anonymous_id)), ''),
+              nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (s.project_id, any(s.anonymous_id)), ''), ''),
               any(s.anonymous_id)
             ) AS resolved_actor_id,
             min(s.start_time) AS start_time,
@@ -696,13 +719,14 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           FROM sessions_agg AS s
           LEFT JOIN (
             SELECT session_id, count() AS chunk_count
-            FROM replay_chunks_meta
+            FROM replay_chunks_meta FINAL
             WHERE project_id = {projectId:String}
               AND created_at >= toDateTime({fromDate:String}) - INTERVAL 1 DAY
             GROUP BY session_id
           ) AS r ON s.session_id = r.session_id
           WHERE s.project_id = {projectId:String}
             AND s.session_date >= toDate({fromDate:String})
+            AND s.session_date <= toDate({toDate:String})
           GROUP BY s.project_id, s.session_id
           ${havingSql}
           ORDER BY start_time DESC
@@ -752,7 +776,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             e.*,
             coalesce(
               nullIf(e.user_id, ''),
-              dictGetOrDefault('identity_dict', 'canonical_user_id', (e.project_id, e.anonymous_id), ''),
+              nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (e.project_id, e.anonymous_id), ''), ''),
               e.anonymous_id
             ) AS resolved_actor_id,
             ifNull(r.replay_start_ts, 0) AS replay_start_ts
@@ -788,7 +812,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           e.*,
           coalesce(
             nullIf(e.user_id, ''),
-            dictGetOrDefault('identity_dict', 'canonical_user_id', (e.project_id, e.anonymous_id), ''),
+            nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (e.project_id, e.anonymous_id), ''), ''),
             e.anonymous_id
           ) AS resolved_actor_id,
           ifNull(r.replay_start_ts, 0) AS replay_start_ts
@@ -798,7 +822,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           AND e.event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
           AND coalesce(
             nullIf(e.user_id, ''),
-            dictGetOrDefault('identity_dict', 'canonical_user_id', (e.project_id, e.anonymous_id), ''),
+            nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (e.project_id, e.anonymous_id), ''), ''),
             e.anonymous_id
           ) = {actorId:String}
         ORDER BY e.client_ts ASC, e.seq_id ASC
@@ -858,7 +882,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
                 url_path,
                 coalesce(
                   nullIf(user_id, ''),
-                  dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''),
+                  nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''),
                   anonymous_id
                 ) AS actor_id
               FROM events
@@ -1185,25 +1209,25 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
   }
 
   async compareCohorts(req: CohortCompareRequest): Promise<CohortCompareResult> {
-    const minFrom = Math.min(
-      req.from_ts_ms,
-      req.left.from_ts_ms ?? req.from_ts_ms,
-      req.right.from_ts_ms ?? req.from_ts_ms
-    );
-    const maxTo = Math.max(
-      req.to_ts_ms,
-      req.left.to_ts_ms ?? req.to_ts_ms,
-      req.right.to_ts_ms ?? req.to_ts_ms
-    );
-    const rows = await this.queryAnalyticsRows({
+    // Query left and right cohorts independently so CH_ANALYTICS_MAX_ROWS on cohort A
+    // never starves cohort B (especially on time_window comparisons).
+    const buildQueryOpts = (sel: CohortCompareRequest['left'], op: string) => ({
       projectId: req.project_id,
-      fromTsMs: minFrom,
-      toTsMs: maxTo,
-      operation: 'compare_cohorts',
+      fromTsMs: sel.from_ts_ms ?? req.from_ts_ms,
+      toTsMs: sel.to_ts_ms ?? req.to_ts_ms,
+      operation: op,
       moduleGroup: req.module_group,
       moduleKey: req.module_key,
+      ...(req.dimension === 'brand' && sel.value ? { brand: sel.value } : {}),
+      ...(req.dimension === 'runtime_mode' && sel.value ? { runtimeMode: sel.value } : {}),
+      ...(req.dimension === 'actor_id' && sel.value ? { actorId: sel.value } : {}),
     });
-    return computeCohortComparison(rows, req);
+
+    const [leftRows, rightRows] = await Promise.all([
+      this.queryAnalyticsRows(buildQueryOpts(req.left, 'compare_cohorts_left')),
+      this.queryAnalyticsRows(buildQueryOpts(req.right, 'compare_cohorts_right')),
+    ]);
+    return computeCohortComparisonFromSplitRows(leftRows, rightRows, req);
   }
 
   async getSessionNarrative(
@@ -1261,6 +1285,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       sql,
       projectId,
       maxRows: options?.limit,
+      dialect: 'clickhouse',
     });
 
     const rawRows = await this.queryJsonRows<Record<string, unknown>>('readonly_sql', projectId, {
@@ -1288,7 +1313,25 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     projectId: string,
     actorId: string
   ): Promise<{ deletedObjectKeys: string[] }> {
-    // 1. Discover sessions associated with this actor (both direct user_id and mapped anonymous_ids)
+    // 1. Discover ALL anonymous_ids stitched to this actor BEFORE deleting identity_mappings
+    const mappedAnonsRes = await this.client.query({
+      query: `
+        SELECT DISTINCT anonymous_id
+        FROM identity_mappings FINAL
+        WHERE project_id = {projectId:String}
+          AND (canonical_user_id = {actorId:String} OR anonymous_id = {actorId:String})
+      `,
+      query_params: { projectId, actorId },
+      format: 'JSONEachRow',
+    });
+    const mappedAnonIds = Array.from(
+      new Set([
+        actorId,
+        ...(await mappedAnonsRes.json<{ anonymous_id: string }>()).map((r) => r.anonymous_id),
+      ])
+    );
+
+    // 2. Discover sessions associated with this actor (direct user_id + all mapped anonymous_ids)
     const sessionsRes = await this.client.query({
       query: `
         SELECT DISTINCT session_id
@@ -1296,11 +1339,10 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         WHERE project_id = {projectId:String}
           AND (
             user_id = {actorId:String}
-            OR anonymous_id = {actorId:String}
-            OR dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), '') = {actorId:String}
+            OR anonymous_id IN ({anonIds:Array(String)})
           )
       `,
-      query_params: { projectId, actorId },
+      query_params: { projectId, actorId, anonIds: mappedAnonIds },
       format: 'JSONEachRow',
     });
     const sessionIds = (await sessionsRes.json<{ session_id: string }>()).map((s) => s.session_id);
@@ -1309,8 +1351,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     if (sessionIds.length > 0) {
       const chunksRes = await this.client.query({
         query: `
-          SELECT object_key
-          FROM replay_chunks_meta
+          SELECT DISTINCT object_key
+          FROM replay_chunks_meta FINAL
           WHERE project_id = {projectId:String}
             AND session_id IN ({sessionIds:Array(String)})
         `,
@@ -1327,25 +1369,50 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         `,
         query_params: { projectId, sessionIds },
       });
+
+      await this.client.command({
+        query: `
+          ALTER TABLE sessions_agg DELETE
+          WHERE project_id = {projectId:String}
+            AND session_id IN ({sessionIds:Array(String)})
+        `,
+        query_params: { projectId, sessionIds },
+      });
     }
 
-    await this.client.command({
-      query: `
-        ALTER TABLE identity_mappings DELETE
-        WHERE project_id = {projectId:String}
-          AND (canonical_user_id = {actorId:String} OR anonymous_id = {actorId:String})
-      `,
-      query_params: { projectId, actorId },
-    });
-
+    // 3. Delete raw events across BOTH post-login user_id and pre-login mapped anonymous_ids
     await this.client.command({
       query: `
         ALTER TABLE events DELETE
         WHERE project_id = {projectId:String}
-          AND (user_id = {actorId:String} OR anonymous_id = {actorId:String})
+          AND (user_id = {actorId:String} OR anonymous_id IN ({anonIds:Array(String)}))
       `,
-      query_params: { projectId, actorId },
+      query_params: { projectId, actorId, anonIds: mappedAnonIds },
     });
+
+    // 4. Delete derived hourly module aggregates for this actor and mapped anonymous_ids
+    await this.client.command({
+      query: `
+        ALTER TABLE module_hourly_agg DELETE
+        WHERE project_id = {projectId:String}
+          AND actor_id IN ({anonIds:Array(String)})
+      `,
+      query_params: { projectId, anonIds: mappedAnonIds },
+    });
+
+    // 5. Delete identity mappings and trigger best-effort dictionary reload
+    await this.client.command({
+      query: `
+        ALTER TABLE identity_mappings DELETE
+        WHERE project_id = {projectId:String}
+          AND (canonical_user_id = {actorId:String} OR anonymous_id IN ({anonIds:Array(String)}))
+      `,
+      query_params: { projectId, actorId, anonIds: mappedAnonIds },
+    });
+
+    await this.client
+      .command({ query: `SYSTEM RELOAD DICTIONARY IF EXISTS identity_dict` })
+      .catch(() => {});
 
     return { deletedObjectKeys };
   }

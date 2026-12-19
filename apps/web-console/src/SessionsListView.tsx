@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router';
 import { Play, RefreshCw, Search, X } from 'lucide-react';
 import type { SessionSummary } from '@prooftrace/protocol';
 import { consoleApi, type SchemaResponse } from './api';
-import { formatTime } from './format';
+import { formatDateTime } from './format';
 
 interface SessionsListViewProps {
   projectId: string;
@@ -33,6 +33,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
   const [filterQuery, setFilterQuery] = useState(urlQuery);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [localRefresh, setLocalRefresh] = useState(0);
   const reqSeqRef = useRef(0);
 
@@ -75,6 +76,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
     let active = true;
     const seq = ++reqSeqRef.current;
     setLoading(true);
+    setError(null);
     onLoadingChange?.(true);
 
     void consoleApi
@@ -93,6 +95,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
       .catch((err) => {
         if (!active || seq !== reqSeqRef.current) return;
         onAuthExpired(err);
+        setError(err instanceof Error ? err.message : '加载会话列表失败');
       })
       .finally(() => {
         if (!active || seq !== reqSeqRef.current) return;
@@ -220,7 +223,19 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
       </div>
 
       <section className="g-card" style={{ overflow: 'hidden' }}>
-        {loading && sessions.length === 0 ? (
+        {error ? (
+          <div className="v-empty" role="alert">
+            <div>加载会话失败：{error}</div>
+            <button
+              type="button"
+              className="g-btn g-btn-sm"
+              style={{ marginTop: 10 }}
+              onClick={() => setLocalRefresh((n) => n + 1)}
+            >
+              重试
+            </button>
+          </div>
+        ) : loading && sessions.length === 0 ? (
           <div className="v-empty" role="status">正在加载会话列表...</div>
         ) : sessions.length === 0 ? (
           <div className="v-empty">暂无匹配条件的会话记录。</div>
@@ -270,7 +285,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
                       className="geist-mono"
                       style={{ fontSize: 11, color: 'var(--ds-gray-700)', marginTop: 3 }}
                     >
-                      {formatTime(s.start_time)} · {s.browser_name} · {s.device_type}
+                      {formatDateTime(s.start_time)} · {s.browser_name} · {s.device_type}
                     </div>
                   </td>
                   <td className="geist-mono" style={{ fontSize: 12.5 }}>

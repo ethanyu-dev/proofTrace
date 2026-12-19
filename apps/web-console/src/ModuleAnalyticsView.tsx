@@ -11,6 +11,7 @@ interface ModuleAnalyticsViewProps {
   refreshVersion?: number;
   onInspectActor: (actorId: string) => void;
   onInspectNarrative: (actorId: string) => void;
+  onAuthExpired?: (err: unknown) => void;
 }
 
 export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
@@ -18,6 +19,7 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
   refreshVersion = 0,
   onInspectActor,
   onInspectNarrative,
+  onAuthExpired,
 }) => {
   const [hours, setHours] = useState<number>(24 * 7);
   const [brand, setBrand] = useState<string>('');
@@ -32,6 +34,7 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
   const [moduleReport, setModuleReport] = useState<ModuleUsageReport | null>(null);
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [loadingModules, setLoadingModules] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const loading = loadingUsers || loadingModules;
   const [debouncedActorSearch, setDebouncedActorSearch] = useState(actorSearch);
   const usersSeqRef = useRef(0);
@@ -47,6 +50,7 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
   const loadUsers = useCallback(async () => {
     const seq = ++usersSeqRef.current;
     setLoadingUsers(true);
+    setLoadError(null);
     try {
       const uRes = await consoleApi.getUsersActivity({
         projectId,
@@ -54,19 +58,22 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
         brand: brand || undefined,
         runtimeMode: runtimeMode || undefined,
         q: debouncedActorSearch.trim() || undefined,
-        limit: 50,
+        limit: 200,
       });
       if (seq === usersSeqRef.current) {
         setUsers(uRes.users);
       }
-    } catch {
-      // keep previous view on transient error
+    } catch (err) {
+      if (seq === usersSeqRef.current) {
+        onAuthExpired?.(err);
+        setLoadError(err instanceof Error ? err.message : '加载用户活跃数据失败');
+      }
     } finally {
       if (seq === usersSeqRef.current) {
         setLoadingUsers(false);
       }
     }
-  }, [projectId, hours, brand, runtimeMode, debouncedActorSearch]);
+  }, [projectId, hours, brand, runtimeMode, debouncedActorSearch, onAuthExpired]);
 
   const loadModules = useCallback(async () => {
     const seq = ++modulesSeqRef.current;
@@ -83,14 +90,17 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
       if (seq === modulesSeqRef.current) {
         setModuleReport(mRes);
       }
-    } catch {
-      // keep previous view on transient error
+    } catch (err) {
+      if (seq === modulesSeqRef.current) {
+        onAuthExpired?.(err);
+        setLoadError(err instanceof Error ? err.message : '加载模块耗时数据失败');
+      }
     } finally {
       if (seq === modulesSeqRef.current) {
         setLoadingModules(false);
       }
     }
-  }, [projectId, hours, selectedActorId, brand, runtimeMode, groupBy]);
+  }, [projectId, hours, selectedActorId, brand, runtimeMode, groupBy, onAuthExpired]);
 
   const loadAnalytics = useCallback(async () => {
     await Promise.all([loadUsers(), loadModules()]);
@@ -104,9 +114,17 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
     void loadModules();
   }, [loadModules, refreshVersion]);
 
+  const usersCapped = users.length >= 200;
   const totalDedupedActiveMs = users.reduce((s, u) => s + u.deduped_active_ms, 0);
-  const totalWrites = users.reduce((s, u) => s + u.write_action_count, 0);
-  const totalWriteErrors = users.reduce((s, u) => s + u.write_error_count, 0);
+  // Prefer unbounded moduleReport totals for write actions / error rates so KPIs remain exact above user list limits
+  const totalWrites =
+    moduleReport !== null
+      ? moduleReport.total_write_actions
+      : users.reduce((s, u) => s + u.write_action_count, 0);
+  const totalWriteErrors =
+    moduleReport !== null
+      ? moduleReport.rows.reduce((s, r) => s + r.write_error_count, 0)
+      : users.reduce((s, u) => s + u.write_error_count, 0);
   const writeErrPct =
     totalWrites > 0 ? ((totalWriteErrors / totalWrites) * 100).toFixed(1) : '0.0';
   const maxModActive = Math.max(1, ...(moduleReport?.rows.map((r) => r.total_active_ms) ?? [1]));
@@ -201,14 +219,22 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
       </div>
 
       {/* KPI Strip */}
+      {loadError && (
+        <div className="v-callout v-callout-error" role="alert" style={{ marginBottom: 14 }}>
+          <span>数据加载异常：{loadError}</span>
+          <button type="button" className="g-btn g-btn-sm" onClick={() => void loadAnalytics()}>
+            重试
+          </button>
+        </div>
+      )}
       <section className="v-kpi-strip v-kpi-strip-4">
         <div className="v-kpi-cell">
           <div className="v-kpi-label">
             <span>活跃用户数</span>
             <span className="g-dot g-dot-purple" />
           </div>
-          <div className="v-kpi-value tabular-nums">{users.length}</div>
-          <div className="v-kpi-sub">归并后目标用户</div>
+          <div className="v-kpi-value tabular-nums">{usersCapped ? '200+' : users.length}</div>
+          <div className="v-kpi-sub">{usersCapped ? '列表已展示 Top 200 活跃用户' : '归并后目标用户'}</div>
         </div>
         <div className="v-kpi-cell">
           <div className="v-kpi-label">

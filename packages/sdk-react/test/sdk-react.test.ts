@@ -251,4 +251,55 @@ describe('@prooftrace/sdk-react', () => {
       host.querySelector<HTMLButtonElement>('[data-testid="noop-btn"]')!.click();
     });
   });
+
+  it('does not double-fire $identify under StrictMode when user.traits is provided and allows 1-arg default track()', async () => {
+    const emitted: RawTelemetryEvent[] = [];
+
+    function OneArgProbe() {
+      const { track } = useTrack();
+      return React.createElement(
+        'button',
+        {
+          type: 'button',
+          'data-testid': 'one-arg-btn',
+          onClick: () => {
+            track('plain_click_without_props');
+          },
+        },
+        'Click'
+      );
+    }
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          React.StrictMode,
+          null,
+          React.createElement(
+            ProofTraceProvider,
+            {
+              apiKey: 'pk_test_strict_identify',
+              user: { id: 'user_strict_1', traits: { role: 'ops', brand: 'novita' } },
+              config: {
+                replay: { enabled: false, mode: 'off' },
+                lifecycle: { heartbeatIntervalMs: 0 },
+              },
+              onTrackerReady: (t) => {
+                t.onEvent((ev) => emitted.push(ev));
+              },
+            },
+            React.createElement(OneArgProbe)
+          )
+        )
+      );
+    });
+
+    const identifies = emitted.filter((e) => e.event_type === '$identify');
+    expect(identifies).toHaveLength(1);
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="one-arg-btn"]')!.click();
+    });
+    expect(emitted.some((e) => e.event_name === 'plain_click_without_props')).toBe(true);
+  });
 });

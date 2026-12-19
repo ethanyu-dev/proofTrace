@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type rrwebPlayer from 'rrweb-player';
 import type { TimelineEvent } from '@prooftrace/protocol';
 import type { ReplayStreamResponse } from './api';
@@ -11,7 +11,13 @@ function loadRrwebPlayer(): Promise<RrwebPlayerCtor> {
     rrwebPlayerLoader = Promise.all([
       import('rrweb-player'),
       import('rrweb-player/dist/style.css'),
-    ]).then(([mod]) => mod.default);
+    ])
+      .then(([mod]) => mod.default)
+      .catch((err) => {
+        // Clear cached loader on transient chunk-load failure so user can retry
+        rrwebPlayerLoader = null;
+        throw err;
+      });
   }
   return rrwebPlayerLoader;
 }
@@ -189,6 +195,11 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
     }
   }, [seekTarget]);
 
+  const diagnostics = useMemo(
+    () => (stream ? inspectReplayStream(stream.events) : null),
+    [stream]
+  );
+
   if (loading) {
     return (
       <div className="v-player-card">
@@ -197,7 +208,7 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
     );
   }
 
-  if (!stream || stream.events.length < 2) {
+  if (!stream || stream.events.length < 2 || !diagnostics) {
     return (
       <div className="v-player-card">
         <div className="v-empty">
@@ -210,7 +221,6 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
 
   const totalDurationMs = Math.max(1, stream.end_client_ts - stream.start_client_ts);
   const tabEvents = timelineEvents.filter((e) => e.tab_id === stream.tab_id);
-  const diagnostics = inspectReplayStream(stream.events);
 
   return (
     <div className="v-player-card">

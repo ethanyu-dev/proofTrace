@@ -88,11 +88,11 @@ export interface UseTrackReturn<TEventMap extends ProofTraceEventMap = ProofTrac
   isReady: boolean;
   track: <K extends keyof TEventMap & string>(
     eventName: K,
-    ...args: TEventMap[K] extends undefined ? [props?: TEventMap[K]] : [props: TEventMap[K]]
+    ...args: [undefined] extends [TEventMap[K]] ? [props?: TEventMap[K]] : [props: TEventMap[K]]
   ) => RawTelemetryEvent | null;
   trackAndFlush: <K extends keyof TEventMap & string>(
     eventName: K,
-    ...args: TEventMap[K] extends undefined ? [props?: TEventMap[K]] : [props: TEventMap[K]]
+    ...args: [undefined] extends [TEventMap[K]] ? [props?: TEventMap[K]] : [props: TEventMap[K]]
   ) => Promise<RawTelemetryEvent | null>;
   trackApiAction: (input: ApiActionInput) => RawTelemetryEvent | null;
   identify: (userId: string, traits?: Record<string, unknown>) => RawTelemetryEvent | null;

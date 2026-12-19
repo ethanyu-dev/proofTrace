@@ -11,7 +11,7 @@ export const NEXTJS_SERVER_SDK_NAME = '@prooftrace/sdk-nextjs/server';
 export const NEXTJS_SERVER_SDK_VERSION: string =
   typeof __PROOFTRACE_NEXTJS_SDK_VERSION__ === 'string'
     ? __PROOFTRACE_NEXTJS_SDK_VERSION__
-    : '0.2.1';
+    : '0.3.0';
 
 const DEFAULT_INGEST_ENDPOINT = 'https://ingest.prooftrace.dev';
 
@@ -122,11 +122,47 @@ export function extractTraceIdFromHeaders(headers?: HeadersLike): string {
   return readHeader(headers, 'x-trace-id') || readHeader(headers, 'x-request-id') || '';
 }
 
+function readCookieFromHeaders(headers: HeadersLike | undefined, name: string): string {
+  const cookieHeader = readHeader(headers, 'cookie');
+  if (!cookieHeader) return '';
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    if (part.slice(0, eq).trim() === name) {
+      const raw = part.slice(eq + 1).trim();
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
+    }
+  }
+  return '';
+}
+
+function generateUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = Math.floor(Math.random() * 16);
+    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+  });
+}
+
 function generateId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
   }
   return `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function isNextControlFlowDigest(digest: string): boolean {
+  return (
+    digest.startsWith('NEXT_REDIRECT') ||
+    digest === 'NEXT_NOT_FOUND' ||
+    digest.startsWith('NEXT_HTTP_ERROR_FALLBACK;')
+  );
 }
 
 function fnv1aHex(input: string): string {
@@ -193,14 +229,26 @@ export class ServerTracker {
     this.debug = resolved.debug;
   }
 
+  private nextSeq(): number {
+    this.seq = (this.seq + 1) % 2_147_483_000;
+    return this.seq;
+  }
+
   private buildEnvelope(
     events: RawTelemetryEvent[],
     ctx?: ServerEventContextInput
   ): BatchEnvelope {
-    const userId = ctx?.userId?.trim() || '';
+    const userId = ctx?.userId?.trim().slice(0, 128) || '';
+    const cookieAnonId = readCookieFromHeaders(ctx?.headers, '_pt_anon_id').trim().slice(0, 128);
+    const cookieSessionId = readCookieFromHeaders(ctx?.headers, '_pt_session_id').trim().slice(0, 128);
     const anonymousId =
-      ctx?.anonymousId?.trim() || (userId ? `srv_${fnv1aHex(userId)}` : generateId('srv_anon'));
-    const sessionId = ctx?.sessionId?.trim() || generateId('srv_sess');
+      ctx?.anonymousId?.trim().slice(0, 128) ||
+      cookieAnonId ||
+      (userId ? `srv_${fnv1aHex(userId)}` : generateId('srv_anon'));
+    const sessionId =
+      ctx?.sessionId?.trim().slice(0, 128) ||
+      cookieSessionId ||
+      generateId('srv_sess');
     const referrer = ctx?.referrer ?? readHeader(ctx?.headers, 'referer');
 
     return {
@@ -214,9 +262,9 @@ export class ServerTracker {
         anonymous_id: anonymousId,
         user_id: userId,
         session_id: sessionId,
-        tab_id: ctx?.tabId?.trim() || 'server',
+        tab_id: ctx?.tabId?.trim().slice(0, 64) || 'server',
         release: this.release,
-        referrer: referrer ? sanitizeUrl(referrer).url : '',
+        referrer: referrer ? truncateString(sanitizeUrl(referrer).url, 2048) : '',
       },
       events,
     };
@@ -245,6 +293,7 @@ export class ServerTracker {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'X-Api-Key': this.apiKey,
           ...(readHeader(ctx?.headers, 'user-agent')
             ? { 'User-Agent': readHeader(ctx?.headers, 'user-agent') }
             : {}),
@@ -285,12 +334,13 @@ export class ServerTracker {
 
     const now = options.clientTs ?? Date.now();
     const cleanedUrl = options.url ? sanitizeUrl(options.url) : null;
-    const path = options.path?.trim() || cleanedUrl?.path || '/';
+    const cleanedPath = options.path ? sanitizeUrl(options.path).path : '';
+    const path = cleanedPath || cleanedUrl?.path || '/';
     const traceId = options.traceId?.trim() || extractTraceIdFromHeaders(options.headers) || undefined;
 
     const event: RawTelemetryEvent = {
-      event_id: generateId('ev'),
-      seq_id: ++this.seq,
+      event_id: generateUuid(),
+      seq_id: this.nextSeq(),
       event_type: 'custom',
       event_name: cleanName,
       client_ts: now,
@@ -327,8 +377,8 @@ export class ServerTracker {
     const path = options?.path?.trim() || cleanedUrl?.path || '/';
 
     const event: RawTelemetryEvent = {
-      event_id: generateId('ev'),
-      seq_id: ++this.seq,
+      event_id: generateUuid(),
+      seq_id: this.nextSeq(),
       event_type: '$identify',
       event_name: '$identify',
       client_ts: now,
@@ -363,23 +413,28 @@ export class ServerTracker {
     const topFrame = stack.split('\n')[1]?.trim() ?? options.routePath ?? options.path ?? '';
     const fingerprint = `srv_err_${fnv1aHex(`${errName}|${message}|${topFrame}`)}`;
 
-    const now = Date.now();
-    const cleanedUrl = options.url ? sanitizeUrl(options.url) : null;
-    const path = options.routePath?.trim() || options.path?.trim() || cleanedUrl?.path || '/';
-    const traceId = options.traceId?.trim() || extractTraceIdFromHeaders(options.headers) || undefined;
     const digest =
       options.digest ??
       (typeof error === 'object' && error !== null && 'digest' in error
         ? String((error as { digest?: unknown }).digest ?? '')
         : '');
+    if (digest && isNextControlFlowDigest(digest)) {
+      return { ok: true, skipped: true };
+    }
+
+    const now = Date.now();
+    const cleanedUrl = options.url ? sanitizeUrl(options.url) : null;
+    const cleanedPath = options.path ? sanitizeUrl(options.path).path : '';
+    const path = options.routePath?.trim() || cleanedPath || cleanedUrl?.path || '/';
+    const traceId = options.traceId?.trim() || extractTraceIdFromHeaders(options.headers) || undefined;
 
     const event: RawTelemetryEvent = {
-      event_id: generateId('ev'),
-      seq_id: ++this.seq,
+      event_id: generateUuid(),
+      seq_id: this.nextSeq(),
       event_type: '$error',
       event_name: '$server_error',
       client_ts: now,
-      url: cleanedUrl?.url ?? options.path ?? path,
+      url: cleanedUrl?.url ?? path,
       path,
       trace_id: traceId,
       error_fingerprint: fingerprint,

@@ -21,6 +21,7 @@ import {
 } from './observability/index.js';
 
 export interface StorageRuntime {
+  storageDriver: 'clickhouse' | 'sqlite';
   analytics: AnalyticsStore;
   controlPlane: ControlPlaneStore;
   blobs: ReplayBlobStore;
@@ -51,6 +52,7 @@ export async function createStorageFromEnv(
   const logger = new StructuredLogger({
     service: env.SERVICE_NAME?.trim() || 'prooftrace',
     level: parseLogLevel(env.LOG_LEVEL, env),
+    stderrOnly: env.PROOFTRACE_LOG_TO_STDERR === '1',
   });
   const metrics = new MetricsRegistry();
   metrics.enableNodeRuntimeMetrics();
@@ -89,7 +91,7 @@ export async function createStorageFromEnv(
     if (env.DATABASE_URL) {
       controlPlane = new PostgresControlPlaneStore(env.DATABASE_URL, {
         seedDemoProject: env.SEED_DEMO_PROJECT !== '0',
-        maxConnections: Number(env.PG_POOL_MAX ?? 20),
+        maxConnections: Number(env.PG_POOL_MAX ?? (deployMode === 'serverless' ? 3 : 20)),
         statementTimeoutMs: Number(env.PG_STATEMENT_TIMEOUT_MS ?? 10_000),
         metrics,
         logger: logger.child('postgres'),
@@ -211,6 +213,7 @@ export async function createStorageFromEnv(
   }
 
   return {
+    storageDriver: storageDriver === 'clickhouse' ? 'clickhouse' : 'sqlite',
     analytics,
     controlPlane,
     blobs,
