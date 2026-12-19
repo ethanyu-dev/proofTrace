@@ -25,7 +25,7 @@ COPY apps/ingest-worker apps/ingest-worker
 RUN pnpm --filter @prooftrace/protocol build \
  && pnpm --filter @prooftrace/storage build \
  && pnpm --filter @prooftrace/ingest-worker build \
- && pnpm install --prod --offline --frozen-lockfile --ignore-scripts --filter . --filter @prooftrace/ingest-worker... \
+ && CI=true pnpm install --prod --offline --frozen-lockfile --ignore-scripts --filter . --filter @prooftrace/ingest-worker... \
  && rm -rf packages/protocol/src packages/protocol/test \
            packages/storage/test \
            apps/ingest-worker/src apps/ingest-worker/test

@@ -27,7 +27,7 @@ RUN pnpm --filter @prooftrace/protocol build \
  && pnpm --filter @prooftrace/storage build \
  && pnpm --filter @prooftrace/ingest-gateway build \
  && pnpm --filter @prooftrace/console-api build \
- && pnpm install --prod --offline --frozen-lockfile --ignore-scripts --filter . --filter @prooftrace/ingest-gateway... --filter @prooftrace/console-api... \
+ && CI=true pnpm install --prod --offline --frozen-lockfile --ignore-scripts --filter . --filter @prooftrace/ingest-gateway... --filter @prooftrace/console-api... \
  && rm -rf packages/protocol/src packages/protocol/test \
            packages/storage/test \
            apps/ingest-gateway/src apps/ingest-gateway/test \
