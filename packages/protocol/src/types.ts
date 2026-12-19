@@ -157,6 +157,16 @@ export interface ProjectConfig {
   effective_role?: EffectiveProjectRole;
 }
 
+export interface RemoteSdkConfig {
+  replay_mode: ReplayMode;
+  replay_sample_rate: number;
+}
+
+export interface RemoteConfigResponse {
+  project_id: string;
+  config: RemoteSdkConfig;
+}
+
 export interface AuthConfig {
   auth_required: boolean;
   feishu: boolean;

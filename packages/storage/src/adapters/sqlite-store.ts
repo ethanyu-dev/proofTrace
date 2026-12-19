@@ -335,6 +335,9 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     const public_api_key =
       input.public_api_key ?? `${keyPrefix}${crypto.randomBytes(12).toString('hex')}`;
     const created_at = new Date().toISOString();
+    const replayMode = input.replay_mode ?? 'sample';
+    const replaySampleRate =
+      input.replay_sample_rate ?? (replayMode === 'always' ? 1 : replayMode === 'off' ? 0 : 0.2);
     const project: ProjectConfig = {
       id,
       name: input.name,
@@ -344,8 +347,8 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       owner_name: input.owner_name ?? '',
       public_api_key,
       allowed_origins: input.allowed_origins ?? ['*'],
-      replay_mode: input.replay_mode ?? 'on_error',
-      replay_sample_rate: input.replay_sample_rate ?? 0.2,
+      replay_mode: replayMode,
+      replay_sample_rate: replaySampleRate,
       rate_limit_qps: input.rate_limit_qps ?? 1000,
       retention_days: input.retention_days ?? 180,
       created_at,
@@ -391,7 +394,9 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       visibility: patch.visibility ?? existing.visibility,
       allowed_origins: patch.allowed_origins ?? existing.allowed_origins,
       replay_mode: patch.replay_mode ?? existing.replay_mode,
-      replay_sample_rate: patch.replay_sample_rate ?? existing.replay_sample_rate,
+      replay_sample_rate:
+        patch.replay_sample_rate ??
+        (patch.replay_mode === 'always' ? 1 : existing.replay_sample_rate),
       rate_limit_qps: patch.rate_limit_qps ?? existing.rate_limit_qps,
       retention_days: patch.retention_days ?? existing.retention_days,
     };

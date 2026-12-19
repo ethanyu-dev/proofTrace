@@ -365,7 +365,7 @@ describe('@prooftrace/sdk-web', () => {
       },
     };
 
-    const tracker = createTracker({
+    const localTracker = createTracker({
       apiKey: 'pk_test_phase0_sdk',
       endpoint: 'https://ingest.test.local',
       batchSize: 50,
@@ -374,7 +374,7 @@ describe('@prooftrace/sdk-web', () => {
       replay: { enabled: false, mode: 'off' },
       plugins: [slowPlugin],
     });
-    tracker.onEvent((ev) => eventsSent.push(ev as unknown as Record<string, unknown>));
+    localTracker.onEvent((ev) => eventsSent.push(ev as unknown as Record<string, unknown>));
 
     await expect(window.fetch('https://app.test.local/api/aborted')).rejects.toThrow('aborted');
     await window.fetch('https://app.test.local/api/fast-ok');
@@ -384,11 +384,87 @@ describe('@prooftrace/sdk-web', () => {
     expect(fastOk?.http_status).toBe(200);
 
     // Unload flush(true) must fire sendBeacon BEFORE slowPlugin resolves
-    tracker.track('before_unload_evt');
-    await tracker.flush(true);
+    localTracker.track('before_unload_evt');
+    await localTracker.flush(true);
     expect(callOrder[0]).toBe('beacon:https://ingest.test.local/v1/e');
     expect(callOrder[1]).toBe('plugin:done');
 
-    tracker.destroy();
+    localTracker.destroy();
+  });
+
+  it('syncs project replay sampling rate and full-capture mode from /v1/config and /v1/e responses', async () => {
+    let remoteConfig: { replay_mode: 'off' | 'sample' | 'on_error' | 'always'; replay_sample_rate: number } = {
+      replay_mode: 'always',
+      replay_sample_rate: 1,
+    };
+
+    window.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const hdrs: Record<string, string> = {};
+      if (init?.headers) {
+        const h = new Headers(init.headers);
+        h.forEach((v, k) => {
+          hdrs[k.toLowerCase()] = v;
+        });
+      }
+      if (url.endsWith('/v1/config')) {
+        requests.push({ url, headers: hdrs, body: null });
+        return new Response(JSON.stringify({ project_id: 'proj_cfg', config: remoteConfig }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/v1/e') || url.endsWith('/v1/r')) {
+        requests.push({ url, headers: hdrs, body: init?.body });
+        return new Response(JSON.stringify({ accepted: true, config: remoteConfig }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof window.fetch;
+
+    // Even when local fallback starts in on_error mode, Project Settings 'always' takes effect automatically
+    tracker = createTracker({
+      apiKey: 'pk_test_remote_sync',
+      endpoint: 'http://ingest.test',
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      replay: {
+        mode: 'on_error',
+        chunkIntervalMs: 60_000,
+      },
+    });
+
+    await tracker.syncRemoteConfig();
+    expect(requests.some((r) => r.url === 'http://ingest.test/v1/config' && r.headers['x-api-key'] === 'pk_test_remote_sync')).toBe(true);
+    expect(tracker.getState().replay.mode).toBe('always');
+    expect(tracker.getState().replay.sampleRate).toBe(1);
+    expect(tracker.getState().replay.triggered).toBe(true);
+
+    // Hot update via /v1/e response: 0% sample rate strictly disables recording
+    remoteConfig = { replay_mode: 'sample', replay_sample_rate: 0 };
+    tracker.track('config_hot_update');
+    await tracker.flush();
+    expect(tracker.getState().replay.mode).toBe('sample');
+    expect(tracker.getState().replay.sampleRate).toBe(0);
+    expect(tracker.getState().replay.active).toBe(false);
+    expect(tracker.getState().replay.triggered).toBe(false);
+
+    // Hot update via /v1/e response: 100% sample rate records continuously without error
+    remoteConfig = { replay_mode: 'sample', replay_sample_rate: 1 };
+    tracker.track('config_hot_update_full');
+    await tracker.flush();
+    expect(tracker.getState().replay.mode).toBe('sample');
+    expect(tracker.getState().replay.sampleRate).toBe(1);
+    expect(tracker.getState().replay.triggered).toBe(true);
+
+    // Explicit local imperative override is not clobbered by subsequent /v1/e remote configs
+    tracker.setReplayConfig({ mode: 'off' });
+    expect(tracker.getState().replay.mode).toBe('off');
+    remoteConfig = { replay_mode: 'always', replay_sample_rate: 1 };
+    tracker.track('keep_local_override');
+    await tracker.flush();
+    expect(tracker.getState().replay.mode).toBe('off');
   });
 });

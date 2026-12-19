@@ -15,6 +15,7 @@ import {
   type IdentityMapping,
   type NormalizedEvent,
   type ProjectConfig,
+  type RemoteSdkConfig,
 } from '@prooftrace/protocol';
 import {
   extractOrCreateRequestIds,
@@ -99,6 +100,19 @@ async function readRequestBodyWithLimit(req: Request, maxBytes: number): Promise
     offset += ch.byteLength;
   }
   return merged;
+}
+
+function buildRemoteSdkConfig(project: ProjectConfig): RemoteSdkConfig {
+  const rate =
+    project.replay_mode === 'always'
+      ? 1
+      : project.replay_mode === 'off'
+        ? 0
+        : Math.max(0, Math.min(1, Number(project.replay_sample_rate) || 0));
+  return {
+    replay_mode: project.replay_mode,
+    replay_sample_rate: rate,
+  };
 }
 
 export function createIngestGatewayApp(options: IngestGatewayOptions) {
@@ -288,6 +302,68 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
     return c.text(metrics.renderPrometheus(), 200, {
       'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
     });
+  });
+
+  // ==================== Remote SDK Config Endpoint ====================
+  app.get('/v1/config', async (c) => {
+    const reqStart = performance.now();
+    let statusCode = 200;
+    metrics.recordRequestStart('/v1/config');
+
+    try {
+      const apiKey = (c.req.header('x-api-key') || c.req.query('api_key') || '').trim();
+      if (!apiKey) {
+        statusCode = 401;
+        metrics.recordAuthRejected('unknown', 'invalid_api_key');
+        return c.json({ error: 'Missing api_key' }, 401);
+      }
+
+      const project = await resolveProject(apiKey);
+      if (!project) {
+        statusCode = 401;
+        metrics.recordAuthRejected('unknown', 'invalid_api_key');
+        return c.json({ error: 'Invalid api_key' }, 401);
+      }
+      updateRequestContext({ projectId: project.id });
+
+      const origin = c.req.header('origin');
+      if (!isOriginAllowed(origin, project.allowed_origins)) {
+        statusCode = 403;
+        metrics.recordAuthRejected(project.id, 'origin_not_allowed');
+        return c.json({ error: 'Origin not allowed for project' }, 403);
+      }
+
+      if (!options.disableRateLimit) {
+        const rawIp =
+          c.req.header('cf-connecting-ip') ||
+          c.req.header('x-forwarded-for') ||
+          c.req.header('x-real-ip') ||
+          '127.0.0.1';
+        const maskedIp = maskIpAddress(rawIp);
+        if (!limiter.consume(`cfg:${maskedIp}`, 1, 30, 100)) {
+          statusCode = 429;
+          metrics.recordRateLimited(project.id, 'ip');
+          c.header('Retry-After', '2');
+          return c.json({ error: 'Config rate limit exceeded' }, 429);
+        }
+      }
+
+      c.header('Cache-Control', 'no-store');
+      return c.json(
+        {
+          project_id: project.id,
+          config: buildRemoteSdkConfig(project),
+        },
+        200
+      );
+    } catch (err) {
+      statusCode = 500;
+      metrics.recordAsyncError('/v1/config');
+      logger.error('Failed to serve /v1/config', { err });
+      return c.json({ error: 'Internal config error' }, 500);
+    } finally {
+      metrics.recordRequestEnd('/v1/config', statusCode, performance.now() - reqStart);
+    }
   });
 
   // ==================== Structured Event Batch Endpoint ====================
@@ -608,7 +684,13 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
 
       metrics.recordEventsAccepted(project.id, normalizedEvents.length, envelope.sdk?.version);
       statusCode = 202;
-      return c.json({ accepted: normalizedEvents.length }, 202);
+      return c.json(
+        {
+          accepted: normalizedEvents.length,
+          config: buildRemoteSdkConfig(project),
+        },
+        202
+      );
     } catch (err) {
       statusCode = 500;
       metrics.recordAsyncError('/v1/e');
@@ -785,7 +867,15 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
 
       metrics.recordReplayAccepted(project.id, gzipBytes.byteLength);
       statusCode = 202;
-      return c.json({ accepted: true, object_key: objectKey, byte_size: gzipBytes.byteLength }, 202);
+      return c.json(
+        {
+          accepted: true,
+          object_key: objectKey,
+          byte_size: gzipBytes.byteLength,
+          config: buildRemoteSdkConfig(project),
+        },
+        202
+      );
     } catch (err) {
       statusCode = 500;
       metrics.recordAsyncError('/v1/r');

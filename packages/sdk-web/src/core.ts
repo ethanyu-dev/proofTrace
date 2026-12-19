@@ -4,6 +4,7 @@ import {
   type EventContext,
   type ModuleResolution,
   type RawTelemetryEvent,
+  type RemoteSdkConfig,
   type ReplayMode,
 } from '@prooftrace/protocol';
 import { extractUtmParams, generateUuidV7, IdentitySessionManager } from './ids.js';
@@ -51,11 +52,14 @@ export class BehaviorTracker implements TrackerKernel {
   private errorPlugin: ErrorPlugin | null = null;
   private lifecyclePlugin: LifecyclePlugin | null = null;
   private replayPlugin: ReplayPlugin | null = null;
+  private readonly remoteConfigEnabled: boolean;
+  private localReplayOverride = false;
   private destroyed = false;
 
   constructor(config: TrackerConfig) {
     const endpoint = config.endpoint?.trim() || DEFAULT_INGEST_ENDPOINT;
     this.config = Object.freeze({ ...config, endpoint });
+    this.remoteConfigEnabled = config.remoteConfig !== false;
     this.ids = new IdentitySessionManager(config.sessionTimeoutMs, config.cookieDomain);
     this.transport = new EventTransport({
       endpoint,
@@ -68,6 +72,7 @@ export class BehaviorTracker implements TrackerKernel {
         sdk: { name: SDK_NAME, version: SDK_VERSION },
         context: this.getContext(),
       }),
+      onRemoteConfig: (remoteCfg) => this.applyRemoteConfig(remoteCfg),
     });
     this.transport.start();
 
@@ -87,7 +92,7 @@ export class BehaviorTracker implements TrackerKernel {
       this.lifecyclePlugin = new LifecyclePlugin(config.lifecycle);
       this.use(this.lifecyclePlugin);
     }
-    if (config.replay?.enabled !== false && config.replay?.mode !== 'off') {
+    if (config.replay?.enabled !== false) {
       this.replayPlugin = new ReplayPlugin(config.replay);
       this.use(this.replayPlugin);
     }
@@ -96,6 +101,10 @@ export class BehaviorTracker implements TrackerKernel {
       for (const p of config.plugins) {
         this.use(p);
       }
+    }
+
+    if (this.remoteConfigEnabled && this.replayPlugin) {
+      void this.syncRemoteConfig();
     }
   }
 
@@ -302,10 +311,42 @@ export class BehaviorTracker implements TrackerKernel {
   }
 
   /**
-   * Dynamically switches rrweb recording mode (e.g., 'always' <-> 'on_error').
+   * Dynamically switches rrweb recording mode (and optional sample rate in `sample` mode).
+   * Calling this imperatively pins the local override for the lifetime of this tracker instance.
    */
-  setReplayMode(mode: ReplayMode): void {
-    this.replayPlugin?.setMode(mode);
+  setReplayMode(mode: ReplayMode, sampleRate?: number): void {
+    this.setReplayConfig({ mode, sampleRate });
+  }
+
+  /**
+   * Dynamically updates rrweb replay mode and/or sampling rate (`0..1`).
+   */
+  setReplayConfig(config: { mode?: ReplayMode; sampleRate?: number }): void {
+    this.localReplayOverride = true;
+    this.replayPlugin?.setConfig(config);
+  }
+
+  /**
+   * Pulls the latest project-level replay configuration (`GET /v1/config`) from the ingest gateway.
+   */
+  async syncRemoteConfig(): Promise<RemoteSdkConfig | null> {
+    if (this.destroyed || !this.remoteConfigEnabled) return null;
+    return this.transport.fetchRemoteConfig();
+  }
+
+  private applyRemoteConfig(remoteCfg: RemoteSdkConfig): void {
+    if (
+      this.destroyed ||
+      !this.remoteConfigEnabled ||
+      this.localReplayOverride ||
+      !this.replayPlugin
+    ) {
+      return;
+    }
+    this.replayPlugin.setConfig({
+      mode: remoteCfg.replay_mode,
+      sampleRate: remoteCfg.replay_sample_rate,
+    });
   }
 
   /**
