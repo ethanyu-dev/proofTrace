@@ -299,6 +299,24 @@ export interface FunnelResult {
   window_seconds: number;
 }
 
+export type FunnelStepOutcome = 'dropped' | 'converted';
+
+export interface FunnelStepSessionsRequest extends FunnelRequest {
+  /** 1-based step index. For `dropped`, must be >= 2 (reached step_index - 1, failed to reach step_index). */
+  step_index: number;
+  outcome: FunnelStepOutcome;
+  limit?: number;
+}
+
+export interface FunnelStepSessionsResult {
+  step_index: number;
+  outcome: FunnelStepOutcome;
+  total_actors: number;
+  sessions: SessionSummary[];
+}
+
+export type SessionSortBy = 'recent' | 'active_ms' | 'errors';
+
 export interface OverviewMetrics {
   total_events: number;
   total_pageviews: number;

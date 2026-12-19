@@ -8,6 +8,8 @@ import {
   type FunnelRequest,
   type FunnelResult,
   type FunnelStepResult,
+  type FunnelStepSessionsRequest,
+  type FunnelStepSessionsResult,
   type IdentityMapping,
   type ModuleUsageReport,
   type NormalizedEvent,
@@ -262,7 +264,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         updated_at        DateTime64(3, 'UTC')
       )
       ENGINE = ReplacingMergeTree(updated_at)
-      ORDER BY (project_id, anonymous_id)`,
+      ORDER BY (project_id, anonymous_id)
+      TTL toDateTime(updated_at) + INTERVAL 365 DAY`,
 
       `CREATE DICTIONARY IF NOT EXISTS identity_dict (
         project_id        String,
@@ -272,9 +275,11 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       PRIMARY KEY project_id, anonymous_id
       SOURCE(CLICKHOUSE(
         TABLE 'identity_mappings'
-        DB '${escapeSqlLiteral(this.database)}'
-        USER '${escapeSqlLiteral(this.username)}'
-        PASSWORD '${escapeSqlLiteral(this.password)}'
+        DB '${escapeSqlLiteral(this.database)}'${
+          this.username !== 'default' || this.password
+            ? `\n        USER '${escapeSqlLiteral(this.username)}'\n        PASSWORD '${escapeSqlLiteral(this.password)}'`
+            : ''
+        }
       ))
       LIFETIME(MIN 2 MAX 10)
       LAYOUT(COMPLEX_KEY_HASHED())`,
@@ -301,7 +306,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       )
       ENGINE = AggregatingMergeTree
       PARTITION BY toYYYYMM(session_date)
-      ORDER BY (project_id, session_date, session_id)`,
+      ORDER BY (project_id, session_date, session_id)
+      TTL session_date + INTERVAL 180 DAY`,
 
       `CREATE MATERIALIZED VIEW IF NOT EXISTS sessions_agg_mv TO sessions_agg AS
       SELECT
@@ -320,7 +326,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         sum(toUInt64(event_type = '$pageview')) AS pv_count,
         sum(toUInt64(event_type = 'custom')) AS custom_event_count,
         sum(toUInt64(event_type = '$error')) AS js_error_count,
-        sum(toUInt64(event_type = '$network' AND http_status >= 400)) AS api_error_count,
+        sum(toUInt64(event_type = '$network' AND (http_status >= 400 OR (http_status = 0 AND event_name = '$api_error')))) AS api_error_count,
         sum(toUInt64(active_duration_ms)) AS total_active_ms,
         groupUniqArrayState(100)(toString(event_name)) AS triggered_events
       FROM events
@@ -360,7 +366,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       )
       ENGINE = AggregatingMergeTree
       PARTITION BY toYYYYMM(hour_bucket)
-      ORDER BY (project_id, hour_bucket, brand, module_group, module_key, sub_module)`,
+      ORDER BY (project_id, hour_bucket, brand, module_group, module_key, sub_module)
+      TTL toDateTime(hour_bucket) + INTERVAL 180 DAY`,
 
       `CREATE MATERIALIZED VIEW IF NOT EXISTS module_hourly_agg_mv TO module_hourly_agg AS
       SELECT
@@ -375,7 +382,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         sum(toUInt64(event_name = '$api_action' AND props_str['is_mutation'] = 'true')) AS write_action_count,
         sum(toUInt64(event_name = '$api_action' AND props_str['is_mutation'] = 'true' AND props_str['biz_success'] = 'false')) AS write_error_count,
         sum(toUInt64(event_name = '$api_action' AND props_str['category'] = 'ai_tool')) AS ai_tool_call_count,
-        sum(toUInt64(event_type = '$error' OR (event_type = '$network' AND http_status >= 400))) AS error_count
+        sum(toUInt64(event_type = '$error' OR (event_type = '$network' AND (http_status >= 400 OR (http_status = 0 AND event_name = '$api_error'))))) AS error_count
       FROM events
       GROUP BY project_id, hour_bucket, brand, module_group, module_key, sub_module`,
     ];
@@ -649,7 +656,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
   }
 
   async listSessions(filter: SessionFilter): Promise<SessionSummary[]> {
-    const limit = Math.min(filter.limit ?? 50, 200);
+    const limit = Math.min(Math.max(1, filter.limit ?? 50), 201);
+    const offset = Math.max(0, Math.floor(filter.offset ?? 0));
     const fromMs = filter.fromTsMs ?? Date.now() - 7 * 86_400_000;
     const toMs = filter.toTsMs ?? Date.now() + 60_000;
     const fromDate = new Date(fromMs).toISOString().slice(0, 10);
@@ -660,6 +668,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       `end_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')`,
       `start_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')`,
     ];
+    const eventFilterClauses: string[] = [];
     const params: Record<string, unknown> = {
       projectId: filter.projectId,
       fromDate,
@@ -667,6 +676,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       fromIso,
       toIso,
       limit,
+      offset,
     };
 
     if (filter.eventName) {
@@ -685,6 +695,37 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       );
       params.actorQuery = filter.actorQuery;
     }
+    if (filter.urlPath?.trim()) {
+      eventFilterClauses.push(`positionCaseInsensitive(url_path, {urlPath:String}) > 0`);
+      params.urlPath = filter.urlPath.trim();
+    }
+    if (filter.brand?.trim()) {
+      eventFilterClauses.push(`props_str['brand'] = {brand:String}`);
+      params.brand = filter.brand.trim();
+    }
+    if (filter.runtimeMode?.trim()) {
+      eventFilterClauses.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
+      params.runtimeMode = filter.runtimeMode.trim();
+    }
+
+    const eventSubquerySql =
+      eventFilterClauses.length > 0
+        ? `AND s.session_id IN (
+            SELECT DISTINCT session_id
+            FROM events
+            WHERE project_id = {projectId:String}
+              AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+              AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+              AND ${eventFilterClauses.join(' AND ')}
+          )`
+        : '';
+
+    const orderBySql =
+      filter.sortBy === 'active_ms'
+        ? 'ORDER BY total_active_ms DESC, start_time DESC'
+        : filter.sortBy === 'errors'
+          ? 'ORDER BY (js_error_count + api_error_count) DESC, start_time DESC'
+          : 'ORDER BY start_time DESC';
 
     const havingSql = havingClauses.length > 0 ? `HAVING ${havingClauses.join(' AND ')}` : '';
     const rows = await this.queryJsonRows<Record<string, unknown>>(
@@ -727,16 +768,22 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           WHERE s.project_id = {projectId:String}
             AND s.session_date >= toDate({fromDate:String})
             AND s.session_date <= toDate({toDate:String})
+            ${eventSubquerySql}
           GROUP BY s.project_id, s.session_id
           ${havingSql}
-          ORDER BY start_time DESC
+          ${orderBySql}
           LIMIT {limit:UInt32}
+          OFFSET {offset:UInt32}
         `,
         query_params: params,
       }
     );
 
-    return rows.map((r) => ({
+    return rows.map((r) => this.mapSessionRow(r));
+  }
+
+  private mapSessionRow(r: Record<string, unknown>): SessionSummary {
+    return {
       project_id: String(r.project_id),
       session_id: String(r.session_id),
       anonymous_id: String(r.anonymous_id),
@@ -757,7 +804,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       triggered_events: Array.isArray(r.triggered_events) ? r.triggered_events.map(String) : [],
       has_replay: Number(r.replay_chunk_count ?? 0) > 0,
       replay_chunk_count: Number(r.replay_chunk_count ?? 0),
-    }));
+    };
   }
 
   async getSessionTimeline(projectId: string, sessionId: string): Promise<TimelineEvent[]> {
@@ -834,6 +881,25 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     return rows.map((row) => this.mapTimelineRow(row));
   }
 
+  private buildFunnelStepConditions(
+    req: FunnelRequest,
+    params: Record<string, unknown>
+  ): string[] {
+    return req.steps.map((s, idx) => {
+      const parts: string[] = [`event_type = {st_${idx}:String}`];
+      params[`st_${idx}`] = s.event_type;
+      if (s.event_name) {
+        parts.push(`event_name = {sn_${idx}:String}`);
+        params[`sn_${idx}`] = s.event_name;
+      }
+      if (s.url_path) {
+        parts.push(`url_path = {sp_${idx}:String}`);
+        params[`sp_${idx}`] = s.url_path;
+      }
+      return `(${parts.join(' AND ')})`;
+    });
+  }
+
   async runFunnel(req: FunnelRequest): Promise<FunnelResult> {
     if (req.steps.length === 0) {
       return { steps: [], window_seconds: req.window_seconds };
@@ -848,19 +914,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       windowSeconds: Math.max(1, Math.floor(req.window_seconds)),
     };
 
-    const stepConds = req.steps.map((s, idx) => {
-      const parts: string[] = [`event_type = {st_${idx}:String}`];
-      params[`st_${idx}`] = s.event_type;
-      if (s.event_name) {
-        parts.push(`event_name = {sn_${idx}:String}`);
-        params[`sn_${idx}`] = s.event_name;
-      }
-      if (s.url_path) {
-        parts.push(`url_path = {sp_${idx}:String}`);
-        params[`sp_${idx}`] = s.url_path;
-      }
-      return `(${parts.join(' AND ')})`;
-    });
+    const stepConds = this.buildFunnelStepConditions(req, params);
 
     const rows = await this.queryJsonRows<{ step: number | string; actors_reached: number | string }>(
       'run_funnel',
@@ -910,6 +964,102 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     }
 
     const firstCount = countsByStep.get(1) ?? 0;
+    const hasDropoffs =
+      firstCount > 0 &&
+      req.steps.length > 1 &&
+      (countsByStep.get(req.steps.length) ?? 0) < firstCount;
+
+    const dropoffErrorsByStep = new Map<number, FunnelDropoffError[]>();
+    if (hasDropoffs) {
+      try {
+        const errRows = await this.queryJsonRows<{
+          step: number | string;
+          event_type: string;
+          event_name: string;
+          message: string;
+          affected_actors: number | string;
+        }>('run_funnel_dropoff_errors', req.project_id, {
+          query: `
+            WITH actor_steps AS (
+              SELECT
+                actor_id,
+                windowFunnel({windowSeconds:UInt64})(
+                  toDateTime(event_time),
+                  ${stepConds.join(',\n                ')}
+                ) AS max_step
+              FROM (
+                SELECT
+                  event_time,
+                  event_type,
+                  event_name,
+                  url_path,
+                  coalesce(
+                    nullIf(user_id, ''),
+                    nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''),
+                    anonymous_id
+                  ) AS actor_id
+                FROM events
+                WHERE project_id = {projectId:String}
+                  AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+                  AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+              )
+              GROUP BY actor_id
+              HAVING max_step > 0 AND max_step < {totalSteps:UInt32}
+            )
+            SELECT
+              a.max_step AS step,
+              e.event_type AS event_type,
+              any(e.event_name) AS event_name,
+              any(if(e.error_message != '', e.error_message, e.event_name)) AS message,
+              uniqExact(a.actor_id) AS affected_actors
+            FROM (
+              SELECT
+                event_type,
+                event_name,
+                error_fingerprint,
+                error_message,
+                coalesce(
+                  nullIf(user_id, ''),
+                  nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''),
+                  anonymous_id
+                ) AS actor_id
+              FROM events
+              WHERE project_id = {projectId:String}
+                AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+                AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+                AND (
+                  event_type = '$error'
+                  OR (event_type = '$network' AND (http_status >= 400 OR (http_status = 0 AND event_name = '$api_error')))
+                )
+            ) AS e
+            INNER JOIN actor_steps AS a ON e.actor_id = a.actor_id
+            GROUP BY a.max_step, e.event_type, if(e.error_fingerprint != '', e.error_fingerprint, e.event_name)
+            ORDER BY a.max_step ASC, affected_actors DESC
+          `,
+          query_params: { ...params, totalSteps: req.steps.length },
+        });
+
+        for (const r of errRows) {
+          const stepNum = Number(r.step);
+          const list = dropoffErrorsByStep.get(stepNum) ?? [];
+          if (list.length < 5) {
+            list.push({
+              event_type: String(r.event_type),
+              event_name: String(r.event_name),
+              message: String(r.message || r.event_name),
+              affected_actors: Number(r.affected_actors),
+            });
+            dropoffErrorsByStep.set(stepNum, list);
+          }
+        }
+      } catch (err) {
+        this.logger?.warn('ClickHouse funnel drop-off error attribution skipped', {
+          project_id: req.project_id,
+          err,
+        });
+      }
+    }
+
     const steps: FunnelStepResult[] = req.steps.map((s, i) => {
       const stepNum = i + 1;
       const reached = countsByStep.get(stepNum) ?? 0;
@@ -922,11 +1072,166 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           firstCount > 0 ? Number(((reached / firstCount) * 100).toFixed(2)) : 0,
         conversion_from_prev_pct:
           prev > 0 ? Number(((reached / prev) * 100).toFixed(2)) : stepNum === 1 ? 100 : 0,
-        dropoff_errors: [] as FunnelDropoffError[],
+        dropoff_errors: dropoffErrorsByStep.get(stepNum) ?? [],
       };
     });
 
     return { steps, window_seconds: req.window_seconds };
+  }
+
+  async getFunnelStepSessions(req: FunnelStepSessionsRequest): Promise<FunnelStepSessionsResult> {
+    const limit = Math.max(1, Math.min(50, req.limit ?? 15));
+    if (
+      req.steps.length === 0 ||
+      req.step_index < 1 ||
+      req.step_index > req.steps.length ||
+      (req.outcome === 'dropped' && req.step_index < 2)
+    ) {
+      return {
+        step_index: req.step_index,
+        outcome: req.outcome,
+        total_actors: 0,
+        sessions: [],
+      };
+    }
+
+    const fromIso = toClickHouseDateTime(new Date(req.from_ts_ms).toISOString());
+    const toIso = toClickHouseDateTime(new Date(req.to_ts_ms).toISOString());
+    const fromDate = new Date(req.from_ts_ms).toISOString().slice(0, 10);
+    const toDate = new Date(req.to_ts_ms).toISOString().slice(0, 10);
+    const targetStep = req.outcome === 'dropped' ? req.step_index - 1 : req.step_index;
+    const comparator = req.outcome === 'dropped' ? '=' : '>=';
+
+    const params: Record<string, unknown> = {
+      projectId: req.project_id,
+      fromIso,
+      toIso,
+      windowSeconds: Math.max(1, Math.floor(req.window_seconds)),
+      targetStep,
+      limit,
+    };
+    const stepConds = this.buildFunnelStepConditions(req, params);
+
+    const matchedRows = await this.queryJsonRows<{
+      session_id: string;
+      total_actors: number | string;
+    }>('funnel_step_sessions_ids', req.project_id, {
+      query: `
+        WITH base_events AS (
+          SELECT
+            event_time,
+            event_type,
+            event_name,
+            url_path,
+            session_id,
+            coalesce(
+              nullIf(user_id, ''),
+              nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''),
+              anonymous_id
+            ) AS actor_id
+          FROM events
+          WHERE project_id = {projectId:String}
+            AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+            AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+        ),
+        matched_actors AS (
+          SELECT
+            actor_id,
+            argMax(session_id, event_time) AS latest_session_id,
+            max(event_time) AS latest_event_time
+          FROM base_events
+          GROUP BY actor_id
+          HAVING windowFunnel({windowSeconds:UInt64})(
+            toDateTime(event_time),
+            ${stepConds.join(',\n            ')}
+          ) ${comparator} {targetStep:UInt32}
+        )
+        SELECT
+          latest_session_id AS session_id,
+          count() OVER () AS total_actors
+        FROM matched_actors
+        WHERE latest_session_id != ''
+        ORDER BY latest_event_time DESC
+        LIMIT {limit:UInt32}
+      `,
+      query_params: params,
+    });
+
+    if (matchedRows.length === 0) {
+      return {
+        step_index: req.step_index,
+        outcome: req.outcome,
+        total_actors: 0,
+        sessions: [],
+      };
+    }
+
+    const totalActors = Number(matchedRows[0]?.total_actors ?? matchedRows.length);
+    const orderedSessionIds = Array.from(new Set(matchedRows.map((r) => String(r.session_id))));
+
+    const sessionRows = await this.queryJsonRows<Record<string, unknown>>(
+      'funnel_step_sessions_hydrate',
+      req.project_id,
+      {
+        query: `
+          SELECT
+            s.project_id AS project_id,
+            s.session_id AS session_id,
+            any(s.anonymous_id) AS anonymous_id,
+            max(s.user_id) AS user_id,
+            coalesce(
+              nullIf(max(s.user_id), ''),
+              nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (s.project_id, any(s.anonymous_id)), ''), ''),
+              any(s.anonymous_id)
+            ) AS resolved_actor_id,
+            min(s.start_time) AS start_time,
+            max(s.end_time) AS end_time,
+            argMinMerge(s.entry_path) AS entry_path,
+            argMaxMerge(s.exit_path) AS exit_path,
+            any(s.country) AS country,
+            any(s.device_type) AS device_type,
+            any(s.browser_name) AS browser_name,
+            sum(s.pv_count) AS pv_count,
+            sum(s.custom_event_count) AS custom_event_count,
+            sum(s.js_error_count) AS js_error_count,
+            sum(s.api_error_count) AS api_error_count,
+            sum(s.total_active_ms) AS total_active_ms,
+            groupUniqArrayMerge(100)(s.triggered_events) AS triggered_events,
+            ifNull(any(r.chunk_count), 0) AS replay_chunk_count
+          FROM sessions_agg AS s
+          LEFT JOIN (
+            SELECT session_id, count() AS chunk_count
+            FROM replay_chunks_meta FINAL
+            WHERE project_id = {projectId:String}
+              AND has({sessionIds:Array(String)}, session_id)
+            GROUP BY session_id
+          ) AS r ON s.session_id = r.session_id
+          WHERE s.project_id = {projectId:String}
+            AND s.session_date >= toDate({fromDate:String}) - INTERVAL 1 DAY
+            AND s.session_date <= toDate({toDate:String}) + INTERVAL 1 DAY
+            AND has({sessionIds:Array(String)}, s.session_id)
+          GROUP BY s.project_id, s.session_id
+        `,
+        query_params: {
+          projectId: req.project_id,
+          fromDate,
+          toDate,
+          sessionIds: orderedSessionIds,
+        },
+      }
+    );
+
+    const byId = new Map(sessionRows.map((r) => [String(r.session_id), this.mapSessionRow(r)]));
+    const sessions = orderedSessionIds
+      .map((sid) => byId.get(sid))
+      .filter((s): s is SessionSummary => Boolean(s));
+
+    return {
+      step_index: req.step_index,
+      outcome: req.outcome,
+      total_actors: totalActors,
+      sessions,
+    };
   }
 
   async listReplayChunks(
@@ -962,7 +1267,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           SELECT *
           FROM replay_chunks_meta FINAL
           WHERE project_id = {projectId:String}
-            AND session_id IN ({sessionIds:Array(String)})
+            AND has({sessionIds:Array(String)}, session_id)
           ORDER BY session_id ASC, tab_id ASC, chunk_index ASC
         `,
         query_params: { projectId, sessionIds },
@@ -1339,7 +1644,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         WHERE project_id = {projectId:String}
           AND (
             user_id = {actorId:String}
-            OR anonymous_id IN ({anonIds:Array(String)})
+            OR has({anonIds:Array(String)}, anonymous_id)
           )
       `,
       query_params: { projectId, actorId, anonIds: mappedAnonIds },
@@ -1354,7 +1659,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           SELECT DISTINCT object_key
           FROM replay_chunks_meta FINAL
           WHERE project_id = {projectId:String}
-            AND session_id IN ({sessionIds:Array(String)})
+            AND has({sessionIds:Array(String)}, session_id)
         `,
         query_params: { projectId, sessionIds },
         format: 'JSONEachRow',
@@ -1365,49 +1670,44 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         query: `
           ALTER TABLE replay_chunks_meta DELETE
           WHERE project_id = {projectId:String}
-            AND session_id IN ({sessionIds:Array(String)})
+            AND has({sessionIds:Array(String)}, session_id)
         `,
         query_params: { projectId, sessionIds },
+        clickhouse_settings: { mutations_sync: '1' },
       });
 
       await this.client.command({
         query: `
           ALTER TABLE sessions_agg DELETE
           WHERE project_id = {projectId:String}
-            AND session_id IN ({sessionIds:Array(String)})
+            AND has({sessionIds:Array(String)}, session_id)
         `,
         query_params: { projectId, sessionIds },
+        clickhouse_settings: { mutations_sync: '1' },
       });
     }
 
     // 3. Delete raw events across BOTH post-login user_id and pre-login mapped anonymous_ids
+    // (module_hourly_agg stores only non-PII hourly module aggregates with no actor_id column)
     await this.client.command({
       query: `
         ALTER TABLE events DELETE
         WHERE project_id = {projectId:String}
-          AND (user_id = {actorId:String} OR anonymous_id IN ({anonIds:Array(String)}))
+          AND (user_id = {actorId:String} OR has({anonIds:Array(String)}, anonymous_id))
       `,
       query_params: { projectId, actorId, anonIds: mappedAnonIds },
+      clickhouse_settings: { mutations_sync: '1' },
     });
 
-    // 4. Delete derived hourly module aggregates for this actor and mapped anonymous_ids
-    await this.client.command({
-      query: `
-        ALTER TABLE module_hourly_agg DELETE
-        WHERE project_id = {projectId:String}
-          AND actor_id IN ({anonIds:Array(String)})
-      `,
-      query_params: { projectId, anonIds: mappedAnonIds },
-    });
-
-    // 5. Delete identity mappings and trigger best-effort dictionary reload
+    // 4. Delete identity mappings synchronously BEFORE reloading identity_dict
     await this.client.command({
       query: `
         ALTER TABLE identity_mappings DELETE
         WHERE project_id = {projectId:String}
-          AND (canonical_user_id = {actorId:String} OR anonymous_id IN ({anonIds:Array(String)}))
+          AND (canonical_user_id = {actorId:String} OR has({anonIds:Array(String)}, anonymous_id))
       `,
       query_params: { projectId, actorId, anonIds: mappedAnonIds },
+      clickhouse_settings: { mutations_sync: '1' },
     });
 
     await this.client

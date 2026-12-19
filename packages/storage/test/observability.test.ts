@@ -230,6 +230,24 @@ describe('@prooftrace/storage observability & resilience', () => {
     const cleared = await dispatcher.notify([]);
     expect(cleared.resolved).toBe(alerts.length);
     expect(webhookCalls.length).toBe(2);
+
+    // Feishu webhook returning HTTP 200 with non-zero JSON code logs a warning cleanly
+    const loggedWarnings: string[] = [];
+    const warnLogger = new StructuredLogger({
+      service: 'test-feishu-code',
+      level: 'warn',
+      sink: (line) => loggedWarnings.push(line),
+    });
+    const rejectingDispatcher = new AlertDispatcher({
+      logger: warnLogger,
+      feishuWebhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/bad-sign',
+      feishuWebhookSecret: 'wrong_secret',
+      cooldownMs: 60_000,
+      fetcher: async () =>
+        new Response(JSON.stringify({ code: 19021, msg: 'sign match fail' }), { status: 200 }),
+    });
+    await rejectingDispatcher.notify([alerts[0]]);
+    expect(loggedWarnings.some((line) => line.includes('Feishu alert webhook rejected payload'))).toBe(true);
   });
 
   it('recovers failed worker batches via Redis XAUTOCLAIM and routes poison pills to DLQ', async () => {

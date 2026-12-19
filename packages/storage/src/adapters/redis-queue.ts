@@ -435,6 +435,67 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
     }
   }
 
+  /**
+   * Atomic distributed Token Bucket rate limiter backed by Redis Lua script.
+   * Ensures multi-replica Kubernetes gateways share per-project, per-IP, and per-session quotas.
+   */
+  async consumeRateLimit(
+    key: string,
+    cost: number,
+    ratePerSec: number,
+    burstCapacity: number,
+    nowMs = Date.now()
+  ): Promise<boolean> {
+    const safeCost = Math.max(0, cost);
+    const safeRate = Math.max(0.01, ratePerSec);
+    const safeBurst = Math.max(1, burstCapacity);
+    const ttlMs = Math.max(10_000, Math.min(600_000, Math.ceil((safeBurst / safeRate) * 2000)));
+    const redisKey = `prooftrace:rl:${key}`;
+
+    const lua = `
+      local data = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+      local tokens = tonumber(data[1])
+      local ts = tonumber(data[2])
+      local cost = tonumber(ARGV[1])
+      local rate = tonumber(ARGV[2])
+      local burst = tonumber(ARGV[3])
+      local now = tonumber(ARGV[4])
+      local ttl = tonumber(ARGV[5])
+
+      if not tokens or not ts then
+        tokens = burst
+        ts = now
+      else
+        local elapsed = math.max(0, now - ts) / 1000.0
+        tokens = math.min(burst, tokens + elapsed * rate)
+        ts = now
+      end
+
+      if tokens < cost then
+        redis.call('HMSET', KEYS[1], 'tokens', tokens, 'ts', ts)
+        redis.call('PEXPIRE', KEYS[1], ttl)
+        return 0
+      end
+
+      tokens = tokens - cost
+      redis.call('HMSET', KEYS[1], 'tokens', tokens, 'ts', ts)
+      redis.call('PEXPIRE', KEYS[1], ttl)
+      return 1
+    `;
+
+    const res = await this.redis.eval(
+      lua,
+      1,
+      redisKey,
+      String(safeCost),
+      String(safeRate),
+      String(safeBurst),
+      String(Math.floor(nowMs)),
+      String(ttlMs)
+    );
+    return Number(res) === 1;
+  }
+
   async close(): Promise<void> {
     await this.redis.quit();
   }

@@ -7,6 +7,8 @@ import type {
   DirectoryUser,
   FunnelRequest,
   FunnelResult,
+  FunnelStepSessionsRequest,
+  FunnelStepSessionsResult,
   ModuleUsageReport,
   OverviewMetrics,
   ProjectConfig,
@@ -20,6 +22,7 @@ import type {
   ReplayChunkMeta,
   ReplayMode,
   SessionNarrativeResult,
+  SessionSortBy,
   SessionSummary,
   TimelineEvent,
   UserActivitySummary,
@@ -296,7 +299,12 @@ export const consoleApi = {
     projectId: string;
     hours?: number;
     limit?: number;
+    offset?: number;
     eventName?: string;
+    urlPath?: string;
+    brand?: string;
+    runtimeMode?: string;
+    sortBy?: SessionSortBy;
     hasErrors?: boolean;
     hasReplay?: boolean;
     q?: string;
@@ -304,11 +312,21 @@ export const consoleApi = {
     const sp = new URLSearchParams({ projectId: params.projectId });
     if (params.hours) sp.set('hours', String(params.hours));
     if (params.limit) sp.set('limit', String(params.limit));
+    if (params.offset) sp.set('offset', String(params.offset));
     if (params.eventName) sp.set('eventName', params.eventName);
+    if (params.urlPath) sp.set('urlPath', params.urlPath);
+    if (params.brand) sp.set('brand', params.brand);
+    if (params.runtimeMode) sp.set('runtimeMode', params.runtimeMode);
+    if (params.sortBy && params.sortBy !== 'recent') sp.set('sortBy', params.sortBy);
     if (params.hasErrors) sp.set('hasErrors', '1');
     if (params.hasReplay) sp.set('hasReplay', '1');
     if (params.q) sp.set('q', params.q);
-    return requestJson<{ sessions: SessionSummary[] }>(`/api/sessions?${sp.toString()}`);
+    return requestJson<{
+      sessions: SessionSummary[];
+      has_more?: boolean;
+      limit?: number;
+      offset?: number;
+    }>(`/api/sessions?${sp.toString()}`);
   },
   getSessionTimeline: (projectId: string, sessionId: string) =>
     requestJson<{
@@ -332,6 +350,11 @@ export const consoleApi = {
   },
   runFunnel: (payload: FunnelRequest) =>
     requestJson<FunnelResult>('/api/funnel', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getFunnelStepSessions: (payload: FunnelStepSessionsRequest) =>
+    requestJson<FunnelStepSessionsResult>('/api/funnel/sessions', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

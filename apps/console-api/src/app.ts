@@ -19,6 +19,7 @@ import {
   isMetricsAuthorized,
   runWithRequestContext,
   safeGunzipStreamWithLimit,
+  sanitizeDependenciesForProbe,
   updateRequestContext,
   type OpsAlert,
   type ProjectMetricsSignal,
@@ -73,6 +74,7 @@ const KNOWN_STATIC_API_ROUTES = new Set([
   '/api/overview',
   '/api/sessions',
   '/api/funnel',
+  '/api/funnel/sessions',
   '/api/analytics/users',
   '/api/analytics/modules',
   '/api/analytics/compare',
@@ -195,6 +197,12 @@ const FunnelRequestSchema = z.object({
     )
     .min(1)
     .max(10),
+});
+
+const FunnelStepSessionsRequestSchema = FunnelRequestSchema.extend({
+  step_index: z.number().int().min(1).max(10),
+  outcome: z.enum(['dropped', 'converted']).default('dropped'),
+  limit: z.number().int().min(1).max(50).optional(),
 });
 
 const CohortSelectorSchema = z.object({
@@ -430,12 +438,16 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       return c.json({ status: 'draining', ready: false }, 503);
     }
     const health = await storage.checkHealth();
+    const includeDetails =
+      process.env.NODE_ENV !== 'production' ||
+      (Boolean(process.env.METRICS_BEARER_TOKEN?.trim()) &&
+        isMetricsAuthorized((n) => c.req.header(n)));
     return c.json(
       {
         status: health.ok ? 'ready' : 'degraded',
         ready: health.ok,
         queue_mode: storage.queue.mode,
-        dependencies: health.dependencies,
+        dependencies: sanitizeDependenciesForProbe(health.dependencies, includeDetails),
         timestamp: new Date().toISOString(),
       },
       health.ok ? 200 : 503
@@ -940,22 +952,42 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     await auth.assertProjectAccess(principal, projectId, 'read');
     const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
     const eventName = c.req.query('eventName') || undefined;
+    const urlPath = c.req.query('urlPath') || undefined;
+    const brand = c.req.query('brand') || undefined;
+    const runtimeMode = c.req.query('runtimeMode') || undefined;
     const hasErrors = c.req.query('hasErrors') === '1' || c.req.query('hasErrors') === 'true';
     const hasReplay = c.req.query('hasReplay') === '1' || c.req.query('hasReplay') === 'true';
     const actorQuery = c.req.query('q') || undefined;
+    const rawSort = c.req.query('sortBy');
+    const sortBy =
+      rawSort === 'active_ms' || rawSort === 'errors' || rawSort === 'recent'
+        ? rawSort
+        : undefined;
     const limit = parseBoundedInt(c.req.query('limit'), 50, 1, 200);
+    const offset = parseBoundedInt(c.req.query('offset'), 0, 0, 10_000);
 
-    const sessions = await storage.analytics.listSessions({
+    const rows = await storage.analytics.listSessions({
       projectId,
       fromTsMs: Date.now() - hours * 3_600_000,
       toTsMs: Date.now() + 60_000,
       eventName,
+      urlPath,
+      brand,
+      runtimeMode,
       hasErrors: hasErrors || undefined,
       hasReplay: hasReplay || undefined,
       actorQuery,
-      limit,
+      sortBy,
+      limit: limit + 1,
+      offset,
     });
-    return c.json({ sessions });
+    const hasMore = rows.length > limit;
+    return c.json({
+      sessions: hasMore ? rows.slice(0, limit) : rows,
+      has_more: hasMore,
+      limit,
+      offset,
+    });
   });
 
   app.get('/api/sessions/:sessionId/timeline', async (c) => {
@@ -1011,6 +1043,35 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       from_ts_ms: parsed.data.from_ts_ms ?? now - 7 * 86_400_000,
       to_ts_ms: parsed.data.to_ts_ms ?? now + 60_000,
       steps: parsed.data.steps,
+    });
+    return c.json(res);
+  });
+
+  app.post('/api/funnel/sessions', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const body = await c.req.json().catch(() => null);
+    const parsed = FunnelStepSessionsRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid funnel sessions query', details: parsed.error.issues }, 400);
+    }
+    if (parsed.data.step_index > parsed.data.steps.length) {
+      return c.json({ error: 'step_index exceeds funnel steps length' }, 400);
+    }
+    if (parsed.data.outcome === 'dropped' && parsed.data.step_index < 2) {
+      return c.json({ error: 'step_index must be >= 2 when outcome is dropped' }, 400);
+    }
+    await auth.assertProjectAccess(principal, parsed.data.project_id, 'read');
+    updateRequestContext({ projectId: parsed.data.project_id });
+    const now = Date.now();
+    const res = await storage.analytics.getFunnelStepSessions({
+      project_id: parsed.data.project_id,
+      window_seconds: parsed.data.window_seconds,
+      from_ts_ms: parsed.data.from_ts_ms ?? now - 7 * 86_400_000,
+      to_ts_ms: parsed.data.to_ts_ms ?? now + 60_000,
+      steps: parsed.data.steps,
+      step_index: parsed.data.step_index,
+      outcome: parsed.data.outcome,
+      limit: parsed.data.limit ?? 15,
     });
     return c.json(res);
   });

@@ -428,5 +428,57 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
     expect(alertCheckRes.status).toBe(200);
     const alertCheckJson = (await alertCheckRes.json()) as { dispatched: { sent: number; resolved: number } };
     expect(typeof alertCheckJson.dispatched.sent).toBe('number');
+
+    // 7. Verify POST /api/funnel/sessions drill-down & paginated/filtered GET /api/sessions
+    const funnelSessRes = await app.request('/api/funnel/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        project_id: 'proj_demo',
+        window_seconds: 1800,
+        from_ts_ms: t0 - 60_000,
+        to_ts_ms: Date.now() + 60_000,
+        steps: [
+          { event_type: '$pageview', url_path: '/api-product/multimodal' },
+          { event_type: 'custom', event_name: 'never_happened_event' },
+        ],
+        step_index: 2,
+        outcome: 'dropped',
+      }),
+    });
+    expect(funnelSessRes.status).toBe(200);
+    const funnelSessJson = (await funnelSessRes.json()) as {
+      total_actors: number;
+      sessions: Array<{ session_id: string }>;
+    };
+    expect(funnelSessJson.total_actors).toBeGreaterThanOrEqual(1);
+    expect(funnelSessJson.sessions.map((s) => s.session_id)).toContain('sess_ops_1');
+
+    const badFunnelSess = await app.request('/api/funnel/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        project_id: 'proj_demo',
+        steps: [{ event_type: '$pageview' }],
+        step_index: 1,
+        outcome: 'dropped',
+      }),
+    });
+    expect(badFunnelSess.status).toBe(400);
+
+    const filteredSessRes = await app.request(
+      '/api/sessions?projectId=proj_demo&brand=novita&runtimeMode=standalone&urlPath=/api-product&sortBy=active_ms&limit=1&offset=0'
+    );
+    expect(filteredSessRes.status).toBe(200);
+    const filteredSessJson = (await filteredSessRes.json()) as {
+      sessions: Array<{ session_id: string }>;
+      has_more: boolean;
+      limit: number;
+      offset: number;
+    };
+    expect(filteredSessJson.sessions.length).toBe(1);
+    expect(filteredSessJson.sessions[0].session_id).toBe('sess_ops_1');
+    expect(filteredSessJson.limit).toBe(1);
+    expect(filteredSessJson.offset).toBe(0);
   });
 });

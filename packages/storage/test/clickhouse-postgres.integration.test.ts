@@ -1,0 +1,315 @@
+import crypto from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { NormalizedEvent } from '@prooftrace/protocol';
+import { ClickHouseAnalyticsStore, PostgresControlPlaneStore, SqlGuardError } from '../src/index.js';
+
+const TEST_CLICKHOUSE_URL = process.env.TEST_CLICKHOUSE_URL?.trim();
+const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL?.trim();
+
+function makeEvent(overrides: Partial<NormalizedEvent>): NormalizedEvent {
+  const ts = overrides.event_time_ms ?? overrides.client_ts ?? Date.now();
+  return {
+    project_id: overrides.project_id ?? 'proj_ch_test',
+    event_time: overrides.event_time ?? new Date(ts).toISOString(),
+    event_time_ms: ts,
+    client_ts: overrides.client_ts ?? ts,
+    ingested_at: overrides.ingested_at ?? new Date(ts).toISOString(),
+    event_id: overrides.event_id ?? crypto.randomUUID(),
+    seq_id: overrides.seq_id ?? 1,
+    event_type: overrides.event_type ?? '$pageview',
+    event_name: overrides.event_name ?? '$pageview',
+    session_id: overrides.session_id ?? 'sess_ch_1',
+    tab_id: overrides.tab_id ?? 'tab_1',
+    anonymous_id: overrides.anonymous_id ?? 'anon_ch_1',
+    user_id: overrides.user_id ?? '',
+    url: overrides.url ?? 'https://app.test/',
+    url_path: overrides.url_path ?? '/',
+    referrer_domain: overrides.referrer_domain ?? '',
+    utm_source: overrides.utm_source ?? '',
+    utm_medium: overrides.utm_medium ?? '',
+    utm_campaign: overrides.utm_campaign ?? '',
+    country: overrides.country ?? 'CN',
+    region: overrides.region ?? 'SH',
+    device_type: overrides.device_type ?? 'desktop',
+    os_name: overrides.os_name ?? 'macOS',
+    browser_name: overrides.browser_name ?? 'Chrome',
+    release_version: overrides.release_version ?? '1.0.0',
+    active_duration_ms: overrides.active_duration_ms ?? 0,
+    max_scroll_pct: overrides.max_scroll_pct ?? 0,
+    http_status: overrides.http_status ?? 0,
+    net_duration_ms: overrides.net_duration_ms ?? 0,
+    trace_id: overrides.trace_id ?? '',
+    error_fingerprint: overrides.error_fingerprint ?? '',
+    error_message: overrides.error_message ?? '',
+    props_str: overrides.props_str ?? {},
+    props_num: overrides.props_num ?? {},
+  };
+}
+
+describe.skipIf(!TEST_DATABASE_URL)('PostgreSQL ControlPlaneStore real integration', () => {
+  let pgStore: PostgresControlPlaneStore;
+  const suffix = crypto.randomBytes(4).toString('hex');
+
+  beforeAll(async () => {
+    pgStore = new PostgresControlPlaneStore(TEST_DATABASE_URL!, {
+      seedDemoProject: false,
+      maxConnections: 5,
+    });
+    await pgStore.init();
+  });
+
+  afterAll(async () => {
+    await pgStore.close();
+  });
+
+  it('initializes schema idempotently and supports projects, users, members, invites, and catalogs', async () => {
+    await pgStore.init();
+    const health = await pgStore.ping();
+    expect(health.ok).toBe(true);
+
+    const owner = await pgStore.upsertUser({
+      provider: 'feishu',
+      subject: `sub_owner_${suffix}`,
+      tenant_key: `tenant_${suffix}`,
+      name: 'Owner User',
+      initial_role: 'admin',
+    });
+    const member = await pgStore.upsertUser({
+      provider: 'feishu',
+      subject: `sub_member_${suffix}`,
+      tenant_key: `tenant_${suffix}`,
+      name: 'Member User',
+      initial_role: 'member',
+    });
+
+    const project = await pgStore.createProject({
+      id: `proj_pg_${suffix}`,
+      name: `PG Test ${suffix}`,
+      environment: 'prod',
+      visibility: 'private',
+      owner_user_id: owner.id,
+      owner_name: owner.name,
+      replay_mode: 'on_error',
+    });
+    expect(project.id).toBe(`proj_pg_${suffix}`);
+
+    const fetchedByKey = await pgStore.getProjectByApiKey(project.public_api_key);
+    expect(fetchedByKey?.id).toBe(project.id);
+
+    const invite = await pgStore.createProjectInvite({
+      id: `inv_${suffix}`,
+      project_id: project.id,
+      token_digest: crypto.createHash('sha256').update(`tok_${suffix}`).digest('hex'),
+      role: 'editor',
+      created_by: owner.id,
+      created_by_name: owner.name,
+      max_uses: 2,
+      expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+    });
+    expect(invite.project_id).toBe(project.id);
+
+    const redeemed = await pgStore.redeemProjectInvite(
+      crypto.createHash('sha256').update(`tok_${suffix}`).digest('hex'),
+      member.id
+    );
+    expect(redeemed?.role).toBe('editor');
+
+    const catalog = await pgStore.upsertProjectSemanticCatalog(project.id, {
+      project_id: project.id,
+      app_name: 'Ops Console',
+      modules: [
+        {
+          module_group: 'billing',
+          module_key: 'billing-orders',
+          label: 'Orders',
+          path: '/billing/orders',
+        },
+      ],
+      events: [],
+      metrics_glossary: [],
+      notes: 'integration test',
+      updated_at: new Date().toISOString(),
+    });
+    expect(catalog.modules.length).toBe(1);
+
+    const deleted = await pgStore.deleteProject(project.id);
+    expect(deleted).toBe(true);
+  });
+});
+
+describe.skipIf(!TEST_CLICKHOUSE_URL)('ClickHouse AnalyticsStore real integration', () => {
+  let chStore: ClickHouseAnalyticsStore;
+  const projectId = `proj_ch_${crypto.randomBytes(4).toString('hex')}`;
+
+  beforeAll(async () => {
+    chStore = new ClickHouseAnalyticsStore({
+      url: TEST_CLICKHOUSE_URL!,
+      username: process.env.TEST_CLICKHOUSE_USER ?? 'default',
+      password: process.env.TEST_CLICKHOUSE_PASSWORD ?? '',
+      database: process.env.TEST_CLICKHOUSE_DATABASE ?? 'default',
+      defaultAsyncInsert: false,
+      replayMetaAsyncInsert: false,
+    });
+    await chStore.init();
+  });
+
+  afterAll(async () => {
+    await chStore.deleteProjectData(projectId).catch(() => {});
+    await chStore.close();
+  });
+
+  it('keeps distinct unmapped anonymous users separate, runs funnel + drop-off sessions, enforces safe-sql, and purges GDPR actor data', async () => {
+    const ping = await chStore.ping();
+    expect(ping.ok).toBe(true);
+
+    const baseTs = Date.now() - 120_000;
+    const events: NormalizedEvent[] = [
+      // Actor 1: anonymous only, drops after /pricing with an API 502 error
+      makeEvent({
+        project_id: projectId,
+        session_id: 'sess_anon_drop',
+        anonymous_id: 'anon_drop_1',
+        event_type: '$pageview',
+        event_name: '$pageview',
+        url_path: '/pricing',
+        client_ts: baseTs,
+        event_time: new Date(baseTs).toISOString(),
+        active_duration_ms: 12_000,
+        props_str: { brand: 'novita', runtime_mode: 'wujie' },
+      }),
+      makeEvent({
+        project_id: projectId,
+        session_id: 'sess_anon_drop',
+        anonymous_id: 'anon_drop_1',
+        seq_id: 2,
+        event_type: '$network',
+        event_name: '$api_error',
+        url_path: '/pricing',
+        http_status: 502,
+        error_fingerprint: 'http_502_checkout',
+        error_message: 'POST /api/checkout 502',
+        client_ts: baseTs + 5_000,
+        event_time: new Date(baseTs + 5_000).toISOString(),
+        props_str: { brand: 'novita', runtime_mode: 'wujie' },
+      }),
+      // Actor 2: distinct anonymous user who converts
+      makeEvent({
+        project_id: projectId,
+        session_id: 'sess_anon_conv',
+        anonymous_id: 'anon_conv_2',
+        event_type: '$pageview',
+        event_name: '$pageview',
+        url_path: '/pricing',
+        client_ts: baseTs + 10_000,
+        event_time: new Date(baseTs + 10_000).toISOString(),
+        active_duration_ms: 45_000,
+        props_str: { brand: 'ppio', runtime_mode: 'standalone' },
+      }),
+      makeEvent({
+        project_id: projectId,
+        session_id: 'sess_anon_conv',
+        anonymous_id: 'anon_conv_2',
+        seq_id: 2,
+        event_type: 'custom',
+        event_name: 'submit_order',
+        url_path: '/checkout',
+        client_ts: baseTs + 20_000,
+        event_time: new Date(baseTs + 20_000).toISOString(),
+        props_str: { brand: 'ppio', runtime_mode: 'standalone' },
+      }),
+      // Actor 3: anonymous stitched to canonical user_id
+      makeEvent({
+        project_id: projectId,
+        session_id: 'sess_stitched',
+        anonymous_id: 'anon_stitched_3',
+        event_type: '$pageview',
+        event_name: '$pageview',
+        url_path: '/pricing',
+        client_ts: baseTs + 30_000,
+        event_time: new Date(baseTs + 30_000).toISOString(),
+        props_str: { brand: 'novita', runtime_mode: 'wujie' },
+      }),
+    ];
+
+    await chStore.insertEvents(events, { asyncInsert: false });
+    await chStore.upsertIdentityMappings([
+      {
+        project_id: projectId,
+        anonymous_id: 'anon_stitched_3',
+        canonical_user_id: 'user_stitched_3',
+        updated_at: new Date().toISOString(),
+      },
+    ]);
+
+    const overview = await chStore.getOverviewMetrics(projectId, baseTs - 60_000, Date.now() + 60_000);
+    // All 3 distinct actors must be counted (regression test for empty-string dictGetOrDefault collapse)
+    expect(overview.unique_actors).toBe(3);
+
+    const wujieSessions = await chStore.listSessions({
+      projectId,
+      fromTsMs: baseTs - 60_000,
+      toTsMs: Date.now() + 60_000,
+      brand: 'novita',
+      runtimeMode: 'wujie',
+      sortBy: 'errors',
+    });
+    expect(wujieSessions.length).toBe(2);
+    expect(wujieSessions[0].session_id).toBe('sess_anon_drop');
+
+    const funnelReq = {
+      project_id: projectId,
+      window_seconds: 1800,
+      from_ts_ms: baseTs - 60_000,
+      to_ts_ms: Date.now() + 60_000,
+      steps: [
+        { event_type: '$pageview' as const, url_path: '/pricing' },
+        { event_type: 'custom' as const, event_name: 'submit_order' },
+      ],
+    };
+    const funnel = await chStore.runFunnel(funnelReq);
+    expect(funnel.steps[0].actors_reached).toBe(3);
+    expect(funnel.steps[1].actors_reached).toBe(1);
+    expect(funnel.steps[0].dropoff_errors.length).toBeGreaterThanOrEqual(1);
+    expect(funnel.steps[0].dropoff_errors[0].message).toContain('502');
+
+    const droppedSessions = await chStore.getFunnelStepSessions({
+      ...funnelReq,
+      step_index: 2,
+      outcome: 'dropped',
+      limit: 10,
+    });
+    expect(droppedSessions.total_actors).toBe(2);
+    expect(droppedSessions.sessions.map((s) => s.session_id)).toContain('sess_anon_drop');
+    expect(droppedSessions.sessions.map((s) => s.session_id)).not.toContain('sess_anon_conv');
+
+    const convertedSessions = await chStore.getFunnelStepSessions({
+      ...funnelReq,
+      step_index: 2,
+      outcome: 'converted',
+      limit: 10,
+    });
+    expect(convertedSessions.total_actors).toBe(1);
+    expect(convertedSessions.sessions[0].session_id).toBe('sess_anon_conv');
+
+    const sqlRes = await chStore.runReadonlySql(
+      projectId,
+      `SELECT event_type, count() AS cnt FROM events GROUP BY event_type WITH TOTALS`
+    );
+    expect(sqlRes.rows.length).toBeGreaterThan(0);
+
+    await expect(
+      chStore.runReadonlySql(
+        projectId,
+        `SELECT dictGetString('identity_dict', 'canonical_user_id', ('other', 'a')) FROM events`
+      )
+    ).rejects.toThrow(SqlGuardError);
+
+    await chStore.deleteActorData(projectId, 'user_stitched_3');
+    const afterDeleteTimeline = await chStore.getActorTimeline(
+      projectId,
+      'user_stitched_3',
+      baseTs - 60_000
+    );
+    expect(afterDeleteTimeline.length).toBe(0);
+  });
+});

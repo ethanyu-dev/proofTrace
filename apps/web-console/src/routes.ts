@@ -145,6 +145,11 @@ export function buildProjectSessionsPath(
   projectId: string,
   filters?: {
     eventName?: string;
+    urlPath?: string;
+    brand?: string;
+    runtimeMode?: string;
+    hours?: number;
+    sortBy?: 'recent' | 'active_ms' | 'errors';
     hasErrors?: boolean;
     hasReplay?: boolean;
     q?: string;
@@ -153,6 +158,11 @@ export function buildProjectSessionsPath(
   const sp = new URLSearchParams();
   if (filters?.q?.trim()) sp.set('q', filters.q.trim());
   if (filters?.eventName) sp.set('event', filters.eventName);
+  if (filters?.urlPath?.trim()) sp.set('path', filters.urlPath.trim());
+  if (filters?.brand?.trim()) sp.set('brand', filters.brand.trim());
+  if (filters?.runtimeMode?.trim()) sp.set('runtime', filters.runtimeMode.trim());
+  if (filters?.hours && filters.hours !== 168) sp.set('hours', String(filters.hours));
+  if (filters?.sortBy && filters.sortBy !== 'recent') sp.set('sort', filters.sortBy);
   if (filters?.hasErrors) sp.set('errors', '1');
   if (filters?.hasReplay) sp.set('replay', '1');
   const qs = sp.toString();
@@ -163,11 +173,14 @@ export function buildProjectSessionsPath(
 export function buildProjectSessionDetailPath(
   projectId: string,
   sessionId: string,
-  opts?: { tabId?: string; eventId?: string }
+  opts?: { tabId?: string; eventId?: string; offsetMs?: number }
 ): string {
   const sp = new URLSearchParams();
   if (opts?.tabId) sp.set('tab', opts.tabId);
   if (opts?.eventId) sp.set('event', opts.eventId);
+  if (opts?.offsetMs !== undefined && Number.isFinite(opts.offsetMs) && opts.offsetMs >= 0) {
+    sp.set('t', String(Math.round(opts.offsetMs)));
+  }
   const base = `${buildProjectBasePath(projectId)}/sessions/${encodeURIComponent(sessionId)}`;
   const qs = sp.toString();
   return qs ? `${base}?${qs}` : base;

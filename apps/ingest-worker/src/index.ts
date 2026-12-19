@@ -3,6 +3,7 @@ import {
   createStorageFromEnv,
   evaluateOperationalAlerts,
   isMetricsAuthorized,
+  sanitizeDependenciesForProbe,
 } from '@prooftrace/storage';
 import { RedisIngestWorker } from './worker.js';
 
@@ -43,12 +44,19 @@ function startWorkerOpsServer(params: {
         }
         const depHealth = await checkHealth();
         const ready = depHealth.ok && status.consecutive_errors < 10;
+        const getHeader = (name: string) => {
+          const val = req.headers[name.toLowerCase()];
+          return Array.isArray(val) ? val[0] : val;
+        };
+        const includeDetails =
+          process.env.NODE_ENV !== 'production' ||
+          (Boolean(process.env.METRICS_BEARER_TOKEN?.trim()) && isMetricsAuthorized(getHeader));
         res.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
             status: ready ? 'ready' : 'degraded',
             ready,
-            dependencies: depHealth.dependencies,
+            dependencies: sanitizeDependenciesForProbe(depHealth.dependencies, includeDetails),
             worker: status,
             timestamp: new Date().toISOString(),
           })

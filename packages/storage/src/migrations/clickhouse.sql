@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS identity_mappings (
     updated_at        DateTime64(3, 'UTC')
 )
 ENGINE = ReplacingMergeTree(updated_at)
-ORDER BY (project_id, anonymous_id);
+ORDER BY (project_id, anonymous_id)
+TTL toDateTime(updated_at) + INTERVAL 365 DAY;
 
 CREATE DICTIONARY IF NOT EXISTS identity_dict (
     project_id        String,
@@ -93,7 +94,8 @@ CREATE TABLE IF NOT EXISTS sessions_agg (
 )
 ENGINE = AggregatingMergeTree
 PARTITION BY toYYYYMM(session_date)
-ORDER BY (project_id, session_date, session_id);
+ORDER BY (project_id, session_date, session_id)
+TTL session_date + INTERVAL 180 DAY;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS sessions_agg_mv TO sessions_agg AS
 SELECT
@@ -112,7 +114,7 @@ SELECT
     sum(toUInt64(event_type = '$pageview')) AS pv_count,
     sum(toUInt64(event_type = 'custom')) AS custom_event_count,
     sum(toUInt64(event_type = '$error')) AS js_error_count,
-    sum(toUInt64(event_type = '$network' AND http_status >= 400)) AS api_error_count,
+    sum(toUInt64(event_type = '$network' AND (http_status >= 400 OR (http_status = 0 AND event_name = '$api_error')))) AS api_error_count,
     sum(toUInt64(active_duration_ms)) AS total_active_ms,
     groupUniqArrayState(100)(toString(event_name)) AS triggered_events
 FROM events
@@ -152,7 +154,8 @@ CREATE TABLE IF NOT EXISTS module_hourly_agg (
 )
 ENGINE = AggregatingMergeTree
 PARTITION BY toYYYYMM(hour_bucket)
-ORDER BY (project_id, hour_bucket, brand, module_group, module_key, sub_module);
+ORDER BY (project_id, hour_bucket, brand, module_group, module_key, sub_module)
+TTL toDateTime(hour_bucket) + INTERVAL 180 DAY;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS module_hourly_agg_mv TO module_hourly_agg AS
 SELECT
@@ -167,6 +170,6 @@ SELECT
     sum(toUInt64(event_name = '$api_action' AND props_str['is_mutation'] = 'true')) AS write_action_count,
     sum(toUInt64(event_name = '$api_action' AND props_str['is_mutation'] = 'true' AND props_str['biz_success'] = 'false')) AS write_error_count,
     sum(toUInt64(event_name = '$api_action' AND props_str['category'] = 'ai_tool')) AS ai_tool_call_count,
-    sum(toUInt64(event_type = '$error' OR (event_type = '$network' AND http_status >= 400))) AS error_count
+    sum(toUInt64(event_type = '$error' OR (event_type = '$network' AND (http_status >= 400 OR (http_status = 0 AND event_name = '$api_error'))))) AS error_count
 FROM events
 GROUP BY project_id, hour_bucket, brand, module_group, module_key, sub_module;

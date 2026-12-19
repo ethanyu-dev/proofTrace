@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { AwsClient } from 'aws4fetch';
 import type { ReplayBlobStore } from '../interfaces.js';
 import {
@@ -145,11 +146,22 @@ export class S3ReplayBlobStore implements ReplayBlobStore {
     }
   }
 
-  async deleteChunks(objectKeys: string[]): Promise<void> {
-    if (objectKeys.length === 0) return;
-    const start = performance.now();
-    let cursor = 0;
+  private buildDeleteObjectsUrl(): string {
+    const base = this.buildBucketUrl();
+    return base.includes('?') ? `${base}&delete` : `${base}?delete`;
+  }
 
+  private escapeXml(val: string): string {
+    return val
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+  }
+
+  private async deleteChunksIndividually(objectKeys: string[]): Promise<void> {
+    let cursor = 0;
     const worker = async () => {
       while (cursor < objectKeys.length) {
         const key = objectKeys[cursor++];
@@ -161,13 +173,59 @@ export class S3ReplayBlobStore implements ReplayBlobStore {
         }
       }
     };
+    const workers = Array.from(
+      { length: Math.min(this.deleteConcurrency, objectKeys.length) },
+      () => worker()
+    );
+    await Promise.all(workers);
+  }
+
+  async deleteChunks(objectKeys: string[]): Promise<void> {
+    if (objectKeys.length === 0) return;
+    const start = performance.now();
 
     try {
-      const workers = Array.from(
-        { length: Math.min(this.deleteConcurrency, objectKeys.length) },
-        () => worker()
-      );
-      await Promise.all(workers);
+      if (objectKeys.length === 1) {
+        await this.deleteChunksIndividually(objectKeys);
+        this.observeOp('delete_chunks', start, 'ok');
+        return;
+      }
+
+      const BATCH_LIMIT = 1000;
+      const deleteUrl = this.buildDeleteObjectsUrl();
+      for (let i = 0; i < objectKeys.length; i += BATCH_LIMIT) {
+        const slice = objectKeys.slice(i, i + BATCH_LIMIT);
+        const xmlBody =
+          '<?xml version="1.0" encoding="UTF-8"?>' +
+          '<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>true</Quiet>' +
+          slice
+            .map((k) => `<Object><Key>${this.escapeXml(k.replace(/^\/+/, ''))}</Key></Object>`)
+            .join('') +
+          '</Delete>';
+        const bodyBytes = new TextEncoder().encode(xmlBody);
+        const contentMd5 = crypto.createHash('md5').update(bodyBytes).digest('base64');
+
+        const signed = await this.aws.sign(deleteUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/xml',
+            'Content-MD5': contentMd5,
+            'Content-Length': String(bodyBytes.byteLength),
+          },
+          body: bodyBytes as unknown as BodyInit,
+        });
+        const res = await this.fetchWithTimeout(signed, 15_000);
+        if (res.status === 400 || res.status === 405 || res.status === 501) {
+          // Fallback for S3 gateways that do not support multi-object POST ?delete
+          await this.deleteChunksIndividually(slice);
+          continue;
+        }
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          throw new Error(`S3 batch DeleteObjects failed (${res.status}): ${text.slice(0, 200)}`);
+        }
+      }
+
       this.observeOp('delete_chunks', start, 'ok');
     } catch (err) {
       this.observeOp('delete_chunks', start, 'error');

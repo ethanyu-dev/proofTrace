@@ -2,6 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type rrwebPlayer from 'rrweb-player';
 import type { TimelineEvent } from '@prooftrace/protocol';
 import type { ReplayStreamResponse } from './api';
+import { findActiveTimelineEventId, formatReplayOffset } from './timeline';
+
+export { findActiveTimelineEventId, formatReplayOffset };
 
 type RrwebPlayerCtor = typeof rrwebPlayer;
 let rrwebPlayerLoader: Promise<RrwebPlayerCtor> | null = null;
@@ -25,10 +28,16 @@ function loadRrwebPlayer(): Promise<RrwebPlayerCtor> {
 interface ReplayViewerProps {
   stream: ReplayStreamResponse | null;
   loading: boolean;
+  loadingMore?: boolean;
   timelineEvents: TimelineEvent[];
-  seekTarget: { offsetMs: number; nonce: number } | null;
+  seekTarget: { offsetMs: number; nonce: number; play?: boolean } | null;
+  activeEventId?: string | null;
+  errorCount?: number;
   onSelectTab: (tabId: string) => void;
   onSelectEvent: (ev: TimelineEvent) => void;
+  onTimeUpdate?: (offsetMs: number, isPlaying: boolean) => void;
+  onLoadNextSegment?: (fromTs: number) => void;
+  onJumpError?: (direction: 'prev' | 'next') => void;
 }
 
 interface ReplayEnvMeta {
@@ -106,20 +115,57 @@ function getMarkerColor(ev: TimelineEvent): string {
   return 'var(--ds-green-700)';
 }
 
+function measurePlayerSize(containerWidth: number): { width: number; height: number } {
+  const width = Math.max(360, Math.min(880, Math.floor(containerWidth - 4)));
+  const height = Math.round(width * 0.6);
+  return { width, height };
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  return target.isContentEditable;
+}
+
 export const ReplayViewer: React.FC<ReplayViewerProps> = ({
   stream,
   loading,
+  loadingMore = false,
   timelineEvents,
   seekTarget,
+  activeEventId,
+  errorCount = 0,
   onSelectTab,
   onSelectEvent,
+  onTimeUpdate,
+  onLoadNextSegment,
+  onJumpError,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<rrwebPlayer | null>(null);
   const seekTargetRef = useRef(seekTarget);
   seekTargetRef.current = seekTarget;
+  const onTimeUpdateRef = useRef(onTimeUpdate);
+  onTimeUpdateRef.current = onTimeUpdate;
+  const onJumpErrorRef = useRef(onJumpError);
+  onJumpErrorRef.current = onJumpError;
+
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [playerLoading, setPlayerLoading] = useState(false);
+  const [currentOffsetMs, setCurrentOffsetMs] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+
+  const currentOffsetRef = useRef(0);
+  const isPlayingRef = useRef(false);
+  const lastWidthRef = useRef(0);
+
+  const totalDurationMs = stream
+    ? Math.max(1, stream.end_client_ts - stream.start_client_ts)
+    : 1;
+  const totalDurationRef = useRef(totalDurationMs);
+  totalDurationRef.current = totalDurationMs;
 
   useEffect(() => {
     const container = mountRef.current;
@@ -127,6 +173,10 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
     container.innerHTML = '';
     playerRef.current = null;
     setPlayerError(null);
+    setCurrentOffsetMs(0);
+    setIsPlaying(false);
+    currentOffsetRef.current = 0;
+    isPlayingRef.current = false;
 
     if (!stream || stream.events.length < 2) {
       setPlayerLoading(false);
@@ -134,13 +184,15 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
     }
 
     let cancelled = false;
+    let lastEmitTs = 0;
+    let lastEmitOffset = -1;
     setPlayerLoading(true);
 
     void loadRrwebPlayer()
       .then((RrwebPlayer) => {
         if (cancelled || !mountRef.current) return;
-        const width = Math.max(480, Math.min(760, container.clientWidth - 4));
-        const height = Math.round(width * 0.62);
+        const { width, height } = measurePlayerSize(container.clientWidth || 720);
+        lastWidthRef.current = width;
         const instance = new RrwebPlayer({
           target: container,
           props: {
@@ -155,9 +207,50 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
           },
         });
         playerRef.current = instance;
+
+        try {
+          instance.addEventListener('ui-update-current-time', (detail: unknown) => {
+            if (cancelled) return;
+            const rawPayload =
+              typeof detail === 'object' && detail !== null
+                ? (detail as { payload?: unknown }).payload
+                : detail;
+            const nextMs = Number(rawPayload);
+            if (!Number.isFinite(nextMs) || nextMs < 0) return;
+
+            currentOffsetRef.current = nextMs;
+            const now = performance.now();
+            const jumped = Math.abs(nextMs - lastEmitOffset) >= 400;
+            if (jumped || now - lastEmitTs >= 140) {
+              lastEmitTs = now;
+              lastEmitOffset = nextMs;
+              setCurrentOffsetMs(nextMs);
+              onTimeUpdateRef.current?.(nextMs, isPlayingRef.current);
+            }
+          });
+
+          instance.addEventListener('ui-update-player-state', (detail: unknown) => {
+            if (cancelled) return;
+            const rawState =
+              typeof detail === 'object' && detail !== null
+                ? (detail as { payload?: unknown }).payload
+                : detail;
+            const nextPlaying = rawState === 'playing';
+            isPlayingRef.current = nextPlaying;
+            setIsPlaying(nextPlaying);
+            onTimeUpdateRef.current?.(currentOffsetRef.current, nextPlaying);
+          });
+        } catch {
+          // Ignore listener attachment failures on mocked/legacy player builds
+        }
+
         if (seekTargetRef.current) {
           try {
-            instance.goto(Math.max(0, seekTargetRef.current.offsetMs), true);
+            const targetMs = Math.max(0, seekTargetRef.current.offsetMs);
+            instance.goto(targetMs, seekTargetRef.current.play ?? true);
+            currentOffsetRef.current = targetMs;
+            setCurrentOffsetMs(targetMs);
+            onTimeUpdateRef.current?.(targetMs, seekTargetRef.current.play ?? true);
           } catch {
             // Ignore seek failure during init
           }
@@ -186,18 +279,111 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
     };
   }, [stream]);
 
+  // Responsive player sizing via ResizeObserver
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || typeof ResizeObserver === 'undefined') return;
+    let frameId = 0;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const contentWidth = entry.contentRect.width;
+      if (!contentWidth || !playerRef.current) return;
+      const { width, height } = measurePlayerSize(contentWidth);
+      if (Math.abs(width - lastWidthRef.current) < 20) return;
+      lastWidthRef.current = width;
+      cancelAnimationFrame(frameId);
+      frameId = requestAnimationFrame(() => {
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          (playerRef.current as any)?.$set?.({ width, height });
+          playerRef.current?.triggerResize?.();
+        } catch {
+          // Ignore resize errors when player is mid-teardown
+        }
+      });
+    });
+    ro.observe(stage);
+    return () => {
+      cancelAnimationFrame(frameId);
+      ro.disconnect();
+    };
+  }, [stream]);
+
   useEffect(() => {
     if (!seekTarget || !playerRef.current) return;
     try {
-      playerRef.current.goto(Math.max(0, seekTarget.offsetMs), true);
+      const targetMs = Math.max(0, seekTarget.offsetMs);
+      playerRef.current.goto(targetMs, seekTarget.play ?? true);
+      currentOffsetRef.current = targetMs;
+      setCurrentOffsetMs(targetMs);
+      onTimeUpdateRef.current?.(targetMs, seekTarget.play ?? true);
     } catch {
       // Ignore if not mounted
     }
   }, [seekTarget]);
 
+  // Keyboard shortcuts for rapid playback investigation
+  useEffect(() => {
+    if (!stream || stream.events.length < 2) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || isEditableTarget(e.target)) return;
+      const player = playerRef.current;
+      if (!player) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        try {
+          player.toggle();
+        } catch {
+          // ignore
+        }
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const nextMs = Math.max(0, currentOffsetRef.current - 5_000);
+        try {
+          player.goto(nextMs, isPlayingRef.current);
+          currentOffsetRef.current = nextMs;
+          setCurrentOffsetMs(nextMs);
+          onTimeUpdateRef.current?.(nextMs, isPlayingRef.current);
+        } catch {
+          // ignore
+        }
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        const nextMs = Math.min(totalDurationRef.current, currentOffsetRef.current + 5_000);
+        try {
+          player.goto(nextMs, isPlayingRef.current);
+          currentOffsetRef.current = nextMs;
+          setCurrentOffsetMs(nextMs);
+          onTimeUpdateRef.current?.(nextMs, isPlayingRef.current);
+        } catch {
+          // ignore
+        }
+      } else if (e.key === 'n' || e.key === 'N' || e.key === 'e' || e.key === 'E') {
+        if (onJumpErrorRef.current) {
+          e.preventDefault();
+          onJumpErrorRef.current('next');
+        }
+      } else if (e.key === 'p' || e.key === 'P') {
+        if (onJumpErrorRef.current) {
+          e.preventDefault();
+          onJumpErrorRef.current('prev');
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [stream]);
+
   const diagnostics = useMemo(
     () => (stream ? inspectReplayStream(stream.events) : null),
     [stream]
+  );
+
+  const tabEvents = useMemo(
+    () => (stream ? timelineEvents.filter((e) => e.tab_id === stream.tab_id) : []),
+    [stream, timelineEvents]
   );
 
   if (loading) {
@@ -219,8 +405,7 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
     );
   }
 
-  const totalDurationMs = Math.max(1, stream.end_client_ts - stream.start_client_ts);
-  const tabEvents = timelineEvents.filter((e) => e.tab_id === stream.tab_id);
+  const playheadPct = Math.max(0, Math.min(100, (currentOffsetMs / totalDurationMs) * 100));
 
   return (
     <div className="v-player-card">
@@ -243,8 +428,8 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
             </span>
           )}
           <span className="geist-mono" style={{ fontSize: 12, color: 'var(--ds-gray-900)' }}>
-            {stream.loaded_chunks}/{stream.total_chunks} chunks · {stream.events.length} DOM frames ·{' '}
-            {(totalDurationMs / 1000).toFixed(1)}s
+            {stream.loaded_chunks}/{stream.total_chunks} chunks · {stream.events.length} frames ·{' '}
+            {formatReplayOffset(currentOffsetMs)} / {formatReplayOffset(totalDurationMs)}
           </span>
         </div>
 
@@ -264,36 +449,67 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
         )}
       </div>
 
-      <div className="v-player-stage">
-        {(!diagnostics.hasFullSnapshot || diagnostics.zeroViewportDetected) && (
-          <div
-            style={{
-              padding: '8px 12px',
-              marginBottom: 8,
-              borderRadius: 6,
-              fontSize: 12,
-              background: 'var(--ds-amber-100, rgba(245, 166, 35, 0.12))',
-              color: 'var(--ds-amber-900, #b45309)',
-              border: '1px solid var(--ds-amber-400, rgba(245, 166, 35, 0.35))',
-            }}
-          >
-            {!diagnostics.hasFullSnapshot
-              ? '诊断提示：当前录像分片缺少 FullSnapshot 关键帧，画面可能无法渲染（建议检查是否处于微前端保活切换或首片尚未上报）。'
-              : '诊断提示：检测到录制视口为 0×0，常见于旧版 SDK 在 Wujie 隐藏 JS iframe 内直接录制；请升级 @prooftrace/sdk-web 启用微前端跨 Realm / 宿主桥接录制。'}
-          </div>
-        )}
-        {playerError ? (
-          <div className="v-empty" style={{ color: 'var(--ds-red-900)' }}>
-            播放器错误: {playerError}
-          </div>
-        ) : (
-          <div style={{ width: '100%' }}>
-            {playerLoading && (
-              <div className="v-empty" role="status">正在按需加载 rrweb 回放播放器...</div>
-            )}
-            <div ref={mountRef} className="v-player-mount" data-testid="rrweb-player-mount" />
-          </div>
-        )}
+      <div ref={stageRef} className="v-player-stage">
+        <div style={{ width: '100%' }}>
+          {(!diagnostics.hasFullSnapshot || diagnostics.zeroViewportDetected) && (
+            <div
+              style={{
+                padding: '8px 12px',
+                marginBottom: 8,
+                borderRadius: 6,
+                fontSize: 12,
+                background: 'var(--ds-amber-100, rgba(245, 166, 35, 0.12))',
+                color: 'var(--ds-amber-900, #b45309)',
+                border: '1px solid var(--ds-amber-400, rgba(245, 166, 35, 0.35))',
+              }}
+            >
+              {!diagnostics.hasFullSnapshot
+                ? '诊断提示：当前录像分片缺少 FullSnapshot 关键帧，画面可能无法渲染（建议检查是否处于微前端保活切换或首片尚未上报）。'
+                : '诊断提示：检测到录制视口为 0×0，常见于旧版 SDK 在 Wujie 隐藏 JS iframe 内直接录制；请升级 @prooftrace/sdk-web 启用微前端跨 Realm / 宿主桥接录制。'}
+            </div>
+          )}
+          {stream.truncated && onLoadNextSegment && (
+            <div
+              className="v-callout"
+              style={{
+                marginBottom: 8,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                padding: '8px 12px',
+                borderRadius: 6,
+                fontSize: 12,
+                background: 'var(--ds-blue-100)',
+                color: 'var(--ds-blue-900)',
+              }}
+            >
+              <span>
+                长会话分段加载保护：当前已载入 {stream.loaded_chunks}/{stream.total_chunks} 个录像分片（起始分片 #{stream.keyframe_chunk_index}）。
+              </span>
+              <button
+                type="button"
+                className="g-btn g-btn-sm"
+                disabled={loadingMore}
+                onClick={() => onLoadNextSegment(stream.end_client_ts + 1)}
+              >
+                {loadingMore ? '加载中…' : '加载后续分片'}
+              </button>
+            </div>
+          )}
+          {playerError ? (
+            <div className="v-empty" style={{ color: 'var(--ds-red-900)' }}>
+              播放器错误: {playerError}
+            </div>
+          ) : (
+            <div style={{ width: '100%' }}>
+              {playerLoading && (
+                <div className="v-empty" role="status">正在按需加载 rrweb 回放播放器...</div>
+              )}
+              <div ref={mountRef} className="v-player-mount" data-testid="rrweb-player-mount" />
+            </div>
+          )}
+        </div>
       </div>
 
       <div className="v-ruler-footer">
@@ -309,7 +525,7 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
           }}
         >
           <span>行为事件锚点标尺（点击跳至发生前 2 秒回放）</span>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 12 }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <span className="g-dot g-dot-blue" /> 自定义
             </span>
@@ -326,14 +542,21 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
         </div>
 
         <div className="v-anchor-track" data-testid="replay-anchor-strip">
+          <div
+            className="v-anchor-playhead"
+            style={{ left: `${playheadPct}%` }}
+            aria-hidden="true"
+            title={`当前播放进度 ${formatReplayOffset(currentOffsetMs)}`}
+          />
           {tabEvents.map((ev) => {
             const rawOffset = ev.client_ts - stream.start_client_ts;
             const pct = Math.max(1, Math.min(99, (rawOffset / totalDurationMs) * 100));
+            const isActive = activeEventId === ev.event_id;
             return (
               <button
                 key={ev.event_id}
                 type="button"
-                className="v-anchor-tick"
+                className={`v-anchor-tick ${isActive ? 'active' : ''}`}
                 style={{
                   left: `${pct}%`,
                   background: getMarkerColor(ev),
@@ -343,6 +566,18 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
               />
             );
           })}
+        </div>
+
+        <div className="v-replay-shortcuts">
+          <span className="geist-mono">
+            {isPlaying ? '播放中' : '已暂停'} · <kbd>Space</kbd> 播放/暂停 · <kbd>←</kbd>/<kbd>→</kbd> ±5s
+            {errorCount > 0 && (
+              <>
+                {' · '}
+                <kbd>P</kbd>/<kbd>N</kbd> 切换异常 ({errorCount})
+              </>
+            )}
+          </span>
         </div>
       </div>
     </div>

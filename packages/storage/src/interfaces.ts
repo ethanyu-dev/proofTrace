@@ -6,6 +6,8 @@ import type {
   EventSchemaEntry,
   FunnelRequest,
   FunnelResult,
+  FunnelStepSessionsRequest,
+  FunnelStepSessionsResult,
   IdentityMapping,
   ModuleUsageReport,
   NormalizedEvent,
@@ -21,6 +23,7 @@ import type {
   ReplayChunkMeta,
   ReplayMode,
   SessionNarrativeResult,
+  SessionSortBy,
   SessionSummary,
   TimelineEvent,
   UserActivitySummary,
@@ -40,10 +43,15 @@ export interface SessionFilter {
   fromTsMs?: number;
   toTsMs?: number;
   eventName?: string;
+  urlPath?: string;
+  brand?: string;
+  runtimeMode?: string;
   hasErrors?: boolean;
   hasReplay?: boolean;
   actorQuery?: string;
+  sortBy?: SessionSortBy;
   limit?: number;
+  offset?: number;
 }
 
 export interface CreateProjectInput {
@@ -146,6 +154,7 @@ export interface AnalyticsStore {
   getSessionTimeline(projectId: string, sessionId: string): Promise<TimelineEvent[]>;
   getActorTimeline(projectId: string, actorId: string, fromTsMs?: number): Promise<TimelineEvent[]>;
   runFunnel(req: FunnelRequest): Promise<FunnelResult>;
+  getFunnelStepSessions(req: FunnelStepSessionsRequest): Promise<FunnelStepSessionsResult>;
   listReplayChunks(projectId: string, sessionId: string, tabId?: string): Promise<ReplayChunkMeta[]>;
 
   // Phase 1 & Phase 3 Analytics & Agent Query Capabilities

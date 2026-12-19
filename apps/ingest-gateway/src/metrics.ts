@@ -7,6 +7,55 @@ import {
   type ProjectMetricsSignal,
 } from '@prooftrace/storage';
 
+const SAFE_SDK_VERSION_RE = /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-[a-zA-Z0-9.-]{1,20})?$/;
+const ALERT_WINDOW_MS = 5 * 60_000;
+
+function normalizeSdkVersionLabel(raw?: string): string {
+  if (!raw) return 'unknown';
+  const trimmed = raw.trim();
+  if (!trimmed) return 'unknown';
+  return SAFE_SDK_VERSION_RE.test(trimmed) ? trimmed : 'other';
+}
+
+interface RollingWindowEntry {
+  windowStartMs: number;
+  prevCount: number;
+  curCount: number;
+}
+
+function recordRollingCount(map: Map<string, RollingWindowEntry>, key: string, delta = 1, now = Date.now()): void {
+  const existing = map.get(key);
+  if (!existing) {
+    map.set(key, { windowStartMs: now, prevCount: 0, curCount: delta });
+    return;
+  }
+  const elapsed = now - existing.windowStartMs;
+  if (elapsed >= ALERT_WINDOW_MS * 2) {
+    existing.windowStartMs = now;
+    existing.prevCount = 0;
+    existing.curCount = delta;
+  } else if (elapsed >= ALERT_WINDOW_MS) {
+    existing.windowStartMs = now;
+    existing.prevCount = existing.curCount;
+    existing.curCount = delta;
+  } else {
+    existing.curCount += delta;
+  }
+}
+
+function readRollingCount(map: Map<string, RollingWindowEntry>, key: string, now = Date.now()): number {
+  const existing = map.get(key);
+  if (!existing) return 0;
+  const elapsed = now - existing.windowStartMs;
+  if (elapsed >= ALERT_WINDOW_MS * 2) return 0;
+  if (elapsed >= ALERT_WINDOW_MS) {
+    const weight = Math.max(0, 1 - (elapsed - ALERT_WINDOW_MS) / ALERT_WINDOW_MS);
+    return Math.round(existing.curCount * weight);
+  }
+  const prevWeight = Math.max(0, 1 - elapsed / ALERT_WINDOW_MS);
+  return Math.round(existing.curCount + existing.prevCount * prevWeight);
+}
+
 export class IngestMetrics {
   public readonly registry: MetricsRegistry;
 
@@ -34,8 +83,8 @@ export class IngestMetrics {
   public readonly requestsInFlight: GaugeMetric;
   public readonly asyncErrors: CounterMetric;
 
-  private readonly rateLimitedByProject = new Map<string, number>();
-  private readonly overflowByProject = new Map<string, number>();
+  private readonly rateLimitedByProject = new Map<string, RollingWindowEntry>();
+  private readonly overflowByProject = new Map<string, RollingWindowEntry>();
   private readonly schemaNamesByProject = new Map<string, number>();
 
   constructor(registry?: MetricsRegistry) {
@@ -199,7 +248,7 @@ export class IngestMetrics {
     this.projectEvents.inc({ project_id: projectId, outcome: 'accepted', reason: 'ok' }, count);
     this.projectSdkBatches.inc({
       project_id: projectId,
-      sdk_version: (sdkVersion || 'unknown').slice(0, 32),
+      sdk_version: normalizeSdkVersionLabel(sdkVersion),
     });
   }
 
@@ -222,10 +271,7 @@ export class IngestMetrics {
   ): void {
     this.cRateLimitedRequests.inc();
     this.projectRateLimited.inc({ project_id: projectId, dimension });
-    this.rateLimitedByProject.set(
-      projectId,
-      (this.rateLimitedByProject.get(projectId) ?? 0) + 1
-    );
+    recordRollingCount(this.rateLimitedByProject, projectId, 1);
     if (droppedEvents > 0) {
       this.recordEventsDropped(projectId, droppedEvents, `rate_limit_${dimension}`);
     }
@@ -238,7 +284,7 @@ export class IngestMetrics {
       outcome: 'overflow',
       reason: 'cardinality_limit',
     });
-    this.overflowByProject.set(projectId, (this.overflowByProject.get(projectId) ?? 0) + 1);
+    recordRollingCount(this.overflowByProject, projectId, 1);
   }
 
   recordSchemaCount(projectId: string, count: number): void {
@@ -262,6 +308,7 @@ export class IngestMetrics {
   }
 
   getProjectAlertSignals(maxDistinctNames: number): ProjectMetricsSignal[] {
+    const now = Date.now();
     const projectIds = new Set<string>([
       ...this.rateLimitedByProject.keys(),
       ...this.overflowByProject.keys(),
@@ -271,8 +318,8 @@ export class IngestMetrics {
       .filter((pid) => pid && pid !== 'unknown')
       .map((pid) => ({
         project_id: pid,
-        rate_limited_total: this.rateLimitedByProject.get(pid) ?? 0,
-        overflow_total: this.overflowByProject.get(pid) ?? 0,
+        rate_limited_total: readRollingCount(this.rateLimitedByProject, pid, now),
+        overflow_total: readRollingCount(this.overflowByProject, pid, now),
         schema_names_count: this.schemaNamesByProject.get(pid),
         schema_names_limit: maxDistinctNames,
       }));

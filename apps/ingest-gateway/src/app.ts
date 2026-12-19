@@ -21,12 +21,13 @@ import {
   isMetricsAuthorized,
   runWithRequestContext,
   safeGunzipStreamWithLimit,
+  sanitizeDependenciesForProbe,
   updateRequestContext,
   type ProjectMetricsSignal,
   type StorageRuntime,
 } from '@prooftrace/storage';
 import { IngestMetrics } from './metrics.js';
-import { TokenBucketLimiter } from './rate-limit.js';
+import { HybridRateLimiter } from './rate-limit.js';
 import { extractGeoFromHeaders, parseUserAgent } from './ua.js';
 
 export interface IngestGatewayOptions {
@@ -108,7 +109,11 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
 
   const metrics = new IngestMetrics(storage.metrics);
   const logger = storage.logger.child('ingest-gateway');
-  const limiter = new TokenBucketLimiter();
+  const limiter = new HybridRateLimiter(storage.redisQueue, (err) => {
+    logger.warn('Redis distributed rate limiter failed; falling back to local token bucket', {
+      err,
+    });
+  });
 
   let draining = false;
 
@@ -259,12 +264,16 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         return c.json({ status: 'draining', ready: false }, 503);
       }
       const health = await storage.checkHealth();
+      const includeDetails =
+        process.env.NODE_ENV !== 'production' ||
+        (Boolean(process.env.METRICS_BEARER_TOKEN?.trim()) &&
+          isMetricsAuthorized((n) => c.req.header(n)));
       return c.json(
         {
           status: health.ok ? 'ready' : 'degraded',
           ready: health.ok,
           queue_mode: storage.queue.mode,
-          dependencies: health.dependencies,
+          dependencies: sanitizeDependenciesForProbe(health.dependencies, includeDetails),
           timestamp: new Date().toISOString(),
         },
         health.ok ? 200 : 503
@@ -386,19 +395,21 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
           '127.0.0.1';
         const maskedIp = maskIpAddress(rawIp);
 
-        const projectAllowed = limiter.consume(
-          `proj:${project.id}`,
-          envelope.events.length,
-          project.rate_limit_qps,
-          project.rate_limit_qps * 3
-        );
-        const sessionAllowed = limiter.consume(
-          `sess:${project.id}:${envelope.context.session_id}`,
-          envelope.events.length,
-          25,
-          100
-        );
-        const ipAllowed = limiter.consume(`ip:${maskedIp}`, 1, 50, 150);
+        const [projectAllowed, sessionAllowed, ipAllowed] = await Promise.all([
+          limiter.consume(
+            `proj:${project.id}`,
+            envelope.events.length,
+            project.rate_limit_qps,
+            project.rate_limit_qps * 3
+          ),
+          limiter.consume(
+            `sess:${project.id}:${envelope.context.session_id}`,
+            envelope.events.length,
+            25,
+            100
+          ),
+          limiter.consume(`ip:${maskedIp}`, 1, 50, 150),
+        ]);
 
         if (!projectAllowed || !sessionAllowed || !ipAllowed) {
           statusCode = 429;
@@ -680,9 +691,11 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
           c.req.header('x-real-ip') ||
           '127.0.0.1';
         const maskedIp = maskIpAddress(rawIp);
-        const sessionAllowed = limiter.consume(`replay:${project.id}:${meta.session_id}`, 1, 0.5, 25);
-        const projectReplayAllowed = limiter.consume(`replay_proj:${project.id}`, 1, 20, 100);
-        const ipReplayAllowed = limiter.consume(`replay_ip:${maskedIp}`, 1, 5, 30);
+        const [sessionAllowed, projectReplayAllowed, ipReplayAllowed] = await Promise.all([
+          limiter.consume(`replay:${project.id}:${meta.session_id}`, 1, 0.5, 25),
+          limiter.consume(`replay_proj:${project.id}`, 1, 20, 100),
+          limiter.consume(`replay_ip:${maskedIp}`, 1, 5, 30),
+        ]);
         if (!sessionAllowed || !projectReplayAllowed || !ipReplayAllowed) {
           statusCode = 429;
           const dim = !projectReplayAllowed ? 'project' : !sessionAllowed ? 'replay' : 'ip';
