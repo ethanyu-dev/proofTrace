@@ -325,6 +325,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     const visibility: ProjectVisibility = input.visibility ?? 'private';
     const prefix = environment === 'prod' ? 'pk_live_' : 'pk_test_';
     const apiKey = input.public_api_key ?? `${prefix}${crypto.randomBytes(12).toString('hex')}`;
+    const replayMode = input.replay_mode ?? 'sample';
+    const replaySampleRate =
+      input.replay_sample_rate ?? (replayMode === 'always' ? 1 : replayMode === 'off' ? 0 : 0.2);
     const res = await this.pool.query(
       `INSERT INTO projects (
         id, name, environment, visibility, owner_user_id, owner_name,
@@ -341,8 +344,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         input.owner_name ?? '',
         apiKey,
         input.allowed_origins ?? ['*'],
-        input.replay_mode ?? 'on_error',
-        input.replay_sample_rate ?? 0.2,
+        replayMode,
+        replaySampleRate,
         input.rate_limit_qps ?? 1000,
         input.retention_days ?? 180,
       ]
@@ -369,7 +372,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         patch.visibility ?? existing.visibility,
         patch.allowed_origins ?? existing.allowed_origins,
         patch.replay_mode ?? existing.replay_mode,
-        patch.replay_sample_rate ?? existing.replay_sample_rate,
+        patch.replay_sample_rate ??
+          (patch.replay_mode === 'always' ? 1 : existing.replay_sample_rate),
         patch.rate_limit_qps ?? existing.rate_limit_qps,
         patch.retention_days ?? existing.retention_days,
       ]

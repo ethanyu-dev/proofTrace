@@ -326,4 +326,52 @@ describe('@prooftrace/sdk-nextjs client (ProofTraceNextProvider)', () => {
     expect(hookEv?.path).toBe('/blog/[slug]');
     expect(hookEv?.props).toMatchObject({ framework: 'nextjs', source: 'blog' });
   });
+
+  it('forwards NEXT_PUBLIC_PROOFTRACE_REPLAY_SAMPLE_RATE and syncs remote project sampling config via proxy', async () => {
+    process.env.NEXT_PUBLIC_PROOFTRACE_API_KEY = 'pk_live_next_sample_002';
+    process.env.NEXT_PUBLIC_PROOFTRACE_PROXY_PATH = '/__pt';
+    process.env.NEXT_PUBLIC_PROOFTRACE_REPLAY_MODE = 'off';
+    process.env.NEXT_PUBLIC_PROOFTRACE_REPLAY_SAMPLE_RATE = '0.45';
+
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        requestedUrls.push(url);
+        if (url.endsWith('/__pt/v1/config')) {
+          return new Response(
+            JSON.stringify({
+              project_id: 'proj_next',
+              config: { replay_mode: 'always', replay_sample_rate: 1 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ accepted: 1 }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      })
+    );
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ProofTraceNextProvider,
+          { config: { lifecycle: { heartbeatIntervalMs: 0 } } },
+          React.createElement('div', null, 'next-app')
+        )
+      );
+    });
+
+    const tracker = getActiveProofTraceTracker()!;
+    expect(tracker.config.replay?.sampleRate).toBe(0.45);
+    await tracker.syncRemoteConfig();
+
+    expect(requestedUrls.some((u) => u.endsWith('/__pt/v1/config'))).toBe(true);
+    expect(tracker.getState().replay.mode).toBe('always');
+    expect(tracker.getState().replay.sampleRate).toBe(1);
+    expect(tracker.getState().replay.triggered).toBe(true);
+  });
 });

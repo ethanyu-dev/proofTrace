@@ -1056,6 +1056,114 @@
   grid-column: 1 / -1;
 }
 
+.v-replay-policy-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-gray-alpha-100);
+  box-shadow: inset 0 0 0 1px var(--ds-gray-alpha-200);
+}
+
+.v-replay-policy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.v-replay-policy-head label,
+.v-replay-policy-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ds-gray-1000);
+}
+
+.v-sample-rate-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.v-sample-slider {
+  flex: 1;
+  min-width: 120px;
+  accent-color: var(--ds-blue-700, #0070f3);
+  cursor: pointer;
+}
+
+.v-sample-slider:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.v-sample-input-wrap {
+  position: relative;
+  width: 96px;
+  flex-shrink: 0;
+}
+
+.v-sample-input-wrap .g-input {
+  padding-right: 24px;
+  text-align: right;
+}
+
+.v-sample-unit {
+  position: absolute;
+  right: 9px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 12px;
+  color: var(--ds-gray-900);
+  pointer-events: none;
+}
+
+.v-sample-presets {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.v-sample-preset-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ds-gray-alpha-200);
+  background: var(--ds-background-100);
+  color: var(--ds-gray-900);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.v-sample-preset-btn:hover:not(:disabled) {
+  border-color: var(--ds-gray-alpha-400);
+  color: var(--ds-gray-1000);
+}
+
+.v-sample-preset-btn.active {
+  background: var(--ds-blue-100);
+  border-color: var(--ds-blue-400, var(--ds-blue-300));
+  color: var(--ds-blue-900);
+  font-weight: 600;
+}
+
+.v-sample-preset-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.v-field-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ds-gray-900);
+}
+
 .v-textarea {
   height: auto;
   padding: 8px 10px;

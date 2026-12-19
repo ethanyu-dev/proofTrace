@@ -1,5 +1,34 @@
 import { gzipSync, strToU8 } from 'fflate';
-import type { BatchEnvelope, RawTelemetryEvent } from '@prooftrace/protocol';
+import type {
+  BatchEnvelope,
+  RawTelemetryEvent,
+  RemoteSdkConfig,
+  ReplayMode,
+} from '@prooftrace/protocol';
+
+const VALID_REPLAY_MODES = new Set<ReplayMode>(['off', 'sample', 'on_error', 'always']);
+
+function parseRemoteSdkConfig(payload: unknown): RemoteSdkConfig | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const raw = (payload as { config?: unknown }).config;
+  if (!raw || typeof raw !== 'object') return null;
+  const mode = (raw as { replay_mode?: unknown }).replay_mode;
+  const rawRate = (raw as { replay_sample_rate?: unknown }).replay_sample_rate;
+  if (typeof mode !== 'string' || !VALID_REPLAY_MODES.has(mode as ReplayMode)) return null;
+  if (
+    rawRate === undefined ||
+    rawRate === null ||
+    (typeof rawRate === 'string' && rawRate.trim() === '')
+  ) {
+    return null;
+  }
+  const rate = Number(rawRate);
+  if (!Number.isFinite(rate)) return null;
+  return {
+    replay_mode: mode as ReplayMode,
+    replay_sample_rate: Math.max(0, Math.min(1, rate)),
+  };
+}
 
 const IDB_NAME = 'prooftrace_offline_v1';
 const IDB_STORE = 'pending_batches';
@@ -13,6 +42,7 @@ export interface TransportConfig {
   flushIntervalMs: number;
   debug?: boolean;
   getEnvelopeBase: () => Omit<BatchEnvelope, 'events' | 'sent_at'>;
+  onRemoteConfig?: (config: RemoteSdkConfig) => void;
 }
 
 /**
@@ -261,6 +291,11 @@ export class EventTransport {
 
       if (res.ok || res.status === 202) {
         this.retryAttempts = 0;
+        if (this.config.onRemoteConfig && typeof res.json === 'function') {
+          const data = await res.json().catch(() => null);
+          const remoteCfg = parseRemoteSdkConfig(data);
+          if (remoteCfg) this.config.onRemoteConfig(remoteCfg);
+        }
         return true;
       }
       if (res.status >= 400 && res.status < 500 && res.status !== 429) {
@@ -303,9 +338,38 @@ export class EventTransport {
         body: gzipPayload as unknown as BodyInit,
         keepalive: gzipPayload.byteLength <= BEACON_MAX_BYTES,
       });
-      return res.ok || res.status === 202;
+      if (res.ok || res.status === 202) {
+        if (this.config.onRemoteConfig && typeof res.json === 'function') {
+          const data = await res.json().catch(() => null);
+          const remoteCfg = parseRemoteSdkConfig(data);
+          if (remoteCfg) this.config.onRemoteConfig(remoteCfg);
+        }
+        return true;
+      }
+      return false;
     } catch {
       return false;
+    }
+  }
+
+  async fetchRemoteConfig(): Promise<RemoteSdkConfig | null> {
+    const url = `${this.config.endpoint.replace(/\/+$/, '')}/v1/config`;
+    try {
+      const res = await this.nativeFetch(url, {
+        method: 'GET',
+        headers: {
+          'X-Api-Key': this.config.apiKey,
+        },
+      });
+      if (!res.ok || typeof res.json !== 'function') return null;
+      const data = await res.json().catch(() => null);
+      const remoteCfg = parseRemoteSdkConfig(data);
+      if (remoteCfg) {
+        this.config.onRemoteConfig?.(remoteCfg);
+      }
+      return remoteCfg;
+    } catch {
+      return null;
     }
   }
 }

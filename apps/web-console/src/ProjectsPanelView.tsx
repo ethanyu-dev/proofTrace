@@ -24,7 +24,13 @@ import type {
   ReplayMode,
 } from '@prooftrace/protocol';
 import { consoleApi } from './api';
-import { ENV_META, ENV_ORDER } from './projectMeta';
+import {
+  ENV_META,
+  ENV_ORDER,
+  formatReplaySummary,
+  percentToSampleRate,
+  SAMPLE_RATE_PRESETS,
+} from './projectMeta';
 import {
   buildProjectAgentPath,
   buildProjectAnalyticsPath,
@@ -40,13 +46,6 @@ interface ProjectsPanelViewProps {
   projectsLoaded: boolean;
   onProjectsChanged: () => Promise<void>;
 }
-
-const REPLAY_MODE_LABEL: Record<ReplayMode, string> = {
-  on_error: '报错回溯',
-  always: '全量录制',
-  sample: '按比例采样',
-  off: '已关闭',
-};
 
 function parseOrigins(raw: string): string[] {
   const list = raw
@@ -74,7 +73,8 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
   const [newEnv, setNewEnv] = useState<ProjectEnvironment>('test');
   const [newVis, setNewVis] = useState<ProjectVisibility>('private');
   const [newOrigins, setNewOrigins] = useState('*');
-  const [newReplay, setNewReplay] = useState<ReplayMode>('on_error');
+  const [newReplay, setNewReplay] = useState<ReplayMode>('sample');
+  const [newSamplePct, setNewSamplePct] = useState(20);
   const [newRetention, setNewRetention] = useState(90);
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState('');
@@ -138,11 +138,26 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
     }, 1500);
   };
 
+  const handleNewReplayChange = (nextMode: ReplayMode) => {
+    setNewReplay(nextMode);
+    if (nextMode === 'always') {
+      setNewSamplePct(100);
+    } else if (nextMode === 'sample' && newSamplePct <= 0) {
+      setNewSamplePct(20);
+    }
+  };
+
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
     setCreating(true);
     setFormError('');
+    const effectiveSampleRate =
+      newReplay === 'always'
+        ? 1
+        : newReplay === 'off'
+          ? 0
+          : percentToSampleRate(newSamplePct);
     try {
       const { project } = await consoleApi.createProject({
         name: newName.trim(),
@@ -150,10 +165,13 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
         visibility: newVis,
         allowed_origins: parseOrigins(newOrigins),
         replay_mode: newReplay,
+        replay_sample_rate: effectiveSampleRate,
         retention_days: newRetention,
       });
       setNewName('');
       setNewOrigins('*');
+      setNewReplay('sample');
+      setNewSamplePct(20);
       setCreateOpen(false);
       setCreatedProject(project);
       await onProjectsChanged();
@@ -426,7 +444,7 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
                     <div className="v-project-meta-row">
                       <span className="v-project-meta-label">配置摘要</span>
                       <span className="v-project-meta-summary">
-                        <span>录屏：{REPLAY_MODE_LABEL[project.replay_mode]}</span>
+                        <span>录屏：{formatReplaySummary(project.replay_mode, project.replay_sample_rate)}</span>
                         <span className="v-meta-sep">·</span>
                         <span className="tabular-nums">留存 {project.retention_days} 天</span>
                       </span>
@@ -562,16 +580,16 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
                 </div>
 
                 <div className="v-form-field">
-                  <label htmlFor="new-project-replay">录屏策略 (rrweb)</label>
+                  <label htmlFor="new-project-replay">录屏采集策略 (rrweb)</label>
                   <select
                     id="new-project-replay"
                     className="g-select"
                     value={newReplay}
-                    onChange={(e) => setNewReplay(e.target.value as ReplayMode)}
+                    onChange={(e) => handleNewReplayChange(e.target.value as ReplayMode)}
                   >
-                    <option value="on_error">on_error（报错回溯 60s · 推荐生产）</option>
-                    <option value="always">always（全量录制 · 推荐测试）</option>
-                    <option value="sample">sample（按比例采样）</option>
+                    <option value="always">always（全量采样 · 100% 录制）</option>
+                    <option value="sample">sample（按比例采样 · 自定义比例）</option>
+                    <option value="on_error">on_error（仅异常触发 · 报错回溯 60s）</option>
                     <option value="off">off（关闭录屏）</option>
                   </select>
                 </div>
@@ -587,6 +605,88 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
                     value={newRetention}
                     onChange={(e) => setNewRetention(Number(e.target.value) || 90)}
                   />
+                </div>
+
+                <div className="v-form-field v-form-field-full">
+                  <div className="v-replay-policy-box">
+                    <div className="v-replay-policy-head">
+                      {newReplay === 'sample' ? (
+                        <label htmlFor="new-project-sample-rate">会话录屏采样比例</label>
+                      ) : (
+                        <span className="v-replay-policy-title">会话录屏采样比例</span>
+                      )}
+                      <span className="g-badge g-badge-blue geist-mono">
+                        {newReplay === 'always'
+                          ? '100% 全量'
+                          : newReplay === 'sample'
+                            ? `${newSamplePct}% 按比例`
+                            : newReplay === 'on_error'
+                              ? '仅异常触发'
+                              : '已关闭'}
+                      </span>
+                    </div>
+
+                    {newReplay === 'sample' && (
+                      <div className="v-sample-rate-row">
+                        <input
+                          type="range"
+                          aria-label="新建项目采样比例滑块"
+                          className="v-sample-slider"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={Math.max(0, Math.min(100, newSamplePct))}
+                          onChange={(e) => setNewSamplePct(Number(e.target.value))}
+                        />
+                        <div className="v-sample-input-wrap">
+                          <input
+                            id="new-project-sample-rate"
+                            type="number"
+                            className="g-input geist-mono"
+                            min={0}
+                            max={100}
+                            step={0.1}
+                            value={newSamplePct}
+                            onChange={(e) => {
+                              const raw = Number(e.target.value);
+                              setNewSamplePct(
+                                Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 0
+                              );
+                            }}
+                          />
+                          <span className="v-sample-unit geist-mono">%</span>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="v-sample-presets" role="group" aria-label="新建项目快捷采样比例">
+                      {SAMPLE_RATE_PRESETS.map((pct) => {
+                        const isActive =
+                          pct === 100
+                            ? newReplay === 'always' ||
+                              (newReplay === 'sample' && newSamplePct === 100)
+                            : newReplay === 'sample' && newSamplePct === pct;
+                        return (
+                          <button
+                            key={pct}
+                            type="button"
+                            className={`v-sample-preset-btn geist-mono ${isActive ? 'active' : ''}`}
+                            onClick={() => {
+                              if (pct >= 100) {
+                                setNewReplay('always');
+                                setNewSamplePct(100);
+                              } else {
+                                setNewReplay('sample');
+                                setNewSamplePct(pct);
+                              }
+                            }}
+                          >
+                            {pct === 100 ? '100% 全采样' : `${pct}%`}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
 
                 <div className="v-form-field v-form-field-full">

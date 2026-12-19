@@ -254,7 +254,22 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
     selectedProject && !isMaskedKey ? selectedProject.public_api_key : 'pk_live_YOUR_PROJECT_API_KEY';
   const snippetProjectId = selectedProject?.id ?? 'proj_your_project_id';
   const snippetRelease = `${slugifyReleaseName(selectedProject?.name ?? 'my-web-app')}@1.0.0`;
-  const snippetReplayMode: ReplayMode = selectedProject?.replay_mode ?? 'on_error';
+  const snippetReplayMode: ReplayMode = selectedProject?.replay_mode ?? 'sample';
+  const snippetReplaySampleRate = selectedProject?.replay_sample_rate ?? 0.2;
+  const htmlSampleRateLine =
+    snippetReplayMode === 'sample' ? `\n      sampleRate: ${snippetReplaySampleRate},` : '';
+  const reactSampleRateLine =
+    snippetReplayMode === 'sample'
+      ? `\n          sampleRate: Number(import.meta.env.VITE_PROOFTRACE_REPLAY_SAMPLE_RATE ?? ${snippetReplaySampleRate}),`
+      : '';
+  const reactEnvSampleLine =
+    snippetReplayMode === 'sample'
+      ? `\nVITE_PROOFTRACE_REPLAY_SAMPLE_RATE=${snippetReplaySampleRate}`
+      : '';
+  const nextEnvSampleLine =
+    snippetReplayMode === 'sample'
+      ? `\nNEXT_PUBLIC_PROOFTRACE_REPLAY_SAMPLE_RATE=${snippetReplaySampleRate}`
+      : '';
 
   // ==================== Code Snippets ====================
   const htmlEsmSnippet = `<!-- 建议放在 <head> 底部或 </body> 前；无需 Vite / Webpack 等构建工具 -->
@@ -275,7 +290,8 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
       slowThresholdMs: 2_000,
     },
     replay: {
-      mode: '${snippetReplayMode}', // 'on_error' | 'always' | 'sample' | 'off'
+      // 默认自动从控制台「项目设置」同步最新的录屏模式与采样比例
+      mode: '${snippetReplayMode}', // 'always' | 'sample' | 'on_error' | 'off'${htmlSampleRateLine}
       bufferWindowMs: 60_000,
       maskAllInputs: true,
     },
@@ -388,7 +404,7 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
   const reactEnvSnippet = `# .env.production (public_api_key 为公开上报密钥，靠 allowed_origins 与限流保护)
 VITE_PROOFTRACE_API_KEY=${snippetApiKey}
 VITE_PROOFTRACE_ENDPOINT=${ingestEndpoint}
-VITE_PROOFTRACE_REPLAY_MODE=${snippetReplayMode}`;
+VITE_PROOFTRACE_REPLAY_MODE=${snippetReplayMode}${reactEnvSampleLine}`;
 
   const reactProviderSnippet = `// src/App.tsx — 使用 @prooftrace/sdk-react 单点包裹（内置 StrictMode/HMR 防重、登录态同步与 data-pt-event 委托）
 import React from 'react';
@@ -440,8 +456,8 @@ export function App() {
           ignoreUrls: ['/health'],
         },
         replay: {
-          enabled: replayMode !== 'off',
-          mode: replayMode,
+          // SDK 默认会自动从项目设置同步最新的 replay_mode 与 sampleRate
+          mode: replayMode,${reactSampleRateLine}
           bufferWindowMs: 60_000,
           postTriggerMs: 30_000,
           triggerEvents: ['payment_failed', 'submit_order_failed'],
@@ -551,7 +567,7 @@ getActiveProofTraceTracker()?.trackApiAction({
   const nextjsEnvSnippet = `# .env.production
 # 浏览器端公开上报 Key（靠 allowed_origins 与限流保护）
 NEXT_PUBLIC_PROOFTRACE_API_KEY=${snippetApiKey}
-NEXT_PUBLIC_PROOFTRACE_REPLAY_MODE=${snippetReplayMode}
+NEXT_PUBLIC_PROOFTRACE_REPLAY_MODE=${snippetReplayMode}${nextEnvSampleLine}
 
 # withProofTrace 同源代理目标地址 & 服务端上报地址（无需暴露给前端或可与上面一致）
 PROOFTRACE_INGEST_ENDPOINT=${ingestEndpoint}

@@ -42,6 +42,7 @@ export type {
   BehaviorTracker,
   ModuleResolution,
   RawTelemetryEvent,
+  RemoteSdkConfig,
   ReplayMode,
   TrackerConfig,
   TrackerStateSnapshot,

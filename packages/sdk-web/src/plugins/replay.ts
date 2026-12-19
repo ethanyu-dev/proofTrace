@@ -82,7 +82,7 @@ export class ReplayPlugin implements TrackerPlugin {
   readonly name = 'replay';
   private kernel!: TrackerKernel;
   private mode: ReplayMode;
-  private readonly sampleRate: number;
+  private sampleRate: number;
   private readonly chunkIntervalMs: number;
   private readonly checkoutEveryNms: number;
   private readonly bufferWindowMs: number;
@@ -132,7 +132,7 @@ export class ReplayPlugin implements TrackerPlugin {
 
   constructor(config: ReplayPluginConfig = {}, recorderFn?: RrwebRecordFn) {
     this.mode = config.mode ?? 'on_error';
-    this.sampleRate = config.sampleRate ?? 0.2;
+    this.sampleRate = this.clampSampleRate(config.sampleRate ?? 0.2);
     this.chunkIntervalMs = config.chunkIntervalMs ?? 8_000;
     this.checkoutEveryNms = config.checkoutEveryNms ?? 60_000;
     this.bufferWindowMs = config.bufferWindowMs ?? 60_000;
@@ -161,9 +161,77 @@ export class ReplayPlugin implements TrackerPlugin {
     this.startMode();
   }
 
-  setMode(newMode: ReplayMode): void {
+  private clampSampleRate(rate: number): number {
+    if (!Number.isFinite(rate)) return 0.2;
+    return Math.max(0, Math.min(1, rate));
+  }
+
+  private isSessionSampled(rate: number): boolean {
+    if (rate >= 1) return true;
+    if (rate <= 0) return false;
+    return hashSessionToUnit(this.kernel.getSessionId()) < rate;
+  }
+
+  private getEffectiveSampleRate(): number {
+    if (this.mode === 'always') return 1;
+    if (this.mode === 'off') return 0;
+    return this.sampleRate;
+  }
+
+  setMode(newMode: ReplayMode, newSampleRate?: number): void {
+    this.setConfig({ mode: newMode, sampleRate: newSampleRate });
+  }
+
+  setConfig(next: { mode?: ReplayMode; sampleRate?: number }): void {
+    const nextMode = next.mode ?? this.mode;
+    const nextSampleRate =
+      next.sampleRate !== undefined
+        ? this.clampSampleRate(next.sampleRate)
+        : nextMode === 'always'
+          ? 1
+          : this.sampleRate;
+
+    if (!this.kernel) {
+      this.mode = nextMode;
+      this.sampleRate = nextSampleRate;
+      return;
+    }
+
+    // No-op when effective recording state does not change (safe for repeated remote-config syncs)
+    if (nextMode === this.mode) {
+      if (nextMode !== 'sample') {
+        if (nextSampleRate !== this.sampleRate) {
+          this.sampleRate = nextSampleRate;
+          this.publishStatus();
+        }
+        return;
+      }
+      if (nextSampleRate === this.sampleRate) {
+        return;
+      }
+      const wasSampled = this.isUploadingActive && Boolean(this.stopRecording);
+      const willBeSampled = this.isSessionSampled(nextSampleRate);
+      this.sampleRate = nextSampleRate;
+      if (wasSampled === willBeSampled) {
+        this.publishStatus();
+        return;
+      }
+    } else if (
+      this.isUploadingActive &&
+      Boolean(this.stopRecording) &&
+      ((this.mode === 'always' && nextMode === 'sample' && this.isSessionSampled(nextSampleRate)) ||
+        (this.mode === 'sample' && nextMode === 'always'))
+    ) {
+      // Transitioning between continuous streaming states without dropping active capture
+      this.mode = nextMode;
+      this.sampleRate = nextMode === 'always' ? 1 : nextSampleRate;
+      this.publishStatus();
+      return;
+    }
+
     this.teardown();
-    this.mode = newMode;
+    this.mode = nextMode;
+    this.sampleRate = nextSampleRate;
     this.ringBuffer = [];
     this.currentEvents = [];
     this.currentHasFullSnapshot = false;
@@ -223,7 +291,7 @@ export class ReplayPlugin implements TrackerPlugin {
     }
 
     if (this.mode === 'sample') {
-      const sampled = hashSessionToUnit(this.kernel.getSessionId()) <= this.sampleRate;
+      const sampled = this.isSessionSampled(this.sampleRate);
       if (!sampled) {
         this.isUploadingActive = false;
         this.publishStatus();
@@ -689,14 +757,18 @@ export class ReplayPlugin implements TrackerPlugin {
     this.currentHasFullSnapshot = false;
     this.triggered = false;
     this.triggerActiveUntilTs = 0;
-    // Restart rrweb so the new session immediately gets a fresh FullSnapshot (chunk 0)
-    const currentMode = this.mode;
-    this.setMode(currentMode);
+    this.manualPaused = false;
+    this.autoPaused = false;
+    this.envMarkerEmitted = false;
+    // Restart rrweb so the new session immediately re-evaluates sampling & gets a fresh FullSnapshot (chunk 0)
+    this.teardown();
+    this.startMode();
   }
 
   private publishStatus(): void {
     this.kernel?.setReplayStatus({
       mode: this.mode,
+      sampleRate: this.getEffectiveSampleRate(),
       active: Boolean(this.stopRecording) && !this.isPaused(),
       triggered: this.triggered || this.isUploadingActive,
       bufferedChunks: this.ringBuffer.length + (this.currentEvents.length > 0 ? 1 : 0),

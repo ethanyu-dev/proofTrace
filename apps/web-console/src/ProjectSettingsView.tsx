@@ -27,7 +27,12 @@ import type {
 } from '@prooftrace/protocol';
 import { consoleApi } from './api';
 import { HighlightedCode } from './codeHighlight';
-import { ENV_META } from './projectMeta';
+import {
+  ENV_META,
+  percentToSampleRate,
+  SAMPLE_RATE_PRESETS,
+  sampleRateToPercent,
+} from './projectMeta';
 import { ROUTES } from './routes';
 
 type SettingsSection = 'general' | 'sdk' | 'members' | 'danger';
@@ -87,6 +92,9 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
   const [editVis, setEditVis] = useState<ProjectVisibility>(project.visibility);
   const [editOrigins, setEditOrigins] = useState(project.allowed_origins.join('\n'));
   const [editReplay, setEditReplay] = useState<ReplayMode>(project.replay_mode);
+  const [editSamplePct, setEditSamplePct] = useState<number>(() =>
+    project.replay_mode === 'always' ? 100 : sampleRateToPercent(project.replay_sample_rate)
+  );
   const [editRetention, setEditRetention] = useState(project.retention_days);
   const [saving, setSaving] = useState(false);
 
@@ -116,6 +124,9 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
     setEditVis(project.visibility);
     setEditOrigins(project.allowed_origins.join('\n'));
     setEditReplay(project.replay_mode);
+    setEditSamplePct(
+      project.replay_mode === 'always' ? 100 : sampleRateToPercent(project.replay_sample_rate)
+    );
     setEditRetention(project.retention_days);
     setFreshInviteUrl('');
     setNotice(null);
@@ -158,11 +169,37 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
     }
   }, [activeSection, loadDir]);
 
+  const handleReplayModeChange = (nextMode: ReplayMode) => {
+    setEditReplay(nextMode);
+    if (nextMode === 'always') {
+      setEditSamplePct(100);
+    } else if (nextMode === 'sample' && editSamplePct <= 0) {
+      setEditSamplePct(20);
+    }
+  };
+
+  const handleSelectSamplePreset = (pct: number) => {
+    if (!canEdit) return;
+    if (pct >= 100) {
+      setEditReplay('always');
+      setEditSamplePct(100);
+    } else {
+      setEditReplay('sample');
+      setEditSamplePct(pct);
+    }
+  };
+
   const handleUpdateProject = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canEdit) return;
     setSaving(true);
     setNotice(null);
+    const effectiveSampleRate =
+      editReplay === 'always'
+        ? 1
+        : editReplay === 'off'
+          ? 0
+          : percentToSampleRate(editSamplePct);
     try {
       await consoleApi.updateProject(project.id, {
         name: editName.trim(),
@@ -170,10 +207,14 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
         visibility: editVis,
         allowed_origins: parseOrigins(editOrigins),
         replay_mode: editReplay,
+        replay_sample_rate: effectiveSampleRate,
         retention_days: editRetention,
       });
       await onProjectsChanged();
-      setNotice({ kind: 'ok', text: '项目配置已保存并立即生效。' });
+      setNotice({
+        kind: 'ok',
+        text: '项目配置已保存并立即生效，接入的 SDK 将自动同步最新录屏采样策略。',
+      });
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : '保存失败' });
     } finally {
@@ -257,6 +298,11 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
 
   const isMaskedKey = project.public_api_key.includes('••••');
 
+  const replaySampleLine =
+    project.replay_mode === 'sample'
+      ? `\n    sampleRate: ${project.replay_sample_rate},`
+      : '';
+
   const sdkSnippet = `import { createTracker } from '@prooftrace/sdk-web';
 
 export const tracker = createTracker({
@@ -267,8 +313,9 @@ export const tracker = createTracker({
     heartbeatIntervalMs: 30_000,
     idleTimeoutMs: 60_000,
   },
+  // SDK 默认会自动从项目设置同步最新的 replay_mode 与 sampleRate
   replay: {
-    mode: '${project.replay_mode}',
+    mode: '${project.replay_mode}',${replaySampleLine}
     maskAllInputs: true,
   },
 });`;
@@ -425,17 +472,17 @@ export const tracker = createTracker({
                       </select>
                     </div>
                     <div className="v-form-field">
-                      <label htmlFor="edit-project-replay">录屏模式</label>
+                      <label htmlFor="edit-project-replay">录屏采集策略</label>
                       <select
                         id="edit-project-replay"
                         className="g-select"
                         value={editReplay}
                         disabled={!canEdit}
-                        onChange={(e) => setEditReplay(e.target.value as ReplayMode)}
+                        onChange={(e) => handleReplayModeChange(e.target.value as ReplayMode)}
                       >
-                        <option value="on_error">on_error（报错回溯）</option>
-                        <option value="always">always（全量录制）</option>
-                        <option value="sample">sample（按比例采样）</option>
+                        <option value="always">always（全量采样 · 100% 录制）</option>
+                        <option value="sample">sample（按比例采样 · 自定义比例）</option>
+                        <option value="on_error">on_error（仅异常触发 · 报错回溯 60s）</option>
                         <option value="off">off（关闭录屏）</option>
                       </select>
                     </div>
@@ -451,6 +498,93 @@ export const tracker = createTracker({
                         value={editRetention}
                         onChange={(e) => setEditRetention(Number(e.target.value) || 90)}
                       />
+                    </div>
+                    <div className="v-form-field v-form-field-full">
+                      <div className="v-replay-policy-box" data-testid="replay-sample-rate-panel">
+                        <div className="v-replay-policy-head">
+                          {editReplay === 'sample' ? (
+                            <label htmlFor="edit-project-sample-rate">会话录屏采样比例</label>
+                          ) : (
+                            <span className="v-replay-policy-title">会话录屏采样比例</span>
+                          )}
+                          <span className="g-badge g-badge-blue geist-mono">
+                            {editReplay === 'always'
+                              ? '100% 全量'
+                              : editReplay === 'sample'
+                                ? `${editSamplePct}% 按比例`
+                                : editReplay === 'on_error'
+                                  ? '仅异常触发'
+                                  : '已关闭'}
+                          </span>
+                        </div>
+
+                        {editReplay === 'sample' && (
+                          <div className="v-sample-rate-row">
+                            <input
+                              type="range"
+                              aria-label="采样比例滑块"
+                              className="v-sample-slider"
+                              min={0}
+                              max={100}
+                              step={1}
+                              disabled={!canEdit}
+                              value={Math.max(0, Math.min(100, editSamplePct))}
+                              onChange={(e) => setEditSamplePct(Number(e.target.value))}
+                            />
+                            <div className="v-sample-input-wrap">
+                              <input
+                                id="edit-project-sample-rate"
+                                type="number"
+                                className="g-input geist-mono"
+                                min={0}
+                                max={100}
+                                step={0.1}
+                                disabled={!canEdit}
+                                value={editSamplePct}
+                                onChange={(e) => {
+                                  const raw = Number(e.target.value);
+                                  setEditSamplePct(
+                                    Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 0
+                                  );
+                                }}
+                              />
+                              <span className="v-sample-unit geist-mono">%</span>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="v-sample-presets" role="group" aria-label="快捷采样比例">
+                          {SAMPLE_RATE_PRESETS.map((pct) => {
+                            const isActive =
+                              pct === 100
+                                ? editReplay === 'always' ||
+                                  (editReplay === 'sample' && editSamplePct === 100)
+                                : editReplay === 'sample' && editSamplePct === pct;
+                            return (
+                              <button
+                                key={pct}
+                                type="button"
+                                className={`v-sample-preset-btn geist-mono ${isActive ? 'active' : ''}`}
+                                disabled={!canEdit}
+                                onClick={() => handleSelectSamplePreset(pct)}
+                              >
+                                {pct === 100 ? '100% 全采样' : `${pct}%`}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <p className="v-field-hint">
+                          {editReplay === 'always' &&
+                            '所有会话 100% 全量采集录屏，不依赖报错触发；保存后前端 SDK 将自动同步生效。'}
+                          {editReplay === 'sample' &&
+                            `按 session_id 稳定哈希抽样采集 ${editSamplePct}% 的完整会话（无论是否报错）；保存后前端 SDK 将自动同步生效。`}
+                          {editReplay === 'on_error' &&
+                            '仅当发生 JS 报错、API 异常或命中自定义 triggerEvents 时回溯上传 60 秒；点击上方比例按钮可一键改为按比例或全量采样。'}
+                          {editReplay === 'off' &&
+                            '已关闭会话录屏，仅采集埋点与性能事件；点击上方比例按钮或切换策略即可重新开启。'}
+                        </p>
+                      </div>
                     </div>
                     <div className="v-form-field v-form-field-full">
                       <label htmlFor="edit-project-origins">
