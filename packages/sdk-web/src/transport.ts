@@ -24,10 +24,29 @@ function parseRemoteSdkConfig(payload: unknown): RemoteSdkConfig | null {
   }
   const rate = Number(rawRate);
   if (!Number.isFinite(rate)) return null;
-  return {
+  const result: RemoteSdkConfig = {
     replay_mode: mode as ReplayMode,
     replay_sample_rate: Math.max(0, Math.min(1, rate)),
   };
+  const rawNetSample = (raw as { network_health_sample_rate?: unknown }).network_health_sample_rate;
+  if (typeof rawNetSample === 'number' && Number.isFinite(rawNetSample)) {
+    result.network_health_sample_rate = Math.max(0, Math.min(1, rawNetSample));
+  }
+  const rawTriggerFrust = (raw as { replay_trigger_on_frustration?: unknown }).replay_trigger_on_frustration;
+  if (typeof rawTriggerFrust === 'boolean') {
+    result.replay_trigger_on_frustration = rawTriggerFrust;
+  }
+  const rawVitalsSample = (raw as { vitals_sample_rate?: unknown }).vitals_sample_rate;
+  if (typeof rawVitalsSample === 'number' && Number.isFinite(rawVitalsSample)) {
+    result.vitals_sample_rate = Math.max(0, Math.min(1, rawVitalsSample));
+  }
+  const rawIgnore = (raw as { error_ignore_patterns?: unknown }).error_ignore_patterns;
+  if (Array.isArray(rawIgnore)) {
+    result.error_ignore_patterns = rawIgnore
+      .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      .slice(0, 50);
+  }
+  return result;
 }
 
 const IDB_NAME = 'prooftrace_offline_v1';

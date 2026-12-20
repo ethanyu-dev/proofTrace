@@ -20,6 +20,7 @@ import {
   buildProjectJourneyPath,
   buildProjectSessionDetailPath,
   buildProjectSessionsPath,
+  buildProjectStabilityIssueDetailPath,
   type SessionRouteState,
 } from './routes';
 import {
@@ -812,9 +813,28 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
                         color: 'var(--ds-red-900)',
                         marginTop: 5,
                         paddingLeft: 13,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        flexWrap: 'wrap',
                       }}
                     >
-                      {ev.error_message}
+                      <span>{ev.error_message}</span>
+                      {ev.error_fingerprint && (
+                        <button
+                          type="button"
+                          className="g-btn g-btn-sm g-btn-ghost"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            navigate(
+                              buildProjectStabilityIssueDetailPath(projectId, ev.error_fingerprint)
+                            );
+                          }}
+                        >
+                          查看 Issue 详情
+                        </button>
+                      )}
                     </div>
                   )}
 

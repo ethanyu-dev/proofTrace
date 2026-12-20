@@ -1,4 +1,4 @@
-import { sanitizeUrl, truncateString } from '@prooftrace/protocol';
+import { normalizeApiRoute, sanitizeUrl, truncateString } from '@prooftrace/protocol';
 import type {
   JsonErrorInspectionResult,
   NetworkPluginConfig,
@@ -25,13 +25,19 @@ export class NetworkPlugin implements TrackerPlugin {
   private kernel!: TrackerKernel;
   private readonly slowThresholdMs: number;
   private readonly captureAll: boolean;
+  private readonly localHealthSampleRate?: number;
+  private remoteHealthSampleRate?: number;
+  private readonly normalizeEndpoint?: NetworkPluginConfig['normalizeEndpoint'];
   private readonly captureMutations: boolean;
   private readonly inspectJsonError?: NetworkPluginConfig['inspectJsonError'];
   private readonly ignoreUrls: Array<string | RegExp>;
 
   private origFetch: typeof window.fetch | null = null;
+  private patchedFetch: typeof window.fetch | null = null;
   private origXhrOpen: typeof XMLHttpRequest.prototype.open | null = null;
+  private patchedXhrOpen: typeof XMLHttpRequest.prototype.open | null = null;
   private origXhrSend: typeof XMLHttpRequest.prototype.send | null = null;
+  private patchedXhrSend: typeof XMLHttpRequest.prototype.send | null = null;
   private readonly pendingInspections = new Set<Promise<void>>();
 
   private trackInspection(task: Promise<void>): void {
@@ -52,9 +58,26 @@ export class NetworkPlugin implements TrackerPlugin {
   constructor(config: NetworkPluginConfig = {}) {
     this.slowThresholdMs = config.slowThresholdMs ?? 2_000;
     this.captureAll = config.captureAll ?? false;
+    this.localHealthSampleRate =
+      typeof config.healthSampleRate === 'number' && Number.isFinite(config.healthSampleRate)
+        ? Math.min(1, Math.max(0, config.healthSampleRate))
+        : undefined;
+    this.normalizeEndpoint = config.normalizeEndpoint;
     this.captureMutations = config.captureMutations ?? false;
     this.inspectJsonError = config.inspectJsonError;
     this.ignoreUrls = config.ignoreUrls ?? [];
+  }
+
+  setRemoteHealthSampleRate(rate?: number): void {
+    if (typeof rate === 'number' && Number.isFinite(rate)) {
+      this.remoteHealthSampleRate = Math.min(1, Math.max(0, rate));
+    }
+  }
+
+  private getEffectiveHealthSampleRate(): number {
+    if (this.localHealthSampleRate !== undefined) return this.localHealthSampleRate;
+    if (this.remoteHealthSampleRate !== undefined) return this.remoteHealthSampleRate;
+    return this.captureAll ? 1 : 0;
   }
 
   setup(kernel: TrackerKernel): void {
@@ -75,7 +98,8 @@ export class NetworkPlugin implements TrackerPlugin {
         const ingestPrefix = ingestUrl.pathname.replace(/\/+$/, '');
         const isTelemetryPath =
           resolved.pathname === `${ingestPrefix}/v1/e` ||
-          resolved.pathname === `${ingestPrefix}/v1/r`;
+          resolved.pathname === `${ingestPrefix}/v1/r` ||
+          resolved.pathname === `${ingestPrefix}/v1/config`;
         if (isTelemetryPath) return true;
         // If ingest is hosted on a dedicated separate origin, ignore all requests to it
         if (ingestUrl.origin !== window.location.origin) return true;
@@ -100,7 +124,7 @@ export class NetworkPlugin implements TrackerPlugin {
     this.origFetch = window.fetch.bind(window);
     const origFetch = this.origFetch;
 
-    window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const wrappedFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const rawUrl =
         typeof input === 'string'
           ? input
@@ -246,6 +270,8 @@ export class NetworkPlugin implements TrackerPlugin {
         throw err;
       }
     };
+    this.patchedFetch = wrappedFetch;
+    window.fetch = wrappedFetch;
   }
 
   private patchXhr(): void {
@@ -260,7 +286,7 @@ export class NetworkPlugin implements TrackerPlugin {
       __pt_meta?: { method: string; url: string; startTs: number };
     }
 
-    XMLHttpRequest.prototype.open = function (
+    const wrappedOpen = function (
       this: TrackedXhr,
       method: string,
       url: string | URL,
@@ -273,8 +299,10 @@ export class NetworkPlugin implements TrackerPlugin {
       };
       return (origOpen as (...args: unknown[]) => void).call(this, method, url, ...rest);
     };
+    this.patchedXhrOpen = wrappedOpen as typeof XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = this.patchedXhrOpen;
 
-    XMLHttpRequest.prototype.send = function (
+    const wrappedSend = function (
       this: TrackedXhr,
       body?: Document | XMLHttpRequestBodyInit | null
     ) {
@@ -356,6 +384,8 @@ export class NetworkPlugin implements TrackerPlugin {
       }
       return origSend.call(this, body);
     };
+    this.patchedXhrSend = wrappedSend;
+    XMLHttpRequest.prototype.send = wrappedSend;
   }
 
   private recordRequest(info: {
@@ -375,6 +405,23 @@ export class NetworkPlugin implements TrackerPlugin {
       }
     })();
     const { url: cleanApiUrl, path: apiPath } = sanitizeUrl(absoluteUrl);
+    const defaultRoute = normalizeApiRoute(apiPath);
+    let apiRoute = defaultRoute;
+    if (this.normalizeEndpoint) {
+      try {
+        const customRoute = this.normalizeEndpoint({
+          method: info.method,
+          url: cleanApiUrl,
+          path: apiPath,
+          defaultRoute,
+        });
+        if (typeof customRoute === 'string' && customRoute.trim()) {
+          apiRoute = truncateString(customRoute.trim(), 256);
+        }
+      } catch {
+        apiRoute = defaultRoute;
+      }
+    }
     const { url: pageUrl, path: rawPagePath } = sanitizeUrl(window.location.href);
     const pagePath = this.kernel.getCurrentModuleContext()?.normalized_path || rawPagePath;
 
@@ -386,7 +433,7 @@ export class NetworkPlugin implements TrackerPlugin {
     this.kernel.addBreadcrumb({
       category: 'network',
       message: `${info.method} ${apiPath} -> ${info.status}${isBizError ? ` (biz_err:${info.jsonBizError?.code ?? 'err'})` : ''} (${info.durationMs}ms)`,
-      data: { status: info.status, traceId: info.traceId },
+      data: { status: info.status, traceId: info.traceId, apiRoute },
     });
 
     // Emit structured $api_action for mutations (when enabled) or HTTP-200 business errors
@@ -411,6 +458,7 @@ export class NetworkPlugin implements TrackerPlugin {
           method: info.method,
           api_url: cleanApiUrl,
           api_path: apiPath,
+          api_route: apiRoute,
           is_mutation: isMutation,
           biz_success: bizSuccess,
           category: isMutation ? 'write' : 'read',
@@ -427,17 +475,36 @@ export class NetworkPlugin implements TrackerPlugin {
       });
     }
 
-    if (!isHttpError && !isSlow && !this.captureAll) {
-      return;
+    // Decide whether to emit a `$network` telemetry event for API Health aggregation:
+    // - HTTP errors, HTTP-200 business errors, and slow requests are ALWAYS captured (`sample_weight = 1`).
+    // - Healthy fast requests are captured according to `healthSampleRate` / `captureAll` with inverse-probability `sample_weight`.
+    let sampleWeight = 1;
+    if (!isHttpError && !isBizError && !isSlow) {
+      const rate = this.getEffectiveHealthSampleRate();
+      if (rate <= 0) {
+        return;
+      }
+      if (rate < 1 && Math.random() >= rate) {
+        return;
+      }
+      sampleWeight = rate < 1 ? Number((1 / rate).toFixed(4)) : 1;
     }
 
-    const eventName = isHttpError ? '$api_error' : isSlow ? '$api_slow' : '$api_request';
+    const eventName = isHttpError
+      ? '$api_error'
+      : isBizError
+        ? '$api_biz_error'
+        : isSlow
+          ? '$api_slow'
+          : '$api_request';
     const fingerprint = (
       isHttpError
-        ? `net_${info.method}_${info.status}_${apiPath}`
-        : isSlow
-          ? `net_slow_${info.method}_${apiPath}`
-          : `net_ok_${info.method}_${apiPath}`
+        ? `net_${info.method}_${info.status}_${apiRoute}`
+        : isBizError
+          ? `net_biz_${info.method}_${String(info.jsonBizError?.code ?? 'err')}_${apiRoute}`
+          : isSlow
+            ? `net_slow_${info.method}_${apiRoute}`
+            : `net_ok_${info.method}_${apiRoute}`
     ).slice(0, 128);
 
     this.kernel.enqueueEvent({
@@ -450,17 +517,32 @@ export class NetworkPlugin implements TrackerPlugin {
       trace_id: info.traceId,
       error_fingerprint: fingerprint,
       error_message: isHttpError
-        ? `${info.method} ${apiPath} failed (${info.status})`
-        : isSlow
-          ? `${info.method} ${apiPath} slow (${info.durationMs}ms)`
-          : `${info.method} ${apiPath} (${info.status}, ${info.durationMs}ms)`,
+        ? `${info.method} ${apiRoute} failed (${info.status})`
+        : isBizError
+          ? truncateString(
+              `${info.method} ${apiRoute} biz error (${info.jsonBizError?.code ?? 'err'}): ${info.jsonBizError?.message ?? ''}`,
+              512
+            )
+          : isSlow
+            ? `${info.method} ${apiRoute} slow (${info.durationMs}ms)`
+            : `${info.method} ${apiRoute} (${info.status}, ${info.durationMs}ms)`,
       props: {
         method: info.method,
         api_url: cleanApiUrl,
         api_path: apiPath,
+        api_route: apiRoute,
         status_code: info.status,
         duration_ms: info.durationMs,
         trace_id: info.traceId,
+        is_mutation: isMutation,
+        biz_success: !isHttpError && !isBizError,
+        sample_weight: sampleWeight,
+        ...(info.jsonBizError?.code !== undefined
+          ? { biz_error_code: String(info.jsonBizError.code) }
+          : {}),
+        ...(info.jsonBizError?.message
+          ? { biz_error_message: truncateString(info.jsonBizError.message, 512) }
+          : {}),
         ...(info.errorBody ? { error_body: info.errorBody } : {}),
       },
     });
@@ -468,17 +550,26 @@ export class NetworkPlugin implements TrackerPlugin {
 
   teardown(): void {
     if (typeof window !== 'undefined' && this.origFetch) {
-      window.fetch = this.origFetch;
+      if (!this.patchedFetch || window.fetch === this.patchedFetch) {
+        window.fetch = this.origFetch;
+      }
       this.origFetch = null;
+      this.patchedFetch = null;
     }
     if (typeof XMLHttpRequest !== 'undefined') {
       if (this.origXhrOpen) {
-        XMLHttpRequest.prototype.open = this.origXhrOpen;
+        if (!this.patchedXhrOpen || XMLHttpRequest.prototype.open === this.patchedXhrOpen) {
+          XMLHttpRequest.prototype.open = this.origXhrOpen;
+        }
         this.origXhrOpen = null;
+        this.patchedXhrOpen = null;
       }
       if (this.origXhrSend) {
-        XMLHttpRequest.prototype.send = this.origXhrSend;
+        if (!this.patchedXhrSend || XMLHttpRequest.prototype.send === this.patchedXhrSend) {
+          XMLHttpRequest.prototype.send = this.origXhrSend;
+        }
         this.origXhrSend = null;
+        this.patchedXhrSend = null;
       }
     }
   }

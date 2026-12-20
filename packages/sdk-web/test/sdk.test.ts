@@ -5,6 +5,9 @@ import {
   createTracker,
   DEFAULT_INGEST_ENDPOINT,
   generateUuidV7,
+  normalizeErrorMessageForFingerprint,
+  normalizeFrameFileForFingerprint,
+  parseStackFrames,
   ReplayPlugin,
   type BehaviorTracker,
   type RrwebEvent,
@@ -466,5 +469,117 @@ describe('@prooftrace/sdk-web', () => {
     tracker.track('keep_local_override');
     await tracker.flush();
     expect(tracker.getState().replay.mode).toBe('off');
+  });
+
+  it('parses V8/Firefox/Safari stacks, normalizes cross-release fingerprints, filters ignoreErrors/denyUrls, records console breadcrumbs, and captures API health baseline + biz errors', async () => {
+    const v8Frames = parseStackFrames(
+      'TypeError: Cannot read properties of undefined\n    at SubmitOrder (https://cdn.novita.ai/assets/Checkout-By7vQlpE.js:12:34)\n    at https://cdn.novita.ai/node_modules/react-dom/index.js:1:200'
+    );
+    expect(v8Frames).toHaveLength(2);
+    expect(v8Frames[0]).toMatchObject({
+      fn: 'SubmitOrder',
+      line: 12,
+      col: 34,
+      in_app: true,
+    });
+    expect(v8Frames[1].in_app).toBe(false);
+
+    const ffFrames = parseStackFrames(
+      'handleSave@https://app.novita.ai/assets/Pricing-a1b2c3d4.chunk.js:88:19\n@https://app.novita.ai/assets/main.js:1:10'
+    );
+    expect(ffFrames[0]).toMatchObject({ fn: 'handleSave', line: 88, col: 19, in_app: true });
+
+    expect(
+      normalizeFrameFileForFingerprint('https://cdn.novita.ai/assets/Checkout-By7vQlpE.js')
+    ).toBe('/assets/Checkout.js');
+    expect(
+      normalizeErrorMessageForFingerprint(
+        'Order 982341 failed for user 550e8400-e29b-41d4-a716-446655440000'
+      )
+    ).toBe('Order <id> failed for user <uuid>');
+
+    const captured: Array<Record<string, unknown>> = [];
+    const baseFetch = window.fetch;
+    window.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/v1/orders/')) {
+        return new Response(JSON.stringify({ code: 0, data: { ok: true } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/discounts/')) {
+        return new Response(JSON.stringify({ code: 40001, message: 'Quota exceeded' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'x-trace-id': 'tr_biz_001' },
+        });
+      }
+      return baseFetch(input, init);
+    }) as unknown as typeof window.fetch;
+
+    tracker = createTracker({
+      apiKey: 'pk_test_b1_sdk',
+      endpoint: 'http://ingest.test',
+      release: '2.1.0',
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      replay: { enabled: false },
+      error: {
+        ignoreErrors: ['ResizeObserver loop'],
+        denyUrls: [/chrome-extension:/],
+      },
+      network: {
+        healthSampleRate: 1.0,
+        inspectJsonError: (body) => {
+          const b = body as { code?: number; message?: string };
+          if (b?.code && b.code !== 0) {
+            return { isError: true, code: b.code, message: b.message || 'biz error' };
+          }
+          return null;
+        },
+      },
+    });
+    tracker.onEvent((ev) => captured.push(ev as unknown as Record<string, unknown>));
+
+    // ConsolePlugin records console.warn/error into breadcrumb ring buffer without emitting standalone events
+    const warnSpy = vi.spyOn(console, 'warn');
+    console.warn('Slow pricing cache', { retries: 2 });
+    warnSpy.mockRestore();
+    expect(tracker.getBreadcrumbs().some((c) => c.category === 'console' && c.message.includes('Slow pricing cache'))).toBe(true);
+
+    // Ignored error must be dropped
+    tracker.captureException(new Error('ResizeObserver loop limit exceeded'));
+    expect(captured.filter((e) => e.event_type === '$error')).toHaveLength(0);
+
+    // Two errors with different dynamic order IDs and different chunk hashes must group under the SAME fingerprint
+    const e1 = new TypeError('Order 10001 missing subtotal');
+    e1.stack = 'TypeError: Order 10001 missing subtotal\n    at calc (https://cdn.novita.ai/assets/Order-a1b2c3d4.js:42:11)';
+    const e2 = new TypeError('Order 99988 missing subtotal');
+    e2.stack = 'TypeError: Order 99988 missing subtotal\n    at calc (https://cdn.novita.ai/assets/Order-f9e8d7c6.js:42:11)';
+    tracker.captureException(e1);
+    tracker.captureException(e2);
+
+    const errEvents = captured.filter((e) => e.event_type === '$error');
+    expect(errEvents).toHaveLength(2);
+    expect(errEvents[0].error_fingerprint).toBe(errEvents[1].error_fingerprint);
+    expect(String((errEvents[0].props as Record<string, unknown>)?.breadcrumbs)).toContain('Slow pricing cache');
+    expect(String((errEvents[0].props as Record<string, unknown>)?.frames_json)).toContain('"fn":"calc"');
+
+    // Network health baseline + normalized api_route + HTTP 200 $api_biz_error
+    await window.fetch('https://api.novita.ai/api/v1/orders/982341');
+    await window.fetch('https://api.novita.ai/api/v1/discounts/550e8400-e29b-41d4-a716-446655440000', {
+      method: 'POST',
+    });
+    await tracker.flush();
+
+    const okReq = captured.find((e) => e.event_name === '$api_request');
+    expect((okReq?.props as Record<string, unknown>)?.api_route).toBe('/api/v1/orders/:id');
+    expect((okReq?.props as Record<string, unknown>)?.sample_weight).toBe(1);
+
+    const bizErr = captured.find((e) => e.event_name === '$api_biz_error');
+    expect(bizErr?.event_type).toBe('$network');
+    expect(bizErr?.trace_id).toBe('tr_biz_001');
+    expect((bizErr?.props as Record<string, unknown>)?.api_route).toBe('/api/v1/discounts/:uuid');
+    expect((bizErr?.props as Record<string, unknown>)?.biz_error_code).toBe('40001');
   });
 });

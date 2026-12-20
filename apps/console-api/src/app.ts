@@ -3,20 +3,30 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import {
   ApiTokenScopeSchema,
+  ErrorIssueLevelSchema,
+  ErrorIssueStatusSchema,
   EventTypeSchema,
+  isValidTraceUrlTemplate,
   MAX_REPLAY_DECOMPRESSED_BYTES,
   ProjectEnvironmentSchema,
   ProjectMemberRoleSchema,
   ProjectSemanticCatalogInputSchema,
   ProjectVisibilitySchema,
   UserRoleSchema,
+  type ApiHealthSortBy,
+  type ErrorIssueDetail,
+  type ErrorIssueSortBy,
+  type ErrorIssueStatus,
+  type ErrorIssueSummary,
 } from '@prooftrace/protocol';
 import {
   DEFAULT_HTTP_BUCKETS_SEC,
   SqlGuardError,
+  buildMergedErrorIssueSummary,
   evaluateOperationalAlerts,
   extractOrCreateRequestIds,
   isMetricsAuthorized,
+  mergeErrorIssuesList,
   runWithRequestContext,
   safeGunzipStreamWithLimit,
   sanitizeDependenciesForProbe,
@@ -147,6 +157,12 @@ const CreateProjectSchema = z.object({
   replay_sample_rate: z.number().min(0).max(1).optional(),
   rate_limit_qps: z.number().int().min(10).max(100_000).optional(),
   retention_days: z.number().int().min(1).max(3650).optional(),
+  trace_url_template: z
+    .string()
+    .trim()
+    .max(1024)
+    .refine(isValidTraceUrlTemplate, 'Trace URL template must start with http:// or https://')
+    .optional(),
 });
 
 const UpdateProjectSchema = z.object({
@@ -158,6 +174,30 @@ const UpdateProjectSchema = z.object({
   replay_sample_rate: z.number().min(0).max(1).optional(),
   rate_limit_qps: z.number().int().min(10).max(100_000).optional(),
   retention_days: z.number().int().min(1).max(3650).optional(),
+  trace_url_template: z
+    .string()
+    .trim()
+    .max(1024)
+    .refine(isValidTraceUrlTemplate, 'Trace URL template must start with http:// or https://')
+    .optional(),
+});
+
+const UpdateErrorIssueSchema = z.object({
+  status: ErrorIssueStatusSchema.optional(),
+  level: ErrorIssueLevelSchema.optional(),
+  assignee_user_id: z.string().trim().max(64).nullable().optional(),
+  resolved_in_release: z.string().trim().max(128).optional(),
+  ignored_until: z.string().trim().max(64).nullable().optional(),
+  note: z.string().max(4000).optional(),
+});
+
+const BulkUpdateErrorIssuesSchema = z.object({
+  fingerprints: z.array(z.string().trim().min(1).max(128)).min(1).max(100),
+  status: ErrorIssueStatusSchema.optional(),
+  level: ErrorIssueLevelSchema.optional(),
+  assignee_user_id: z.string().trim().max(64).nullable().optional(),
+  resolved_in_release: z.string().trim().max(128).optional(),
+  ignored_until: z.string().trim().max(64).nullable().optional(),
 });
 
 const CreateApiTokenSchema = z.object({
@@ -1216,6 +1256,232 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       actor_id: actorId,
       purged_replay_chunks: deletedObjectKeys.length,
     });
+  });
+
+  // ==================== Route B1: Error Issues Triage & API Health ====================
+  app.get('/api/projects/:projectId/issues', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    updateRequestContext({ projectId });
+
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
+    const rawStatus = c.req.query('status') || 'open';
+    const status = (['open', 'regressed', 'resolved', 'ignored', 'all'].includes(rawStatus)
+      ? rawStatus
+      : 'open') as ErrorIssueStatus | 'all';
+    const rawSort = c.req.query('sort') || 'last_seen';
+    const sortBy = (['last_seen', 'occurrences', 'affected_actors', 'first_seen'].includes(rawSort)
+      ? rawSort
+      : 'last_seen') as ErrorIssueSortBy;
+    const limit = parseBoundedInt(c.req.query('limit'), 50, 1, 200);
+    const offset = parseBoundedInt(c.req.query('offset'), 0, 0, 5000);
+    const now = Date.now();
+    const filter = {
+      projectId,
+      fromTsMs: now - hours * 3_600_000,
+      toTsMs: now + 60_000,
+      status,
+      brand: c.req.query('brand') || undefined,
+      runtimeMode: c.req.query('runtimeMode') || undefined,
+      releaseVersion: c.req.query('release') || undefined,
+      moduleKey: c.req.query('moduleKey') || undefined,
+      query: c.req.query('q') || undefined,
+      sortBy,
+      limit,
+      offset,
+    };
+
+    const aggregates = await storage.analytics.getErrorIssuesAggregates(filter);
+    const fps = aggregates.map((a) => a.fingerprint);
+    const metaRows =
+      fps.length > 0 ? await storage.controlPlane.listErrorIssuesMeta(projectId, fps) : [];
+    const result = mergeErrorIssuesList(filter, aggregates, metaRows);
+    return c.json(result);
+  });
+
+  app.get('/api/projects/:projectId/issues/:fingerprint', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const fingerprint = safeDecodeParam(c.req.param('fingerprint'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    updateRequestContext({ projectId });
+
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
+    const sampleLimit = parseBoundedInt(c.req.query('sampleLimit'), 20, 1, 50);
+    const now = Date.now();
+    const fromTsMs = now - hours * 3_600_000;
+    const toTsMs = now + 60_000;
+
+    const [detailAnalytics, meta] = await Promise.all([
+      storage.analytics.getErrorIssueDetailAnalytics(
+        projectId,
+        fingerprint,
+        fromTsMs,
+        toTsMs,
+        sampleLimit
+      ),
+      storage.controlPlane.getErrorIssueMeta(projectId, fingerprint),
+    ]);
+
+    if (!detailAnalytics.aggregate && !meta) {
+      return c.json({ error: 'Error issue not found' }, 404);
+    }
+
+    const issue: ErrorIssueSummary = detailAnalytics.aggregate
+      ? buildMergedErrorIssueSummary(projectId, detailAnalytics.aggregate, meta)
+      : {
+          ...meta!,
+          occurrences: 0,
+          affected_actors: 0,
+          affected_sessions: 0,
+          top_brands: [],
+          top_runtime_modes: [],
+          top_modules: [],
+          sparkline: [],
+        };
+
+    const response: ErrorIssueDetail = {
+      project_id: projectId,
+      from_ts_ms: fromTsMs,
+      to_ts_ms: toTsMs,
+      issue,
+      timeseries: detailAnalytics.timeseries,
+      breakdowns: detailAnalytics.breakdowns,
+      samples: detailAnalytics.samples,
+    };
+    return c.json(response);
+  });
+
+  app.patch('/api/projects/:projectId/issues/:fingerprint', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const fingerprint = safeDecodeParam(c.req.param('fingerprint'));
+    await auth.assertProjectAccess(principal, projectId, 'edit');
+    updateRequestContext({ projectId });
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = UpdateErrorIssueSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid issue update payload', details: parsed.error.issues }, 400);
+    }
+
+    const existing = await storage.controlPlane.getErrorIssueMeta(projectId, fingerprint);
+    let fallback: Record<string, string | undefined> = {};
+    if (!existing) {
+      const now = Date.now();
+      const detail = await storage.analytics.getErrorIssueDetailAnalytics(
+        projectId,
+        fingerprint,
+        now - 24 * 90 * 3_600_000,
+        now + 60_000,
+        1
+      );
+      if (detail.aggregate) {
+        fallback = {
+          fallbackTitle: detail.aggregate.sample_title,
+          fallbackCulprit: detail.aggregate.sample_culprit,
+          fallbackEventName: detail.aggregate.sample_event_name,
+          fallbackFirstSeenAt: detail.aggregate.first_seen_at,
+          fallbackLastSeenAt: detail.aggregate.last_seen_at,
+          fallbackFirstSeenRelease: detail.aggregate.first_seen_release,
+          fallbackLastSeenRelease: detail.aggregate.last_seen_release,
+          fallbackSampleSessionId: detail.aggregate.sample_session_id,
+          fallbackSampleEventId: detail.aggregate.sample_event_id,
+        };
+      }
+    }
+
+    const updated = await storage.controlPlane.updateErrorIssue(projectId, fingerprint, {
+      ...parsed.data,
+      ...fallback,
+    });
+    return c.json({ issue: updated });
+  });
+
+  app.post('/api/projects/:projectId/issues/bulk', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'edit');
+    updateRequestContext({ projectId });
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = BulkUpdateErrorIssuesSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid bulk update payload', details: parsed.error.issues }, 400);
+    }
+    const { fingerprints, ...patch } = parsed.data;
+    const updated_count = await storage.controlPlane.bulkUpdateErrorIssues(
+      projectId,
+      fingerprints,
+      patch
+    );
+    return c.json({ updated_count });
+  });
+
+  app.get('/api/projects/:projectId/api-health', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    updateRequestContext({ projectId });
+
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
+    const rawSort = c.req.query('sort') || 'error_rate';
+    const sortBy = (['error_rate', 'p95', 'errors', 'biz_errors', 'requests'].includes(rawSort)
+      ? rawSort
+      : 'error_rate') as ApiHealthSortBy;
+    const limit = parseBoundedInt(c.req.query('limit'), 50, 1, 200);
+    const offset = parseBoundedInt(c.req.query('offset'), 0, 0, 5000);
+    const now = Date.now();
+
+    const report = await storage.analytics.getApiHealthReport({
+      projectId,
+      fromTsMs: now - hours * 3_600_000,
+      toTsMs: now + 60_000,
+      brand: c.req.query('brand') || undefined,
+      runtimeMode: c.req.query('runtimeMode') || undefined,
+      releaseVersion: c.req.query('release') || undefined,
+      moduleKey: c.req.query('moduleKey') || undefined,
+      method: c.req.query('method') || undefined,
+      query: c.req.query('q') || undefined,
+      sortBy,
+      limit,
+      offset,
+    });
+    return c.json(report);
+  });
+
+  app.get('/api/projects/:projectId/api-health/detail', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    updateRequestContext({ projectId });
+
+    const method = (c.req.query('method') || '').trim().toUpperCase();
+    const apiRoute = (c.req.query('route') || c.req.query('apiRoute') || '').trim();
+    if (!method || !apiRoute) {
+      return c.json({ error: 'Both method and route query parameters are required' }, 400);
+    }
+
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
+    const sampleLimit = parseBoundedInt(c.req.query('sampleLimit'), 25, 1, 50);
+    const now = Date.now();
+
+    const detail = await storage.analytics.getApiHealthEndpointDetail({
+      projectId,
+      method,
+      apiRoute,
+      fromTsMs: now - hours * 3_600_000,
+      toTsMs: now + 60_000,
+      brand: c.req.query('brand') || undefined,
+      runtimeMode: c.req.query('runtimeMode') || undefined,
+      releaseVersion: c.req.query('release') || undefined,
+      moduleKey: c.req.query('moduleKey') || undefined,
+      sampleLimit,
+    });
+    return c.json(detail);
   });
 
   // ==================== Phase 1: User Dwell & Module Usage Analytics ====================

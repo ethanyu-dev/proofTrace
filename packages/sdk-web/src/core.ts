@@ -1,4 +1,5 @@
 import {
+  normalizeApiRoute,
   sanitizeUrl,
   truncateString,
   type EventContext,
@@ -9,6 +10,7 @@ import {
 } from '@prooftrace/protocol';
 import { extractUtmParams, generateUuidV7, IdentitySessionManager } from './ids.js';
 import { EventTransport } from './transport.js';
+import { ConsolePlugin } from './plugins/console.js';
 import { LifecyclePlugin } from './plugins/lifecycle.js';
 import { ErrorPlugin } from './plugins/error.js';
 import { NetworkPlugin } from './plugins/network.js';
@@ -49,6 +51,7 @@ export class BehaviorTracker implements TrackerKernel {
     bufferedChunks: 0,
     uploadedChunks: 0,
   };
+  private networkPlugin: NetworkPlugin | null = null;
   private errorPlugin: ErrorPlugin | null = null;
   private lifecyclePlugin: LifecyclePlugin | null = null;
   private replayPlugin: ReplayPlugin | null = null;
@@ -78,11 +81,16 @@ export class BehaviorTracker implements TrackerKernel {
 
     // Register built-in plugins in deliberate order:
     // 1. NetworkPlugin (after EventTransport already captured native fetch)
-    // 2. ErrorPlugin
-    // 3. LifecyclePlugin (emits initial $pageview)
-    // 4. ReplayPlugin (starts rrweb recording)
+    // 2. ConsolePlugin (captures console.warn/error into breadcrumb ring buffer only)
+    // 3. ErrorPlugin
+    // 4. LifecyclePlugin (emits initial $pageview)
+    // 5. ReplayPlugin (starts rrweb recording)
     if (config.network?.enabled !== false) {
-      this.use(new NetworkPlugin(config.network));
+      this.networkPlugin = new NetworkPlugin(config.network);
+      this.use(this.networkPlugin);
+    }
+    if (config.console?.enabled !== false) {
+      this.use(new ConsolePlugin(config.console));
     }
     if (config.error?.enabled !== false) {
       this.errorPlugin = new ErrorPlugin(config.error);
@@ -235,6 +243,7 @@ export class BehaviorTracker implements TrackerKernel {
       props: {
         method,
         api_path: cleanApiPath,
+        api_route: normalizeApiRoute(cleanApiPath),
         ...(input.apiUrl ? { api_url: sanitizeUrl(input.apiUrl).url } : {}),
         is_mutation: isMutation,
         biz_success: input.bizSuccess,
@@ -335,18 +344,21 @@ export class BehaviorTracker implements TrackerKernel {
   }
 
   private applyRemoteConfig(remoteCfg: RemoteSdkConfig): void {
-    if (
-      this.destroyed ||
-      !this.remoteConfigEnabled ||
-      this.localReplayOverride ||
-      !this.replayPlugin
-    ) {
+    if (this.destroyed || !this.remoteConfigEnabled) {
       return;
     }
-    this.replayPlugin.setConfig({
-      mode: remoteCfg.replay_mode,
-      sampleRate: remoteCfg.replay_sample_rate,
-    });
+    if (this.replayPlugin && !this.localReplayOverride) {
+      this.replayPlugin.setConfig({
+        mode: remoteCfg.replay_mode,
+        sampleRate: remoteCfg.replay_sample_rate,
+      });
+    }
+    if (this.networkPlugin && typeof remoteCfg.network_health_sample_rate === 'number') {
+      this.networkPlugin.setRemoteHealthSampleRate(remoteCfg.network_health_sample_rate);
+    }
+    if (this.errorPlugin && Array.isArray(remoteCfg.error_ignore_patterns)) {
+      this.errorPlugin.setRemoteIgnorePatterns(remoteCfg.error_ignore_patterns);
+    }
   }
 
   /**
@@ -539,6 +551,7 @@ export class BehaviorTracker implements TrackerKernel {
     }
     this.plugins.length = 0;
     this.lifecyclePlugin = null;
+    this.networkPlugin = null;
     this.errorPlugin = null;
     this.replayPlugin = null;
     this.eventListeners.clear();

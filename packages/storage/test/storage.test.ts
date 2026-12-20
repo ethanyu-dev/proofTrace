@@ -11,6 +11,8 @@ import {
   S3ReplayBlobStore,
   SqlGuardError,
   SqliteUnifiedStore,
+  extractErrorIssueUpsertsFromEvents,
+  mergeErrorIssuesList,
   prepareSafeReadonlySql,
   sanitizeDependenciesForProbe,
 } from '../src/index.js';
@@ -980,5 +982,240 @@ describe('@prooftrace/storage', () => {
       offset: 1,
     });
     expect(paged.map((s) => s.session_id)).toEqual(['sess_fn_drop']);
+  });
+
+  it('tracks Error Issues lifecycle with auto-regression and aggregates API Health with HTTP/biz errors & percentiles', async () => {
+    const now = Date.now();
+    const t0 = now - 120_000;
+    const project = await store.createProject({
+      name: 'Stability Test Project',
+      environment: 'prod',
+      trace_url_template: 'https://grafana.internal/explore?traceId={{trace_id}}',
+    });
+    expect(project.trace_url_template).toBe(
+      'https://grafana.internal/explore?traceId={{trace_id}}'
+    );
+
+    const errEv1 = makeEvent({
+      project_id: project.id,
+      session_id: 'sess_err_1',
+      anonymous_id: 'anon_e1',
+      user_id: 'alice',
+      event_type: '$error',
+      event_name: '$js_error',
+      url_path: '/pricing/discount',
+      release_version: '1.0.0',
+      error_fingerprint: 'err_aabbccdd',
+      error_message: 'TypeError: Cannot read price',
+      event_time_ms: t0,
+      client_ts: t0,
+      props_str: {
+        brand: 'novita',
+        runtime_mode: 'wujie',
+        module_key: 'pricing-discount',
+        culprit: 'calcPrice (/assets/Pricing.js:42)',
+        handled: 'false',
+        stack: 'TypeError: Cannot read price\n    at calcPrice (/assets/Pricing.js:42:10)',
+        frames_json: JSON.stringify([
+          { file: '/assets/Pricing.js', fn: 'calcPrice', line: 42, col: 10, in_app: true },
+        ]),
+        breadcrumbs: JSON.stringify([
+          { ts: t0 - 1000, category: 'console', message: '[warn] missing tier' },
+        ]),
+      },
+    });
+    const errEv2 = makeEvent({
+      project_id: project.id,
+      session_id: 'sess_err_2',
+      anonymous_id: 'anon_e2',
+      user_id: 'bob',
+      event_type: '$error',
+      event_name: '$js_error',
+      url_path: '/pricing/discount',
+      release_version: '1.0.0',
+      error_fingerprint: 'err_aabbccdd',
+      error_message: 'TypeError: Cannot read price',
+      event_time_ms: t0 + 10_000,
+      client_ts: t0 + 10_000,
+      props_str: {
+        brand: 'ppio',
+        runtime_mode: 'standalone',
+        module_key: 'pricing-discount',
+      },
+    });
+
+    const netEvents = [
+      makeEvent({
+        project_id: project.id,
+        session_id: 'sess_err_1',
+        anonymous_id: 'anon_e1',
+        event_type: '$network',
+        event_name: '$api_request',
+        http_status: 200,
+        net_duration_ms: 120,
+        event_time_ms: t0 + 1000,
+        client_ts: t0 + 1000,
+        props_str: {
+          method: 'POST',
+          api_path: '/api/v1/orders/1001',
+          api_route: '/api/v1/orders/:id',
+          brand: 'novita',
+          runtime_mode: 'wujie',
+          module_key: 'pricing-discount',
+          biz_success: 'true',
+        },
+        props_num: { sample_weight: 5 },
+      }),
+      makeEvent({
+        project_id: project.id,
+        session_id: 'sess_err_1',
+        anonymous_id: 'anon_e1',
+        event_type: '$network',
+        event_name: '$api_error',
+        http_status: 502,
+        net_duration_ms: 2400,
+        trace_id: 'tr_order_502',
+        error_message: 'POST /api/v1/orders/:id failed (502)',
+        event_time_ms: t0 + 2000,
+        client_ts: t0 + 2000,
+        props_str: {
+          method: 'POST',
+          api_path: '/api/v1/orders/1002',
+          api_route: '/api/v1/orders/:id',
+          brand: 'novita',
+          runtime_mode: 'wujie',
+          module_key: 'pricing-discount',
+          biz_success: 'false',
+        },
+        props_num: { sample_weight: 1 },
+      }),
+      makeEvent({
+        project_id: project.id,
+        session_id: 'sess_err_2',
+        anonymous_id: 'anon_e2',
+        event_type: '$network',
+        event_name: '$api_biz_error',
+        http_status: 200,
+        net_duration_ms: 450,
+        trace_id: 'tr_order_biz',
+        error_message: 'POST /api/v1/orders/:id biz error (40001): Quota exceeded',
+        event_time_ms: t0 + 3000,
+        client_ts: t0 + 3000,
+        props_str: {
+          method: 'POST',
+          api_path: '/api/v1/orders/1003',
+          api_route: '/api/v1/orders/:id',
+          brand: 'ppio',
+          runtime_mode: 'standalone',
+          module_key: 'pricing-discount',
+          biz_success: 'false',
+          biz_error_code: '40001',
+          biz_error_message: 'Quota exceeded',
+        },
+        props_num: { sample_weight: 1 },
+      }),
+    ];
+
+    await store.insertEvents([errEv1, errEv2, ...netEvents]);
+    await store.upsertErrorIssues(extractErrorIssueUpsertsFromEvents([errEv1, errEv2]));
+
+    const aggs = await store.getErrorIssuesAggregates({
+      projectId: project.id,
+      fromTsMs: t0 - 60_000,
+      toTsMs: now + 60_000,
+    });
+    expect(aggs).toHaveLength(1);
+    expect(aggs[0].occurrences).toBe(2);
+    expect(aggs[0].affected_actors).toBe(2);
+
+    // Resolve issue in release 1.0.0
+    const resolved = await store.updateErrorIssue(project.id, 'err_aabbccdd', {
+      status: 'resolved',
+      resolved_in_release: '1.0.0',
+      note: 'Fixed null guard in PR #99',
+    });
+    expect(resolved?.status).toBe('resolved');
+    expect(resolved?.note).toBe('Fixed null guard in PR #99');
+
+    // Stale event from BEFORE resolved_at must NOT regress the issue
+    const staleUpsert = await store.upsertErrorIssues([
+      {
+        project_id: project.id,
+        fingerprint: 'err_aabbccdd',
+        title: 'TypeError: Cannot read price',
+        culprit: 'calcPrice',
+        event_name: '$js_error',
+        event_time: new Date(t0 - 5000).toISOString(),
+        release_version: '1.0.1',
+        session_id: 'sess_stale',
+        event_id: 'ev_stale',
+      },
+    ]);
+    expect(staleUpsert.regressed).toHaveLength(0);
+    expect((await store.getErrorIssueMeta(project.id, 'err_aabbccdd'))?.status).toBe('resolved');
+
+    // New occurrence in release 1.1.0 AFTER resolved_at MUST automatically flip to regressed!
+    const regUpsert = await store.upsertErrorIssues([
+      {
+        project_id: project.id,
+        fingerprint: 'err_aabbccdd',
+        title: 'TypeError: Cannot read price',
+        culprit: 'calcPrice',
+        event_name: '$js_error',
+        event_time: new Date(Date.now() + 2000).toISOString(),
+        release_version: '1.1.0',
+        session_id: 'sess_reg_1',
+        event_id: 'ev_reg_1',
+      },
+    ]);
+    expect(regUpsert.regressed).toHaveLength(1);
+    const metaAfter = await store.getErrorIssueMeta(project.id, 'err_aabbccdd');
+    expect(metaAfter?.status).toBe('regressed');
+
+    const merged = mergeErrorIssuesList(
+      { projectId: project.id, fromTsMs: t0 - 60_000, toTsMs: now + 60_000, status: 'open' },
+      aggs,
+      metaAfter ? [metaAfter] : []
+    );
+    expect(merged.counts_by_status.regressed).toBe(1);
+    expect(merged.items).toHaveLength(1);
+
+    const detail = await store.getErrorIssueDetailAnalytics(
+      project.id,
+      'err_aabbccdd',
+      t0 - 60_000,
+      now + 60_000
+    );
+    expect(detail.samples).toHaveLength(2);
+    expect(detail.samples[1].frames[0].fn).toBe('calcPrice');
+    expect(detail.samples[1].breadcrumbs[0].category).toBe('console');
+    expect(detail.breakdowns.brand.map((b) => b.value).sort()).toEqual(['novita', 'ppio']);
+
+    // API Health summary & endpoint drill-down
+    const apiHealth = await store.getApiHealthReport({
+      projectId: project.id,
+      fromTsMs: t0 - 60_000,
+      toTsMs: now + 60_000,
+    });
+    expect(apiHealth.total_weighted_requests).toBe(7); // 5 + 1 + 1
+    expect(apiHealth.total_errors).toBe(2); // 502 + biz 40001
+    expect(apiHealth.endpoints).toHaveLength(1);
+    expect(apiHealth.endpoints[0]).toMatchObject({
+      method: 'POST',
+      api_route: '/api/v1/orders/:id',
+      http_5xx_count: 1,
+      biz_err_count: 1,
+    });
+
+    const apiDetail = await store.getApiHealthEndpointDetail({
+      projectId: project.id,
+      method: 'POST',
+      apiRoute: '/api/v1/orders/:id',
+      fromTsMs: t0 - 60_000,
+      toTsMs: now + 60_000,
+    });
+    expect(apiDetail.samples.some((s) => s.trace_id === 'tr_order_502')).toBe(true);
+    expect(apiDetail.samples.some((s) => s.biz_error_code === '40001')).toBe(true);
+    expect(apiDetail.status_breakdown.some((s) => s.kind === 'biz_error')).toBe(true);
   });
 });

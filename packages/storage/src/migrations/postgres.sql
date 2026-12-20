@@ -20,6 +20,7 @@ ALTER TABLE projects ADD COLUMN IF NOT EXISTS environment VARCHAR(16) NOT NULL D
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS visibility VARCHAR(16) NOT NULL DEFAULT 'private';
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR(64) NOT NULL DEFAULT '';
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner_name VARCHAR(128) NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS trace_url_template TEXT NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS event_schema_registry (
     project_id         VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -110,3 +111,30 @@ CREATE TABLE IF NOT EXISTS project_invites (
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_project_invites_project ON project_invites (project_id);
+
+CREATE TABLE IF NOT EXISTS error_issues (
+    project_id           VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    fingerprint          VARCHAR(128) NOT NULL,
+    title                VARCHAR(256) NOT NULL DEFAULT '',
+    culprit              VARCHAR(512) NOT NULL DEFAULT '',
+    event_name           VARCHAR(64) NOT NULL DEFAULT '$js_error',
+    status               VARCHAR(16) NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved', 'ignored', 'regressed')),
+    level                VARCHAR(16) NOT NULL DEFAULT 'error' CHECK (level IN ('fatal', 'error', 'warning')),
+    assignee_user_id     VARCHAR(64) NOT NULL DEFAULT '',
+    first_seen_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    first_seen_release   VARCHAR(128) NOT NULL DEFAULT '',
+    last_seen_release    VARCHAR(128) NOT NULL DEFAULT '',
+    resolved_in_release  VARCHAR(128) NOT NULL DEFAULT '',
+    resolved_at          TIMESTAMPTZ,
+    ignored_until        TIMESTAMPTZ,
+    sample_session_id    VARCHAR(128) NOT NULL DEFAULT '',
+    sample_event_id      VARCHAR(128) NOT NULL DEFAULT '',
+    note                 TEXT NOT NULL DEFAULT '',
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_id, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_error_issues_project_status_last_seen
+    ON error_issues (project_id, status, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_error_issues_project_last_seen
+    ON error_issues (project_id, last_seen_at DESC);

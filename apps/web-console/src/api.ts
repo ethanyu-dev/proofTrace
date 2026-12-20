@@ -1,10 +1,19 @@
 import type {
+  ApiHealthDetailResult,
+  ApiHealthSortBy,
+  ApiHealthSummary,
   ApiTokenScope,
   AuthConfig,
   CohortCompareRequest,
   CohortCompareResult,
   CurrentUser,
   DirectoryUser,
+  ErrorIssueDetail,
+  ErrorIssueListResult,
+  ErrorIssueRecord,
+  ErrorIssueSortBy,
+  ErrorIssueStatus,
+  ErrorIssueUpdateInput,
   FunnelRequest,
   FunnelResult,
   FunnelStepSessionsRequest,
@@ -211,6 +220,7 @@ export const consoleApi = {
     replay_sample_rate?: number;
     rate_limit_qps?: number;
     retention_days?: number;
+    trace_url_template?: string;
   }) =>
     requestJson<{ project: ProjectConfig }>('/api/projects', {
       method: 'POST',
@@ -227,6 +237,7 @@ export const consoleApi = {
       replay_sample_rate?: number;
       rate_limit_qps?: number;
       retention_days?: number;
+      trace_url_template?: string;
     }
   ) =>
     requestJson<{ project: ProjectConfig }>(`/api/projects/${encodeURIComponent(projectId)}`, {
@@ -446,4 +457,126 @@ export const consoleApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  // Route B1: Error Issues Triage & API Health
+  listErrorIssues: (params: {
+    projectId: string;
+    hours?: number;
+    status?: ErrorIssueStatus | 'all';
+    brand?: string;
+    runtimeMode?: string;
+    release?: string;
+    moduleKey?: string;
+    q?: string;
+    sort?: ErrorIssueSortBy;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params.hours) sp.set('hours', String(params.hours));
+    if (params.status) sp.set('status', params.status);
+    if (params.brand) sp.set('brand', params.brand);
+    if (params.runtimeMode) sp.set('runtimeMode', params.runtimeMode);
+    if (params.release) sp.set('release', params.release);
+    if (params.moduleKey) sp.set('moduleKey', params.moduleKey);
+    if (params.q) sp.set('q', params.q);
+    if (params.sort) sp.set('sort', params.sort);
+    if (params.limit) sp.set('limit', String(params.limit));
+    if (params.offset) sp.set('offset', String(params.offset));
+    const qs = sp.toString();
+    return requestJson<ErrorIssueListResult>(
+      `/api/projects/${encodeURIComponent(params.projectId)}/issues${qs ? `?${qs}` : ''}`
+    );
+  },
+
+  getErrorIssueDetail: (
+    projectId: string,
+    fingerprint: string,
+    hours = 24 * 7,
+    sampleLimit = 20
+  ) =>
+    requestJson<ErrorIssueDetail>(
+      `/api/projects/${encodeURIComponent(projectId)}/issues/${encodeURIComponent(fingerprint)}?hours=${hours}&sampleLimit=${sampleLimit}`
+    ),
+
+  updateErrorIssue: (
+    projectId: string,
+    fingerprint: string,
+    payload: ErrorIssueUpdateInput
+  ) =>
+    requestJson<{ issue: ErrorIssueRecord }>(
+      `/api/projects/${encodeURIComponent(projectId)}/issues/${encodeURIComponent(fingerprint)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  bulkUpdateErrorIssues: (
+    projectId: string,
+    payload: ErrorIssueUpdateInput & { fingerprints: string[] }
+  ) =>
+    requestJson<{ updated_count: number }>(
+      `/api/projects/${encodeURIComponent(projectId)}/issues/bulk`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  getApiHealth: (params: {
+    projectId: string;
+    hours?: number;
+    brand?: string;
+    runtimeMode?: string;
+    release?: string;
+    moduleKey?: string;
+    method?: string;
+    q?: string;
+    sort?: ApiHealthSortBy;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params.hours) sp.set('hours', String(params.hours));
+    if (params.brand) sp.set('brand', params.brand);
+    if (params.runtimeMode) sp.set('runtimeMode', params.runtimeMode);
+    if (params.release) sp.set('release', params.release);
+    if (params.moduleKey) sp.set('moduleKey', params.moduleKey);
+    if (params.method) sp.set('method', params.method);
+    if (params.q) sp.set('q', params.q);
+    if (params.sort) sp.set('sort', params.sort);
+    if (params.limit) sp.set('limit', String(params.limit));
+    if (params.offset) sp.set('offset', String(params.offset));
+    const qs = sp.toString();
+    return requestJson<ApiHealthSummary>(
+      `/api/projects/${encodeURIComponent(params.projectId)}/api-health${qs ? `?${qs}` : ''}`
+    );
+  },
+
+  getApiHealthDetail: (params: {
+    projectId: string;
+    method: string;
+    route: string;
+    hours?: number;
+    brand?: string;
+    runtimeMode?: string;
+    release?: string;
+    moduleKey?: string;
+    sampleLimit?: number;
+  }) => {
+    const sp = new URLSearchParams({
+      method: params.method,
+      route: params.route,
+    });
+    if (params.hours) sp.set('hours', String(params.hours));
+    if (params.brand) sp.set('brand', params.brand);
+    if (params.runtimeMode) sp.set('runtimeMode', params.runtimeMode);
+    if (params.release) sp.set('release', params.release);
+    if (params.moduleKey) sp.set('moduleKey', params.moduleKey);
+    if (params.sampleLimit) sp.set('sampleLimit', String(params.sampleLimit));
+    return requestJson<ApiHealthDetailResult>(
+      `/api/projects/${encodeURIComponent(params.projectId)}/api-health/detail?${sp.toString()}`
+    );
+  },
 };

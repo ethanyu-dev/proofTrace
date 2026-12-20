@@ -153,6 +153,7 @@ export interface ProjectConfig {
   replay_sample_rate: number;
   rate_limit_qps: number;
   retention_days: number;
+  trace_url_template?: string;
   created_at: string;
   effective_role?: EffectiveProjectRole;
 }
@@ -160,6 +161,10 @@ export interface ProjectConfig {
 export interface RemoteSdkConfig {
   replay_mode: ReplayMode;
   replay_sample_rate: number;
+  network_health_sample_rate?: number;
+  replay_trigger_on_frustration?: boolean;
+  vitals_sample_rate?: number;
+  error_ignore_patterns?: string[];
 }
 
 export interface RemoteConfigResponse {
@@ -613,4 +618,225 @@ export interface ReadonlyQueryResult {
   truncated: boolean;
   engine: 'sqlite' | 'clickhouse';
   elapsed_ms: number;
+}
+
+// ==================== Route B: Frontend Stability, Error Issues & API Health ====================
+
+export type ErrorIssueStatus = 'open' | 'resolved' | 'ignored' | 'regressed';
+export type ErrorIssueLevel = 'fatal' | 'error' | 'warning';
+export type ErrorIssueSortBy = 'last_seen' | 'occurrences' | 'affected_actors' | 'first_seen';
+
+export interface ErrorStackFrame {
+  file: string;
+  fn: string;
+  line: number;
+  col: number;
+  in_app: boolean;
+}
+
+export interface ErrorIssueRecord {
+  project_id: string;
+  fingerprint: string;
+  title: string;
+  culprit: string;
+  event_name: string;
+  status: ErrorIssueStatus;
+  level: ErrorIssueLevel;
+  assignee_user_id: string;
+  assignee_name?: string;
+  first_seen_at: string;
+  last_seen_at: string;
+  first_seen_release: string;
+  last_seen_release: string;
+  resolved_in_release: string;
+  resolved_at: string | null;
+  ignored_until: string | null;
+  sample_session_id: string;
+  sample_event_id: string;
+  note: string;
+  updated_at: string;
+}
+
+export interface ErrorIssueSparklinePoint {
+  bucket: string;
+  count: number;
+}
+
+export interface ErrorIssueSummary extends ErrorIssueRecord {
+  occurrences: number;
+  affected_actors: number;
+  affected_sessions: number;
+  top_brands: string[];
+  top_runtime_modes: string[];
+  top_modules: string[];
+  sparkline: ErrorIssueSparklinePoint[];
+}
+
+export interface ErrorIssueListResult {
+  project_id: string;
+  from_ts_ms: number;
+  to_ts_ms: number;
+  items: ErrorIssueSummary[];
+  total: number;
+  counts_by_status: Record<ErrorIssueStatus, number>;
+  has_more: boolean;
+}
+
+export interface StabilityBreakdownItem {
+  value: string;
+  count: number;
+  pct: number;
+}
+
+export interface ErrorIssueSampleEvent {
+  event_id: string;
+  event_time: string;
+  event_name: string;
+  session_id: string;
+  tab_id: string;
+  resolved_actor_id: string;
+  url: string;
+  url_path: string;
+  release_version: string;
+  brand: string;
+  runtime_mode: string;
+  module_key: string;
+  browser_name: string;
+  os_name: string;
+  device_type: string;
+  error_message: string;
+  stack: string;
+  component_stack: string;
+  handled: boolean;
+  frames: ErrorStackFrame[];
+  breadcrumbs: Array<{
+    ts: number;
+    category: string;
+    message: string;
+    data?: Record<string, unknown>;
+  }>;
+  seek_replay_offset_ms: number;
+  has_replay: boolean;
+}
+
+export interface ErrorIssueDetail {
+  project_id: string;
+  from_ts_ms: number;
+  to_ts_ms: number;
+  issue: ErrorIssueSummary;
+  timeseries: Array<{
+    bucket: string;
+    count: number;
+    affected_actors: number;
+  }>;
+  breakdowns: {
+    brand: StabilityBreakdownItem[];
+    runtime_mode: StabilityBreakdownItem[];
+    release_version: StabilityBreakdownItem[];
+    browser_name: StabilityBreakdownItem[];
+    module_key: StabilityBreakdownItem[];
+  };
+  samples: ErrorIssueSampleEvent[];
+}
+
+export interface ErrorIssueUpdateInput {
+  status?: ErrorIssueStatus;
+  level?: ErrorIssueLevel;
+  assignee_user_id?: string | null;
+  resolved_in_release?: string;
+  ignored_until?: string | null;
+  note?: string;
+}
+
+export type ApiHealthSortBy = 'error_rate' | 'p95' | 'errors' | 'biz_errors' | 'requests';
+
+export interface ApiHealthEndpointRow {
+  method: string;
+  api_route: string;
+  weighted_requests: number;
+  raw_samples: number;
+  error_count: number;
+  http_4xx_count: number;
+  http_5xx_count: number;
+  net_err_count: number;
+  biz_err_count: number;
+  slow_count: number;
+  error_rate_pct: number;
+  http_5xx_rate_pct: number;
+  biz_error_rate_pct: number;
+  p50_ms: number;
+  p90_ms: number;
+  p95_ms: number;
+  p99_ms: number;
+  top_modules: string[];
+  top_brands: string[];
+}
+
+export interface ApiHealthSummary {
+  project_id: string;
+  from_ts_ms: number;
+  to_ts_ms: number;
+  total_weighted_requests: number;
+  total_raw_samples: number;
+  total_errors: number;
+  overall_error_rate_pct: number;
+  http_5xx_rate_pct: number;
+  biz_error_rate_pct: number;
+  global_p95_ms: number;
+  endpoints: ApiHealthEndpointRow[];
+  has_more: boolean;
+}
+
+export interface ApiHealthSample {
+  event_id: string;
+  event_time: string;
+  event_name: string;
+  session_id: string;
+  tab_id: string;
+  resolved_actor_id: string;
+  method: string;
+  api_path: string;
+  api_route: string;
+  http_status: number;
+  net_duration_ms: number;
+  biz_error_code: string;
+  biz_error_message: string;
+  error_message: string;
+  trace_id: string;
+  brand: string;
+  runtime_mode: string;
+  module_key: string;
+  release_version: string;
+  seek_replay_offset_ms: number;
+  has_replay: boolean;
+}
+
+export interface ApiHealthDetailResult {
+  project_id: string;
+  from_ts_ms: number;
+  to_ts_ms: number;
+  method: string;
+  api_route: string;
+  summary: ApiHealthEndpointRow;
+  timeseries: Array<{
+    bucket: string;
+    weighted_requests: number;
+    errors: number;
+    biz_errors: number;
+    p50_ms: number;
+    p95_ms: number;
+    p99_ms: number;
+  }>;
+  status_breakdown: Array<{
+    code: string;
+    kind: 'http_2xx' | 'http_4xx' | 'http_5xx' | 'network' | 'biz_error';
+    count: number;
+  }>;
+  breakdowns: {
+    brand: StabilityBreakdownItem[];
+    runtime_mode: StabilityBreakdownItem[];
+    module_key: StabilityBreakdownItem[];
+    release_version: StabilityBreakdownItem[];
+  };
+  samples: ApiHealthSample[];
 }

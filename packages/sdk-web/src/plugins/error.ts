@@ -1,4 +1,8 @@
-import { sanitizeUrl, truncateString } from '@prooftrace/protocol';
+import {
+  sanitizeUrl,
+  truncateString,
+  type ErrorStackFrame,
+} from '@prooftrace/protocol';
 import type { ErrorPluginConfig, TrackerKernel, TrackerPlugin } from '../types.js';
 
 function fnv1aHex(input: string): string {
@@ -27,25 +31,186 @@ function safeJsonStringify(value: unknown, fallback = '[Unserializable]'): strin
   }
 }
 
-function serializeBreadcrumbsBounded(crumbs: unknown[], maxChars = 1900): string {
-  // Trim oldest breadcrumbs so the serialized string is ALWAYS valid JSON under MAX_PROP_STRING_LENGTH
-  for (let start = 0; start < crumbs.length; start++) {
-    const serialized = safeJsonStringify(crumbs.slice(start), '[]');
+function serializeBoundedArray(items: unknown[], maxChars: number): string {
+  for (let start = 0; start < items.length; start++) {
+    const serialized = safeJsonStringify(items.slice(start), '[]');
     if (serialized.length <= maxChars) return serialized;
   }
   return '[]';
+}
+
+function serializeBoundedPrefix(items: unknown[], maxChars: number): string {
+  for (let end = items.length; end > 0; end--) {
+    const serialized = safeJsonStringify(items.slice(0, end), '[]');
+    if (serialized.length <= maxChars) return serialized;
+  }
+  return '[]';
+}
+
+const NON_APP_FRAME_RE =
+  /(?:node_modules|chrome-extension:|moz-extension:|safari-extension:|@prooftrace\/sdk-|prooftrace-sdk|<anonymous>|native code|extensions::)/i;
+
+// V8: `at fn (file:line:col)` or `at file:line:col` or `at async fn (file:line:col)`
+const V8_FRAME_WITH_FN_RE = /^\s*at\s+(?:async\s+)?(.+?)\s+\((.+?):(\d+):(\d+)\)\s*$/;
+const V8_FRAME_BARE_RE = /^\s*at\s+(?:async\s+)?(.+?):(\d+):(\d+)\s*$/;
+// Firefox / Safari: `fn@file:line:col` or `@file:line:col`
+const GECKO_WEBKIT_FRAME_RE = /^\s*(.*?)@(.+?):(\d+):(\d+)\s*$/;
+
+function isInAppFile(file: string): boolean {
+  if (!file) return false;
+  return !NON_APP_FRAME_RE.test(file);
+}
+
+/**
+ * Parses Chrome/V8, Firefox/Gecko, and Safari/WebKit stack strings into up to 12 normalized frames.
+ */
+export function parseStackFrames(
+  stack: string,
+  fallbackSource?: string,
+  fallbackLine = 0,
+  fallbackCol = 0
+): ErrorStackFrame[] {
+  const frames: ErrorStackFrame[] = [];
+  if (stack) {
+    const lines = stack.split('\n');
+    for (const rawLine of lines) {
+      if (frames.length >= 12) break;
+      const line = rawLine.trim();
+      if (!line) continue;
+
+      let fn = '';
+      let rawFile = '';
+      let lineNo = 0;
+      let colNo = 0;
+
+      const v8WithFn = line.match(V8_FRAME_WITH_FN_RE);
+      if (v8WithFn) {
+        fn = v8WithFn[1].trim();
+        rawFile = v8WithFn[2].trim();
+        lineNo = Number(v8WithFn[3]) || 0;
+        colNo = Number(v8WithFn[4]) || 0;
+      } else {
+        const v8Bare = line.match(V8_FRAME_BARE_RE);
+        if (v8Bare) {
+          fn = '<anonymous>';
+          rawFile = v8Bare[1].trim();
+          lineNo = Number(v8Bare[2]) || 0;
+          colNo = Number(v8Bare[3]) || 0;
+        } else {
+          const gecko = line.match(GECKO_WEBKIT_FRAME_RE);
+          if (gecko) {
+            fn = gecko[1].trim() || '<anonymous>';
+            rawFile = gecko[2].trim();
+            lineNo = Number(gecko[3]) || 0;
+            colNo = Number(gecko[4]) || 0;
+          }
+        }
+      }
+
+      if (!rawFile) continue;
+      const cleanFile = truncateString(sanitizeUrl(rawFile).url || rawFile, 240);
+      frames.push({
+        file: cleanFile,
+        fn: truncateString(fn || '<anonymous>', 120),
+        line: lineNo,
+        col: colNo,
+        in_app: isInAppFile(cleanFile),
+      });
+    }
+  }
+
+  if (frames.length === 0 && fallbackSource) {
+    const cleanSource = truncateString(sanitizeUrl(fallbackSource).url || fallbackSource, 240);
+    frames.push({
+      file: cleanSource,
+      fn: '<global>',
+      line: fallbackLine || 0,
+      col: fallbackCol || 0,
+      in_app: isInAppFile(cleanSource),
+    });
+  }
+
+  return frames;
+}
+
+/**
+ * Strips high-cardinality dynamic values (UUIDs, long hex hashes, numbers, query strings)
+ * from an error message so occurrences of the same bug collapse into a single canonical issue.
+ */
+export function normalizeErrorMessageForFingerprint(message: string): string {
+  return (message || '')
+    .trim()
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>')
+    .replace(/https?:\/\/[^\s"'`)]+/gi, (match) => {
+      const clean = sanitizeUrl(match);
+      return clean.path || '<url>';
+    })
+    .replace(/\b0x[0-9a-f]{4,}\b/gi, '<hex>')
+    .replace(/\b(?=[0-9a-f]*\d)[0-9a-f]{12,}\b/gi, '<hash>')
+    .replace(/\b\d{2,}\b/g, '<id>')
+    .replace(/\s+/g, ' ')
+    .slice(0, 240);
+}
+
+/**
+ * Normalizes script URLs for cross-release grouping by stripping origin, query string,
+ * and Vite/Webpack chunk hashes (e.g. `https://cdn.x.com/assets/SessionDetailView-By7vQlpE.js`
+ * -> `/assets/SessionDetailView.js`).
+ */
+export function normalizeFrameFileForFingerprint(file: string): string {
+  if (!file) return '';
+  let pathOnly = file;
+  try {
+    if (/^https?:\/\//i.test(file)) {
+      pathOnly = new URL(file).pathname || file;
+    } else {
+      pathOnly = file.split('#')[0].split('?')[0];
+    }
+  } catch {
+    pathOnly = file.split('#')[0].split('?')[0];
+  }
+  return pathOnly
+    // Strip Vite/Rollup/Webpack content hashes before extension: `-By7vQlpE.js`, `.a1b2c3d4.chunk.js`
+    .replace(/([.-])(?:[0-9a-f]{8,}|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{8,16})(?=(?:\.chunk)?\.[cm]?[jt]sx?$)/gi, '')
+    .slice(0, 180);
+}
+
+function matchesPatternList(value: string, patterns: Array<string | RegExp>): boolean {
+  if (!value || patterns.length === 0) return false;
+  for (const pat of patterns) {
+    if (typeof pat === 'string') {
+      if (pat && value.includes(pat)) return true;
+    } else if (pat instanceof RegExp) {
+      pat.lastIndex = 0;
+      if (pat.test(value)) return true;
+    }
+  }
+  return false;
 }
 
 export class ErrorPlugin implements TrackerPlugin {
   readonly name = 'error';
   private kernel!: TrackerKernel;
   private readonly maxPerMin: number;
+  private readonly ignoreErrors: Array<string | RegExp>;
+  private readonly denyUrls: Array<string | RegExp>;
+  private readonly beforeFingerprint?: ErrorPluginConfig['beforeFingerprint'];
+  private remoteIgnorePatterns: string[] = [];
   private fingerprintCounts = new Map<string, { count: number; windowStart: number }>();
   private errorListener: ((ev: Event) => void) | null = null;
   private rejectionListener: ((ev: PromiseRejectionEvent) => void) | null = null;
 
   constructor(config: ErrorPluginConfig = {}) {
     this.maxPerMin = config.maxPerFingerprintPerMin ?? 5;
+    this.ignoreErrors = config.ignoreErrors ?? [];
+    this.denyUrls = config.denyUrls ?? [];
+    this.beforeFingerprint = config.beforeFingerprint;
+  }
+
+  setRemoteIgnorePatterns(patterns?: string[]): void {
+    this.remoteIgnorePatterns = Array.isArray(patterns)
+      ? patterns.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      : [];
   }
 
   setup(kernel: TrackerKernel): void {
@@ -57,7 +222,12 @@ export class ErrorPlugin implements TrackerPlugin {
       if (ev instanceof ErrorEvent) {
         const errName = ev.error?.name || 'Error';
         const message = ev.message || ev.error?.message || 'Script error';
-        const stack = typeof ev.error?.stack === 'string' ? ev.error.stack : `${ev.filename}:${ev.lineno}:${ev.colno}`;
+        const stack =
+          typeof ev.error?.stack === 'string'
+            ? ev.error.stack
+            : ev.filename
+              ? `at ${ev.filename}:${ev.lineno || 0}:${ev.colno || 0}`
+              : '';
         this.reportError({
           eventName: '$js_error',
           errorName: errName,
@@ -66,6 +236,7 @@ export class ErrorPlugin implements TrackerPlugin {
           source: ev.filename || '',
           lineno: ev.lineno || 0,
           colno: ev.colno || 0,
+          handled: false,
         });
       } else {
         const target = ev.target as HTMLElement | null;
@@ -80,6 +251,7 @@ export class ErrorPlugin implements TrackerPlugin {
             message: `Failed to load <${tag}>: ${clean}`,
             stack: `<${tag} src="${clean}">`,
             source: clean,
+            handled: false,
           });
         }
       }
@@ -101,6 +273,7 @@ export class ErrorPlugin implements TrackerPlugin {
         errorName: errName,
         message,
         stack,
+        handled: false,
       });
     };
 
@@ -109,16 +282,18 @@ export class ErrorPlugin implements TrackerPlugin {
   }
 
   /**
-   * Public helper for React ErrorBoundary / Vue errorHandler manual forwarding.
+   * Public helper for React ErrorBoundary / React 19 root handlers / Vue errorHandler manual forwarding.
    */
   captureException(err: unknown, extraProps?: Record<string, unknown>): void {
     if (!this.kernel) return;
     const errorObj = err instanceof Error ? err : new Error(String(err));
+    const handled = typeof extraProps?.handled === 'boolean' ? extraProps.handled : true;
     this.reportError({
       eventName: '$js_error',
       errorName: errorObj.name || 'Error',
       message: errorObj.message || 'Unknown error',
       stack: errorObj.stack || '',
+      handled,
       extraProps,
     });
   }
@@ -131,10 +306,60 @@ export class ErrorPlugin implements TrackerPlugin {
     source?: string;
     lineno?: number;
     colno?: number;
+    handled: boolean;
     extraProps?: Record<string, unknown>;
   }): void {
-    const topFrame = params.stack.split('\n')[1]?.trim() ?? params.source ?? '';
-    const fingerprint = `err_${fnv1aHex(`${params.errorName}|${params.message}|${topFrame}`)}`;
+    const fullMessage = `${params.errorName}: ${params.message}`;
+    const allIgnorePatterns: Array<string | RegExp> = [
+      ...this.ignoreErrors,
+      ...this.remoteIgnorePatterns,
+    ];
+    if (
+      matchesPatternList(params.message, allIgnorePatterns) ||
+      matchesPatternList(fullMessage, allIgnorePatterns)
+    ) {
+      return;
+    }
+
+    const frames = parseStackFrames(params.stack, params.source, params.lineno, params.colno);
+    const primaryFrame = frames.find((f) => f.in_app) ?? frames[0];
+    const sourceForDeny = primaryFrame?.file || params.source || '';
+    if (
+      matchesPatternList(params.source || '', this.denyUrls) ||
+      matchesPatternList(sourceForDeny, this.denyUrls)
+    ) {
+      return;
+    }
+
+    const normalizedMsg = normalizeErrorMessageForFingerprint(params.message);
+    const normalizedFile = normalizeFrameFileForFingerprint(
+      primaryFrame?.file || params.source || ''
+    );
+    const frameKey = primaryFrame
+      ? `${primaryFrame.fn}@${normalizedFile}`
+      : normalizedFile;
+    const defaultFingerprint = `err_${fnv1aHex(
+      `${params.eventName}|${params.errorName}|${normalizedMsg}|${frameKey}`
+    )}`;
+
+    let fingerprint = defaultFingerprint;
+    if (this.beforeFingerprint) {
+      try {
+        const customFp = this.beforeFingerprint({
+          eventName: params.eventName,
+          errorName: params.errorName,
+          message: params.message,
+          stack: params.stack,
+          frames,
+          defaultFingerprint,
+        });
+        if (typeof customFp === 'string' && customFp.trim()) {
+          fingerprint = customFp.trim().slice(0, 128);
+        }
+      } catch {
+        // Fallback to default fingerprint
+      }
+    }
 
     // Per-session fingerprint rate limiter to protect against infinite RAF/loop errors
     const now = Date.now();
@@ -156,13 +381,17 @@ export class ErrorPlugin implements TrackerPlugin {
     }
 
     const { url, path } = sanitizeUrl(typeof location !== 'undefined' ? location.href : '');
-    const crumbs = this.kernel.getBreadcrumbs(10);
+    const crumbs = this.kernel.getBreadcrumbs(15);
 
     this.kernel.addBreadcrumb({
       category: 'error',
-      message: `${params.errorName}: ${params.message}`,
+      message: fullMessage,
       data: { fingerprint },
     });
+
+    const culprit = primaryFrame
+      ? `${primaryFrame.fn && primaryFrame.fn !== '<anonymous>' ? `${primaryFrame.fn} (` : ''}${normalizedFile || primaryFrame.file}${primaryFrame.line ? `:${primaryFrame.line}` : ''}${primaryFrame.fn && primaryFrame.fn !== '<anonymous>' ? ')' : ''}`
+      : normalizedFile || params.source || '';
 
     this.kernel.enqueueEvent({
       event_type: '$error',
@@ -170,14 +399,17 @@ export class ErrorPlugin implements TrackerPlugin {
       url,
       path,
       error_fingerprint: fingerprint,
-      error_message: truncateString(`${params.errorName}: ${params.message}`, 1024),
+      error_message: truncateString(fullMessage, 1024),
       props: {
         error_name: params.errorName,
+        handled: params.handled,
+        culprit: truncateString(culprit, 512),
         stack: truncateString(params.stack, 1800),
-        source: params.source ?? '',
-        lineno: params.lineno ?? 0,
-        colno: params.colno ?? 0,
-        breadcrumbs: serializeBreadcrumbsBounded(crumbs, 1900),
+        frames_json: frames.length > 0 ? serializeBoundedPrefix(frames, 1800) : '[]',
+        source: primaryFrame?.file || params.source || '',
+        lineno: primaryFrame?.line ?? params.lineno ?? 0,
+        colno: primaryFrame?.col ?? params.colno ?? 0,
+        breadcrumbs: serializeBoundedArray(crumbs, 1900),
         ...params.extraProps,
       },
     });

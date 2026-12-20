@@ -4,6 +4,7 @@ import {
   calibrateEventTimestamp,
   extractDomain,
   maskIpAddress,
+  normalizeApiRoute,
   MAX_EVENT_BATCH_BYTES,
   MAX_REPLAY_CHUNK_BYTES,
   MAX_REPLAY_DECOMPRESSED_BYTES,
@@ -532,6 +533,13 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
 
         const { url: cleanUrl, path: cleanPath } = sanitizeUrl(rawEv.url);
         const { props_str, props_num, discovered } = sanitizeProperties(rawEv.props);
+        if (
+          (rawEv.event_type === '$network' || rawEv.event_name === '$api_action') &&
+          !props_str.api_route
+        ) {
+          const rawApiTarget = props_str.api_path || props_str.api_url || rawEv.path || cleanPath;
+          props_str.api_route = normalizeApiRoute(rawApiTarget);
+        }
 
         let finalEventName = rawEv.event_name;
         if (rawEv.event_type === 'custom') {

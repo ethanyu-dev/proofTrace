@@ -190,6 +190,7 @@ export class ProofTraceErrorBoundary extends Component<
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
     const tracker = this.context?.tracker ?? getActiveProofTraceTracker();
     tracker?.captureException(error, {
+      handled: true,
       component_stack: info.componentStack ?? '',
       ...(this.props.extraProps ?? {}),
     });
@@ -213,4 +214,47 @@ export class ProofTraceErrorBoundary extends Component<
     }
     return this.props.children;
   }
+}
+
+export interface ReactRootErrorInfo {
+  componentStack?: string | null;
+  errorBoundary?: React.Component<unknown> | null;
+}
+
+export interface CreateReactErrorHandlersOptions {
+  /** Optional explicit tracker instance; falls back to the active singleton tracker. */
+  tracker?: BehaviorTracker | null;
+  /** Extra properties attached to every captured React root error. */
+  extraProps?: Record<string, unknown>;
+}
+
+/**
+ * Creates React 19 `createRoot` / `hydrateRoot` error callbacks (`onCaughtError`, `onUncaughtError`,
+ * `onRecoverableError`) that forward exceptions with component stacks to ProofTrace.
+ */
+export function createReactErrorHandlers(options: CreateReactErrorHandlersOptions = {}): {
+  onCaughtError: (error: unknown, errorInfo: ReactRootErrorInfo) => void;
+  onUncaughtError: (error: unknown, errorInfo: ReactRootErrorInfo) => void;
+  onRecoverableError: (error: unknown, errorInfo: ReactRootErrorInfo) => void;
+} {
+  const forward = (
+    error: unknown,
+    errorInfo: ReactRootErrorInfo,
+    mechanism: 'react_caught' | 'react_uncaught' | 'react_recoverable',
+    handled: boolean
+  ) => {
+    const tracker = options.tracker ?? getActiveProofTraceTracker();
+    tracker?.captureException(error, {
+      handled,
+      react_error_mechanism: mechanism,
+      component_stack: errorInfo?.componentStack ?? '',
+      ...(options.extraProps ?? {}),
+    });
+  };
+
+  return {
+    onCaughtError: (error, errorInfo) => forward(error, errorInfo, 'react_caught', true),
+    onUncaughtError: (error, errorInfo) => forward(error, errorInfo, 'react_uncaught', false),
+    onRecoverableError: (error, errorInfo) => forward(error, errorInfo, 'react_recoverable', true),
+  };
 }

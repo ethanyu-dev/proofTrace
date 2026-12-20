@@ -1,4 +1,5 @@
 import type {
+  ErrorStackFrame,
   EventContext,
   EventType,
   ModuleResolution,
@@ -9,7 +10,7 @@ import type {
 
 export interface Breadcrumb {
   ts: number;
-  category: 'navigation' | 'custom' | 'network' | 'error' | 'ui';
+  category: 'navigation' | 'custom' | 'network' | 'error' | 'ui' | 'console';
   message: string;
   data?: Record<string, unknown>;
 }
@@ -39,9 +40,31 @@ export interface LifecyclePluginConfig {
   interactionRoot?: EventTarget | (() => EventTarget | null | undefined);
 }
 
+export interface ConsolePluginConfig {
+  enabled?: boolean;
+  /** Console methods captured into the local breadcrumb ring buffer (default `['warn', 'error']`). Never emitted as standalone events. */
+  levels?: Array<'warn' | 'error' | 'info' | 'log'>;
+  maxMessageLength?: number; // default 320
+}
+
+export interface ErrorFingerprintContext {
+  eventName: string;
+  errorName: string;
+  message: string;
+  stack: string;
+  frames: ErrorStackFrame[];
+  defaultFingerprint: string;
+}
+
 export interface ErrorPluginConfig {
   enabled?: boolean;
   maxPerFingerprintPerMin?: number; // default 5
+  /** Drop matching errors by message or `ErrorName: message` pattern (string substring or RegExp). */
+  ignoreErrors?: Array<string | RegExp>;
+  /** Drop errors originating from matching script URLs (string substring or RegExp). */
+  denyUrls?: Array<string | RegExp>;
+  /** Optional hook to override the canonical grouping fingerprint. Return null/undefined to keep default. */
+  beforeFingerprint?: (ctx: ErrorFingerprintContext) => string | null | undefined;
 }
 
 export interface JsonErrorInspectionResult {
@@ -54,6 +77,20 @@ export interface NetworkPluginConfig {
   enabled?: boolean;
   slowThresholdMs?: number; // default 2000
   captureAll?: boolean; // default false (capture errors & slow requests only)
+  /**
+   * Sampling rate (`0..1`) for healthy fast requests (`$api_request`) used as an unbiased denominator
+   * for API Health error-rate and P50/P95/P99 latency metrics. Errors, slow requests, and HTTP-200
+   * business errors are always captured at 100% (`sample_weight = 1`).
+   * Defaults to `1` when `captureAll: true`, otherwise `0` unless overridden locally or via `/v1/config`.
+   */
+  healthSampleRate?: number;
+  /** Optional normalizer to override `normalizeApiRoute()` (e.g. append GraphQL operationName). */
+  normalizeEndpoint?: (meta: {
+    method: string;
+    url: string;
+    path: string;
+    defaultRoute: string;
+  }) => string;
   /** When true, emits structured `$api_action` events for POST/PUT/PATCH/DELETE calls even on HTTP 2xx */
   captureMutations?: boolean;
   /** Optional inspector for APIs returning HTTP 200 with business error payloads (e.g. { code: 400, error: '...' }) */
@@ -167,6 +204,7 @@ export interface TrackerConfig {
    */
   remoteConfig?: boolean;
   lifecycle?: LifecyclePluginConfig;
+  console?: ConsolePluginConfig;
   error?: ErrorPluginConfig;
   network?: NetworkPluginConfig;
   replay?: ReplayPluginConfig;
@@ -242,4 +280,11 @@ export interface TrackerPlugin {
   onFlush?(useBeacon?: boolean): void | Promise<void>;
 }
 
-export type { EventType, ModuleResolution, RawTelemetryEvent, RemoteSdkConfig, ReplayMode };
+export type {
+  ErrorStackFrame,
+  EventType,
+  ModuleResolution,
+  RawTelemetryEvent,
+  RemoteSdkConfig,
+  ReplayMode,
+};

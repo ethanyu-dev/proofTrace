@@ -10,11 +10,22 @@ function openNodeSqlite(dbPath: string): NodeDatabaseSync {
   return new mod.DatabaseSync(dbPath);
 }
 import {
+  computePercentile,
   computeReplaySeekOffsetMs,
+  normalizeApiRoute,
+  type ApiHealthDetailResult,
+  type ApiHealthEndpointRow,
+  type ApiHealthSample,
+  type ApiHealthSummary,
   type ApiTokenScope,
   type CohortCompareRequest,
   type CohortCompareResult,
   type ConsoleUser,
+  type ErrorIssueLevel,
+  type ErrorIssueRecord,
+  type ErrorIssueSampleEvent,
+  type ErrorIssueStatus,
+  type ErrorIssueUpdateInput,
   type EventSchemaEntry,
   type FunnelDropoffError,
   type FunnelRequest,
@@ -53,14 +64,27 @@ import {
   type UserActivityQueryFilter,
 } from '../analytics-compute.js';
 import { prepareSafeReadonlySql } from '../safe-sql.js';
+import {
+  buildBreakdownItems,
+  parseBreadcrumbsJson,
+  parseFramesJson,
+  shouldFlipResolvedToRegressed,
+} from '../stability-compute.js';
 import type {
   AnalyticsStore,
+  ApiHealthDetailFilter,
+  ApiHealthQueryFilter,
   ControlPlaneStore,
   CreateLoginStateInput,
   CreateProjectInput,
   CreateProjectInviteInput,
   CreateSessionInput,
   CreateUserApiTokenInput,
+  ErrorIssueAggregateRow,
+  ErrorIssueDetailAnalytics,
+  ErrorIssueQueryFilter,
+  ErrorIssueUpsertInput,
+  ErrorIssueUpsertResult,
   RedeemInviteResult,
   SessionFilter,
   SessionWithUser,
@@ -110,6 +134,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         replay_sample_rate REAL NOT NULL DEFAULT 1.0,
         rate_limit_qps INTEGER NOT NULL DEFAULT 1000,
         retention_days INTEGER NOT NULL DEFAULT 180,
+        trace_url_template TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL
       );
 
@@ -198,6 +223,31 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       );
       CREATE INDEX IF NOT EXISTS idx_project_invites_project ON project_invites (project_id);
 
+      CREATE TABLE IF NOT EXISTS error_issues (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        fingerprint TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        culprit TEXT NOT NULL DEFAULT '',
+        event_name TEXT NOT NULL DEFAULT '$js_error',
+        status TEXT NOT NULL DEFAULT 'open',
+        level TEXT NOT NULL DEFAULT 'error',
+        assignee_user_id TEXT NOT NULL DEFAULT '',
+        first_seen_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        first_seen_release TEXT NOT NULL DEFAULT '',
+        last_seen_release TEXT NOT NULL DEFAULT '',
+        resolved_in_release TEXT NOT NULL DEFAULT '',
+        resolved_at TEXT,
+        ignored_until TEXT,
+        sample_session_id TEXT NOT NULL DEFAULT '',
+        sample_event_id TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, fingerprint)
+      );
+      CREATE INDEX IF NOT EXISTS idx_error_issues_project_status_last_seen
+        ON error_issues (project_id, status, last_seen_at);
+
       CREATE TABLE IF NOT EXISTS events (
         project_id TEXT NOT NULL,
         event_time TEXT NOT NULL,
@@ -282,6 +332,9 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     if (!projectCols.has('owner_name')) {
       this.db.exec(`ALTER TABLE projects ADD COLUMN owner_name TEXT NOT NULL DEFAULT ''`);
     }
+    if (!projectCols.has('trace_url_template')) {
+      this.db.exec(`ALTER TABLE projects ADD COLUMN trace_url_template TEXT NOT NULL DEFAULT ''`);
+    }
 
     if (this.seedDemoProject) {
       const existing = await this.getProjectByApiKey(DEFAULT_DEMO_API_KEY);
@@ -351,6 +404,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       replay_sample_rate: replaySampleRate,
       rate_limit_qps: input.rate_limit_qps ?? 1000,
       retention_days: input.retention_days ?? 180,
+      trace_url_template: input.trace_url_template ?? '',
       created_at,
     };
 
@@ -359,8 +413,8 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         `INSERT INTO projects (
           id, name, environment, visibility, owner_user_id, owner_name,
           public_api_key, allowed_origins, replay_mode,
-          replay_sample_rate, rate_limit_qps, retention_days, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          replay_sample_rate, rate_limit_qps, retention_days, trace_url_template, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         project.id,
@@ -375,6 +429,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         project.replay_sample_rate,
         project.rate_limit_qps,
         project.retention_days,
+        project.trace_url_template ?? '',
         project.created_at
       );
 
@@ -399,12 +454,17 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         (patch.replay_mode === 'always' ? 1 : existing.replay_sample_rate),
       rate_limit_qps: patch.rate_limit_qps ?? existing.rate_limit_qps,
       retention_days: patch.retention_days ?? existing.retention_days,
+      trace_url_template:
+        patch.trace_url_template !== undefined
+          ? patch.trace_url_template
+          : (existing.trace_url_template ?? ''),
     };
     this.db
       .prepare(
         `UPDATE projects
          SET name = ?, environment = ?, visibility = ?, allowed_origins = ?,
-             replay_mode = ?, replay_sample_rate = ?, rate_limit_qps = ?, retention_days = ?
+             replay_mode = ?, replay_sample_rate = ?, rate_limit_qps = ?, retention_days = ?,
+             trace_url_template = ?
          WHERE id = ?`
       )
       .run(
@@ -416,6 +476,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         updated.replay_sample_rate,
         updated.rate_limit_qps,
         updated.retention_days,
+        updated.trace_url_template ?? '',
         projectId
       );
     return updated;
@@ -440,6 +501,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
   async deleteProject(projectId: string): Promise<boolean> {
     this.db.prepare('DELETE FROM event_schema_registry WHERE project_id = ?').run(projectId);
     this.db.prepare('DELETE FROM project_semantic_catalogs WHERE project_id = ?').run(projectId);
+    this.db.prepare('DELETE FROM error_issues WHERE project_id = ?').run(projectId);
     const res = this.db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
     return Number(res.changes ?? 0) > 0;
   }
@@ -2148,7 +2210,1027 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       replay_sample_rate: Number(row.replay_sample_rate),
       rate_limit_qps: Number(row.rate_limit_qps),
       retention_days: Number(row.retention_days),
+      trace_url_template: String(row.trace_url_template ?? ''),
       created_at: String(row.created_at),
+    };
+  }
+
+  // ==================== Route B1: Error Issue Triage State (ControlPlaneStore) ====================
+
+  async upsertErrorIssues(items: ErrorIssueUpsertInput[]): Promise<ErrorIssueUpsertResult> {
+    if (items.length === 0) return { regressed: [] };
+    const nowIso = new Date().toISOString();
+    const regressed: ErrorIssueUpsertResult['regressed'] = [];
+    const dedup = new Map<string, ErrorIssueUpsertInput>();
+    for (const item of items) {
+      const k = `${item.project_id}\0${item.fingerprint}`;
+      const prev = dedup.get(k);
+      if (!prev || item.event_time > prev.event_time) {
+        dedup.set(k, item);
+      }
+    }
+
+    const selectStmt = this.db.prepare(
+      `SELECT status, resolved_in_release, resolved_at, first_seen_at, first_seen_release, title, culprit
+       FROM error_issues
+       WHERE project_id = ? AND fingerprint = ?
+       LIMIT 1`
+    );
+    const upsertStmt = this.db.prepare(
+      `INSERT INTO error_issues (
+         project_id, fingerprint, title, culprit, event_name, status, level,
+         first_seen_at, last_seen_at, first_seen_release, last_seen_release,
+         sample_session_id, sample_event_id, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(project_id, fingerprint) DO UPDATE SET
+         title = CASE WHEN error_issues.title = '' THEN excluded.title ELSE error_issues.title END,
+         culprit = CASE WHEN excluded.culprit != '' THEN excluded.culprit ELSE error_issues.culprit END,
+         status = excluded.status,
+         first_seen_at = CASE WHEN excluded.first_seen_at < error_issues.first_seen_at THEN excluded.first_seen_at ELSE error_issues.first_seen_at END,
+         last_seen_at = CASE WHEN excluded.last_seen_at > error_issues.last_seen_at THEN excluded.last_seen_at ELSE error_issues.last_seen_at END,
+         first_seen_release = CASE WHEN error_issues.first_seen_release = '' THEN excluded.first_seen_release ELSE error_issues.first_seen_release END,
+         last_seen_release = CASE WHEN excluded.last_seen_release != '' THEN excluded.last_seen_release ELSE error_issues.last_seen_release END,
+         sample_session_id = CASE WHEN excluded.sample_session_id != '' THEN excluded.sample_session_id ELSE error_issues.sample_session_id END,
+         sample_event_id = CASE WHEN excluded.sample_event_id != '' THEN excluded.sample_event_id ELSE error_issues.sample_event_id END,
+         updated_at = excluded.updated_at`
+    );
+
+    for (const item of dedup.values()) {
+      const existing = selectStmt.get(item.project_id, item.fingerprint) as
+        | Record<string, unknown>
+        | undefined;
+      let nextStatus: ErrorIssueStatus = existing
+        ? (String(existing.status) as ErrorIssueStatus)
+        : 'open';
+      const resolvedInRelease = existing ? String(existing.resolved_in_release ?? '') : '';
+      const resolvedAt = existing && existing.resolved_at ? String(existing.resolved_at) : null;
+
+      if (
+        existing &&
+        shouldFlipResolvedToRegressed({
+          currentStatus: nextStatus,
+          resolvedInRelease,
+          resolvedAt,
+          incomingRelease: item.release_version,
+          incomingEventTime: item.event_time,
+        })
+      ) {
+        nextStatus = 'regressed';
+        regressed.push({
+          project_id: item.project_id,
+          fingerprint: item.fingerprint,
+          title: item.title,
+          release_version: item.release_version,
+        });
+      }
+
+      upsertStmt.run(
+        item.project_id,
+        item.fingerprint,
+        item.title.slice(0, 256),
+        item.culprit.slice(0, 512),
+        item.event_name.slice(0, 64),
+        nextStatus,
+        item.level ?? 'error',
+        item.event_time,
+        item.event_time,
+        item.release_version.slice(0, 128),
+        item.release_version.slice(0, 128),
+        item.session_id.slice(0, 128),
+        item.event_id.slice(0, 128),
+        nowIso
+      );
+    }
+
+    return { regressed };
+  }
+
+  async listErrorIssuesMeta(
+    projectId: string,
+    fingerprints?: string[]
+  ): Promise<ErrorIssueRecord[]> {
+    if (Array.isArray(fingerprints) && fingerprints.length > 0) {
+      const placeholders = fingerprints.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(
+          `SELECT ei.*, COALESCE(u.name, '') AS assignee_name
+           FROM error_issues ei
+           LEFT JOIN users u ON u.id = ei.assignee_user_id AND ei.assignee_user_id != ''
+           WHERE ei.project_id = ? AND ei.fingerprint IN (${placeholders})
+           ORDER BY ei.last_seen_at DESC`
+        )
+        .all(projectId, ...fingerprints) as Array<Record<string, unknown>>;
+      return rows.map((r) => this.mapErrorIssue(r));
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT ei.*, COALESCE(u.name, '') AS assignee_name
+         FROM error_issues ei
+         LEFT JOIN users u ON u.id = ei.assignee_user_id AND ei.assignee_user_id != ''
+         WHERE ei.project_id = ?
+         ORDER BY ei.last_seen_at DESC
+         LIMIT 1000`
+      )
+      .all(projectId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapErrorIssue(r));
+  }
+
+  async getErrorIssueMeta(projectId: string, fingerprint: string): Promise<ErrorIssueRecord | null> {
+    const row = this.db
+      .prepare(
+        `SELECT ei.*, COALESCE(u.name, '') AS assignee_name
+         FROM error_issues ei
+         LEFT JOIN users u ON u.id = ei.assignee_user_id AND ei.assignee_user_id != ''
+         WHERE ei.project_id = ? AND ei.fingerprint = ?
+         LIMIT 1`
+      )
+      .get(projectId, fingerprint) as Record<string, unknown> | undefined;
+    return row ? this.mapErrorIssue(row) : null;
+  }
+
+  async updateErrorIssue(
+    projectId: string,
+    fingerprint: string,
+    patch: ErrorIssueUpdateInput & {
+      fallbackTitle?: string;
+      fallbackCulprit?: string;
+      fallbackEventName?: string;
+      fallbackFirstSeenAt?: string;
+      fallbackLastSeenAt?: string;
+      fallbackFirstSeenRelease?: string;
+      fallbackLastSeenRelease?: string;
+      fallbackSampleSessionId?: string;
+      fallbackSampleEventId?: string;
+    }
+  ): Promise<ErrorIssueRecord | null> {
+    const existing = await this.getErrorIssueMeta(projectId, fingerprint);
+    const nowIso = new Date().toISOString();
+    const nextStatus = patch.status ?? existing?.status ?? 'open';
+    const nextLevel = patch.level ?? existing?.level ?? 'error';
+    const nextAssignee =
+      patch.assignee_user_id !== undefined
+        ? (patch.assignee_user_id ?? '')
+        : (existing?.assignee_user_id ?? '');
+    const nextResolvedAt =
+      nextStatus === 'resolved'
+        ? (existing?.status === 'resolved' ? existing.resolved_at : nowIso)
+        : null;
+    const nextResolvedRelease =
+      nextStatus === 'resolved'
+        ? (patch.resolved_in_release ??
+            existing?.resolved_in_release ??
+            existing?.last_seen_release ??
+            patch.fallbackLastSeenRelease ??
+            '')
+        : '';
+    const nextIgnoredUntil =
+      nextStatus === 'ignored'
+        ? (patch.ignored_until !== undefined ? patch.ignored_until : (existing?.ignored_until ?? null))
+        : null;
+    const nextNote = patch.note !== undefined ? patch.note : (existing?.note ?? '');
+
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO error_issues (
+             project_id, fingerprint, title, culprit, event_name, status, level, assignee_user_id,
+             first_seen_at, last_seen_at, first_seen_release, last_seen_release,
+             resolved_in_release, resolved_at, ignored_until,
+             sample_session_id, sample_event_id, note, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          projectId,
+          fingerprint,
+          (patch.fallbackTitle || fingerprint).slice(0, 256),
+          (patch.fallbackCulprit || '').slice(0, 512),
+          (patch.fallbackEventName || '$js_error').slice(0, 64),
+          nextStatus,
+          nextLevel,
+          nextAssignee,
+          patch.fallbackFirstSeenAt || nowIso,
+          patch.fallbackLastSeenAt || nowIso,
+          (patch.fallbackFirstSeenRelease || '').slice(0, 128),
+          (patch.fallbackLastSeenRelease || '').slice(0, 128),
+          nextResolvedRelease.slice(0, 128),
+          nextResolvedAt,
+          nextIgnoredUntil,
+          (patch.fallbackSampleSessionId || '').slice(0, 128),
+          (patch.fallbackSampleEventId || '').slice(0, 128),
+          nextNote.slice(0, 4000),
+          nowIso
+        );
+      return this.getErrorIssueMeta(projectId, fingerprint);
+    }
+
+    this.db
+      .prepare(
+        `UPDATE error_issues
+         SET status = ?, level = ?, assignee_user_id = ?, resolved_in_release = ?,
+             resolved_at = ?, ignored_until = ?, note = ?, updated_at = ?
+         WHERE project_id = ? AND fingerprint = ?`
+      )
+      .run(
+        nextStatus,
+        nextLevel,
+        nextAssignee,
+        nextResolvedRelease.slice(0, 128),
+        nextResolvedAt,
+        nextIgnoredUntil,
+        nextNote.slice(0, 4000),
+        nowIso,
+        projectId,
+        fingerprint
+      );
+    return this.getErrorIssueMeta(projectId, fingerprint);
+  }
+
+  async bulkUpdateErrorIssues(
+    projectId: string,
+    fingerprints: string[],
+    patch: ErrorIssueUpdateInput
+  ): Promise<number> {
+    const unique = Array.from(new Set(fingerprints.map((f) => f.trim()).filter(Boolean)));
+    let updated = 0;
+    for (const fp of unique) {
+      const res = await this.updateErrorIssue(projectId, fp, patch);
+      if (res) updated++;
+    }
+    return updated;
+  }
+
+  private mapErrorIssue(row: Record<string, unknown>): ErrorIssueRecord {
+    return {
+      project_id: String(row.project_id),
+      fingerprint: String(row.fingerprint),
+      title: String(row.title ?? ''),
+      culprit: String(row.culprit ?? ''),
+      event_name: String(row.event_name ?? '$js_error'),
+      status: String(row.status ?? 'open') as ErrorIssueStatus,
+      level: String(row.level ?? 'error') as ErrorIssueLevel,
+      assignee_user_id: String(row.assignee_user_id ?? ''),
+      assignee_name: String(row.assignee_name ?? ''),
+      first_seen_at: String(row.first_seen_at),
+      last_seen_at: String(row.last_seen_at),
+      first_seen_release: String(row.first_seen_release ?? ''),
+      last_seen_release: String(row.last_seen_release ?? ''),
+      resolved_in_release: String(row.resolved_in_release ?? ''),
+      resolved_at: row.resolved_at ? String(row.resolved_at) : null,
+      ignored_until: row.ignored_until ? String(row.ignored_until) : null,
+      sample_session_id: String(row.sample_session_id ?? ''),
+      sample_event_id: String(row.sample_event_id ?? ''),
+      note: String(row.note ?? ''),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  // ==================== Route B1: Stability Analytics (AnalyticsStore) ====================
+
+  private getReplayStartMapForSessions(
+    projectId: string,
+    sessionIds: string[]
+  ): Map<string, number> {
+    const map = new Map<string, number>();
+    const unique = Array.from(new Set(sessionIds.filter(Boolean)));
+    if (unique.length === 0) return map;
+    const placeholders = unique.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(
+        `SELECT session_id, tab_id, MIN(start_client_ts) AS min_ts
+         FROM replay_chunks_meta
+         WHERE project_id = ? AND session_id IN (${placeholders})
+         GROUP BY session_id, tab_id`
+      )
+      .all(projectId, ...unique) as Array<{ session_id: string; tab_id: string; min_ts: number }>;
+    for (const r of rows) {
+      map.set(`${r.session_id}\0${r.tab_id}`, Number(r.min_ts));
+    }
+    return map;
+  }
+
+  async getErrorIssuesAggregates(filter: ErrorIssueQueryFilter): Promise<ErrorIssueAggregateRow[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT
+           e.event_id, e.event_time, e.event_time_ms, e.event_name, e.session_id,
+           e.url_path, e.release_version, e.error_fingerprint, e.error_message, e.props_str,
+           COALESCE(NULLIF(e.user_id, ''), NULLIF(m.canonical_user_id, ''), e.anonymous_id) AS resolved_actor_id
+         FROM events e
+         LEFT JOIN identity_mappings m
+           ON m.project_id = e.project_id AND m.anonymous_id = e.anonymous_id
+         WHERE e.project_id = ?
+           AND e.event_type = '$error'
+           AND e.error_fingerprint != ''
+           AND e.event_time_ms >= ?
+           AND e.event_time_ms <= ?
+         ORDER BY e.event_time_ms ASC`
+      )
+      .all(filter.projectId, filter.fromTsMs, filter.toTsMs) as Array<Record<string, unknown>>;
+
+    interface Acc {
+      fingerprint: string;
+      occurrences: number;
+      actors: Set<string>;
+      sessions: Set<string>;
+      first_seen_at: string;
+      last_seen_at: string;
+      first_seen_release: string;
+      last_seen_release: string;
+      sample_title: string;
+      sample_culprit: string;
+      sample_event_name: string;
+      sample_session_id: string;
+      sample_event_id: string;
+      brands: Map<string, number>;
+      runtimes: Map<string, number>;
+      modules: Map<string, number>;
+      buckets: Map<string, number>;
+    }
+
+    const accByFp = new Map<string, Acc>();
+    const inc = (m: Map<string, number>, k: string) => {
+      if (!k) return;
+      m.set(k, (m.get(k) ?? 0) + 1);
+    };
+
+    for (const r of rows) {
+      const props = JSON.parse(String(r.props_str || '{}')) as Record<string, string>;
+      const brand = props.brand || '';
+      const runtimeMode = props.runtime_mode || '';
+      const moduleKey = props.module_key || String(r.url_path || '/');
+      const release = String(r.release_version || '');
+
+      if (filter.brand && brand !== filter.brand) continue;
+      if (filter.runtimeMode && runtimeMode !== filter.runtimeMode) continue;
+      if (filter.releaseVersion && release !== filter.releaseVersion) continue;
+      if (filter.moduleKey && moduleKey !== filter.moduleKey) continue;
+
+      const fp = String(r.error_fingerprint);
+      const eventTime = String(r.event_time);
+      const eventTimeMs = Number(r.event_time_ms);
+      const hourDate = new Date(Math.floor(eventTimeMs / 3_600_000) * 3_600_000).toISOString();
+      const title = String(r.error_message || r.event_name || fp).split('\n')[0].trim();
+      const culprit = props.culprit || props.source || String(r.url_path || '');
+
+      let acc = accByFp.get(fp);
+      if (!acc) {
+        acc = {
+          fingerprint: fp,
+          occurrences: 0,
+          actors: new Set(),
+          sessions: new Set(),
+          first_seen_at: eventTime,
+          last_seen_at: eventTime,
+          first_seen_release: release,
+          last_seen_release: release,
+          sample_title: title,
+          sample_culprit: culprit,
+          sample_event_name: String(r.event_name || '$js_error'),
+          sample_session_id: String(r.session_id || ''),
+          sample_event_id: String(r.event_id || ''),
+          brands: new Map(),
+          runtimes: new Map(),
+          modules: new Map(),
+          buckets: new Map(),
+        };
+        accByFp.set(fp, acc);
+      }
+
+      acc.occurrences++;
+      acc.actors.add(String(r.resolved_actor_id || ''));
+      acc.sessions.add(String(r.session_id || ''));
+      if (eventTime < acc.first_seen_at) {
+        acc.first_seen_at = eventTime;
+        if (release) acc.first_seen_release = release;
+      }
+      if (eventTime >= acc.last_seen_at) {
+        acc.last_seen_at = eventTime;
+        if (release) acc.last_seen_release = release;
+        if (title) acc.sample_title = title;
+        if (culprit) acc.sample_culprit = culprit;
+        acc.sample_event_name = String(r.event_name || '$js_error');
+        acc.sample_session_id = String(r.session_id || '');
+        acc.sample_event_id = String(r.event_id || '');
+      }
+      if (!acc.first_seen_release && release) acc.first_seen_release = release;
+      inc(acc.brands, brand);
+      inc(acc.runtimes, runtimeMode);
+      inc(acc.modules, moduleKey);
+      acc.buckets.set(hourDate, (acc.buckets.get(hourDate) ?? 0) + 1);
+    }
+
+    const topKeys = (m: Map<string, number>, n: number) =>
+      Array.from(m.entries())
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, n)
+        .map(([k]) => k);
+
+    return Array.from(accByFp.values()).map((acc) => ({
+      fingerprint: acc.fingerprint,
+      occurrences: acc.occurrences,
+      affected_actors: acc.actors.size,
+      affected_sessions: acc.sessions.size,
+      first_seen_at: acc.first_seen_at,
+      last_seen_at: acc.last_seen_at,
+      first_seen_release: acc.first_seen_release,
+      last_seen_release: acc.last_seen_release,
+      sample_title: acc.sample_title,
+      sample_culprit: acc.sample_culprit,
+      sample_event_name: acc.sample_event_name,
+      sample_session_id: acc.sample_session_id,
+      sample_event_id: acc.sample_event_id,
+      top_brands: topKeys(acc.brands, 4),
+      top_runtime_modes: topKeys(acc.runtimes, 3),
+      top_modules: topKeys(acc.modules, 4),
+      sparkline: Array.from(acc.buckets.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .slice(-24)
+        .map(([bucket, count]) => ({ bucket, count })),
+    }));
+  }
+
+  async getErrorIssueDetailAnalytics(
+    projectId: string,
+    fingerprint: string,
+    fromTsMs: number,
+    toTsMs: number,
+    sampleLimit = 20
+  ): Promise<ErrorIssueDetailAnalytics> {
+    const rows = this.db
+      .prepare(
+        `SELECT
+           e.*,
+           COALESCE(NULLIF(e.user_id, ''), NULLIF(m.canonical_user_id, ''), e.anonymous_id) AS resolved_actor_id
+         FROM events e
+         LEFT JOIN identity_mappings m
+           ON m.project_id = e.project_id AND m.anonymous_id = e.anonymous_id
+         WHERE e.project_id = ?
+           AND e.event_type = '$error'
+           AND e.error_fingerprint = ?
+           AND e.event_time_ms >= ?
+           AND e.event_time_ms <= ?
+         ORDER BY e.event_time_ms DESC`
+      )
+      .all(projectId, fingerprint, fromTsMs, toTsMs) as Array<Record<string, unknown>>;
+
+    if (rows.length === 0) {
+      return {
+        aggregate: null,
+        timeseries: [],
+        breakdowns: {
+          brand: [],
+          runtime_mode: [],
+          release_version: [],
+          browser_name: [],
+          module_key: [],
+        },
+        samples: [],
+      };
+    }
+
+    const actors = new Set<string>();
+    const sessions = new Set<string>();
+    const brandCounts = new Map<string, number>();
+    const runtimeCounts = new Map<string, number>();
+    const releaseCounts = new Map<string, number>();
+    const browserCounts = new Map<string, number>();
+    const moduleCounts = new Map<string, number>();
+    const tsMap = new Map<string, { count: number; actors: Set<string> }>();
+    const inc = (m: Map<string, number>, k: string) => m.set(k || '(unknown)', (m.get(k || '(unknown)') ?? 0) + 1);
+
+    let firstSeenAt = String(rows[rows.length - 1].event_time);
+    let lastSeenAt = String(rows[0].event_time);
+    let firstSeenRelease = '';
+    let lastSeenRelease = '';
+
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const rel = String(rows[i].release_version || '');
+      if (rel) {
+        firstSeenRelease = rel;
+        break;
+      }
+    }
+    for (let i = 0; i < rows.length; i++) {
+      const rel = String(rows[i].release_version || '');
+      if (rel) {
+        lastSeenRelease = rel;
+        break;
+      }
+    }
+
+    for (const r of rows) {
+      const props = JSON.parse(String(r.props_str || '{}')) as Record<string, string>;
+      const actor = String(r.resolved_actor_id || '');
+      const sid = String(r.session_id || '');
+      actors.add(actor);
+      sessions.add(sid);
+      inc(brandCounts, props.brand || '');
+      inc(runtimeCounts, props.runtime_mode || '');
+      inc(releaseCounts, String(r.release_version || ''));
+      inc(browserCounts, String(r.browser_name || ''));
+      inc(moduleCounts, props.module_key || String(r.url_path || '/'));
+
+      const bucket = new Date(Math.floor(Number(r.event_time_ms) / 3_600_000) * 3_600_000).toISOString();
+      let entry = tsMap.get(bucket);
+      if (!entry) {
+        entry = { count: 0, actors: new Set() };
+        tsMap.set(bucket, entry);
+      }
+      entry.count++;
+      entry.actors.add(actor);
+    }
+
+    const latest = rows[0];
+    const latestProps = JSON.parse(String(latest.props_str || '{}')) as Record<string, string>;
+    const topNonUnknown = (m: Map<string, number>, n: number) =>
+      Array.from(m.entries())
+        .filter(([k]) => k && k !== '(unknown)')
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, n)
+        .map(([k]) => k);
+
+    const timeseries = Array.from(tsMap.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([bucket, v]) => ({ bucket, count: v.count, affected_actors: v.actors.size }));
+
+    const aggregate: ErrorIssueAggregateRow = {
+      fingerprint,
+      occurrences: rows.length,
+      affected_actors: actors.size,
+      affected_sessions: sessions.size,
+      first_seen_at: firstSeenAt,
+      last_seen_at: lastSeenAt,
+      first_seen_release: firstSeenRelease,
+      last_seen_release: lastSeenRelease,
+      sample_title: String(latest.error_message || latest.event_name || fingerprint).split('\n')[0].trim(),
+      sample_culprit: latestProps.culprit || latestProps.source || String(latest.url_path || ''),
+      sample_event_name: String(latest.event_name || '$js_error'),
+      sample_session_id: String(latest.session_id || ''),
+      sample_event_id: String(latest.event_id || ''),
+      top_brands: topNonUnknown(brandCounts, 4),
+      top_runtime_modes: topNonUnknown(runtimeCounts, 3),
+      top_modules: topNonUnknown(moduleCounts, 4),
+      sparkline: timeseries.slice(-24).map((t) => ({ bucket: t.bucket, count: t.count })),
+    };
+
+    const sampleSlice = rows.slice(0, Math.max(1, Math.min(50, sampleLimit)));
+    const replayMap = this.getReplayStartMapForSessions(
+      projectId,
+      sampleSlice.map((r) => String(r.session_id || ''))
+    );
+
+    const samples: ErrorIssueSampleEvent[] = sampleSlice.map((r) => {
+      const props = JSON.parse(String(r.props_str || '{}')) as Record<string, string>;
+      const sessionId = String(r.session_id || '');
+      const tabId = String(r.tab_id || 'default');
+      const replayStart = replayMap.get(`${sessionId}\0${tabId}`) ?? 0;
+      const offsetMs = computeReplaySeekOffsetMs({
+        targetEventClientTs: Number(r.client_ts || 0),
+        replayStartClientTs: replayStart,
+      });
+      return {
+        event_id: String(r.event_id),
+        event_time: String(r.event_time),
+        event_name: String(r.event_name),
+        session_id: sessionId,
+        tab_id: tabId,
+        resolved_actor_id: String(r.resolved_actor_id || ''),
+        url: String(r.url || ''),
+        url_path: String(r.url_path || '/'),
+        release_version: String(r.release_version || ''),
+        brand: props.brand || '',
+        runtime_mode: props.runtime_mode || '',
+        module_key: props.module_key || String(r.url_path || '/'),
+        browser_name: String(r.browser_name || ''),
+        os_name: String(r.os_name || ''),
+        device_type: String(r.device_type || ''),
+        error_message: String(r.error_message || ''),
+        stack: props.stack || '',
+        component_stack: props.component_stack || '',
+        handled: props.handled === 'true',
+        frames: parseFramesJson(props.frames_json),
+        breadcrumbs: parseBreadcrumbsJson(props.breadcrumbs),
+        seek_replay_offset_ms: offsetMs,
+        has_replay: offsetMs >= 0,
+      };
+    });
+
+    return {
+      aggregate,
+      timeseries,
+      breakdowns: {
+        brand: buildBreakdownItems(brandCounts, rows.length),
+        runtime_mode: buildBreakdownItems(runtimeCounts, rows.length),
+        release_version: buildBreakdownItems(releaseCounts, rows.length),
+        browser_name: buildBreakdownItems(browserCounts, rows.length),
+        module_key: buildBreakdownItems(moduleCounts, rows.length),
+      },
+      samples,
+    };
+  }
+
+  async getApiHealthReport(filter: ApiHealthQueryFilter): Promise<ApiHealthSummary> {
+    const rows = this.db
+      .prepare(
+        `SELECT
+           event_name, url_path, release_version, http_status, net_duration_ms, props_str, props_num
+         FROM events
+         WHERE project_id = ?
+           AND event_type = '$network'
+           AND event_time_ms >= ?
+           AND event_time_ms <= ?`
+      )
+      .all(filter.projectId, filter.fromTsMs, filter.toTsMs) as Array<Record<string, unknown>>;
+
+    interface EpAcc {
+      method: string;
+      api_route: string;
+      weighted_requests: number;
+      raw_samples: number;
+      http_4xx_count: number;
+      http_5xx_count: number;
+      net_err_count: number;
+      biz_err_count: number;
+      slow_count: number;
+      durations: number[];
+      modules: Map<string, number>;
+      brands: Map<string, number>;
+    }
+
+    const q = (filter.query || '').trim().toLowerCase();
+    const epMap = new Map<string, EpAcc>();
+    const allDurations: number[] = [];
+    let totalWeighted = 0;
+    let totalRaw = 0;
+    let total4xx = 0;
+    let total5xx = 0;
+    let totalNetErr = 0;
+    let totalBizErr = 0;
+
+    for (const r of rows) {
+      const propsStr = JSON.parse(String(r.props_str || '{}')) as Record<string, string>;
+      const propsNum = JSON.parse(String(r.props_num || '{}')) as Record<string, number>;
+      const brand = propsStr.brand || '';
+      const runtimeMode = propsStr.runtime_mode || '';
+      const moduleKey = propsStr.module_key || String(r.url_path || '/');
+      const release = String(r.release_version || '');
+      const method = (propsStr.method || 'GET').toUpperCase();
+      const apiRoute = propsStr.api_route || normalizeApiRoute(propsStr.api_path || String(r.url_path || '/'));
+
+      if (filter.brand && brand !== filter.brand) continue;
+      if (filter.runtimeMode && runtimeMode !== filter.runtimeMode) continue;
+      if (filter.releaseVersion && release !== filter.releaseVersion) continue;
+      if (filter.moduleKey && moduleKey !== filter.moduleKey) continue;
+      if (filter.method && method !== filter.method.toUpperCase()) continue;
+      if (q && !`${method} ${apiRoute} ${moduleKey}`.toLowerCase().includes(q)) continue;
+
+      const status = Number(r.http_status || 0);
+      const dur = Number(r.net_duration_ms || 0);
+      const eventName = String(r.event_name || '');
+      const weight =
+        typeof propsNum.sample_weight === 'number' && propsNum.sample_weight > 0
+          ? propsNum.sample_weight
+          : 1;
+
+      const is4xx = status >= 400 && status < 500;
+      const is5xx = status >= 500;
+      const isNetErr = status === 0 && eventName === '$api_error';
+      const isBizErr =
+        eventName === '$api_biz_error' ||
+        (status >= 200 && status < 400 && propsStr.biz_success === 'false');
+      const isSlow = eventName === '$api_slow';
+
+      totalWeighted += weight;
+      totalRaw++;
+      if (is4xx) total4xx++;
+      if (is5xx) total5xx++;
+      if (isNetErr) totalNetErr++;
+      if (isBizErr) totalBizErr++;
+      allDurations.push(dur);
+
+      const key = `${method}\0${apiRoute}`;
+      let acc = epMap.get(key);
+      if (!acc) {
+        acc = {
+          method,
+          api_route: apiRoute,
+          weighted_requests: 0,
+          raw_samples: 0,
+          http_4xx_count: 0,
+          http_5xx_count: 0,
+          net_err_count: 0,
+          biz_err_count: 0,
+          slow_count: 0,
+          durations: [],
+          modules: new Map(),
+          brands: new Map(),
+        };
+        epMap.set(key, acc);
+      }
+      acc.weighted_requests += weight;
+      acc.raw_samples++;
+      if (is4xx) acc.http_4xx_count++;
+      if (is5xx) acc.http_5xx_count++;
+      if (isNetErr) acc.net_err_count++;
+      if (isBizErr) acc.biz_err_count++;
+      if (isSlow) acc.slow_count++;
+      acc.durations.push(dur);
+      if (moduleKey) acc.modules.set(moduleKey, (acc.modules.get(moduleKey) ?? 0) + 1);
+      if (brand) acc.brands.set(brand, (acc.brands.get(brand) ?? 0) + 1);
+    }
+
+    const topKeys = (m: Map<string, number>, n: number) =>
+      Array.from(m.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, n)
+        .map(([k]) => k);
+
+    const endpoints: ApiHealthEndpointRow[] = Array.from(epMap.values()).map((acc) => {
+      const denom = Math.max(1, acc.weighted_requests);
+      const errCount = acc.http_4xx_count + acc.http_5xx_count + acc.net_err_count + acc.biz_err_count;
+      return {
+        method: acc.method,
+        api_route: acc.api_route,
+        weighted_requests: Math.round(acc.weighted_requests),
+        raw_samples: acc.raw_samples,
+        error_count: errCount,
+        http_4xx_count: acc.http_4xx_count,
+        http_5xx_count: acc.http_5xx_count,
+        net_err_count: acc.net_err_count,
+        biz_err_count: acc.biz_err_count,
+        slow_count: acc.slow_count,
+        error_rate_pct: Number(Math.min(100, (errCount / denom) * 100).toFixed(2)),
+        http_5xx_rate_pct: Number(Math.min(100, (acc.http_5xx_count / denom) * 100).toFixed(2)),
+        biz_error_rate_pct: Number(Math.min(100, (acc.biz_err_count / denom) * 100).toFixed(2)),
+        p50_ms: computePercentile(acc.durations, 50),
+        p90_ms: computePercentile(acc.durations, 90),
+        p95_ms: computePercentile(acc.durations, 95),
+        p99_ms: computePercentile(acc.durations, 99),
+        top_modules: topKeys(acc.modules, 3),
+        top_brands: topKeys(acc.brands, 3),
+      };
+    });
+
+    const sortBy = filter.sortBy ?? 'error_rate';
+    endpoints.sort((a, b) => {
+      if (sortBy === 'p95') return b.p95_ms - a.p95_ms || b.weighted_requests - a.weighted_requests;
+      if (sortBy === 'errors') return b.error_count - a.error_count || b.error_rate_pct - a.error_rate_pct;
+      if (sortBy === 'biz_errors') return b.biz_err_count - a.biz_err_count || b.error_count - a.error_count;
+      if (sortBy === 'requests') return b.weighted_requests - a.weighted_requests || b.p95_ms - a.p95_ms;
+      return b.error_rate_pct - a.error_rate_pct || b.error_count - a.error_count || b.p95_ms - a.p95_ms;
+    });
+
+    const limit = Math.max(1, Math.min(200, filter.limit ?? 50));
+    const offset = Math.max(0, filter.offset ?? 0);
+    const sliced = endpoints.slice(offset, offset + limit);
+    const totalErrors = total4xx + total5xx + totalNetErr + totalBizErr;
+    const denom = Math.max(1, totalWeighted);
+
+    return {
+      project_id: filter.projectId,
+      from_ts_ms: filter.fromTsMs,
+      to_ts_ms: filter.toTsMs,
+      total_weighted_requests: Math.round(totalWeighted),
+      total_raw_samples: totalRaw,
+      total_errors: totalErrors,
+      overall_error_rate_pct: Number(Math.min(100, (totalErrors / denom) * 100).toFixed(2)),
+      http_5xx_rate_pct: Number(Math.min(100, (total5xx / denom) * 100).toFixed(2)),
+      biz_error_rate_pct: Number(Math.min(100, (totalBizErr / denom) * 100).toFixed(2)),
+      global_p95_ms: computePercentile(allDurations, 95),
+      endpoints: sliced,
+      has_more: offset + sliced.length < endpoints.length,
+    };
+  }
+
+  async getApiHealthEndpointDetail(filter: ApiHealthDetailFilter): Promise<ApiHealthDetailResult> {
+    const targetMethod = filter.method.toUpperCase();
+    const targetRoute = filter.apiRoute;
+    const rows = this.db
+      .prepare(
+        `SELECT
+           e.*,
+           COALESCE(NULLIF(e.user_id, ''), NULLIF(m.canonical_user_id, ''), e.anonymous_id) AS resolved_actor_id
+         FROM events e
+         LEFT JOIN identity_mappings m
+           ON m.project_id = e.project_id AND m.anonymous_id = e.anonymous_id
+         WHERE e.project_id = ?
+           AND e.event_type = '$network'
+           AND e.event_time_ms >= ?
+           AND e.event_time_ms <= ?
+         ORDER BY e.event_time_ms DESC`
+      )
+      .all(filter.projectId, filter.fromTsMs, filter.toTsMs) as Array<Record<string, unknown>>;
+
+    const matched: Array<{
+      row: Record<string, unknown>;
+      propsStr: Record<string, string>;
+      propsNum: Record<string, number>;
+      apiRoute: string;
+      method: string;
+    }> = [];
+
+    for (const r of rows) {
+      const propsStr = JSON.parse(String(r.props_str || '{}')) as Record<string, string>;
+      const propsNum = JSON.parse(String(r.props_num || '{}')) as Record<string, number>;
+      const method = (propsStr.method || 'GET').toUpperCase();
+      const apiRoute = propsStr.api_route || normalizeApiRoute(propsStr.api_path || String(r.url_path || '/'));
+      if (method !== targetMethod || apiRoute !== targetRoute) continue;
+      if (filter.brand && (propsStr.brand || '') !== filter.brand) continue;
+      if (filter.runtimeMode && (propsStr.runtime_mode || '') !== filter.runtimeMode) continue;
+      if (filter.releaseVersion && String(r.release_version || '') !== filter.releaseVersion) continue;
+      const modKey = propsStr.module_key || String(r.url_path || '/');
+      if (filter.moduleKey && modKey !== filter.moduleKey) continue;
+      matched.push({ row: r, propsStr, propsNum, apiRoute, method });
+    }
+
+    const durations: number[] = [];
+    let weighted = 0;
+    let http4xx = 0;
+    let http5xx = 0;
+    let netErr = 0;
+    let bizErr = 0;
+    let slowCount = 0;
+    const brandCounts = new Map<string, number>();
+    const runtimeCounts = new Map<string, number>();
+    const moduleCounts = new Map<string, number>();
+    const releaseCounts = new Map<string, number>();
+    const statusMap = new Map<
+      string,
+      { code: string; kind: 'http_2xx' | 'http_4xx' | 'http_5xx' | 'network' | 'biz_error'; count: number }
+    >();
+    const tsMap = new Map<
+      string,
+      { weighted: number; errors: number; bizErrors: number; durations: number[] }
+    >();
+    const inc = (m: Map<string, number>, k: string) =>
+      m.set(k || '(unknown)', (m.get(k || '(unknown)') ?? 0) + 1);
+
+    for (const { row: r, propsStr, propsNum } of matched) {
+      const status = Number(r.http_status || 0);
+      const dur = Number(r.net_duration_ms || 0);
+      const eventName = String(r.event_name || '');
+      const weight =
+        typeof propsNum.sample_weight === 'number' && propsNum.sample_weight > 0
+          ? propsNum.sample_weight
+          : 1;
+      const is4xx = status >= 400 && status < 500;
+      const is5xx = status >= 500;
+      const isNet = status === 0 && eventName === '$api_error';
+      const isBiz =
+        eventName === '$api_biz_error' ||
+        (status >= 200 && status < 400 && propsStr.biz_success === 'false');
+      const isSlow = eventName === '$api_slow';
+
+      weighted += weight;
+      durations.push(dur);
+      if (is4xx) http4xx++;
+      if (is5xx) http5xx++;
+      if (isNet) netErr++;
+      if (isBiz) bizErr++;
+      if (isSlow) slowCount++;
+
+      inc(brandCounts, propsStr.brand || '');
+      inc(runtimeCounts, propsStr.runtime_mode || '');
+      inc(moduleCounts, propsStr.module_key || String(r.url_path || '/'));
+      inc(releaseCounts, String(r.release_version || ''));
+
+      const statusKey = isBiz
+        ? `biz:${propsStr.biz_error_code || 'err'}`
+        : isNet
+          ? 'net:0'
+          : `http:${status}`;
+      const statusLabel = isBiz
+        ? `BIZ ${propsStr.biz_error_code || 'ERR'}`
+        : isNet
+          ? 'NET ERR (0)'
+          : `HTTP ${status}`;
+      const statusKind: 'http_2xx' | 'http_4xx' | 'http_5xx' | 'network' | 'biz_error' = isBiz
+        ? 'biz_error'
+        : isNet
+          ? 'network'
+          : is5xx
+            ? 'http_5xx'
+            : is4xx
+              ? 'http_4xx'
+              : 'http_2xx';
+      const prevStatus = statusMap.get(statusKey);
+      if (prevStatus) prevStatus.count++;
+      else statusMap.set(statusKey, { code: statusLabel, kind: statusKind, count: 1 });
+
+      const bucket = new Date(Math.floor(Number(r.event_time_ms) / 3_600_000) * 3_600_000).toISOString();
+      let tb = tsMap.get(bucket);
+      if (!tb) {
+        tb = { weighted: 0, errors: 0, bizErrors: 0, durations: [] };
+        tsMap.set(bucket, tb);
+      }
+      tb.weighted += weight;
+      if (is4xx || is5xx || isNet || isBiz) tb.errors++;
+      if (isBiz) tb.bizErrors++;
+      tb.durations.push(dur);
+    }
+
+    const errTotal = http4xx + http5xx + netErr + bizErr;
+    const denom = Math.max(1, weighted);
+    const topNonUnknown = (m: Map<string, number>, n: number) =>
+      Array.from(m.entries())
+        .filter(([k]) => k && k !== '(unknown)')
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, n)
+        .map(([k]) => k);
+
+    const summary: ApiHealthEndpointRow = {
+      method: targetMethod,
+      api_route: targetRoute,
+      weighted_requests: Math.round(weighted),
+      raw_samples: matched.length,
+      error_count: errTotal,
+      http_4xx_count: http4xx,
+      http_5xx_count: http5xx,
+      net_err_count: netErr,
+      biz_err_count: bizErr,
+      slow_count: slowCount,
+      error_rate_pct: Number(Math.min(100, (errTotal / denom) * 100).toFixed(2)),
+      http_5xx_rate_pct: Number(Math.min(100, (http5xx / denom) * 100).toFixed(2)),
+      biz_error_rate_pct: Number(Math.min(100, (bizErr / denom) * 100).toFixed(2)),
+      p50_ms: computePercentile(durations, 50),
+      p90_ms: computePercentile(durations, 90),
+      p95_ms: computePercentile(durations, 95),
+      p99_ms: computePercentile(durations, 99),
+      top_modules: topNonUnknown(moduleCounts, 3),
+      top_brands: topNonUnknown(brandCounts, 3),
+    };
+
+    const sampleLimit = Math.max(1, Math.min(50, filter.sampleLimit ?? 25));
+    const abnormalFirst = matched.filter(({ row: r, propsStr }) => {
+      const st = Number(r.http_status || 0);
+      const en = String(r.event_name || '');
+      return st === 0 || st >= 400 || en === '$api_biz_error' || en === '$api_slow' || propsStr.biz_success === 'false';
+    });
+    const sampleSource = (abnormalFirst.length > 0 ? abnormalFirst : matched).slice(0, sampleLimit);
+    const replayMap = this.getReplayStartMapForSessions(
+      filter.projectId,
+      sampleSource.map((s) => String(s.row.session_id || ''))
+    );
+
+    const samples: ApiHealthSample[] = sampleSource.map(({ row: r, propsStr, apiRoute, method }) => {
+      const sid = String(r.session_id || '');
+      const tabId = String(r.tab_id || 'default');
+      const replayStart = replayMap.get(`${sid}\0${tabId}`) ?? 0;
+      const offsetMs = computeReplaySeekOffsetMs({
+        targetEventClientTs: Number(r.client_ts || 0),
+        replayStartClientTs: replayStart,
+      });
+      return {
+        event_id: String(r.event_id),
+        event_time: String(r.event_time),
+        event_name: String(r.event_name),
+        session_id: sid,
+        tab_id: tabId,
+        resolved_actor_id: String(r.resolved_actor_id || ''),
+        method,
+        api_path: propsStr.api_path || String(r.url_path || '/'),
+        api_route: apiRoute,
+        http_status: Number(r.http_status || 0),
+        net_duration_ms: Number(r.net_duration_ms || 0),
+        biz_error_code: propsStr.biz_error_code || '',
+        biz_error_message: propsStr.biz_error_message || '',
+        error_message: String(r.error_message || ''),
+        trace_id: String(r.trace_id || propsStr.trace_id || ''),
+        brand: propsStr.brand || '',
+        runtime_mode: propsStr.runtime_mode || '',
+        module_key: propsStr.module_key || String(r.url_path || '/'),
+        release_version: String(r.release_version || ''),
+        seek_replay_offset_ms: offsetMs,
+        has_replay: offsetMs >= 0,
+      };
+    });
+
+    return {
+      project_id: filter.projectId,
+      from_ts_ms: filter.fromTsMs,
+      to_ts_ms: filter.toTsMs,
+      method: targetMethod,
+      api_route: targetRoute,
+      summary,
+      timeseries: Array.from(tsMap.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([bucket, v]) => ({
+          bucket,
+          weighted_requests: Math.round(v.weighted),
+          errors: v.errors,
+          biz_errors: v.bizErrors,
+          p50_ms: computePercentile(v.durations, 50),
+          p95_ms: computePercentile(v.durations, 95),
+          p99_ms: computePercentile(v.durations, 99),
+        })),
+      status_breakdown: Array.from(statusMap.values()).sort((a, b) => b.count - a.count),
+      breakdowns: {
+        brand: buildBreakdownItems(brandCounts, matched.length),
+        runtime_mode: buildBreakdownItems(runtimeCounts, matched.length),
+        module_key: buildBreakdownItems(moduleCounts, matched.length),
+        release_version: buildBreakdownItems(releaseCounts, matched.length),
+      },
+      samples,
     };
   }
 

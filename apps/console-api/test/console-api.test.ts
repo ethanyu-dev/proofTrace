@@ -481,4 +481,229 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
     expect(filteredSessJson.limit).toBe(1);
     expect(filteredSessJson.offset).toBe(0);
   });
+
+  it('serves Error Issues triage, API Health endpoints, trace_url_template validation, and Route B1 MCP tools', async () => {
+    const now = Date.now();
+    await storage.analytics.insertEvents([
+      {
+        project_id: 'proj_demo',
+        event_time: new Date(now - 20_000).toISOString(),
+        event_time_ms: now - 20_000,
+        client_ts: now - 20_000,
+        ingested_at: new Date(now - 19_000).toISOString(),
+        event_id: 'ev_b1_err_1',
+        seq_id: 1,
+        event_type: '$error',
+        event_name: '$js_error',
+        session_id: 'sess_b1_1',
+        tab_id: 'tab_1',
+        anonymous_id: 'anon_b1_1',
+        user_id: 'ops_user_1',
+        url: 'https://admin.example.com/pricing',
+        url_path: '/pricing',
+        referrer_domain: '',
+        utm_source: '',
+        utm_medium: '',
+        utm_campaign: '',
+        country: 'CN',
+        region: '',
+        device_type: 'desktop',
+        os_name: 'macOS',
+        browser_name: 'Chrome',
+        release_version: '2.4.0',
+        active_duration_ms: 0,
+        max_scroll_pct: 0,
+        http_status: 0,
+        net_duration_ms: 0,
+        trace_id: '',
+        error_fingerprint: 'err_b1_fp_1',
+        error_message: 'TypeError: discount is undefined',
+        props_str: {
+          brand: 'novita',
+          runtime_mode: 'wujie',
+          module_key: 'pricing',
+          culprit: 'applyDiscount (/assets/Pricing.js:88)',
+          handled: 'false',
+          frames_json: JSON.stringify([
+            { file: '/assets/Pricing.js', fn: 'applyDiscount', line: 88, col: 5, in_app: true },
+          ]),
+        },
+        props_num: {},
+      },
+      {
+        project_id: 'proj_demo',
+        event_time: new Date(now - 15_000).toISOString(),
+        event_time_ms: now - 15_000,
+        client_ts: now - 15_000,
+        ingested_at: new Date(now - 14_000).toISOString(),
+        event_id: 'ev_b1_net_1',
+        seq_id: 2,
+        event_type: '$network',
+        event_name: '$api_biz_error',
+        session_id: 'sess_b1_1',
+        tab_id: 'tab_1',
+        anonymous_id: 'anon_b1_1',
+        user_id: 'ops_user_1',
+        url: 'https://admin.example.com/pricing',
+        url_path: '/pricing',
+        referrer_domain: '',
+        utm_source: '',
+        utm_medium: '',
+        utm_campaign: '',
+        country: 'CN',
+        region: '',
+        device_type: 'desktop',
+        os_name: 'macOS',
+        browser_name: 'Chrome',
+        release_version: '2.4.0',
+        active_duration_ms: 0,
+        max_scroll_pct: 0,
+        http_status: 200,
+        net_duration_ms: 680,
+        trace_id: 'tr_b1_biz_999',
+        error_fingerprint: 'net_biz_POST_40001_/api/v1/discounts/:id',
+        error_message: 'POST /api/v1/discounts/:id biz error (40001)',
+        props_str: {
+          method: 'POST',
+          api_path: '/api/v1/discounts/551122',
+          api_route: '/api/v1/discounts/:id',
+          brand: 'novita',
+          runtime_mode: 'wujie',
+          module_key: 'pricing',
+          biz_success: 'false',
+          biz_error_code: '40001',
+          biz_error_message: 'Invalid tier',
+        },
+        props_num: { sample_weight: 1 },
+      },
+    ]);
+
+    // Reject dangerous javascript: trace_url_template
+    const badTraceRes = await app.request('/api/projects/proj_demo', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ trace_url_template: 'javascript:alert(1)' }),
+    });
+    expect(badTraceRes.status).toBe(400);
+
+    // Accept valid https:// trace_url_template
+    const goodTraceRes = await app.request('/api/projects/proj_demo', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        trace_url_template: 'https://grafana.internal/explore?traceId={{trace_id}}',
+      }),
+    });
+    expect(goodTraceRes.status).toBe(200);
+    const goodTraceJson = (await goodTraceRes.json()) as {
+      project: { trace_url_template: string };
+    };
+    expect(goodTraceJson.project.trace_url_template).toBe(
+      'https://grafana.internal/explore?traceId={{trace_id}}'
+    );
+
+    // List Error Issues
+    const listRes = await app.request('/api/projects/proj_demo/issues?hours=24&brand=novita');
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      items: Array<{ fingerprint: string; status: string; occurrences: number }>;
+      counts_by_status: Record<string, number>;
+    };
+    expect(listJson.items.some((i) => i.fingerprint === 'err_b1_fp_1')).toBe(true);
+
+    // Issue Detail
+    const detailRes = await app.request('/api/projects/proj_demo/issues/err_b1_fp_1?hours=24');
+    expect(detailRes.status).toBe(200);
+    const detailJson = (await detailRes.json()) as {
+      issue: { fingerprint: string };
+      samples: Array<{ frames: Array<{ fn: string }> }>;
+    };
+    expect(detailJson.issue.fingerprint).toBe('err_b1_fp_1');
+    expect(detailJson.samples[0].frames[0].fn).toBe('applyDiscount');
+
+    // Patch & Bulk update issue status
+    const patchRes = await app.request('/api/projects/proj_demo/issues/err_b1_fp_1', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'resolved', resolved_in_release: '2.4.0', note: 'Patched' }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patchJson = (await patchRes.json()) as { issue: { status: string; note: string } };
+    expect(patchJson.issue.status).toBe('resolved');
+    expect(patchJson.issue.note).toBe('Patched');
+
+    const bulkRes = await app.request('/api/projects/proj_demo/issues/bulk', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ fingerprints: ['err_b1_fp_1'], status: 'open' }),
+    });
+    expect(bulkRes.status).toBe(200);
+    expect(((await bulkRes.json()) as { updated_count: number }).updated_count).toBe(1);
+
+    // API Health list + endpoint detail
+    const healthRes = await app.request('/api/projects/proj_demo/api-health?hours=24&brand=novita');
+    expect(healthRes.status).toBe(200);
+    const healthJson = (await healthRes.json()) as {
+      endpoints: Array<{ method: string; api_route: string; biz_err_count: number }>;
+    };
+    expect(
+      healthJson.endpoints.some(
+        (e) => e.method === 'POST' && e.api_route === '/api/v1/discounts/:id' && e.biz_err_count === 1
+      )
+    ).toBe(true);
+
+    const apiDetailRes = await app.request(
+      '/api/projects/proj_demo/api-health/detail?method=POST&route=%2Fapi%2Fv1%2Fdiscounts%2F%3Aid&hours=24'
+    );
+    expect(apiDetailRes.status).toBe(200);
+    const apiDetailJson = (await apiDetailRes.json()) as {
+      samples: Array<{ trace_id: string; biz_error_code: string }>;
+    };
+    expect(apiDetailJson.samples[0].trace_id).toBe('tr_b1_biz_999');
+    expect(apiDetailJson.samples[0].biz_error_code).toBe('40001');
+
+    // MCP tools: triage_error_issues + get_api_health_report
+    const mcpIssueRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 101,
+        method: 'tools/call',
+        params: {
+          name: 'triage_error_issues',
+          arguments: { project_id: 'proj_demo', fingerprint: 'err_b1_fp_1', hours: 24 },
+        },
+      }),
+    });
+    expect(mcpIssueRes.status).toBe(200);
+    const mcpIssueJson = (await mcpIssueRes.json()) as {
+      result: { structuredContent: { issue: { fingerprint: string } } };
+    };
+    expect(mcpIssueJson.result.structuredContent.issue.fingerprint).toBe('err_b1_fp_1');
+
+    const mcpApiRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 102,
+        method: 'tools/call',
+        params: {
+          name: 'get_api_health_report',
+          arguments: {
+            project_id: 'proj_demo',
+            method: 'POST',
+            api_route: '/api/v1/discounts/:id',
+            hours: 24,
+          },
+        },
+      }),
+    });
+    expect(mcpApiRes.status).toBe(200);
+    const mcpApiJson = (await mcpApiRes.json()) as {
+      result: { structuredContent: { samples: Array<{ trace_id: string }> } };
+    };
+    expect(mcpApiJson.result.structuredContent.samples[0].trace_id).toBe('tr_b1_biz_999');
+  });
 });

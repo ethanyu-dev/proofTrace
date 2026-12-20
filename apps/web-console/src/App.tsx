@@ -33,6 +33,9 @@ import {
   buildProjectOverviewPath,
   buildProjectSessionDetailPath,
   buildProjectSessionsPath,
+  buildProjectStabilityApiPath,
+  buildProjectStabilityIssueDetailPath,
+  buildProjectStabilityIssuesPath,
   buildSwitchProjectPath,
   getPageTitleForPathname,
   LEGACY_ROUTES,
@@ -55,6 +58,8 @@ const loadIntegrationGuideView = () =>
 const loadOverviewView = () => import('./OverviewView').then((m) => ({ default: m.OverviewView }));
 const loadModuleAnalyticsView = () =>
   import('./ModuleAnalyticsView').then((m) => ({ default: m.ModuleAnalyticsView }));
+const loadStabilityView = () =>
+  import('./StabilityView').then((m) => ({ default: m.StabilityView }));
 const loadSessionsListView = () =>
   import('./SessionsListView').then((m) => ({ default: m.SessionsListView }));
 const loadSessionDetailView = () =>
@@ -72,6 +77,7 @@ const LazyPersonalTokensView = lazy(loadPersonalTokensView);
 const LazyIntegrationGuideView = lazy(loadIntegrationGuideView);
 const LazyOverviewView = lazy(loadOverviewView);
 const LazyModuleAnalyticsView = lazy(loadModuleAnalyticsView);
+const LazyStabilityView = lazy(loadStabilityView);
 const LazySessionsListView = lazy(loadSessionsListView);
 const LazySessionDetailView = lazy(loadSessionDetailView);
 const LazyBehaviorAnalysisView = lazy(loadBehaviorAnalysisView);
@@ -85,6 +91,10 @@ function preloadProjectTab(tabKey: ProjectTabKey): void {
       break;
     case 'analytics':
       void loadModuleAnalyticsView();
+      break;
+    case 'stability':
+      void loadStabilityView();
+      void import('./ErrorIssuesView');
       break;
     case 'sessions':
       void loadSessionsListView();
@@ -724,7 +734,13 @@ const ConsoleApp: React.FC = () => {
                       navigate(buildProjectSessionsPath(proj.id, { eventName }))
                     }
                     onSelectErrors={() =>
-                      navigate(buildProjectSessionsPath(proj.id, { hasErrors: true }))
+                      navigate(buildProjectStabilityIssuesPath(proj.id))
+                    }
+                    onSelectIssue={(fingerprint) =>
+                      navigate(buildProjectStabilityIssueDetailPath(proj.id, fingerprint))
+                    }
+                    onSelectApiHealth={() =>
+                      navigate(buildProjectStabilityApiPath(proj.id))
                     }
                     onAuthExpired={handleAuthExpired}
                   />
@@ -739,6 +755,51 @@ const ConsoleApp: React.FC = () => {
                     refreshVersion={refreshVersions.analytics}
                     onInspectActor={openActorProfile}
                     onInspectNarrative={openAgentNarrative}
+                    onAuthExpired={handleAuthExpired}
+                  />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectStability}
+                element={renderProjectView((proj) => (
+                  <Navigate to={buildProjectStabilityIssuesPath(proj.id)} replace />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectStabilityIssues}
+                element={renderProjectView((proj) => (
+                  <LazyStabilityView
+                    key={proj.id}
+                    project={proj}
+                    mode="issues"
+                    issueFingerprint={null}
+                    authRequired={Boolean(authConfig?.auth_required)}
+                    onAuthExpired={handleAuthExpired}
+                  />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectStabilityIssueDetail}
+                element={renderProjectView((proj) => (
+                  <LazyStabilityView
+                    key={proj.id}
+                    project={proj}
+                    mode="issues"
+                    issueFingerprint={parsedRoute.issueFingerprint}
+                    authRequired={Boolean(authConfig?.auth_required)}
+                    onAuthExpired={handleAuthExpired}
+                  />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectStabilityApi}
+                element={renderProjectView((proj) => (
+                  <LazyStabilityView
+                    key={proj.id}
+                    project={proj}
+                    mode="api"
+                    issueFingerprint={null}
+                    authRequired={Boolean(authConfig?.auth_required)}
                     onAuthExpired={handleAuthExpired}
                   />
                 ))}

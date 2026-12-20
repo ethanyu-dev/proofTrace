@@ -199,6 +199,26 @@ export const ProjectVisibilitySchema = z.enum(['private', 'team']);
 export const ProjectMemberRoleSchema = z.enum(['viewer', 'editor']);
 export const UserRoleSchema = z.enum(['member', 'admin']);
 export const ApiTokenScopeSchema = z.enum(['read', 'write', 'admin']);
+export const ErrorIssueStatusSchema = z.enum(['open', 'resolved', 'ignored', 'regressed']);
+export const ErrorIssueLevelSchema = z.enum(['fatal', 'error', 'warning']);
+
+/**
+ * Validates optional project trace deep-link templates (e.g. `https://grafana.internal/explore?traceId={{trace_id}}`).
+ * Enforces http(s) scheme to prevent `javascript:` / `data:` URL injection in the Web Console.
+ */
+export function isValidTraceUrlTemplate(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  if (trimmed.length > 1024) return false;
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const sample = trimmed.replaceAll('{{trace_id}}', '0000000000000000');
+    const parsed = new URL(sample);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 export const ProjectSemanticCatalogInputSchema = z.object({
   app_name: z.string().max(128).optional(),

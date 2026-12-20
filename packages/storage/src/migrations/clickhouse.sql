@@ -170,6 +170,98 @@ SELECT
     sum(toUInt64(event_name = '$api_action' AND props_str['is_mutation'] = 'true')) AS write_action_count,
     sum(toUInt64(event_name = '$api_action' AND props_str['is_mutation'] = 'true' AND props_str['biz_success'] = 'false')) AS write_error_count,
     sum(toUInt64(event_name = '$api_action' AND props_str['category'] = 'ai_tool')) AS ai_tool_call_count,
-    sum(toUInt64(event_type = '$error' OR (event_type = '$network' AND (http_status >= 400 OR (http_status = 0 AND event_name = '$api_error'))))) AS error_count
+    sum(toUInt64(event_type = '$error' OR (event_type = '$network' AND (http_status >= 400 OR (http_status = 0 AND event_name = '$api_error') OR event_name = '$api_biz_error')))) AS error_count
 FROM events
 GROUP BY project_id, hour_bucket, brand, module_group, module_key, sub_module;
+
+CREATE TABLE IF NOT EXISTS error_issues_hourly_agg (
+    project_id         LowCardinality(String),
+    hour_bucket        DateTime('UTC'),
+    error_fingerprint  LowCardinality(String),
+    release_version    LowCardinality(String),
+    brand              LowCardinality(String),
+    runtime_mode       LowCardinality(String),
+    module_key         LowCardinality(String),
+    occurrences        SimpleAggregateFunction(sum, UInt64),
+    affected_actors    AggregateFunction(uniq, String),
+    affected_sessions  AggregateFunction(uniq, String),
+    first_seen         SimpleAggregateFunction(min, DateTime64(3, 'UTC')),
+    last_seen          SimpleAggregateFunction(max, DateTime64(3, 'UTC')),
+    sample_message     SimpleAggregateFunction(anyLast, String),
+    sample_culprit     SimpleAggregateFunction(anyLast, String),
+    sample_event_name  SimpleAggregateFunction(anyLast, String),
+    sample_session_id  SimpleAggregateFunction(anyLast, String),
+    sample_event_id    SimpleAggregateFunction(anyLast, String)
+)
+ENGINE = AggregatingMergeTree
+PARTITION BY toYYYYMM(hour_bucket)
+ORDER BY (project_id, hour_bucket, error_fingerprint, release_version, brand, runtime_mode, module_key)
+TTL toDateTime(hour_bucket) + INTERVAL 180 DAY;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS error_issues_hourly_agg_mv TO error_issues_hourly_agg AS
+SELECT
+    project_id,
+    toDateTime(toStartOfHour(event_time), 'UTC') AS hour_bucket,
+    error_fingerprint,
+    release_version,
+    toLowCardinality(props_str['brand']) AS brand,
+    toLowCardinality(props_str['runtime_mode']) AS runtime_mode,
+    toLowCardinality(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path))) AS module_key,
+    count() AS occurrences,
+    uniqState(coalesce(nullIf(user_id, ''), nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''), anonymous_id)) AS affected_actors,
+    uniqState(session_id) AS affected_sessions,
+    min(event_time) AS first_seen,
+    max(event_time) AS last_seen,
+    anyLast(error_message) AS sample_message,
+    anyLast(if(props_str['culprit'] != '', props_str['culprit'], if(props_str['source'] != '', props_str['source'], toString(url_path)))) AS sample_culprit,
+    anyLast(toString(event_name)) AS sample_event_name,
+    anyLast(session_id) AS sample_session_id,
+    anyLast(toString(event_id)) AS sample_event_id
+FROM events
+WHERE event_type = '$error' AND error_fingerprint != ''
+GROUP BY project_id, hour_bucket, error_fingerprint, release_version, brand, runtime_mode, module_key;
+
+CREATE TABLE IF NOT EXISTS api_hourly_agg (
+    project_id         LowCardinality(String),
+    hour_bucket        DateTime('UTC'),
+    brand              LowCardinality(String),
+    runtime_mode       LowCardinality(String),
+    release_version    LowCardinality(String),
+    module_key         LowCardinality(String),
+    method             LowCardinality(String),
+    api_route          LowCardinality(String),
+    weighted_requests  SimpleAggregateFunction(sum, Float64),
+    raw_samples        SimpleAggregateFunction(sum, UInt64),
+    http_4xx_count     SimpleAggregateFunction(sum, UInt64),
+    http_5xx_count     SimpleAggregateFunction(sum, UInt64),
+    net_err_count      SimpleAggregateFunction(sum, UInt64),
+    biz_err_count      SimpleAggregateFunction(sum, UInt64),
+    slow_count         SimpleAggregateFunction(sum, UInt64),
+    latency_tdigest    AggregateFunction(quantilesTDigest(0.5, 0.9, 0.95, 0.99), UInt32)
+)
+ENGINE = AggregatingMergeTree
+PARTITION BY toYYYYMM(hour_bucket)
+ORDER BY (project_id, hour_bucket, brand, runtime_mode, release_version, module_key, method, api_route)
+TTL toDateTime(hour_bucket) + INTERVAL 180 DAY;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS api_hourly_agg_mv TO api_hourly_agg AS
+SELECT
+    project_id,
+    toDateTime(toStartOfHour(event_time), 'UTC') AS hour_bucket,
+    toLowCardinality(props_str['brand']) AS brand,
+    toLowCardinality(props_str['runtime_mode']) AS runtime_mode,
+    release_version,
+    toLowCardinality(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path))) AS module_key,
+    toLowCardinality(if(props_str['method'] != '', upper(props_str['method']), 'GET')) AS method,
+    toLowCardinality(if(props_str['api_route'] != '', props_str['api_route'], if(props_str['api_path'] != '', props_str['api_path'], toString(url_path)))) AS api_route,
+    sum(if(mapContains(props_num, 'sample_weight') AND props_num['sample_weight'] > 0, props_num['sample_weight'], 1.0)) AS weighted_requests,
+    count() AS raw_samples,
+    sum(toUInt64(http_status >= 400 AND http_status < 500)) AS http_4xx_count,
+    sum(toUInt64(http_status >= 500)) AS http_5xx_count,
+    sum(toUInt64(http_status = 0 AND event_name = '$api_error')) AS net_err_count,
+    sum(toUInt64(event_name = '$api_biz_error' OR (http_status >= 200 AND http_status < 400 AND props_str['biz_success'] = 'false'))) AS biz_err_count,
+    sum(toUInt64(event_name = '$api_slow')) AS slow_count,
+    quantilesTDigestState(0.5, 0.9, 0.95, 0.99)(net_duration_ms) AS latency_tdigest
+FROM events
+WHERE event_type = '$network'
+GROUP BY project_id, hour_bucket, brand, runtime_mode, release_version, module_key, method, api_route;

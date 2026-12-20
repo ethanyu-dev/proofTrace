@@ -5,9 +5,11 @@ import {
   computePercentile,
   computeReplaySeekOffsetMs,
   deriveDefaultModuleFromPath,
+  isValidTraceUrlTemplate,
   maskIpAddress,
   MAX_PROPS_KEYS,
   mergeActiveIntervals,
+  normalizeApiRoute,
   sanitizeProperties,
   sanitizeUrl,
   stripRouterBasename,
@@ -167,5 +169,28 @@ describe('@prooftrace/protocol', () => {
     expect(resolved.normalized_path).toBe('/pricing/discount');
     expect(resolved.module_group).toBe('pricing');
     expect(resolved.module_key).toBe('pricing-discount');
+  });
+
+  it('normalizes dynamic API routes deterministically and validates trace URL templates', () => {
+    expect(
+      normalizeApiRoute(
+        'https://api.novita.ai/api/v1/orders/982341/items/550e8400-e29b-41d4-a716-446655440000?token=xyz'
+      )
+    ).toBe('/api/v1/orders/:id/items/:uuid');
+    expect(normalizeApiRoute('/api/v2/users/507f1f77bcf86cd799439011/profile')).toBe(
+      '/api/v2/users/:id/profile'
+    );
+    expect(normalizeApiRoute('/v1/projects/proj_a1b2c3d4e5f6/members')).toBe(
+      '/v1/projects/:id/members'
+    );
+    expect(normalizeApiRoute('/graphql::UpdatePricingRule')).toBe('/graphql::UpdatePricingRule');
+    expect(normalizeApiRoute('/v1/orders/')).toBe('/v1/orders');
+
+    expect(isValidTraceUrlTemplate('')).toBe(true);
+    expect(isValidTraceUrlTemplate('https://grafana.internal/explore?traceId={{trace_id}}')).toBe(
+      true
+    );
+    expect(isValidTraceUrlTemplate('javascript:alert(1)')).toBe(false);
+    expect(isValidTraceUrlTemplate('data:text/html,<script>alert(1)</script>')).toBe(false);
   });
 });

@@ -1,6 +1,7 @@
 export * from './interfaces.js';
 export * from './factory.js';
 export * from './analytics-compute.js';
+export * from './stability-compute.js';
 export * from './safe-sql.js';
 export * from './observability/index.js';
 export * from './adapters/clickhouse.js';
