@@ -96,6 +96,7 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
     project.replay_mode === 'always' ? 100 : sampleRateToPercent(project.replay_sample_rate)
   );
   const [editRetention, setEditRetention] = useState(project.retention_days);
+  const [editTraceUrl, setEditTraceUrl] = useState(project.trace_url_template ?? '');
   const [saving, setSaving] = useState(false);
 
   // Members & Invites
@@ -128,6 +129,7 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
       project.replay_mode === 'always' ? 100 : sampleRateToPercent(project.replay_sample_rate)
     );
     setEditRetention(project.retention_days);
+    setEditTraceUrl(project.trace_url_template ?? '');
     setFreshInviteUrl('');
     setNotice(null);
   }, [project]);
@@ -209,6 +211,7 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
         replay_mode: editReplay,
         replay_sample_rate: effectiveSampleRate,
         retention_days: editRetention,
+        trace_url_template: editTraceUrl.trim(),
       });
       await onProjectsChanged();
       setNotice({
@@ -585,6 +588,24 @@ export const tracker = createTracker({
                             '已关闭会话录屏，仅采集埋点与性能事件；点击上方比例按钮或切换策略即可重新开启。'}
                         </p>
                       </div>
+                    </div>
+                    <div className="v-form-field v-form-field-full">
+                      <label htmlFor="edit-project-trace-url">
+                        后端链路追踪外链模板 trace_url_template（可选）
+                      </label>
+                      <input
+                        id="edit-project-trace-url"
+                        className="g-input geist-mono"
+                        disabled={!canEdit}
+                        placeholder="https://grafana.internal/explore?traceId={{trace_id}}"
+                        value={editTraceUrl}
+                        onChange={(e) => setEditTraceUrl(e.target.value)}
+                      />
+                      <p className="v-field-hint">
+                        配置后，在「API 健康」和会话详情中点击样本 <code>trace_id</code>{' '}
+                        可直接跳转至内部 Jaeger / Tempo / SkyWalking。需使用 <code>http://</code>{' '}
+                        或 <code>https://</code>，支持 <code>{'{{trace_id}}'}</code> 占位符。
+                      </p>
                     </div>
                     <div className="v-form-field v-form-field-full">
                       <label htmlFor="edit-project-origins">

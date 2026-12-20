@@ -13,6 +13,7 @@ import {
   LogOut,
   MoreHorizontal,
   Settings,
+  ShieldAlert,
   Sparkles,
   Video,
 } from 'lucide-react';
@@ -32,6 +33,7 @@ import {
 const PROJECT_TAB_ICONS: Record<ProjectTabKey, React.ComponentType<{ size?: number }>> = {
   overview: Activity,
   analytics: Clock,
+  stability: ShieldAlert,
   sessions: Video,
   behavior: GitBranch,
   agent: Sparkles,

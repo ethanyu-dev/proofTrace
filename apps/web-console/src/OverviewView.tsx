@@ -9,6 +9,8 @@ interface OverviewViewProps {
   onStartIntro: () => void;
   onSelectEvent: (eventName: string) => void;
   onSelectErrors: () => void;
+  onSelectIssue?: (fingerprint: string) => void;
+  onSelectApiHealth?: () => void;
   onAuthExpired: (err: unknown) => void;
   onLoadingChange?: (loading: boolean) => void;
 }
@@ -19,6 +21,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   onStartIntro,
   onSelectEvent,
   onSelectErrors,
+  onSelectIssue,
+  onSelectApiHealth,
   onAuthExpired,
   onLoadingChange,
 }) => {
@@ -317,7 +321,19 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </thead>
                 <tbody>
                   {overview.top_errors.map((err) => (
-                    <tr key={err.error_fingerprint} className="clickable" onClick={onSelectErrors}>
+                    <tr
+                      key={err.error_fingerprint}
+                      className="clickable"
+                      onClick={() => {
+                        if (err.error_fingerprint.startsWith('net_') && onSelectApiHealth) {
+                          onSelectApiHealth();
+                        } else if (onSelectIssue && err.error_fingerprint) {
+                          onSelectIssue(err.error_fingerprint);
+                        } else {
+                          onSelectErrors();
+                        }
+                      }}
+                    >
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                           <AlertCircle size={14} color="var(--ds-red-900)" style={{ flexShrink: 0 }} />

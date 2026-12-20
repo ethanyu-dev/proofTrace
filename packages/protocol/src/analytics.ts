@@ -104,6 +104,73 @@ export function deriveDefaultModuleFromPath(rawPath: string, basename?: string):
   };
 }
 
+const UUID_SEGMENT_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const OBJECT_ID_SEGMENT_RE = /^[0-9a-f]{24}$/i;
+const LONG_HEX_SEGMENT_RE = /^[0-9a-f]{16,}$/i;
+const PURE_DIGITS_SEGMENT_RE = /^\d+$/;
+const VERSION_SEGMENT_RE = /^v\d+(?:\.\d+)?$/i;
+const PREFIXED_ID_SEGMENT_RE =
+  /^[a-z][a-z0-9]{1,11}[_-](?:[0-9a-f]{8,}|\d{4,}|[0-9a-zA-Z_-]{16,})$/i;
+
+/**
+ * Deterministically normalizes dynamic path identifiers (UUIDs, numeric IDs, ObjectIds,
+ * prefixed entity IDs, and long random tokens) into low-cardinality route templates suitable
+ * for API Health aggregation (e.g. `/api/v1/orders/982341/items/550e8400-...` -> `/api/v1/orders/:id/items/:uuid`).
+ * Preserves explicit GraphQL/RPC suffixes like `/graphql::UpdatePricingRule`.
+ */
+export function normalizeApiRoute(rawPathOrUrl: string): string {
+  const trimmed = (rawPathOrUrl || '').trim();
+  if (!trimmed) return '/';
+
+  let pathname = trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      pathname = new URL(trimmed).pathname || '/';
+    } catch {
+      pathname = trimmed;
+    }
+  } else {
+    pathname = trimmed.split('#')[0].split('?')[0];
+  }
+
+  let opSuffix = '';
+  const opIdx = pathname.indexOf('::');
+  if (opIdx >= 0) {
+    opSuffix = pathname.slice(opIdx).slice(0, 96);
+    pathname = pathname.slice(0, opIdx);
+  }
+
+  if (!pathname.startsWith('/')) pathname = `/${pathname}`;
+  pathname = pathname.replace(/\/{2,}/g, '/');
+  if (pathname.length > 1 && pathname.endsWith('/')) {
+    pathname = pathname.replace(/\/+$/, '');
+  }
+
+  const segments = pathname.split('/').filter(Boolean);
+  const normalizedSegments = segments.map((seg) => {
+    if (VERSION_SEGMENT_RE.test(seg)) return seg;
+    if (UUID_SEGMENT_RE.test(seg)) return ':uuid';
+    if (PURE_DIGITS_SEGMENT_RE.test(seg)) return ':id';
+    if (OBJECT_ID_SEGMENT_RE.test(seg)) return ':id';
+    if (LONG_HEX_SEGMENT_RE.test(seg)) return ':hash';
+    if (PREFIXED_ID_SEGMENT_RE.test(seg) && /\d/.test(seg)) return ':id';
+    if (
+      seg.length >= 24 &&
+      !seg.includes('.') &&
+      /[a-zA-Z]/.test(seg) &&
+      /\d/.test(seg) &&
+      /^[A-Za-z0-9_-]+$/.test(seg)
+    ) {
+      return ':token';
+    }
+    return seg;
+  });
+
+  const base = normalizedSegments.length > 0 ? `/${normalizedSegments.join('/')}` : '/';
+  return `${base}${opSuffix}`.slice(0, 256);
+}
+
 export const BUILTIN_METRICS_GLOSSARY: MetricGlossaryItem[] = [
   {
     name: 'deduped_active_ms',

@@ -1,10 +1,18 @@
 import {
   DEFAULT_QUERY_BUCKETS_SEC,
   SqlGuardError,
+  buildMergedErrorIssueSummary,
+  mergeErrorIssuesList,
   updateRequestContext,
   type StorageRuntime,
 } from '@prooftrace/storage';
-import type { CohortDimension, ProjectConfig } from '@prooftrace/protocol';
+import type {
+  ApiHealthSortBy,
+  CohortDimension,
+  ErrorIssueSortBy,
+  ErrorIssueStatus,
+  ProjectConfig,
+} from '@prooftrace/protocol';
 import { buildMergedSemanticCatalog, buildMetricsGuideMarkdown } from './catalog.js';
 
 export interface McpAccessContext {
@@ -154,6 +162,66 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
             'Read-only SELECT or WITH query. Do not query internal control-plane tables like projects.',
         },
         limit: { type: 'number', description: 'Maximum rows to return (default: 100, max: 500)' },
+      },
+    },
+  },
+  {
+    name: 'triage_error_issues',
+    description:
+      'List grouped frontend Error Issues (JS errors, unhandled rejections, resource errors) with status, affected users/sessions, release/brand/module impact, or inspect a single issue by fingerprint including parsed stack frames, breadcrumbs, breakdowns, and replay seek offsets.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+        fingerprint: {
+          type: 'string',
+          description: 'Optional error fingerprint to fetch full issue detail, stack frames, breadcrumbs, and replay samples',
+        },
+        status: {
+          type: 'string',
+          enum: ['open', 'regressed', 'resolved', 'ignored', 'all'],
+          description: 'Filter issue status when listing (default: open, which includes regressed)',
+        },
+        brand: { type: 'string', description: 'Optional brand filter' },
+        runtime_mode: { type: 'string', description: 'Optional runtime_mode filter (standalone | wujie)' },
+        release_version: { type: 'string', description: 'Optional release version filter' },
+        module_key: { type: 'string', description: 'Optional module_key filter' },
+        query: { type: 'string', description: 'Optional search string on title, culprit, or fingerprint' },
+        sort_by: {
+          type: 'string',
+          enum: ['last_seen', 'occurrences', 'affected_actors', 'first_seen'],
+          description: 'Sort order when listing (default: last_seen)',
+        },
+        hours: { type: 'number', description: 'Lookback window in hours (default: 168 = 7 days)' },
+        limit: { type: 'number', description: 'Max issues or samples returned (default: 20)' },
+      },
+    },
+  },
+  {
+    name: 'get_api_health_report',
+    description:
+      'Analyze frontend-observed API & network health across normalized endpoints: error rate (HTTP 4xx/5xx/0 + HTTP-200 business errors), P50/P90/P95/P99 latency, and brand/module breakdown. Pass both method and api_route to drill into hourly trends, error code distribution, trace_ids, and replay seek offsets.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+        method: { type: 'string', description: 'Optional HTTP method (GET, POST, PUT, PATCH, DELETE)' },
+        api_route: {
+          type: 'string',
+          description: 'Optional normalized API route (e.g. /api/v1/orders/:id) for endpoint detail drill-down (requires method)',
+        },
+        brand: { type: 'string', description: 'Optional brand filter' },
+        runtime_mode: { type: 'string', description: 'Optional runtime_mode filter' },
+        release_version: { type: 'string', description: 'Optional release version filter' },
+        module_key: { type: 'string', description: 'Optional module_key filter' },
+        query: { type: 'string', description: 'Optional substring filter on route or module' },
+        sort_by: {
+          type: 'string',
+          enum: ['error_rate', 'p95', 'errors', 'biz_errors', 'requests'],
+          description: 'Sort order when listing endpoints (default: error_rate)',
+        },
+        hours: { type: 'number', description: 'Lookback window in hours (default: 168 = 7 days)' },
+        limit: { type: 'number', description: 'Max endpoints or samples returned (default: 25)' },
       },
     },
   },
@@ -347,6 +415,124 @@ export async function executeMcpTool(
         const limit = args.limit ? Number(args.limit) : 100;
         const res = await storage.analytics.runReadonlySql(projectId, sql, { limit });
         return finish('ok', { data: res });
+      }
+
+      case 'triage_error_issues': {
+        const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24 * 7);
+        const fingerprint = args.fingerprint ? String(args.fingerprint).trim() : '';
+        if (fingerprint) {
+          const sampleLimit = args.limit ? Math.min(20, Math.max(1, Number(args.limit))) : 8;
+          const [detailAnalytics, meta] = await Promise.all([
+            storage.analytics.getErrorIssueDetailAnalytics(
+              projectId,
+              fingerprint,
+              fromTsMs,
+              toTsMs,
+              sampleLimit
+            ),
+            storage.controlPlane.getErrorIssueMeta(projectId, fingerprint),
+          ]);
+          if (!detailAnalytics.aggregate && !meta) {
+            return finish('error', { isError: true, data: { error: `Error issue not found: ${fingerprint}` } });
+          }
+          const issue = detailAnalytics.aggregate
+            ? buildMergedErrorIssueSummary(projectId, detailAnalytics.aggregate, meta)
+            : {
+                ...meta!,
+                occurrences: 0,
+                affected_actors: 0,
+                affected_sessions: 0,
+                top_brands: [],
+                top_runtime_modes: [],
+                top_modules: [],
+                sparkline: [],
+              };
+          return finish('ok', {
+            data: {
+              project_id: projectId,
+              from_ts_ms: fromTsMs,
+              to_ts_ms: toTsMs,
+              issue,
+              timeseries: detailAnalytics.timeseries,
+              breakdowns: detailAnalytics.breakdowns,
+              samples: detailAnalytics.samples,
+            },
+          });
+        }
+
+        const rawStatus = args.status ? String(args.status) : 'open';
+        const status = (['open', 'regressed', 'resolved', 'ignored', 'all'].includes(rawStatus)
+          ? rawStatus
+          : 'open') as ErrorIssueStatus | 'all';
+        const rawSort = args.sort_by ? String(args.sort_by) : 'last_seen';
+        const sortBy = (['last_seen', 'occurrences', 'affected_actors', 'first_seen'].includes(rawSort)
+          ? rawSort
+          : 'last_seen') as ErrorIssueSortBy;
+        const limit = args.limit ? Math.min(50, Math.max(1, Number(args.limit))) : 20;
+        const filter = {
+          projectId,
+          fromTsMs,
+          toTsMs,
+          status,
+          brand: args.brand ? String(args.brand) : undefined,
+          runtimeMode: args.runtime_mode ? String(args.runtime_mode) : undefined,
+          releaseVersion: args.release_version ? String(args.release_version) : undefined,
+          moduleKey: args.module_key ? String(args.module_key) : undefined,
+          query: args.query ? String(args.query) : undefined,
+          sortBy,
+          limit,
+        };
+        const aggregates = await storage.analytics.getErrorIssuesAggregates(filter);
+        const fps = aggregates.map((a) => a.fingerprint);
+        const metaRows =
+          fps.length > 0 ? await storage.controlPlane.listErrorIssuesMeta(projectId, fps) : [];
+        return finish('ok', { data: mergeErrorIssuesList(filter, aggregates, metaRows) });
+      }
+
+      case 'get_api_health_report': {
+        const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24 * 7);
+        const method = args.method ? String(args.method).trim().toUpperCase() : undefined;
+        const apiRoute = args.api_route ? String(args.api_route).trim() : undefined;
+        if (apiRoute) {
+          if (!method) {
+            return finish('error', {
+              isError: true,
+              data: { error: 'method is required when api_route is specified' },
+            });
+          }
+          const detail = await storage.analytics.getApiHealthEndpointDetail({
+            projectId,
+            method,
+            apiRoute,
+            fromTsMs,
+            toTsMs,
+            brand: args.brand ? String(args.brand) : undefined,
+            runtimeMode: args.runtime_mode ? String(args.runtime_mode) : undefined,
+            releaseVersion: args.release_version ? String(args.release_version) : undefined,
+            moduleKey: args.module_key ? String(args.module_key) : undefined,
+            sampleLimit: args.limit ? Math.min(20, Math.max(1, Number(args.limit))) : 10,
+          });
+          return finish('ok', { data: detail });
+        }
+
+        const rawSort = args.sort_by ? String(args.sort_by) : 'error_rate';
+        const sortBy = (['error_rate', 'p95', 'errors', 'biz_errors', 'requests'].includes(rawSort)
+          ? rawSort
+          : 'error_rate') as ApiHealthSortBy;
+        const report = await storage.analytics.getApiHealthReport({
+          projectId,
+          fromTsMs,
+          toTsMs,
+          brand: args.brand ? String(args.brand) : undefined,
+          runtimeMode: args.runtime_mode ? String(args.runtime_mode) : undefined,
+          releaseVersion: args.release_version ? String(args.release_version) : undefined,
+          moduleKey: args.module_key ? String(args.module_key) : undefined,
+          method,
+          query: args.query ? String(args.query) : undefined,
+          sortBy,
+          limit: args.limit ? Math.min(50, Math.max(1, Number(args.limit))) : 25,
+        });
+        return finish('ok', { data: report });
       }
 
       default:

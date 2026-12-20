@@ -3,6 +3,10 @@ import { Pool } from 'pg';
 import type {
   ApiTokenScope,
   ConsoleUser,
+  ErrorIssueLevel,
+  ErrorIssueRecord,
+  ErrorIssueStatus,
+  ErrorIssueUpdateInput,
   EventSchemaEntry,
   ProjectConfig,
   ProjectEnvironment,
@@ -22,12 +26,15 @@ import type {
   CreateProjectInviteInput,
   CreateSessionInput,
   CreateUserApiTokenInput,
+  ErrorIssueUpsertInput,
+  ErrorIssueUpsertResult,
   RedeemInviteResult,
   SessionWithUser,
   UpdateProjectInput,
   UpsertUserInput,
   UserApiTokenWithUser,
 } from '../interfaces.js';
+import { shouldFlipResolvedToRegressed } from '../stability-compute.js';
 import { DEFAULT_DEMO_API_KEY, DEFAULT_DEMO_PROJECT_ID } from './sqlite-store.js';
 import {
   DEFAULT_QUERY_BUCKETS_SEC,
@@ -152,6 +159,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     await this.pool.query(
       `ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner_name VARCHAR(128) NOT NULL DEFAULT '';`
     );
+    await this.pool.query(
+      `ALTER TABLE projects ADD COLUMN IF NOT EXISTS trace_url_template TEXT NOT NULL DEFAULT '';`
+    );
 
     await this.pool.query(`
       CREATE TABLE IF NOT EXISTS event_schema_registry (
@@ -273,6 +283,37 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       `CREATE INDEX IF NOT EXISTS idx_project_invites_project ON project_invites (project_id);`
     );
 
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS error_issues (
+        project_id           VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        fingerprint          VARCHAR(128) NOT NULL,
+        title                VARCHAR(256) NOT NULL DEFAULT '',
+        culprit              VARCHAR(512) NOT NULL DEFAULT '',
+        event_name           VARCHAR(64) NOT NULL DEFAULT '$js_error',
+        status               VARCHAR(16) NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved', 'ignored', 'regressed')),
+        level                VARCHAR(16) NOT NULL DEFAULT 'error' CHECK (level IN ('fatal', 'error', 'warning')),
+        assignee_user_id     VARCHAR(64) NOT NULL DEFAULT '',
+        first_seen_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+        last_seen_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+        first_seen_release   VARCHAR(128) NOT NULL DEFAULT '',
+        last_seen_release    VARCHAR(128) NOT NULL DEFAULT '',
+        resolved_in_release  VARCHAR(128) NOT NULL DEFAULT '',
+        resolved_at          TIMESTAMPTZ,
+        ignored_until        TIMESTAMPTZ,
+        sample_session_id    VARCHAR(128) NOT NULL DEFAULT '',
+        sample_event_id      VARCHAR(128) NOT NULL DEFAULT '',
+        note                 TEXT NOT NULL DEFAULT '',
+        updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (project_id, fingerprint)
+      );
+    `);
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_error_issues_project_status_last_seen ON error_issues (project_id, status, last_seen_at DESC);`
+    );
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_error_issues_project_last_seen ON error_issues (project_id, last_seen_at DESC);`
+    );
+
     if (this.seedDemoProject) {
       await this.pool.query(
         `INSERT INTO projects (
@@ -332,8 +373,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       `INSERT INTO projects (
         id, name, environment, visibility, owner_user_id, owner_name,
         public_api_key, allowed_origins, replay_mode,
-        replay_sample_rate, rate_limit_qps, retention_days
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        replay_sample_rate, rate_limit_qps, retention_days, trace_url_template
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
       RETURNING *`,
       [
         id,
@@ -348,6 +389,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         replaySampleRate,
         input.rate_limit_qps ?? 1000,
         input.retention_days ?? 180,
+        input.trace_url_template ?? '',
       ]
     );
     return this.mapProject(res.rows[0]);
@@ -362,7 +404,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     const res = await this.pool.query(
       `UPDATE projects
        SET name = $2, environment = $3, visibility = $4, allowed_origins = $5,
-           replay_mode = $6, replay_sample_rate = $7, rate_limit_qps = $8, retention_days = $9
+           replay_mode = $6, replay_sample_rate = $7, rate_limit_qps = $8, retention_days = $9,
+           trace_url_template = $10
        WHERE id = $1
        RETURNING *`,
       [
@@ -376,6 +419,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
           (patch.replay_mode === 'always' ? 1 : existing.replay_sample_rate),
         patch.rate_limit_qps ?? existing.rate_limit_qps,
         patch.retention_days ?? existing.retention_days,
+        patch.trace_url_template !== undefined
+          ? patch.trace_url_template
+          : (existing.trace_url_template ?? ''),
       ]
     );
     return res.rows[0] ? this.mapProject(res.rows[0]) : null;
@@ -900,6 +946,298 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     await this.pool.end();
   }
 
+  // ==================== Route B1: Error Issue Triage State ====================
+
+  async upsertErrorIssues(items: ErrorIssueUpsertInput[]): Promise<ErrorIssueUpsertResult> {
+    if (items.length === 0) return { regressed: [] };
+    const start = performance.now();
+    const regressed: ErrorIssueUpsertResult['regressed'] = [];
+    const dedup = new Map<string, ErrorIssueUpsertInput>();
+    for (const item of items) {
+      const k = `${item.project_id}\0${item.fingerprint}`;
+      const prev = dedup.get(k);
+      if (!prev || item.event_time > prev.event_time) {
+        dedup.set(k, item);
+      }
+    }
+
+    try {
+      for (const item of dedup.values()) {
+        const existingRes = await this.pool.query(
+          `SELECT status, resolved_in_release, resolved_at, first_seen_at, first_seen_release
+           FROM error_issues
+           WHERE project_id = $1 AND fingerprint = $2
+           LIMIT 1`,
+          [item.project_id, item.fingerprint]
+        );
+        const existing = existingRes.rows[0] as Record<string, unknown> | undefined;
+        let nextStatus: ErrorIssueStatus = existing
+          ? (String(existing.status) as ErrorIssueStatus)
+          : 'open';
+        const resolvedInRelease = existing ? String(existing.resolved_in_release ?? '') : '';
+        const resolvedAt =
+          existing && existing.resolved_at
+            ? new Date(String(existing.resolved_at)).toISOString()
+            : null;
+
+        if (
+          existing &&
+          shouldFlipResolvedToRegressed({
+            currentStatus: nextStatus,
+            resolvedInRelease,
+            resolvedAt,
+            incomingRelease: item.release_version,
+            incomingEventTime: item.event_time,
+          })
+        ) {
+          nextStatus = 'regressed';
+          regressed.push({
+            project_id: item.project_id,
+            fingerprint: item.fingerprint,
+            title: item.title,
+            release_version: item.release_version,
+          });
+        }
+
+        await this.pool.query(
+          `INSERT INTO error_issues (
+             project_id, fingerprint, title, culprit, event_name, status, level,
+             first_seen_at, last_seen_at, first_seen_release, last_seen_release,
+             sample_session_id, sample_event_id, updated_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $8::timestamptz, $9, $9, $10, $11, now())
+           ON CONFLICT (project_id, fingerprint)
+           DO UPDATE SET
+             title = CASE WHEN error_issues.title = '' THEN EXCLUDED.title ELSE error_issues.title END,
+             culprit = CASE WHEN EXCLUDED.culprit != '' THEN EXCLUDED.culprit ELSE error_issues.culprit END,
+             status = $6,
+             first_seen_at = LEAST(error_issues.first_seen_at, EXCLUDED.first_seen_at),
+             last_seen_at = GREATEST(error_issues.last_seen_at, EXCLUDED.last_seen_at),
+             first_seen_release = CASE WHEN error_issues.first_seen_release = '' THEN EXCLUDED.first_seen_release ELSE error_issues.first_seen_release END,
+             last_seen_release = CASE WHEN EXCLUDED.last_seen_release != '' THEN EXCLUDED.last_seen_release ELSE error_issues.last_seen_release END,
+             sample_session_id = CASE WHEN EXCLUDED.sample_session_id != '' THEN EXCLUDED.sample_session_id ELSE error_issues.sample_session_id END,
+             sample_event_id = CASE WHEN EXCLUDED.sample_event_id != '' THEN EXCLUDED.sample_event_id ELSE error_issues.sample_event_id END,
+             updated_at = now()`,
+          [
+            item.project_id,
+            item.fingerprint,
+            item.title.slice(0, 256),
+            item.culprit.slice(0, 512),
+            item.event_name.slice(0, 64),
+            nextStatus,
+            item.level ?? 'error',
+            item.event_time,
+            item.release_version.slice(0, 128),
+            item.session_id.slice(0, 128),
+            item.event_id.slice(0, 128),
+          ]
+        );
+      }
+      this.observeOp('upsert_error_issues', start, 'ok');
+      return { regressed };
+    } catch (err) {
+      this.observeOp('upsert_error_issues', start, 'error');
+      throw err;
+    }
+  }
+
+  async listErrorIssuesMeta(
+    projectId: string,
+    fingerprints?: string[]
+  ): Promise<ErrorIssueRecord[]> {
+    const start = performance.now();
+    try {
+      const hasList = Array.isArray(fingerprints) && fingerprints.length > 0;
+      const res = hasList
+        ? await this.pool.query(
+            `SELECT ei.*, COALESCE(u.name, '') AS assignee_name
+             FROM error_issues ei
+             LEFT JOIN users u ON u.id = ei.assignee_user_id AND ei.assignee_user_id != ''
+             WHERE ei.project_id = $1 AND ei.fingerprint = ANY($2::text[])
+             ORDER BY ei.last_seen_at DESC`,
+            [projectId, fingerprints]
+          )
+        : await this.pool.query(
+            `SELECT ei.*, COALESCE(u.name, '') AS assignee_name
+             FROM error_issues ei
+             LEFT JOIN users u ON u.id = ei.assignee_user_id AND ei.assignee_user_id != ''
+             WHERE ei.project_id = $1
+             ORDER BY ei.last_seen_at DESC
+             LIMIT 1000`,
+            [projectId]
+          );
+      this.observeOp('list_error_issues_meta', start, 'ok');
+      return res.rows.map((r) => this.mapErrorIssue(r));
+    } catch (err) {
+      this.observeOp('list_error_issues_meta', start, 'error');
+      throw err;
+    }
+  }
+
+  async getErrorIssueMeta(projectId: string, fingerprint: string): Promise<ErrorIssueRecord | null> {
+    const res = await this.pool.query(
+      `SELECT ei.*, COALESCE(u.name, '') AS assignee_name
+       FROM error_issues ei
+       LEFT JOIN users u ON u.id = ei.assignee_user_id AND ei.assignee_user_id != ''
+       WHERE ei.project_id = $1 AND ei.fingerprint = $2
+       LIMIT 1`,
+      [projectId, fingerprint]
+    );
+    return res.rows[0] ? this.mapErrorIssue(res.rows[0]) : null;
+  }
+
+  async updateErrorIssue(
+    projectId: string,
+    fingerprint: string,
+    patch: ErrorIssueUpdateInput & {
+      fallbackTitle?: string;
+      fallbackCulprit?: string;
+      fallbackEventName?: string;
+      fallbackFirstSeenAt?: string;
+      fallbackLastSeenAt?: string;
+      fallbackFirstSeenRelease?: string;
+      fallbackLastSeenRelease?: string;
+      fallbackSampleSessionId?: string;
+      fallbackSampleEventId?: string;
+    }
+  ): Promise<ErrorIssueRecord | null> {
+    const existing = await this.getErrorIssueMeta(projectId, fingerprint);
+    const nowIso = new Date().toISOString();
+    const nextStatus = patch.status ?? existing?.status ?? 'open';
+    const nextLevel = patch.level ?? existing?.level ?? 'error';
+    const nextAssignee =
+      patch.assignee_user_id !== undefined
+        ? (patch.assignee_user_id ?? '')
+        : (existing?.assignee_user_id ?? '');
+    const nextResolvedAt =
+      nextStatus === 'resolved'
+        ? (existing?.status === 'resolved' ? existing.resolved_at : nowIso)
+        : null;
+    const nextResolvedRelease =
+      nextStatus === 'resolved'
+        ? (patch.resolved_in_release ??
+            existing?.resolved_in_release ??
+            existing?.last_seen_release ??
+            patch.fallbackLastSeenRelease ??
+            '')
+        : '';
+    const nextIgnoredUntil =
+      nextStatus === 'ignored'
+        ? (patch.ignored_until !== undefined ? patch.ignored_until : (existing?.ignored_until ?? null))
+        : null;
+    const nextNote = patch.note !== undefined ? patch.note : (existing?.note ?? '');
+
+    if (!existing) {
+      await this.pool.query(
+        `INSERT INTO error_issues (
+           project_id, fingerprint, title, culprit, event_name, status, level, assignee_user_id,
+           first_seen_at, last_seen_at, first_seen_release, last_seen_release,
+           resolved_in_release, resolved_at, ignored_until,
+           sample_session_id, sample_event_id, note, updated_at
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6, $7, $8,
+           $9::timestamptz, $10::timestamptz, $11, $12,
+           $13, $14::timestamptz, $15::timestamptz,
+           $16, $17, $18, now()
+         )
+         ON CONFLICT (project_id, fingerprint) DO UPDATE SET
+           status = EXCLUDED.status,
+           level = EXCLUDED.level,
+           assignee_user_id = EXCLUDED.assignee_user_id,
+           resolved_in_release = EXCLUDED.resolved_in_release,
+           resolved_at = EXCLUDED.resolved_at,
+           ignored_until = EXCLUDED.ignored_until,
+           note = EXCLUDED.note,
+           updated_at = now()`,
+        [
+          projectId,
+          fingerprint,
+          (patch.fallbackTitle || fingerprint).slice(0, 256),
+          (patch.fallbackCulprit || '').slice(0, 512),
+          (patch.fallbackEventName || '$js_error').slice(0, 64),
+          nextStatus,
+          nextLevel,
+          nextAssignee,
+          patch.fallbackFirstSeenAt || nowIso,
+          patch.fallbackLastSeenAt || nowIso,
+          (patch.fallbackFirstSeenRelease || '').slice(0, 128),
+          (patch.fallbackLastSeenRelease || '').slice(0, 128),
+          nextResolvedRelease.slice(0, 128),
+          nextResolvedAt,
+          nextIgnoredUntil,
+          (patch.fallbackSampleSessionId || '').slice(0, 128),
+          (patch.fallbackSampleEventId || '').slice(0, 128),
+          nextNote.slice(0, 4000),
+        ]
+      );
+      return this.getErrorIssueMeta(projectId, fingerprint);
+    }
+
+    await this.pool.query(
+      `UPDATE error_issues
+       SET status = $3,
+           level = $4,
+           assignee_user_id = $5,
+           resolved_in_release = $6,
+           resolved_at = $7::timestamptz,
+           ignored_until = $8::timestamptz,
+           note = $9,
+           updated_at = now()
+       WHERE project_id = $1 AND fingerprint = $2`,
+      [
+        projectId,
+        fingerprint,
+        nextStatus,
+        nextLevel,
+        nextAssignee,
+        nextResolvedRelease.slice(0, 128),
+        nextResolvedAt,
+        nextIgnoredUntil,
+        nextNote.slice(0, 4000),
+      ]
+    );
+    return this.getErrorIssueMeta(projectId, fingerprint);
+  }
+
+  async bulkUpdateErrorIssues(
+    projectId: string,
+    fingerprints: string[],
+    patch: ErrorIssueUpdateInput
+  ): Promise<number> {
+    const unique = Array.from(new Set(fingerprints.map((f) => f.trim()).filter(Boolean)));
+    let updated = 0;
+    for (const fp of unique) {
+      const res = await this.updateErrorIssue(projectId, fp, patch);
+      if (res) updated++;
+    }
+    return updated;
+  }
+
+  private mapErrorIssue(row: Record<string, unknown>): ErrorIssueRecord {
+    return {
+      project_id: String(row.project_id),
+      fingerprint: String(row.fingerprint),
+      title: String(row.title ?? ''),
+      culprit: String(row.culprit ?? ''),
+      event_name: String(row.event_name ?? '$js_error'),
+      status: String(row.status ?? 'open') as ErrorIssueStatus,
+      level: String(row.level ?? 'error') as ErrorIssueLevel,
+      assignee_user_id: String(row.assignee_user_id ?? ''),
+      assignee_name: String(row.assignee_name ?? ''),
+      first_seen_at: new Date(String(row.first_seen_at)).toISOString(),
+      last_seen_at: new Date(String(row.last_seen_at)).toISOString(),
+      first_seen_release: String(row.first_seen_release ?? ''),
+      last_seen_release: String(row.last_seen_release ?? ''),
+      resolved_in_release: String(row.resolved_in_release ?? ''),
+      resolved_at: row.resolved_at ? new Date(String(row.resolved_at)).toISOString() : null,
+      ignored_until: row.ignored_until ? new Date(String(row.ignored_until)).toISOString() : null,
+      sample_session_id: String(row.sample_session_id ?? ''),
+      sample_event_id: String(row.sample_event_id ?? ''),
+      note: String(row.note ?? ''),
+      updated_at: new Date(String(row.updated_at)).toISOString(),
+    };
+  }
+
   private mapProject(row: Record<string, unknown>): ProjectConfig {
     return {
       id: String(row.id),
@@ -916,6 +1254,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       replay_sample_rate: Number(row.replay_sample_rate),
       rate_limit_qps: Number(row.rate_limit_qps),
       retention_days: Number(row.retention_days),
+      trace_url_template: String(row.trace_url_template ?? ''),
       created_at: new Date(String(row.created_at)).toISOString(),
     };
   }

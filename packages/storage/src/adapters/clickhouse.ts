@@ -2,8 +2,13 @@ import crypto from 'node:crypto';
 import { createClient, type ClickHouseClient } from '@clickhouse/client-web';
 import {
   computeReplaySeekOffsetMs,
+  type ApiHealthDetailResult,
+  type ApiHealthEndpointRow,
+  type ApiHealthSample,
+  type ApiHealthSummary,
   type CohortCompareRequest,
   type CohortCompareResult,
+  type ErrorIssueSampleEvent,
   type FunnelDropoffError,
   type FunnelRequest,
   type FunnelResult,
@@ -30,8 +35,21 @@ import {
   type ModuleUsageQueryFilter,
   type UserActivityQueryFilter,
 } from '../analytics-compute.js';
+import {
+  buildBreakdownItems,
+  parseBreadcrumbsJson,
+  parseFramesJson,
+} from '../stability-compute.js';
 import { prepareSafeReadonlySql } from '../safe-sql.js';
-import type { AnalyticsStore, SessionFilter } from '../interfaces.js';
+import type {
+  AnalyticsStore,
+  ApiHealthDetailFilter,
+  ApiHealthQueryFilter,
+  ErrorIssueAggregateRow,
+  ErrorIssueDetailAnalytics,
+  ErrorIssueQueryFilter,
+  SessionFilter,
+} from '../interfaces.js';
 import {
   DEFAULT_QUERY_BUCKETS_SEC,
   getRequestContext,
@@ -382,9 +400,101 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         sum(toUInt64(event_name = '$api_action' AND props_str['is_mutation'] = 'true')) AS write_action_count,
         sum(toUInt64(event_name = '$api_action' AND props_str['is_mutation'] = 'true' AND props_str['biz_success'] = 'false')) AS write_error_count,
         sum(toUInt64(event_name = '$api_action' AND props_str['category'] = 'ai_tool')) AS ai_tool_call_count,
-        sum(toUInt64(event_type = '$error' OR (event_type = '$network' AND (http_status >= 400 OR (http_status = 0 AND event_name = '$api_error'))))) AS error_count
+        sum(toUInt64(event_type = '$error' OR (event_type = '$network' AND (http_status >= 400 OR (http_status = 0 AND event_name = '$api_error') OR event_name = '$api_biz_error')))) AS error_count
       FROM events
       GROUP BY project_id, hour_bucket, brand, module_group, module_key, sub_module`,
+
+      `CREATE TABLE IF NOT EXISTS error_issues_hourly_agg (
+        project_id         LowCardinality(String),
+        hour_bucket        DateTime('UTC'),
+        error_fingerprint  LowCardinality(String),
+        release_version    LowCardinality(String),
+        brand              LowCardinality(String),
+        runtime_mode       LowCardinality(String),
+        module_key         LowCardinality(String),
+        occurrences        SimpleAggregateFunction(sum, UInt64),
+        affected_actors    AggregateFunction(uniq, String),
+        affected_sessions  AggregateFunction(uniq, String),
+        first_seen         SimpleAggregateFunction(min, DateTime64(3, 'UTC')),
+        last_seen          SimpleAggregateFunction(max, DateTime64(3, 'UTC')),
+        sample_message     SimpleAggregateFunction(anyLast, String),
+        sample_culprit     SimpleAggregateFunction(anyLast, String),
+        sample_event_name  SimpleAggregateFunction(anyLast, String),
+        sample_session_id  SimpleAggregateFunction(anyLast, String),
+        sample_event_id    SimpleAggregateFunction(anyLast, String)
+      )
+      ENGINE = AggregatingMergeTree
+      PARTITION BY toYYYYMM(hour_bucket)
+      ORDER BY (project_id, hour_bucket, error_fingerprint, release_version, brand, runtime_mode, module_key)
+      TTL toDateTime(hour_bucket) + INTERVAL 180 DAY`,
+
+      `CREATE MATERIALIZED VIEW IF NOT EXISTS error_issues_hourly_agg_mv TO error_issues_hourly_agg AS
+      SELECT
+        project_id,
+        toDateTime(toStartOfHour(event_time), 'UTC') AS hour_bucket,
+        error_fingerprint,
+        release_version,
+        toLowCardinality(props_str['brand']) AS brand,
+        toLowCardinality(props_str['runtime_mode']) AS runtime_mode,
+        toLowCardinality(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path))) AS module_key,
+        count() AS occurrences,
+        uniqState(coalesce(nullIf(user_id, ''), nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''), anonymous_id)) AS affected_actors,
+        uniqState(session_id) AS affected_sessions,
+        min(event_time) AS first_seen,
+        max(event_time) AS last_seen,
+        anyLast(error_message) AS sample_message,
+        anyLast(if(props_str['culprit'] != '', props_str['culprit'], if(props_str['source'] != '', props_str['source'], toString(url_path)))) AS sample_culprit,
+        anyLast(toString(event_name)) AS sample_event_name,
+        anyLast(session_id) AS sample_session_id,
+        anyLast(toString(event_id)) AS sample_event_id
+      FROM events
+      WHERE event_type = '$error' AND error_fingerprint != ''
+      GROUP BY project_id, hour_bucket, error_fingerprint, release_version, brand, runtime_mode, module_key`,
+
+      `CREATE TABLE IF NOT EXISTS api_hourly_agg (
+        project_id         LowCardinality(String),
+        hour_bucket        DateTime('UTC'),
+        brand              LowCardinality(String),
+        runtime_mode       LowCardinality(String),
+        release_version    LowCardinality(String),
+        module_key         LowCardinality(String),
+        method             LowCardinality(String),
+        api_route          LowCardinality(String),
+        weighted_requests  SimpleAggregateFunction(sum, Float64),
+        raw_samples        SimpleAggregateFunction(sum, UInt64),
+        http_4xx_count     SimpleAggregateFunction(sum, UInt64),
+        http_5xx_count     SimpleAggregateFunction(sum, UInt64),
+        net_err_count      SimpleAggregateFunction(sum, UInt64),
+        biz_err_count      SimpleAggregateFunction(sum, UInt64),
+        slow_count         SimpleAggregateFunction(sum, UInt64),
+        latency_tdigest    AggregateFunction(quantilesTDigest(0.5, 0.9, 0.95, 0.99), UInt32)
+      )
+      ENGINE = AggregatingMergeTree
+      PARTITION BY toYYYYMM(hour_bucket)
+      ORDER BY (project_id, hour_bucket, brand, runtime_mode, release_version, module_key, method, api_route)
+      TTL toDateTime(hour_bucket) + INTERVAL 180 DAY`,
+
+      `CREATE MATERIALIZED VIEW IF NOT EXISTS api_hourly_agg_mv TO api_hourly_agg AS
+      SELECT
+        project_id,
+        toDateTime(toStartOfHour(event_time), 'UTC') AS hour_bucket,
+        toLowCardinality(props_str['brand']) AS brand,
+        toLowCardinality(props_str['runtime_mode']) AS runtime_mode,
+        release_version,
+        toLowCardinality(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path))) AS module_key,
+        toLowCardinality(if(props_str['method'] != '', upper(props_str['method']), 'GET')) AS method,
+        toLowCardinality(if(props_str['api_route'] != '', props_str['api_route'], if(props_str['api_path'] != '', props_str['api_path'], toString(url_path)))) AS api_route,
+        sum(if(mapContains(props_num, 'sample_weight') AND props_num['sample_weight'] > 0, props_num['sample_weight'], 1.0)) AS weighted_requests,
+        count() AS raw_samples,
+        sum(toUInt64(http_status >= 400 AND http_status < 500)) AS http_4xx_count,
+        sum(toUInt64(http_status >= 500)) AS http_5xx_count,
+        sum(toUInt64(http_status = 0 AND event_name = '$api_error')) AS net_err_count,
+        sum(toUInt64(event_name = '$api_biz_error' OR (http_status >= 200 AND http_status < 400 AND props_str['biz_success'] = 'false'))) AS biz_err_count,
+        sum(toUInt64(event_name = '$api_slow')) AS slow_count,
+        quantilesTDigestState(0.5, 0.9, 0.95, 0.99)(net_duration_ms) AS latency_tdigest
+      FROM events
+      WHERE event_type = '$network'
+      GROUP BY project_id, hour_bucket, brand, runtime_mode, release_version, module_key, method, api_route`,
     ];
 
     for (const query of ddls) {
@@ -1614,6 +1724,978 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     };
   }
 
+  async getErrorIssuesAggregates(filter: ErrorIssueQueryFilter): Promise<ErrorIssueAggregateRow[]> {
+    const fromIso = toClickHouseDateTime(new Date(filter.fromTsMs).toISOString());
+    const toIso = toClickHouseDateTime(new Date(filter.toTsMs).toISOString());
+    const mvConds = [
+      `project_id = {projectId:String}`,
+      `hour_bucket >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))`,
+      `hour_bucket <= toDateTime(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))`,
+    ];
+    const params: Record<string, unknown> = { projectId: filter.projectId, fromIso, toIso };
+    if (filter.brand) {
+      mvConds.push(`brand = {brand:String}`);
+      params.brand = filter.brand;
+    }
+    if (filter.runtimeMode) {
+      mvConds.push(`runtime_mode = {runtimeMode:String}`);
+      params.runtimeMode = filter.runtimeMode;
+    }
+    if (filter.releaseVersion) {
+      mvConds.push(`release_version = {releaseVersion:String}`);
+      params.releaseVersion = filter.releaseVersion;
+    }
+    if (filter.moduleKey) {
+      mvConds.push(`module_key = {moduleKey:String}`);
+      params.moduleKey = filter.moduleKey;
+    }
+
+    const mvWhere = mvConds.join(' AND ');
+    const [mvRows, mvSparkRows] = await Promise.all([
+      this.queryJsonRows<Record<string, unknown>>('error_issues_mv_agg', filter.projectId, {
+        query: `
+          SELECT
+            toString(error_fingerprint) AS fingerprint,
+            sum(occurrences) AS occurrences,
+            uniqMerge(affected_actors) AS affected_actors,
+            uniqMerge(affected_sessions) AS affected_sessions,
+            min(first_seen) AS first_seen_at,
+            max(last_seen) AS last_seen_at,
+            argMinIf(toString(release_version), first_seen, release_version != '') AS first_seen_release,
+            argMaxIf(toString(release_version), last_seen, release_version != '') AS last_seen_release,
+            argMax(sample_message, last_seen) AS sample_title,
+            argMax(sample_culprit, last_seen) AS sample_culprit,
+            argMax(sample_event_name, last_seen) AS sample_event_name,
+            argMax(sample_session_id, last_seen) AS sample_session_id,
+            argMax(sample_event_id, last_seen) AS sample_event_id,
+            groupUniqArrayIf(4)(toString(brand), brand != '') AS top_brands,
+            groupUniqArrayIf(3)(toString(runtime_mode), runtime_mode != '') AS top_runtime_modes,
+            groupUniqArrayIf(4)(toString(module_key), module_key != '') AS top_modules
+          FROM error_issues_hourly_agg
+          WHERE ${mvWhere}
+          GROUP BY error_fingerprint
+          ORDER BY last_seen_at DESC
+          LIMIT 500
+        `,
+        query_params: params,
+      }),
+      this.queryJsonRows<{ fingerprint: string; bucket: string; cnt: string | number }>(
+        'error_issues_mv_sparkline',
+        filter.projectId,
+        {
+          query: `
+            SELECT
+              toString(error_fingerprint) AS fingerprint,
+              formatDateTime(hour_bucket, '%Y-%m-%dT%H:00:00.000Z') AS bucket,
+              sum(occurrences) AS cnt
+            FROM error_issues_hourly_agg
+            WHERE ${mvWhere}
+            GROUP BY error_fingerprint, hour_bucket
+            ORDER BY hour_bucket ASC
+          `,
+          query_params: params,
+        }
+      ),
+    ]);
+
+    if (mvRows.length > 0) {
+      const sparkByFp = new Map<string, Array<{ bucket: string; count: number }>>();
+      for (const s of mvSparkRows) {
+        const list = sparkByFp.get(s.fingerprint) ?? [];
+        list.push({ bucket: s.bucket, count: Number(s.cnt || 0) });
+        sparkByFp.set(s.fingerprint, list);
+      }
+      return mvRows.map((r) => {
+        const fp = String(r.fingerprint);
+        return {
+          fingerprint: fp,
+          occurrences: Number(r.occurrences || 0),
+          affected_actors: Number(r.affected_actors || 0),
+          affected_sessions: Number(r.affected_sessions || 0),
+          first_seen_at: parseClickHouseUtcIso(String(r.first_seen_at)),
+          last_seen_at: parseClickHouseUtcIso(String(r.last_seen_at)),
+          first_seen_release: String(r.first_seen_release ?? ''),
+          last_seen_release: String(r.last_seen_release ?? ''),
+          sample_title: String(r.sample_title ?? '').split('\n')[0].trim(),
+          sample_culprit: String(r.sample_culprit ?? ''),
+          sample_event_name: String(r.sample_event_name ?? '$js_error'),
+          sample_session_id: String(r.sample_session_id ?? ''),
+          sample_event_id: String(r.sample_event_id ?? ''),
+          top_brands: Array.isArray(r.top_brands) ? r.top_brands.map(String).filter(Boolean) : [],
+          top_runtime_modes: Array.isArray(r.top_runtime_modes)
+            ? r.top_runtime_modes.map(String).filter(Boolean)
+            : [],
+          top_modules: Array.isArray(r.top_modules) ? r.top_modules.map(String).filter(Boolean) : [],
+          sparkline: (sparkByFp.get(fp) ?? []).slice(-24),
+        };
+      });
+    }
+
+    // Fallback to raw `events` when MV has no rows yet (e.g., pre-migration historical window)
+    const rawConds = [
+      `project_id = {projectId:String}`,
+      `event_type = '$error'`,
+      `error_fingerprint != ''`,
+      `event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')`,
+      `event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')`,
+    ];
+    if (filter.brand) rawConds.push(`props_str['brand'] = {brand:String}`);
+    if (filter.runtimeMode) rawConds.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
+    if (filter.releaseVersion) rawConds.push(`release_version = {releaseVersion:String}`);
+    if (filter.moduleKey) {
+      rawConds.push(`if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) = {moduleKey:String}`);
+    }
+    const rawWhere = rawConds.join(' AND ');
+    const [rawRows, rawSparks] = await Promise.all([
+      this.queryJsonRows<Record<string, unknown>>('error_issues_raw_agg', filter.projectId, {
+        query: `
+          SELECT
+            toString(error_fingerprint) AS fingerprint,
+            count() AS occurrences,
+            uniqExact(coalesce(nullIf(user_id, ''), nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''), anonymous_id)) AS affected_actors,
+            uniqExact(session_id) AS affected_sessions,
+            min(event_time) AS first_seen_at,
+            max(event_time) AS last_seen_at,
+            argMinIf(toString(release_version), event_time, release_version != '') AS first_seen_release,
+            argMaxIf(toString(release_version), event_time, release_version != '') AS last_seen_release,
+            argMax(error_message, event_time) AS sample_title,
+            argMax(if(props_str['culprit'] != '', props_str['culprit'], if(props_str['source'] != '', props_str['source'], toString(url_path))), event_time) AS sample_culprit,
+            argMax(toString(event_name), event_time) AS sample_event_name,
+            argMax(session_id, event_time) AS sample_session_id,
+            argMax(toString(event_id), event_time) AS sample_event_id,
+            groupUniqArrayIf(4)(props_str['brand'], props_str['brand'] != '') AS top_brands,
+            groupUniqArrayIf(3)(props_str['runtime_mode'], props_str['runtime_mode'] != '') AS top_runtime_modes,
+            groupUniqArrayIf(4)(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)), url_path != '') AS top_modules
+          FROM events
+          WHERE ${rawWhere}
+          GROUP BY error_fingerprint
+          ORDER BY last_seen_at DESC
+          LIMIT 500
+        `,
+        query_params: params,
+      }),
+      this.queryJsonRows<{ fingerprint: string; bucket: string; cnt: string | number }>(
+        'error_issues_raw_sparkline',
+        filter.projectId,
+        {
+          query: `
+            SELECT
+              toString(error_fingerprint) AS fingerprint,
+              formatDateTime(toStartOfHour(event_time), '%Y-%m-%dT%H:00:00.000Z') AS bucket,
+              count() AS cnt
+            FROM events
+            WHERE ${rawWhere}
+            GROUP BY error_fingerprint, toStartOfHour(event_time)
+            ORDER BY bucket ASC
+          `,
+          query_params: params,
+        }
+      ),
+    ]);
+
+    const sparkByFp = new Map<string, Array<{ bucket: string; count: number }>>();
+    for (const s of rawSparks) {
+      const list = sparkByFp.get(s.fingerprint) ?? [];
+      list.push({ bucket: s.bucket, count: Number(s.cnt || 0) });
+      sparkByFp.set(s.fingerprint, list);
+    }
+
+    return rawRows.map((r) => {
+      const fp = String(r.fingerprint);
+      return {
+        fingerprint: fp,
+        occurrences: Number(r.occurrences || 0),
+        affected_actors: Number(r.affected_actors || 0),
+        affected_sessions: Number(r.affected_sessions || 0),
+        first_seen_at: parseClickHouseUtcIso(String(r.first_seen_at)),
+        last_seen_at: parseClickHouseUtcIso(String(r.last_seen_at)),
+        first_seen_release: String(r.first_seen_release ?? ''),
+        last_seen_release: String(r.last_seen_release ?? ''),
+        sample_title: String(r.sample_title ?? '').split('\n')[0].trim(),
+        sample_culprit: String(r.sample_culprit ?? ''),
+        sample_event_name: String(r.sample_event_name ?? '$js_error'),
+        sample_session_id: String(r.sample_session_id ?? ''),
+        sample_event_id: String(r.sample_event_id ?? ''),
+        top_brands: Array.isArray(r.top_brands) ? r.top_brands.map(String).filter(Boolean) : [],
+        top_runtime_modes: Array.isArray(r.top_runtime_modes)
+          ? r.top_runtime_modes.map(String).filter(Boolean)
+          : [],
+        top_modules: Array.isArray(r.top_modules) ? r.top_modules.map(String).filter(Boolean) : [],
+        sparkline: (sparkByFp.get(fp) ?? []).slice(-24),
+      };
+    });
+  }
+
+  async getErrorIssueDetailAnalytics(
+    projectId: string,
+    fingerprint: string,
+    fromTsMs: number,
+    toTsMs: number,
+    sampleLimit = 20
+  ): Promise<ErrorIssueDetailAnalytics> {
+    const fromIso = toClickHouseDateTime(new Date(fromTsMs).toISOString());
+    const toIso = toClickHouseDateTime(new Date(toTsMs).toISOString());
+    const safeSampleLimit = Math.max(1, Math.min(50, sampleLimit));
+    const params = { projectId, fingerprint, fromIso, toIso, safeSampleLimit };
+
+    const [aggRows, tsRows, breakdownRows, sampleRows] = await Promise.all([
+      this.queryJsonRows<Record<string, unknown>>('error_issue_detail_agg', projectId, {
+        query: `
+          SELECT
+            count() AS occurrences,
+            uniqExact(coalesce(nullIf(user_id, ''), nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''), anonymous_id)) AS affected_actors,
+            uniqExact(session_id) AS affected_sessions,
+            min(event_time) AS first_seen_at,
+            max(event_time) AS last_seen_at,
+            argMinIf(toString(release_version), event_time, release_version != '') AS first_seen_release,
+            argMaxIf(toString(release_version), event_time, release_version != '') AS last_seen_release,
+            argMax(error_message, event_time) AS sample_title,
+            argMax(if(props_str['culprit'] != '', props_str['culprit'], if(props_str['source'] != '', props_str['source'], toString(url_path))), event_time) AS sample_culprit,
+            argMax(toString(event_name), event_time) AS sample_event_name,
+            argMax(session_id, event_time) AS sample_session_id,
+            argMax(toString(event_id), event_time) AS sample_event_id,
+            groupUniqArrayIf(4)(props_str['brand'], props_str['brand'] != '') AS top_brands,
+            groupUniqArrayIf(3)(props_str['runtime_mode'], props_str['runtime_mode'] != '') AS top_runtime_modes,
+            groupUniqArrayIf(4)(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)), url_path != '') AS top_modules
+          FROM events
+          WHERE project_id = {projectId:String}
+            AND event_type = '$error'
+            AND error_fingerprint = {fingerprint:String}
+            AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+            AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+        `,
+        query_params: params,
+      }),
+      this.queryJsonRows<{ bucket: string; count: string | number; affected_actors: string | number }>(
+        'error_issue_detail_ts',
+        projectId,
+        {
+          query: `
+            SELECT
+              formatDateTime(toStartOfHour(event_time), '%Y-%m-%dT%H:00:00.000Z') AS bucket,
+              count() AS count,
+              uniqExact(coalesce(nullIf(user_id, ''), nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''), anonymous_id)) AS affected_actors
+            FROM events
+            WHERE project_id = {projectId:String}
+              AND event_type = '$error'
+              AND error_fingerprint = {fingerprint:String}
+              AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+              AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+            GROUP BY toStartOfHour(event_time)
+            ORDER BY bucket ASC
+          `,
+          query_params: params,
+        }
+      ),
+      this.queryJsonRows<{
+        brand: string;
+        runtime_mode: string;
+        release_version: string;
+        browser_name: string;
+        module_key: string;
+        cnt: string | number;
+      }>('error_issue_detail_breakdowns', projectId, {
+        query: `
+          SELECT
+            props_str['brand'] AS brand,
+            props_str['runtime_mode'] AS runtime_mode,
+            toString(release_version) AS release_version,
+            toString(browser_name) AS browser_name,
+            if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) AS module_key,
+            count() AS cnt
+          FROM events
+          WHERE project_id = {projectId:String}
+            AND event_type = '$error'
+            AND error_fingerprint = {fingerprint:String}
+            AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+            AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+          GROUP BY brand, runtime_mode, release_version, browser_name, module_key
+        `,
+        query_params: params,
+      }),
+      this.queryJsonRows<Record<string, unknown>>('error_issue_detail_samples', projectId, {
+        query: `
+          SELECT
+            toString(event_id) AS event_id,
+            event_time,
+            client_ts,
+            toString(event_name) AS event_name,
+            session_id,
+            tab_id,
+            coalesce(nullIf(user_id, ''), nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''), anonymous_id) AS resolved_actor_id,
+            url,
+            toString(url_path) AS url_path,
+            toString(release_version) AS release_version,
+            toString(browser_name) AS browser_name,
+            toString(os_name) AS os_name,
+            toString(device_type) AS device_type,
+            error_message,
+            props_str
+          FROM events
+          WHERE project_id = {projectId:String}
+            AND event_type = '$error'
+            AND error_fingerprint = {fingerprint:String}
+            AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+            AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+          ORDER BY event_time DESC
+          LIMIT {safeSampleLimit:UInt32}
+        `,
+        query_params: params,
+      }),
+    ]);
+
+    const aggRow = aggRows[0];
+    const total = Number(aggRow?.occurrences ?? 0);
+    if (!aggRow || total === 0) {
+      return {
+        aggregate: null,
+        timeseries: [],
+        breakdowns: {
+          brand: [],
+          runtime_mode: [],
+          release_version: [],
+          browser_name: [],
+          module_key: [],
+        },
+        samples: [],
+      };
+    }
+
+    const brandCounts = new Map<string, number>();
+    const runtimeCounts = new Map<string, number>();
+    const releaseCounts = new Map<string, number>();
+    const browserCounts = new Map<string, number>();
+    const moduleCounts = new Map<string, number>();
+    const addCount = (m: Map<string, number>, k: string, n: number) =>
+      m.set(k || '(unknown)', (m.get(k || '(unknown)') ?? 0) + n);
+
+    for (const b of breakdownRows) {
+      const c = Number(b.cnt || 0);
+      addCount(brandCounts, b.brand, c);
+      addCount(runtimeCounts, b.runtime_mode, c);
+      addCount(releaseCounts, b.release_version, c);
+      addCount(browserCounts, b.browser_name, c);
+      addCount(moduleCounts, b.module_key, c);
+    }
+
+    const timeseries = tsRows.map((t) => ({
+      bucket: t.bucket,
+      count: Number(t.count || 0),
+      affected_actors: Number(t.affected_actors || 0),
+    }));
+
+    const aggregate: ErrorIssueAggregateRow = {
+      fingerprint,
+      occurrences: total,
+      affected_actors: Number(aggRow.affected_actors || 0),
+      affected_sessions: Number(aggRow.affected_sessions || 0),
+      first_seen_at: parseClickHouseUtcIso(String(aggRow.first_seen_at)),
+      last_seen_at: parseClickHouseUtcIso(String(aggRow.last_seen_at)),
+      first_seen_release: String(aggRow.first_seen_release ?? ''),
+      last_seen_release: String(aggRow.last_seen_release ?? ''),
+      sample_title: String(aggRow.sample_title ?? '').split('\n')[0].trim(),
+      sample_culprit: String(aggRow.sample_culprit ?? ''),
+      sample_event_name: String(aggRow.sample_event_name ?? '$js_error'),
+      sample_session_id: String(aggRow.sample_session_id ?? ''),
+      sample_event_id: String(aggRow.sample_event_id ?? ''),
+      top_brands: Array.isArray(aggRow.top_brands) ? aggRow.top_brands.map(String).filter(Boolean) : [],
+      top_runtime_modes: Array.isArray(aggRow.top_runtime_modes)
+        ? aggRow.top_runtime_modes.map(String).filter(Boolean)
+        : [],
+      top_modules: Array.isArray(aggRow.top_modules) ? aggRow.top_modules.map(String).filter(Boolean) : [],
+      sparkline: timeseries.slice(-24).map((t) => ({ bucket: t.bucket, count: t.count })),
+    };
+
+    const sessionIds = Array.from(new Set(sampleRows.map((r) => String(r.session_id || '')).filter(Boolean)));
+    const chunks = await this.listReplayChunksForSessions(projectId, sessionIds);
+    const replayStartByTab = new Map<string, number>();
+    for (const c of chunks) {
+      const key = `${c.session_id}\0${c.tab_id}`;
+      const prev = replayStartByTab.get(key);
+      if (prev === undefined || c.start_client_ts < prev) {
+        replayStartByTab.set(key, c.start_client_ts);
+      }
+    }
+
+    const samples: ErrorIssueSampleEvent[] = sampleRows.map((r) => {
+      const props = (r.props_str ?? {}) as Record<string, string>;
+      const sid = String(r.session_id || '');
+      const tabId = String(r.tab_id || 'default');
+      const replayStart = replayStartByTab.get(`${sid}\0${tabId}`) ?? 0;
+      const offsetMs = computeReplaySeekOffsetMs({
+        targetEventClientTs: Number(r.client_ts || 0),
+        replayStartClientTs: replayStart,
+      });
+      return {
+        event_id: String(r.event_id),
+        event_time: parseClickHouseUtcIso(String(r.event_time)),
+        event_name: String(r.event_name),
+        session_id: sid,
+        tab_id: tabId,
+        resolved_actor_id: String(r.resolved_actor_id ?? ''),
+        url: String(r.url ?? ''),
+        url_path: String(r.url_path ?? '/'),
+        release_version: String(r.release_version ?? ''),
+        brand: props.brand || '',
+        runtime_mode: props.runtime_mode || '',
+        module_key: props.module_key || String(r.url_path ?? '/'),
+        browser_name: String(r.browser_name ?? ''),
+        os_name: String(r.os_name ?? ''),
+        device_type: String(r.device_type ?? ''),
+        error_message: String(r.error_message ?? ''),
+        stack: props.stack || '',
+        component_stack: props.component_stack || '',
+        handled: props.handled === 'true',
+        frames: parseFramesJson(props.frames_json),
+        breadcrumbs: parseBreadcrumbsJson(props.breadcrumbs),
+        seek_replay_offset_ms: offsetMs,
+        has_replay: offsetMs >= 0,
+      };
+    });
+
+    return {
+      aggregate,
+      timeseries,
+      breakdowns: {
+        brand: buildBreakdownItems(brandCounts, total),
+        runtime_mode: buildBreakdownItems(runtimeCounts, total),
+        release_version: buildBreakdownItems(releaseCounts, total),
+        browser_name: buildBreakdownItems(browserCounts, total),
+        module_key: buildBreakdownItems(moduleCounts, total),
+      },
+      samples,
+    };
+  }
+
+  async getApiHealthReport(filter: ApiHealthQueryFilter): Promise<ApiHealthSummary> {
+    const fromIso = toClickHouseDateTime(new Date(filter.fromTsMs).toISOString());
+    const toIso = toClickHouseDateTime(new Date(filter.toTsMs).toISOString());
+    const params: Record<string, unknown> = { projectId: filter.projectId, fromIso, toIso };
+    const mvConds = [
+      `project_id = {projectId:String}`,
+      `hour_bucket >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))`,
+      `hour_bucket <= toDateTime(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))`,
+    ];
+    if (filter.brand) {
+      mvConds.push(`brand = {brand:String}`);
+      params.brand = filter.brand;
+    }
+    if (filter.runtimeMode) {
+      mvConds.push(`runtime_mode = {runtimeMode:String}`);
+      params.runtimeMode = filter.runtimeMode;
+    }
+    if (filter.releaseVersion) {
+      mvConds.push(`release_version = {releaseVersion:String}`);
+      params.releaseVersion = filter.releaseVersion;
+    }
+    if (filter.moduleKey) {
+      mvConds.push(`module_key = {moduleKey:String}`);
+      params.moduleKey = filter.moduleKey;
+    }
+    if (filter.method) {
+      mvConds.push(`method = {method:String}`);
+      params.method = filter.method.toUpperCase();
+    }
+
+    const mvWhere = mvConds.join(' AND ');
+    const parseQuantiles = (raw: unknown): [number, number, number, number] => {
+      if (!Array.isArray(raw)) return [0, 0, 0, 0];
+      return [0, 1, 2, 3].map((i) => {
+        const v = Number(raw[i]);
+        return Number.isFinite(v) ? Math.round(v) : 0;
+      }) as [number, number, number, number];
+    };
+
+    const [mvEpRows, mvTotalRows] = await Promise.all([
+      this.queryJsonRows<Record<string, unknown>>('api_health_mv_endpoints', filter.projectId, {
+        query: `
+          SELECT
+            toString(method) AS method,
+            toString(api_route) AS api_route,
+            sum(weighted_requests) AS weighted_requests,
+            sum(raw_samples) AS raw_samples,
+            sum(http_4xx_count) AS http_4xx_count,
+            sum(http_5xx_count) AS http_5xx_count,
+            sum(net_err_count) AS net_err_count,
+            sum(biz_err_count) AS biz_err_count,
+            sum(slow_count) AS slow_count,
+            quantilesTDigestMerge(0.5, 0.9, 0.95, 0.99)(latency_tdigest) AS quantiles,
+            groupUniqArrayIf(3)(toString(module_key), module_key != '') AS top_modules,
+            groupUniqArrayIf(3)(toString(brand), brand != '') AS top_brands
+          FROM api_hourly_agg
+          WHERE ${mvWhere}
+          GROUP BY method, api_route
+          LIMIT 500
+        `,
+        query_params: params,
+      }),
+      this.queryJsonRows<Record<string, unknown>>('api_health_mv_totals', filter.projectId, {
+        query: `
+          SELECT
+            sum(weighted_requests) AS weighted_requests,
+            sum(raw_samples) AS raw_samples,
+            sum(http_4xx_count) AS http_4xx_count,
+            sum(http_5xx_count) AS http_5xx_count,
+            sum(net_err_count) AS net_err_count,
+            sum(biz_err_count) AS biz_err_count,
+            quantilesTDigestMerge(0.5, 0.9, 0.95, 0.99)(latency_tdigest) AS quantiles
+          FROM api_hourly_agg
+          WHERE ${mvWhere}
+        `,
+        query_params: params,
+      }),
+    ]);
+
+    let sourceEpRows = mvEpRows;
+    let totalRow = mvTotalRows[0];
+    if (sourceEpRows.length === 0) {
+      // Fallback to raw `events` for historical pre-MV data
+      const rawConds = [
+        `project_id = {projectId:String}`,
+        `event_type = '$network'`,
+        `event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')`,
+        `event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')`,
+      ];
+      if (filter.brand) rawConds.push(`props_str['brand'] = {brand:String}`);
+      if (filter.runtimeMode) rawConds.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
+      if (filter.releaseVersion) rawConds.push(`release_version = {releaseVersion:String}`);
+      if (filter.moduleKey) {
+        rawConds.push(`if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) = {moduleKey:String}`);
+      }
+      if (filter.method) {
+        rawConds.push(`if(props_str['method'] != '', upper(props_str['method']), 'GET') = {method:String}`);
+      }
+      const rawWhere = rawConds.join(' AND ');
+      const [rawEp, rawTot] = await Promise.all([
+        this.queryJsonRows<Record<string, unknown>>('api_health_raw_endpoints', filter.projectId, {
+          query: `
+            SELECT
+              if(props_str['method'] != '', upper(props_str['method']), 'GET') AS method,
+              if(props_str['api_route'] != '', props_str['api_route'], if(props_str['api_path'] != '', props_str['api_path'], toString(url_path))) AS api_route,
+              sum(if(mapContains(props_num, 'sample_weight') AND props_num['sample_weight'] > 0, props_num['sample_weight'], 1.0)) AS weighted_requests,
+              count() AS raw_samples,
+              countIf(http_status >= 400 AND http_status < 500) AS http_4xx_count,
+              countIf(http_status >= 500) AS http_5xx_count,
+              countIf(http_status = 0 AND event_name = '$api_error') AS net_err_count,
+              countIf(event_name = '$api_biz_error' OR (http_status >= 200 AND http_status < 400 AND props_str['biz_success'] = 'false')) AS biz_err_count,
+              countIf(event_name = '$api_slow') AS slow_count,
+              quantilesTDigest(0.5, 0.9, 0.95, 0.99)(net_duration_ms) AS quantiles,
+              groupUniqArrayIf(3)(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)), url_path != '') AS top_modules,
+              groupUniqArrayIf(3)(props_str['brand'], props_str['brand'] != '') AS top_brands
+            FROM events
+            WHERE ${rawWhere}
+            GROUP BY method, api_route
+            LIMIT 500
+          `,
+          query_params: params,
+        }),
+        this.queryJsonRows<Record<string, unknown>>('api_health_raw_totals', filter.projectId, {
+          query: `
+            SELECT
+              sum(if(mapContains(props_num, 'sample_weight') AND props_num['sample_weight'] > 0, props_num['sample_weight'], 1.0)) AS weighted_requests,
+              count() AS raw_samples,
+              countIf(http_status >= 400 AND http_status < 500) AS http_4xx_count,
+              countIf(http_status >= 500) AS http_5xx_count,
+              countIf(http_status = 0 AND event_name = '$api_error') AS net_err_count,
+              countIf(event_name = '$api_biz_error' OR (http_status >= 200 AND http_status < 400 AND props_str['biz_success'] = 'false')) AS biz_err_count,
+              quantilesTDigest(0.5, 0.9, 0.95, 0.99)(net_duration_ms) AS quantiles
+            FROM events
+            WHERE ${rawWhere}
+          `,
+          query_params: params,
+        }),
+      ]);
+      sourceEpRows = rawEp;
+      totalRow = rawTot[0];
+    }
+
+    const q = (filter.query || '').trim().toLowerCase();
+    const endpoints: ApiHealthEndpointRow[] = [];
+    for (const r of sourceEpRows) {
+      const method = String(r.method || 'GET').toUpperCase();
+      const apiRoute = String(r.api_route || '/');
+      const topMods = Array.isArray(r.top_modules) ? r.top_modules.map(String).filter(Boolean) : [];
+      if (q && !`${method} ${apiRoute} ${topMods.join(' ')}`.toLowerCase().includes(q)) continue;
+      const weighted = Number(r.weighted_requests || 0);
+      const rawSamples = Number(r.raw_samples || 0);
+      const c4xx = Number(r.http_4xx_count || 0);
+      const c5xx = Number(r.http_5xx_count || 0);
+      const cNet = Number(r.net_err_count || 0);
+      const cBiz = Number(r.biz_err_count || 0);
+      const cSlow = Number(r.slow_count || 0);
+      const errCount = c4xx + c5xx + cNet + cBiz;
+      const denom = Math.max(1, weighted);
+      const [p50, p90, p95, p99] = parseQuantiles(r.quantiles);
+      endpoints.push({
+        method,
+        api_route: apiRoute,
+        weighted_requests: Math.round(weighted),
+        raw_samples: rawSamples,
+        error_count: errCount,
+        http_4xx_count: c4xx,
+        http_5xx_count: c5xx,
+        net_err_count: cNet,
+        biz_err_count: cBiz,
+        slow_count: cSlow,
+        error_rate_pct: Number(Math.min(100, (errCount / denom) * 100).toFixed(2)),
+        http_5xx_rate_pct: Number(Math.min(100, (c5xx / denom) * 100).toFixed(2)),
+        biz_error_rate_pct: Number(Math.min(100, (cBiz / denom) * 100).toFixed(2)),
+        p50_ms: p50,
+        p90_ms: p90,
+        p95_ms: p95,
+        p99_ms: p99,
+        top_modules: topMods,
+        top_brands: Array.isArray(r.top_brands) ? r.top_brands.map(String).filter(Boolean) : [],
+      });
+    }
+
+    const sortBy = filter.sortBy ?? 'error_rate';
+    endpoints.sort((a, b) => {
+      if (sortBy === 'p95') return b.p95_ms - a.p95_ms || b.weighted_requests - a.weighted_requests;
+      if (sortBy === 'errors') return b.error_count - a.error_count || b.error_rate_pct - a.error_rate_pct;
+      if (sortBy === 'biz_errors') return b.biz_err_count - a.biz_err_count || b.error_count - a.error_count;
+      if (sortBy === 'requests') return b.weighted_requests - a.weighted_requests || b.p95_ms - a.p95_ms;
+      return b.error_rate_pct - a.error_rate_pct || b.error_count - a.error_count || b.p95_ms - a.p95_ms;
+    });
+
+    const limit = Math.max(1, Math.min(200, filter.limit ?? 50));
+    const offset = Math.max(0, filter.offset ?? 0);
+    const sliced = endpoints.slice(offset, offset + limit);
+
+    const totWeighted = q
+      ? endpoints.reduce((acc, e) => acc + e.weighted_requests, 0)
+      : Number(totalRow?.weighted_requests ?? 0);
+    const totRaw = q
+      ? endpoints.reduce((acc, e) => acc + e.raw_samples, 0)
+      : Number(totalRow?.raw_samples ?? 0);
+    const tot4xx = q
+      ? endpoints.reduce((acc, e) => acc + e.http_4xx_count, 0)
+      : Number(totalRow?.http_4xx_count ?? 0);
+    const tot5xx = q
+      ? endpoints.reduce((acc, e) => acc + e.http_5xx_count, 0)
+      : Number(totalRow?.http_5xx_count ?? 0);
+    const totNet = q
+      ? endpoints.reduce((acc, e) => acc + e.net_err_count, 0)
+      : Number(totalRow?.net_err_count ?? 0);
+    const totBiz = q
+      ? endpoints.reduce((acc, e) => acc + e.biz_err_count, 0)
+      : Number(totalRow?.biz_err_count ?? 0);
+    const totErrors = tot4xx + tot5xx + totNet + totBiz;
+    const denom = Math.max(1, totWeighted);
+    const [, , globalP95] = parseQuantiles(totalRow?.quantiles);
+
+    return {
+      project_id: filter.projectId,
+      from_ts_ms: filter.fromTsMs,
+      to_ts_ms: filter.toTsMs,
+      total_weighted_requests: Math.round(totWeighted),
+      total_raw_samples: totRaw,
+      total_errors: totErrors,
+      overall_error_rate_pct: Number(Math.min(100, (totErrors / denom) * 100).toFixed(2)),
+      http_5xx_rate_pct: Number(Math.min(100, (tot5xx / denom) * 100).toFixed(2)),
+      biz_error_rate_pct: Number(Math.min(100, (totBiz / denom) * 100).toFixed(2)),
+      global_p95_ms: q ? (endpoints[0]?.p95_ms ?? 0) : globalP95,
+      endpoints: sliced,
+      has_more: offset + sliced.length < endpoints.length,
+    };
+  }
+
+  async getApiHealthEndpointDetail(filter: ApiHealthDetailFilter): Promise<ApiHealthDetailResult> {
+    const fromIso = toClickHouseDateTime(new Date(filter.fromTsMs).toISOString());
+    const toIso = toClickHouseDateTime(new Date(filter.toTsMs).toISOString());
+    const method = filter.method.toUpperCase();
+    const apiRoute = filter.apiRoute;
+    const safeSampleLimit = Math.max(1, Math.min(50, filter.sampleLimit ?? 25));
+
+    const params: Record<string, unknown> = {
+      projectId: filter.projectId,
+      method,
+      apiRoute,
+      fromIso,
+      toIso,
+      safeSampleLimit,
+    };
+    const conds = [
+      `project_id = {projectId:String}`,
+      `event_type = '$network'`,
+      `if(props_str['method'] != '', upper(props_str['method']), 'GET') = {method:String}`,
+      `if(props_str['api_route'] != '', props_str['api_route'], if(props_str['api_path'] != '', props_str['api_path'], toString(url_path))) = {apiRoute:String}`,
+      `event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')`,
+      `event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')`,
+    ];
+    if (filter.brand) {
+      conds.push(`props_str['brand'] = {brand:String}`);
+      params.brand = filter.brand;
+    }
+    if (filter.runtimeMode) {
+      conds.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
+      params.runtimeMode = filter.runtimeMode;
+    }
+    if (filter.releaseVersion) {
+      conds.push(`release_version = {releaseVersion:String}`);
+      params.releaseVersion = filter.releaseVersion;
+    }
+    if (filter.moduleKey) {
+      conds.push(`if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) = {moduleKey:String}`);
+      params.moduleKey = filter.moduleKey;
+    }
+    const whereSql = conds.join(' AND ');
+
+    const parseQuantiles = (raw: unknown): [number, number, number, number] => {
+      if (!Array.isArray(raw)) return [0, 0, 0, 0];
+      return [0, 1, 2, 3].map((i) => {
+        const v = Number(raw[i]);
+        return Number.isFinite(v) ? Math.round(v) : 0;
+      }) as [number, number, number, number];
+    };
+
+    const [sumRows, tsRows, statusRows, breakdownRows, sampleRows] = await Promise.all([
+      this.queryJsonRows<Record<string, unknown>>('api_health_detail_sum', filter.projectId, {
+        query: `
+          SELECT
+            sum(if(mapContains(props_num, 'sample_weight') AND props_num['sample_weight'] > 0, props_num['sample_weight'], 1.0)) AS weighted_requests,
+            count() AS raw_samples,
+            countIf(http_status >= 400 AND http_status < 500) AS http_4xx_count,
+            countIf(http_status >= 500) AS http_5xx_count,
+            countIf(http_status = 0 AND event_name = '$api_error') AS net_err_count,
+            countIf(event_name = '$api_biz_error' OR (http_status >= 200 AND http_status < 400 AND props_str['biz_success'] = 'false')) AS biz_err_count,
+            countIf(event_name = '$api_slow') AS slow_count,
+            quantilesTDigest(0.5, 0.9, 0.95, 0.99)(net_duration_ms) AS quantiles,
+            groupUniqArrayIf(3)(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)), url_path != '') AS top_modules,
+            groupUniqArrayIf(3)(props_str['brand'], props_str['brand'] != '') AS top_brands
+          FROM events
+          WHERE ${whereSql}
+        `,
+        query_params: params,
+      }),
+      this.queryJsonRows<Record<string, unknown>>('api_health_detail_ts', filter.projectId, {
+        query: `
+          SELECT
+            formatDateTime(toStartOfHour(event_time), '%Y-%m-%dT%H:00:00.000Z') AS bucket,
+            sum(if(mapContains(props_num, 'sample_weight') AND props_num['sample_weight'] > 0, props_num['sample_weight'], 1.0)) AS weighted_requests,
+            countIf(http_status >= 400 OR (http_status = 0 AND event_name = '$api_error') OR event_name = '$api_biz_error' OR (http_status >= 200 AND http_status < 400 AND props_str['biz_success'] = 'false')) AS errors,
+            countIf(event_name = '$api_biz_error' OR (http_status >= 200 AND http_status < 400 AND props_str['biz_success'] = 'false')) AS biz_errors,
+            quantilesTDigest(0.5, 0.9, 0.95, 0.99)(net_duration_ms) AS quantiles
+          FROM events
+          WHERE ${whereSql}
+          GROUP BY toStartOfHour(event_time)
+          ORDER BY bucket ASC
+        `,
+        query_params: params,
+      }),
+      this.queryJsonRows<{ http_status: number; event_name: string; biz_code: string; biz_success: string; cnt: string | number }>(
+        'api_health_detail_status',
+        filter.projectId,
+        {
+          query: `
+            SELECT
+              http_status,
+              toString(event_name) AS event_name,
+              props_str['biz_error_code'] AS biz_code,
+              props_str['biz_success'] AS biz_success,
+              count() AS cnt
+            FROM events
+            WHERE ${whereSql}
+            GROUP BY http_status, event_name, biz_code, biz_success
+          `,
+          query_params: params,
+        }
+      ),
+      this.queryJsonRows<{ brand: string; runtime_mode: string; module_key: string; release_version: string; cnt: string | number }>(
+        'api_health_detail_breakdowns',
+        filter.projectId,
+        {
+          query: `
+            SELECT
+              props_str['brand'] AS brand,
+              props_str['runtime_mode'] AS runtime_mode,
+              if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) AS module_key,
+              toString(release_version) AS release_version,
+              count() AS cnt
+            FROM events
+            WHERE ${whereSql}
+            GROUP BY brand, runtime_mode, module_key, release_version
+          `,
+          query_params: params,
+        }
+      ),
+      this.queryJsonRows<Record<string, unknown>>('api_health_detail_samples', filter.projectId, {
+        query: `
+          SELECT
+            toString(event_id) AS event_id,
+            event_time,
+            client_ts,
+            toString(event_name) AS event_name,
+            session_id,
+            tab_id,
+            coalesce(nullIf(user_id, ''), nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''), anonymous_id) AS resolved_actor_id,
+            toString(url_path) AS url_path,
+            toString(release_version) AS release_version,
+            http_status,
+            net_duration_ms,
+            trace_id,
+            error_message,
+            props_str
+          FROM events
+          WHERE ${whereSql}
+          ORDER BY
+            (http_status >= 400 OR (http_status = 0 AND event_name = '$api_error') OR event_name IN ('$api_biz_error', '$api_slow') OR props_str['biz_success'] = 'false') DESC,
+            event_time DESC
+          LIMIT {safeSampleLimit:UInt32}
+        `,
+        query_params: params,
+      }),
+    ]);
+
+    const sr = sumRows[0];
+    const weighted = Number(sr?.weighted_requests ?? 0);
+    const rawSamples = Number(sr?.raw_samples ?? 0);
+    const c4xx = Number(sr?.http_4xx_count ?? 0);
+    const c5xx = Number(sr?.http_5xx_count ?? 0);
+    const cNet = Number(sr?.net_err_count ?? 0);
+    const cBiz = Number(sr?.biz_err_count ?? 0);
+    const cSlow = Number(sr?.slow_count ?? 0);
+    const errTotal = c4xx + c5xx + cNet + cBiz;
+    const denom = Math.max(1, weighted);
+    const [p50, p90, p95, p99] = parseQuantiles(sr?.quantiles);
+
+    const summary: ApiHealthEndpointRow = {
+      method,
+      api_route: apiRoute,
+      weighted_requests: Math.round(weighted),
+      raw_samples: rawSamples,
+      error_count: errTotal,
+      http_4xx_count: c4xx,
+      http_5xx_count: c5xx,
+      net_err_count: cNet,
+      biz_err_count: cBiz,
+      slow_count: cSlow,
+      error_rate_pct: Number(Math.min(100, (errTotal / denom) * 100).toFixed(2)),
+      http_5xx_rate_pct: Number(Math.min(100, (c5xx / denom) * 100).toFixed(2)),
+      biz_error_rate_pct: Number(Math.min(100, (cBiz / denom) * 100).toFixed(2)),
+      p50_ms: p50,
+      p90_ms: p90,
+      p95_ms: p95,
+      p99_ms: p99,
+      top_modules: Array.isArray(sr?.top_modules) ? sr.top_modules.map(String).filter(Boolean) : [],
+      top_brands: Array.isArray(sr?.top_brands) ? sr.top_brands.map(String).filter(Boolean) : [],
+    };
+
+    const statusMap = new Map<
+      string,
+      { code: string; kind: 'http_2xx' | 'http_4xx' | 'http_5xx' | 'network' | 'biz_error'; count: number }
+    >();
+    for (const s of statusRows) {
+      const status = Number(s.http_status || 0);
+      const cnt = Number(s.cnt || 0);
+      const isBiz =
+        s.event_name === '$api_biz_error' || (status >= 200 && status < 400 && s.biz_success === 'false');
+      const isNet = status === 0 && s.event_name === '$api_error';
+      const key = isBiz ? `biz:${s.biz_code || 'err'}` : isNet ? 'net:0' : `http:${status}`;
+      const label = isBiz ? `BIZ ${s.biz_code || 'ERR'}` : isNet ? 'NET ERR (0)' : `HTTP ${status}`;
+      const kind: 'http_2xx' | 'http_4xx' | 'http_5xx' | 'network' | 'biz_error' = isBiz
+        ? 'biz_error'
+        : isNet
+          ? 'network'
+          : status >= 500
+            ? 'http_5xx'
+            : status >= 400
+              ? 'http_4xx'
+              : 'http_2xx';
+      const prev = statusMap.get(key);
+      if (prev) prev.count += cnt;
+      else statusMap.set(key, { code: label, kind, count: cnt });
+    }
+
+    const brandCounts = new Map<string, number>();
+    const runtimeCounts = new Map<string, number>();
+    const moduleCounts = new Map<string, number>();
+    const releaseCounts = new Map<string, number>();
+    const addCount = (m: Map<string, number>, k: string, n: number) =>
+      m.set(k || '(unknown)', (m.get(k || '(unknown)') ?? 0) + n);
+    for (const b of breakdownRows) {
+      const c = Number(b.cnt || 0);
+      addCount(brandCounts, b.brand, c);
+      addCount(runtimeCounts, b.runtime_mode, c);
+      addCount(moduleCounts, b.module_key, c);
+      addCount(releaseCounts, b.release_version, c);
+    }
+
+    const sessionIds = Array.from(new Set(sampleRows.map((r) => String(r.session_id || '')).filter(Boolean)));
+    const chunks = await this.listReplayChunksForSessions(filter.projectId, sessionIds);
+    const replayStartByTab = new Map<string, number>();
+    for (const c of chunks) {
+      const key = `${c.session_id}\0${c.tab_id}`;
+      const prev = replayStartByTab.get(key);
+      if (prev === undefined || c.start_client_ts < prev) {
+        replayStartByTab.set(key, c.start_client_ts);
+      }
+    }
+
+    const samples: ApiHealthSample[] = sampleRows.map((r) => {
+      const props = (r.props_str ?? {}) as Record<string, string>;
+      const sid = String(r.session_id || '');
+      const tabId = String(r.tab_id || 'default');
+      const replayStart = replayStartByTab.get(`${sid}\0${tabId}`) ?? 0;
+      const offsetMs = computeReplaySeekOffsetMs({
+        targetEventClientTs: Number(r.client_ts || 0),
+        replayStartClientTs: replayStart,
+      });
+      return {
+        event_id: String(r.event_id),
+        event_time: parseClickHouseUtcIso(String(r.event_time)),
+        event_name: String(r.event_name),
+        session_id: sid,
+        tab_id: tabId,
+        resolved_actor_id: String(r.resolved_actor_id ?? ''),
+        method,
+        api_path: props.api_path || String(r.url_path ?? '/'),
+        api_route: apiRoute,
+        http_status: Number(r.http_status || 0),
+        net_duration_ms: Number(r.net_duration_ms || 0),
+        biz_error_code: props.biz_error_code || '',
+        biz_error_message: props.biz_error_message || '',
+        error_message: String(r.error_message ?? ''),
+        trace_id: String(r.trace_id || props.trace_id || ''),
+        brand: props.brand || '',
+        runtime_mode: props.runtime_mode || '',
+        module_key: props.module_key || String(r.url_path ?? '/'),
+        release_version: String(r.release_version ?? ''),
+        seek_replay_offset_ms: offsetMs,
+        has_replay: offsetMs >= 0,
+      };
+    });
+
+    return {
+      project_id: filter.projectId,
+      from_ts_ms: filter.fromTsMs,
+      to_ts_ms: filter.toTsMs,
+      method,
+      api_route: apiRoute,
+      summary,
+      timeseries: tsRows.map((t) => {
+        const [tp50, , tp95, tp99] = parseQuantiles(t.quantiles);
+        return {
+          bucket: String(t.bucket),
+          weighted_requests: Math.round(Number(t.weighted_requests || 0)),
+          errors: Number(t.errors || 0),
+          biz_errors: Number(t.biz_errors || 0),
+          p50_ms: tp50,
+          p95_ms: tp95,
+          p99_ms: tp99,
+        };
+      }),
+      status_breakdown: Array.from(statusMap.values()).sort((a, b) => b.count - a.count),
+      breakdowns: {
+        brand: buildBreakdownItems(brandCounts, Math.max(1, rawSamples)),
+        runtime_mode: buildBreakdownItems(runtimeCounts, Math.max(1, rawSamples)),
+        module_key: buildBreakdownItems(moduleCounts, Math.max(1, rawSamples)),
+        release_version: buildBreakdownItems(releaseCounts, Math.max(1, rawSamples)),
+      },
+      samples,
+    };
+  }
+
   async deleteActorData(
     projectId: string,
     actorId: string
@@ -1742,6 +2824,14 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     });
     await this.client.command({
       query: `ALTER TABLE module_hourly_agg DELETE WHERE project_id = {projectId:String}`,
+      query_params: { projectId },
+    });
+    await this.client.command({
+      query: `ALTER TABLE error_issues_hourly_agg DELETE WHERE project_id = {projectId:String}`,
+      query_params: { projectId },
+    });
+    await this.client.command({
+      query: `ALTER TABLE api_hourly_agg DELETE WHERE project_id = {projectId:String}`,
       query_params: { projectId },
     });
     await this.client.command({

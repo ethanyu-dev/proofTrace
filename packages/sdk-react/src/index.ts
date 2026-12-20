@@ -10,6 +10,9 @@ export {
   ProofTraceContext,
   ProofTraceProvider,
   ProofTraceErrorBoundary,
+  createReactErrorHandlers,
+  type ReactRootErrorInfo,
+  type CreateReactErrorHandlersOptions,
 } from './provider.js';
 export {
   useProofTrace,

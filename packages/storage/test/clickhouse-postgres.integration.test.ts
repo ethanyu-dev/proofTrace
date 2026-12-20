@@ -132,6 +132,50 @@ describe.skipIf(!TEST_DATABASE_URL)('PostgreSQL ControlPlaneStore real integrati
     });
     expect(catalog.modules.length).toBe(1);
 
+    // Route B1: project trace_url_template + error_issues control-plane lifecycle & auto-regression
+    const updatedProj = await pgStore.updateProject(project.id, {
+      trace_url_template: 'https://tempo.internal/trace/{{trace_id}}',
+    });
+    expect(updatedProj?.trace_url_template).toBe('https://tempo.internal/trace/{{trace_id}}');
+
+    const nowIso = new Date().toISOString();
+    await pgStore.upsertErrorIssues([
+      {
+        project_id: project.id,
+        fingerprint: 'err_pg_test_1',
+        title: 'TypeError: pg issue',
+        culprit: 'Checkout.tsx:12',
+        event_name: '$js_error',
+        event_time: nowIso,
+        release_version: '1.0.0',
+        session_id: 'sess_pg_1',
+        event_id: 'ev_pg_1',
+      },
+    ]);
+    const resolvedPg = await pgStore.updateErrorIssue(project.id, 'err_pg_test_1', {
+      status: 'resolved',
+      resolved_in_release: '1.0.0',
+      note: 'resolved in pg test',
+    });
+    expect(resolvedPg?.status).toBe('resolved');
+
+    const regressedPg = await pgStore.upsertErrorIssues([
+      {
+        project_id: project.id,
+        fingerprint: 'err_pg_test_1',
+        title: 'TypeError: pg issue',
+        culprit: 'Checkout.tsx:12',
+        event_name: '$js_error',
+        event_time: new Date(Date.now() + 5000).toISOString(),
+        release_version: '1.1.0',
+        session_id: 'sess_pg_2',
+        event_id: 'ev_pg_2',
+      },
+    ]);
+    expect(regressedPg.regressed).toHaveLength(1);
+    const metaPg = await pgStore.getErrorIssueMeta(project.id, 'err_pg_test_1');
+    expect(metaPg?.status).toBe('regressed');
+
     const deleted = await pgStore.deleteProject(project.id);
     expect(deleted).toBe(true);
   });
@@ -186,11 +230,46 @@ describe.skipIf(!TEST_CLICKHOUSE_URL)('ClickHouse AnalyticsStore real integratio
         event_name: '$api_error',
         url_path: '/pricing',
         http_status: 502,
+        net_duration_ms: 1850,
+        trace_id: 'tr_ch_502',
         error_fingerprint: 'http_502_checkout',
         error_message: 'POST /api/checkout 502',
         client_ts: baseTs + 5_000,
         event_time: new Date(baseTs + 5_000).toISOString(),
-        props_str: { brand: 'novita', runtime_mode: 'wujie' },
+        props_str: {
+          brand: 'novita',
+          runtime_mode: 'wujie',
+          method: 'POST',
+          api_path: '/api/v1/checkout/9981',
+          api_route: '/api/v1/checkout/:id',
+          module_key: 'pricing',
+          biz_success: 'false',
+        },
+        props_num: { sample_weight: 1 },
+      }),
+      makeEvent({
+        project_id: projectId,
+        session_id: 'sess_anon_drop',
+        anonymous_id: 'anon_drop_1',
+        seq_id: 3,
+        event_type: '$error',
+        event_name: '$js_error',
+        url_path: '/pricing',
+        release_version: '2.0.0',
+        error_fingerprint: 'err_ch_crash_1',
+        error_message: 'TypeError: Cannot submit null cart',
+        client_ts: baseTs + 6_000,
+        event_time: new Date(baseTs + 6_000).toISOString(),
+        props_str: {
+          brand: 'novita',
+          runtime_mode: 'wujie',
+          module_key: 'pricing',
+          culprit: 'submitCart (/assets/Pricing.js:99)',
+          handled: 'false',
+          frames_json: JSON.stringify([
+            { file: '/assets/Pricing.js', fn: 'submitCart', line: 99, col: 4, in_app: true },
+          ]),
+        },
       }),
       // Actor 2: distinct anonymous user who converts
       makeEvent({
@@ -296,6 +375,50 @@ describe.skipIf(!TEST_CLICKHOUSE_URL)('ClickHouse AnalyticsStore real integratio
       `SELECT event_type, count() AS cnt FROM events GROUP BY event_type WITH TOTALS`
     );
     expect(sqlRes.rows.length).toBeGreaterThan(0);
+
+    // Route B1: ClickHouse error_issues_hourly_agg & api_hourly_agg MVs + detail drill-downs
+    const issueAggs = await chStore.getErrorIssuesAggregates({
+      projectId,
+      fromTsMs: baseTs - 60_000,
+      toTsMs: Date.now() + 60_000,
+      brand: 'novita',
+      runtimeMode: 'wujie',
+    });
+    expect(issueAggs.length).toBe(1);
+    expect(issueAggs[0].fingerprint).toBe('err_ch_crash_1');
+    expect(issueAggs[0].occurrences).toBe(1);
+    expect(issueAggs[0].sparkline.length).toBeGreaterThanOrEqual(1);
+
+    const issueDetail = await chStore.getErrorIssueDetailAnalytics(
+      projectId,
+      'err_ch_crash_1',
+      baseTs - 60_000,
+      Date.now() + 60_000
+    );
+    expect(issueDetail.samples).toHaveLength(1);
+    expect(issueDetail.samples[0].frames[0].fn).toBe('submitCart');
+
+    const apiHealth = await chStore.getApiHealthReport({
+      projectId,
+      fromTsMs: baseTs - 60_000,
+      toTsMs: Date.now() + 60_000,
+    });
+    expect(apiHealth.endpoints.length).toBe(1);
+    expect(apiHealth.endpoints[0]).toMatchObject({
+      method: 'POST',
+      api_route: '/api/v1/checkout/:id',
+      http_5xx_count: 1,
+    });
+
+    const apiDetail = await chStore.getApiHealthEndpointDetail({
+      projectId,
+      method: 'POST',
+      apiRoute: '/api/v1/checkout/:id',
+      fromTsMs: baseTs - 60_000,
+      toTsMs: Date.now() + 60_000,
+    });
+    expect(apiDetail.samples).toHaveLength(1);
+    expect(apiDetail.samples[0].trace_id).toBe('tr_ch_502');
 
     await expect(
       chStore.runReadonlySql(

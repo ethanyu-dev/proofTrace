@@ -17,6 +17,9 @@ import {
   buildProjectSessionDetailPath,
   buildProjectSessionsPath,
   buildProjectSettingsPath,
+  buildProjectStabilityApiPath,
+  buildProjectStabilityIssueDetailPath,
+  buildProjectStabilityIssuesPath,
   buildSwitchProjectPath,
   getPageTitleForPathname,
   parseConsolePathname,
@@ -77,6 +80,8 @@ describe('console route helpers', () => {
       projectId: null,
       tab: 'projects',
       behaviorMode: null,
+      stabilityMode: null,
+      issueFingerprint: null,
       sessionId: null,
     });
     expect(parseConsolePathname('/projects')).toMatchObject({ scope: 'workspace', tab: 'projects' });
@@ -86,6 +91,27 @@ describe('console route helpers', () => {
     expect(resolveProjectIdFromPathname('/projects/proj_a/overview')).toBe('proj_a');
     expect(resolveTabFromPathname('/projects/proj_a/overview')).toBe('overview');
     expect(resolveTabFromPathname('/projects/proj_a/analytics')).toBe('analytics');
+    expect(resolveTabFromPathname('/projects/proj_a/stability/issues')).toBe('stability');
+    expect(resolveTabFromPathname('/projects/proj_a/stability/issues/err_deadbeef')).toBe('stability');
+    expect(resolveTabFromPathname('/projects/proj_a/stability/api')).toBe('stability');
+    expect(parseConsolePathname('/projects/proj_a/stability/issues/err_deadbeef')).toEqual({
+      scope: 'project',
+      projectId: 'proj_a',
+      tab: 'stability',
+      behaviorMode: null,
+      stabilityMode: 'issues',
+      issueFingerprint: 'err_deadbeef',
+      sessionId: null,
+    });
+    expect(parseConsolePathname('/projects/proj_a/stability/api')).toEqual({
+      scope: 'project',
+      projectId: 'proj_a',
+      tab: 'stability',
+      behaviorMode: null,
+      stabilityMode: 'api',
+      issueFingerprint: null,
+      sessionId: null,
+    });
     expect(resolveTabFromPathname('/projects/proj_a/sessions')).toBe('sessions');
     expect(resolveTabFromPathname('/projects/proj_a/sessions/sess_123')).toBe('sessions');
     expect(resolveTabFromPathname('/projects/proj_a/behavior/funnel')).toBe('behavior');
@@ -103,6 +129,8 @@ describe('console route helpers', () => {
       projectId: null,
       tab: 'login',
       behaviorMode: null,
+      stabilityMode: null,
+      issueFingerprint: null,
       sessionId: null,
     });
     expect(getPageTitleForPathname('/login')).toBe('登录 · ProofTrace');
@@ -128,11 +156,33 @@ describe('console route helpers', () => {
     expect(getPageTitleForPathname('/projects/proj_a/settings', 'Alpha')).toBe(
       '项目设置 · Alpha · ProofTrace'
     );
+    expect(getPageTitleForPathname('/projects/proj_a/stability/issues', 'Alpha')).toBe(
+      '错误追踪 · Alpha · ProofTrace'
+    );
+    expect(getPageTitleForPathname('/projects/proj_a/stability/issues/err_1', 'Alpha')).toBe(
+      '错误详情 · Alpha · ProofTrace'
+    );
+    expect(getPageTitleForPathname('/projects/proj_a/stability/api', 'Alpha')).toBe(
+      'API 健康 · Alpha · ProofTrace'
+    );
   });
 
   it('builds distinct project-scoped URLs and preserves module context on project switch', () => {
     expect(buildProjectOverviewPath('proj_a')).not.toBe(buildProjectOverviewPath('proj_b'));
     expect(buildProjectAnalyticsPath('proj_a')).toBe('/projects/proj_a/analytics');
+    expect(buildProjectStabilityIssuesPath('proj_a')).toBe('/projects/proj_a/stability/issues');
+    expect(buildProjectStabilityIssueDetailPath('proj_a', 'err_1')).toBe(
+      '/projects/proj_a/stability/issues/err_1'
+    );
+    expect(buildProjectStabilityApiPath('proj_a', { method: 'post', route: '/api/v1/orders/:id' })).toBe(
+      '/projects/proj_a/stability/api?method=POST&route=%2Fapi%2Fv1%2Forders%2F%3Aid'
+    );
+    expect(buildSwitchProjectPath('/projects/proj_a/stability/issues/err_1', 'proj_b')).toBe(
+      '/projects/proj_b/stability/issues'
+    );
+    expect(buildSwitchProjectPath('/projects/proj_a/stability/api', 'proj_b')).toBe(
+      '/projects/proj_b/stability/api'
+    );
     expect(buildProjectFunnelPath('proj_b')).toBe('/projects/proj_b/behavior/funnel');
     expect(buildProjectSettingsPath('proj_a', 'sdk')).toBe('/projects/proj_a/settings?section=sdk');
 

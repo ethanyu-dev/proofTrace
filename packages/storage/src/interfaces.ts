@@ -1,8 +1,18 @@
 import type {
+  ApiHealthDetailResult,
+  ApiHealthSortBy,
+  ApiHealthSummary,
   ApiTokenScope,
   CohortCompareRequest,
   CohortCompareResult,
   ConsoleUser,
+  ErrorIssueDetail,
+  ErrorIssueLevel,
+  ErrorIssueRecord,
+  ErrorIssueSortBy,
+  ErrorIssueSparklinePoint,
+  ErrorIssueStatus,
+  ErrorIssueUpdateInput,
   EventSchemaEntry,
   FunnelRequest,
   FunnelResult,
@@ -67,6 +77,7 @@ export interface CreateProjectInput {
   replay_sample_rate?: number;
   rate_limit_qps?: number;
   retention_days?: number;
+  trace_url_template?: string;
 }
 
 export interface UpdateProjectInput {
@@ -78,6 +89,99 @@ export interface UpdateProjectInput {
   replay_sample_rate?: number;
   rate_limit_qps?: number;
   retention_days?: number;
+  trace_url_template?: string;
+}
+
+export interface ErrorIssueUpsertInput {
+  project_id: string;
+  fingerprint: string;
+  title: string;
+  culprit: string;
+  event_name: string;
+  level?: ErrorIssueLevel;
+  event_time: string;
+  release_version: string;
+  session_id: string;
+  event_id: string;
+}
+
+export interface ErrorIssueUpsertResult {
+  regressed: Array<{
+    project_id: string;
+    fingerprint: string;
+    title: string;
+    release_version: string;
+  }>;
+}
+
+export interface ErrorIssueQueryFilter {
+  projectId: string;
+  fromTsMs: number;
+  toTsMs: number;
+  status?: ErrorIssueStatus | 'all';
+  brand?: string;
+  runtimeMode?: string;
+  releaseVersion?: string;
+  moduleKey?: string;
+  query?: string;
+  sortBy?: ErrorIssueSortBy;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ErrorIssueAggregateRow {
+  fingerprint: string;
+  occurrences: number;
+  affected_actors: number;
+  affected_sessions: number;
+  first_seen_at: string;
+  last_seen_at: string;
+  first_seen_release: string;
+  last_seen_release: string;
+  sample_title: string;
+  sample_culprit: string;
+  sample_event_name: string;
+  sample_session_id: string;
+  sample_event_id: string;
+  top_brands: string[];
+  top_runtime_modes: string[];
+  top_modules: string[];
+  sparkline: ErrorIssueSparklinePoint[];
+}
+
+export interface ErrorIssueDetailAnalytics {
+  aggregate: ErrorIssueAggregateRow | null;
+  timeseries: ErrorIssueDetail['timeseries'];
+  breakdowns: ErrorIssueDetail['breakdowns'];
+  samples: ErrorIssueDetail['samples'];
+}
+
+export interface ApiHealthQueryFilter {
+  projectId: string;
+  fromTsMs: number;
+  toTsMs: number;
+  brand?: string;
+  runtimeMode?: string;
+  releaseVersion?: string;
+  moduleKey?: string;
+  method?: string;
+  query?: string;
+  sortBy?: ApiHealthSortBy;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ApiHealthDetailFilter {
+  projectId: string;
+  method: string;
+  apiRoute: string;
+  fromTsMs: number;
+  toTsMs: number;
+  brand?: string;
+  runtimeMode?: string;
+  releaseVersion?: string;
+  moduleKey?: string;
+  sampleLimit?: number;
 }
 
 export interface UpsertUserInput {
@@ -177,6 +281,18 @@ export interface AnalyticsStore {
     options?: { limit?: number }
   ): Promise<ReadonlyQueryResult>;
 
+  // Route B1: Frontend Stability (Error Issues & API Health)
+  getErrorIssuesAggregates(filter: ErrorIssueQueryFilter): Promise<ErrorIssueAggregateRow[]>;
+  getErrorIssueDetailAnalytics(
+    projectId: string,
+    fingerprint: string,
+    fromTsMs: number,
+    toTsMs: number,
+    sampleLimit?: number
+  ): Promise<ErrorIssueDetailAnalytics>;
+  getApiHealthReport(filter: ApiHealthQueryFilter): Promise<ApiHealthSummary>;
+  getApiHealthEndpointDetail(filter: ApiHealthDetailFilter): Promise<ApiHealthDetailResult>;
+
   /** GDPR / PIPL Right-to-be-Forgotten deletion; returns object keys to purge from blob storage. */
   deleteActorData(projectId: string, actorId: string): Promise<{ deletedObjectKeys: string[] }>;
   /** Purges all telemetry, identity mappings, and replay metadata for a deleted project. */
@@ -247,6 +363,31 @@ export interface ControlPlaneStore {
   listProjectInvites(projectId: string): Promise<ProjectInviteRecord[]>;
   revokeProjectInvite(projectId: string, inviteId: string): Promise<boolean>;
   redeemProjectInvite(tokenDigest: string, userId: string): Promise<RedeemInviteResult | null>;
+
+  // Route B1: Error Issue Triage State
+  upsertErrorIssues(items: ErrorIssueUpsertInput[]): Promise<ErrorIssueUpsertResult>;
+  listErrorIssuesMeta(projectId: string, fingerprints?: string[]): Promise<ErrorIssueRecord[]>;
+  getErrorIssueMeta(projectId: string, fingerprint: string): Promise<ErrorIssueRecord | null>;
+  updateErrorIssue(
+    projectId: string,
+    fingerprint: string,
+    patch: ErrorIssueUpdateInput & {
+      fallbackTitle?: string;
+      fallbackCulprit?: string;
+      fallbackEventName?: string;
+      fallbackFirstSeenAt?: string;
+      fallbackLastSeenAt?: string;
+      fallbackFirstSeenRelease?: string;
+      fallbackLastSeenRelease?: string;
+      fallbackSampleSessionId?: string;
+      fallbackSampleEventId?: string;
+    }
+  ): Promise<ErrorIssueRecord | null>;
+  bulkUpdateErrorIssues(
+    projectId: string,
+    fingerprints: string[],
+    patch: ErrorIssueUpdateInput
+  ): Promise<number>;
 
   ping?(): Promise<DependencyHealth>;
   getPoolStats?(): PgPoolStats;

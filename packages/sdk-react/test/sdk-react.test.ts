@@ -6,6 +6,7 @@ import type { RawTelemetryEvent } from '@prooftrace/sdk-web';
 import {
   ProofTraceErrorBoundary,
   ProofTraceProvider,
+  createReactErrorHandlers,
   createTypedProofTraceHooks,
   getActiveProofTraceTracker,
   useSubModule,
@@ -301,5 +302,50 @@ describe('@prooftrace/sdk-react', () => {
       host.querySelector<HTMLButtonElement>('[data-testid="one-arg-btn"]')!.click();
     });
     expect(emitted.some((e) => e.event_name === 'plain_click_without_props')).toBe(true);
+  });
+
+  it('forwards React 19 createRoot error callbacks via createReactErrorHandlers with handled flag and component stack', async () => {
+    const emitted: RawTelemetryEvent[] = [];
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ProofTraceProvider,
+          {
+            apiKey: 'pk_test_react19_handlers',
+            config: {
+              replay: { enabled: false, mode: 'off' },
+              lifecycle: { heartbeatIntervalMs: 0 },
+            },
+            onTrackerReady: (t) => {
+              t.onEvent((ev) => emitted.push(ev));
+            },
+          },
+          React.createElement('div', null, 'ok')
+        )
+      );
+    });
+
+    const handlers = createReactErrorHandlers({ extraProps: { brand: 'novita' } });
+    handlers.onCaughtError(new Error('Caught render bug'), {
+      componentStack: '\n    at PricingTable\n    at App',
+    });
+    handlers.onUncaughtError(new TypeError('Uncaught root crash'), {
+      componentStack: '\n    at Root',
+    });
+
+    const caughtEv = emitted.find((e) => e.error_message?.includes('Caught render bug'));
+    expect(caughtEv?.props).toMatchObject({
+      handled: true,
+      react_error_mechanism: 'react_caught',
+      brand: 'novita',
+    });
+    expect(String(caughtEv?.props?.component_stack)).toContain('PricingTable');
+
+    const uncaughtEv = emitted.find((e) => e.error_message?.includes('Uncaught root crash'));
+    expect(uncaughtEv?.props).toMatchObject({
+      handled: false,
+      react_error_mechanism: 'react_uncaught',
+      brand: 'novita',
+    });
   });
 });

@@ -4,6 +4,7 @@ import type {
   IngestQueueAdapter,
   IngestQueueBatch,
 } from '../interfaces.js';
+import { extractErrorIssueUpsertsFromEvents } from '../stability-compute.js';
 
 /**
  * Direct / Serverless Queue Adapter.
@@ -27,6 +28,14 @@ export class DirectAsyncQueueAdapter implements IngestQueueAdapter {
           asyncInsert: this.useClickHouseAsyncInsert,
         })
       );
+      const issueUpserts = extractErrorIssueUpsertsFromEvents(batch.events);
+      if (issueUpserts.length > 0) {
+        tasks.push(
+          this.controlPlane.upsertErrorIssues(issueUpserts).catch(() => {
+            // Control-plane issue metadata must never fail primary event ingestion
+          })
+        );
+      }
     }
     if (batch.identities.length > 0) {
       tasks.push(this.analytics.upsertIdentityMappings(batch.identities));

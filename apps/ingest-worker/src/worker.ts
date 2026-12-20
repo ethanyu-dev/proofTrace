@@ -11,6 +11,7 @@ import {
   MetricsRegistry,
   StructuredLogger,
   evaluateOperationalAlerts,
+  extractErrorIssueUpsertsFromEvents,
   type AlertDispatcher,
   type AnalyticsStore,
   type ControlPlaneStore,
@@ -89,6 +90,8 @@ export class RedisIngestWorker {
   private pendingIdentities = new Map<string, IdentityMapping>();
   private pendingSchemas = new Map<string, EventSchemaEntry>();
   private seenSchemaAt = new Map<string, number>();
+  private seenIssueAt = new Map<string, number>();
+  private readonly issueDedupeTtlMs = 60_000;
 
   private lastFlushTs = Date.now();
   private lastTickTs = Date.now();
@@ -464,6 +467,47 @@ export class RedisIngestWorker {
             schemas_count: schemas.length,
             err: schemaErr,
           });
+        }
+      }
+
+      // Sync deduplicated error_issues control-plane state (60s throttle per project+fingerprint+release)
+      const allIssueUpserts = extractErrorIssueUpsertsFromEvents(events);
+      if (allIssueUpserts.length > 0) {
+        const now = Date.now();
+        const dueIssues = allIssueUpserts.filter((it) => {
+          const k = `${it.project_id}:${it.fingerprint}:${it.release_version}`;
+          const prev = this.seenIssueAt.get(k);
+          return prev === undefined || now - prev >= this.issueDedupeTtlMs;
+        });
+        if (dueIssues.length > 0) {
+          const s = performance.now();
+          try {
+            const res = await this.opts.controlPlane.upsertErrorIssues(dueIssues);
+            this.hFlushDuration.observe((performance.now() - s) / 1000, { stage: 'pg_error_issues' });
+            if (this.seenIssueAt.size > 10_000) {
+              for (const [k, ts] of this.seenIssueAt.entries()) {
+                if (now - ts >= this.issueDedupeTtlMs) this.seenIssueAt.delete(k);
+              }
+            }
+            for (const it of dueIssues) {
+              this.seenIssueAt.set(`${it.project_id}:${it.fingerprint}:${it.release_version}`, now);
+            }
+            for (const reg of res.regressed) {
+              this.logger.warn('Resolved error issue regressed', {
+                project_id: reg.project_id,
+                fingerprint: reg.fingerprint,
+                release_version: reg.release_version,
+                title: reg.title,
+              });
+            }
+          } catch (issueErr) {
+            this.cFlushErrors.inc({ stage: 'pg_error_issues' });
+            this.logger.warn('Error issues upsert failed after analytics persistence (continuing to ACK)', {
+              consumer: this.consumerName,
+              issues_count: dueIssues.length,
+              err: issueErr,
+            });
+          }
         }
       }
 
