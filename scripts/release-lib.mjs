@@ -7,7 +7,7 @@ export const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 /**
  * Public npm packages in strict topological dependency order:
- * @prooftrace/protocol -> @prooftrace/sdk-web -> @prooftrace/sdk-react -> @prooftrace/sdk-nextjs
+ * @prooftrace/protocol -> @prooftrace/sdk-web -> @prooftrace/sdk-react -> @prooftrace/sdk-nextjs -> @prooftrace/cli
  */
 export const PUBLIC_PACKAGES = [
   {
@@ -44,6 +44,17 @@ export const PUBLIC_PACKAGES = [
     ],
     clientBannerFiles: ['package/dist/index.js', 'package/dist/client.js'],
     serverPureFiles: ['package/dist/server.js', 'package/dist/config.js'],
+  },
+  {
+    key: 'cli',
+    name: '@prooftrace/cli',
+    dir: 'packages/cli',
+    expectedDependencies: [],
+    extraRequiredFiles: [
+      'package/dist/cli.js',
+      'package/dist/vite.js',
+      'package/dist/vite.d.ts',
+    ],
   },
 ];
 

@@ -12,7 +12,7 @@ export interface DiscoveredSourceMap {
   rawBytes: number;
   compressedBytes: number;
   sha256: string;
-  gzipPayload: Buffer;
+  gzipPayload: Uint8Array;
 }
 
 export interface UploadSourceMapsOptions {
