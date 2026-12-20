@@ -241,6 +241,8 @@ async function verifyIsolatedConsumer({ tarballs, expectedVersion, scratchDir })
       createNextRequestErrorHandler,
     } from '@prooftrace/sdk-nextjs/server';
     import { withProofTrace } from '@prooftrace/sdk-nextjs/config';
+    import { uploadSourceMaps, buildArtifactUrlPath } from '@prooftrace/cli';
+    import { prooftraceSourceMapPlugin } from '@prooftrace/cli/vite';
 
     assert.equal(SDK_NAME, '@prooftrace/sdk-web');
     assert.equal(SDK_VERSION, ${JSON.stringify(expectedVersion)});
@@ -267,6 +269,9 @@ async function verifyIsolatedConsumer({ tarballs, expectedVersion, scratchDir })
     );
     assert.equal(deriveDefaultModuleFromPath('/pricing/discount').module_key, 'pricing-discount');
     assert.equal(mergeActiveIntervals([{ start: 0, end: 1000 }, { start: 500, end: 2500 }]), 2500);
+    assert.equal(typeof uploadSourceMaps, 'function');
+    assert.equal(buildArtifactUrlPath('assets/app.js.map', '/'), '/assets/app.js');
+    assert.equal(prooftraceSourceMapPlugin({ upload: false }).name, 'prooftrace-sourcemap-plugin');
   `;
   await writeFile(join(stageDir, 'runtime-smoke.mjs'), runtimeSmoke);
   await runChecked('node', ['runtime-smoke.mjs'], { cwd: stageDir });
@@ -303,6 +308,11 @@ async function verifyIsolatedConsumer({ tarballs, expectedVersion, scratchDir })
       type ServerTrackerConfig,
     } from '@prooftrace/sdk-nextjs/server';
     import { withProofTrace, type WithProofTraceOptions } from '@prooftrace/sdk-nextjs/config';
+    import { uploadSourceMaps, type UploadSourceMapsOptions } from '@prooftrace/cli';
+    import {
+      prooftraceSourceMapPlugin,
+      type ProofTraceVitePluginOptions,
+    } from '@prooftrace/cli/vite';
 
     export const info = {
       sdkVersion: SDK_VERSION,
@@ -328,6 +338,16 @@ async function verifyIsolatedConsumer({ tarballs, expectedVersion, scratchDir })
 
     export function wrapNext(opts: WithProofTraceOptions) {
       return withProofTrace({ reactStrictMode: true }, opts);
+    }
+
+    export function configureSourceMaps(
+      cliOpts: UploadSourceMapsOptions,
+      viteOpts: ProofTraceVitePluginOptions
+    ) {
+      return {
+        upload: () => uploadSourceMaps(cliOpts),
+        plugin: prooftraceSourceMapPlugin(viteOpts),
+      };
     }
 
     export function acceptContracts(
