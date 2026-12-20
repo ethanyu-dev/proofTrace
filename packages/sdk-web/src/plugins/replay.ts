@@ -88,6 +88,7 @@ export class ReplayPlugin implements TrackerPlugin {
   private readonly bufferWindowMs: number;
   private readonly postTriggerMs: number;
   private readonly triggerEvents: Set<string>;
+  private triggerOnFrustration: boolean;
   private readonly maskAllInputs: boolean;
   private readonly blockClass: string;
   private readonly blockSelector?: string;
@@ -138,6 +139,7 @@ export class ReplayPlugin implements TrackerPlugin {
     this.bufferWindowMs = config.bufferWindowMs ?? 60_000;
     this.postTriggerMs = config.postTriggerMs ?? 30_000;
     this.triggerEvents = new Set(config.triggerEvents ?? []);
+    this.triggerOnFrustration = config.triggerOnFrustration !== false;
     this.maskAllInputs = config.maskAllInputs ?? true;
     this.blockClass = config.blockClass ?? 'rr-block';
     this.blockSelector = config.blockSelector;
@@ -182,7 +184,14 @@ export class ReplayPlugin implements TrackerPlugin {
     this.setConfig({ mode: newMode, sampleRate: newSampleRate });
   }
 
-  setConfig(next: { mode?: ReplayMode; sampleRate?: number }): void {
+  setConfig(next: {
+    mode?: ReplayMode;
+    sampleRate?: number;
+    triggerOnFrustration?: boolean;
+  }): void {
+    if (typeof next.triggerOnFrustration === 'boolean') {
+      this.triggerOnFrustration = next.triggerOnFrustration;
+    }
     const nextMode = next.mode ?? this.mode;
     const nextSampleRate =
       next.sampleRate !== undefined
@@ -305,6 +314,7 @@ export class ReplayPlugin implements TrackerPlugin {
       this.unsubEventBus = this.kernel.onEvent((ev) => {
         const shouldTrigger =
           ev.event_type === '$error' ||
+          (this.triggerOnFrustration && ev.event_type === '$frustration') ||
           (ev.event_type === '$network' && (ev.http_status === 0 || (ev.http_status ?? 0) >= 400)) ||
           (ev.event_type === 'custom' && this.triggerEvents.has(ev.event_name));
         if (shouldTrigger) {

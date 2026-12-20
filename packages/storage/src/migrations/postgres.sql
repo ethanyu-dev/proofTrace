@@ -138,3 +138,77 @@ CREATE INDEX IF NOT EXISTS idx_error_issues_project_status_last_seen
     ON error_issues (project_id, status, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_error_issues_project_last_seen
     ON error_issues (project_id, last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS release_sourcemaps (
+    id                 VARCHAR(64) PRIMARY KEY,
+    project_id         VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    release_version    VARCHAR(128) NOT NULL,
+    file_name          VARCHAR(256) NOT NULL,
+    url_path           VARCHAR(512) NOT NULL,
+    debug_id           VARCHAR(128) NOT NULL DEFAULT '',
+    object_key         VARCHAR(512) NOT NULL,
+    byte_size          INT NOT NULL DEFAULT 0,
+    sha256             VARCHAR(64) NOT NULL,
+    uploaded_by        VARCHAR(128) NOT NULL DEFAULT '',
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (project_id, release_version, url_path)
+);
+CREATE INDEX IF NOT EXISTS idx_release_sourcemaps_proj_rel
+    ON release_sourcemaps (project_id, release_version);
+CREATE INDEX IF NOT EXISTS idx_release_sourcemaps_debug_id
+    ON release_sourcemaps (project_id, debug_id) WHERE debug_id != '';
+
+CREATE TABLE IF NOT EXISTS symbolicated_frames_cache (
+    project_id         VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    release_version    VARCHAR(128) NOT NULL,
+    frame_hash         VARCHAR(64) NOT NULL,
+    orig_file          VARCHAR(512) NOT NULL,
+    orig_fn            VARCHAR(256) NOT NULL DEFAULT '',
+    orig_line          INT NOT NULL DEFAULT 0,
+    orig_col           INT NOT NULL DEFAULT 0,
+    context_json       TEXT NOT NULL DEFAULT '',
+    sourcemap_id       VARCHAR(64) NOT NULL DEFAULT '',
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_id, release_version, frame_hash)
+);
+
+CREATE TABLE IF NOT EXISTS project_alert_rules (
+    id                   VARCHAR(64) PRIMARY KEY,
+    project_id           VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name                 VARCHAR(128) NOT NULL,
+    rule_type            VARCHAR(32) NOT NULL CHECK (rule_type IN ('error_regression', 'error_spike', 'api_degradation', 'vitals_regression')),
+    enabled              BOOLEAN NOT NULL DEFAULT true,
+    channel              VARCHAR(16) NOT NULL DEFAULT 'feishu' CHECK (channel IN ('feishu', 'webhook')),
+    webhook_url          TEXT NOT NULL,
+    window_minutes       INT NOT NULL DEFAULT 5,
+    cooldown_minutes     INT NOT NULL DEFAULT 30,
+    threshold_count      INT NOT NULL DEFAULT 20,
+    threshold_rate_pct   DOUBLE PRECISION NOT NULL DEFAULT 5.0,
+    threshold_latency_ms INT NOT NULL DEFAULT 2500,
+    brand_filter         VARCHAR(128) NOT NULL DEFAULT '',
+    module_filter        VARCHAR(256) NOT NULL DEFAULT '',
+    api_route_filter     VARCHAR(256) NOT NULL DEFAULT '',
+    last_triggered_at    TIMESTAMPTZ,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_project_alert_rules_project
+    ON project_alert_rules (project_id, enabled);
+
+CREATE TABLE IF NOT EXISTS project_alert_events (
+    id                 VARCHAR(64) PRIMARY KEY,
+    rule_id            VARCHAR(64) NOT NULL,
+    project_id         VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    rule_type          VARCHAR(32) NOT NULL,
+    severity           VARCHAR(16) NOT NULL DEFAULT 'warning',
+    title              VARCHAR(256) NOT NULL,
+    message            TEXT NOT NULL,
+    fingerprint        VARCHAR(128) NOT NULL DEFAULT '',
+    metric_value       VARCHAR(128) NOT NULL DEFAULT '',
+    threshold_value    VARCHAR(128) NOT NULL DEFAULT '',
+    delivered          BOOLEAN NOT NULL DEFAULT false,
+    delivery_error     TEXT NOT NULL DEFAULT '',
+    triggered_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_project_alert_events_project_time
+    ON project_alert_events (project_id, triggered_at DESC);

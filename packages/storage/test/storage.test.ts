@@ -9,12 +9,16 @@ import {
   LocalFsReplayBlobStore,
   RedisStreamQueueAdapter,
   S3ReplayBlobStore,
+  SourceMapSymbolicator,
   SqlGuardError,
   SqliteUnifiedStore,
+  buildSourceMapObjectKey,
+  evaluateProjectAlertRules,
   extractErrorIssueUpsertsFromEvents,
   mergeErrorIssuesList,
   prepareSafeReadonlySql,
   sanitizeDependenciesForProbe,
+  testProjectAlertRule,
 } from '../src/index.js';
 import { ensureClickHouseUuid } from '../src/adapters/clickhouse.js';
 import { RedisIngestWorker } from '../../../apps/ingest-worker/src/worker.js';
@@ -1217,5 +1221,284 @@ describe('@prooftrace/storage', () => {
     expect(apiDetail.samples.some((s) => s.trace_id === 'tr_order_502')).toBe(true);
     expect(apiDetail.samples.some((s) => s.biz_error_code === '40001')).toBe(true);
     expect(apiDetail.status_breakdown.some((s) => s.kind === 'biz_error')).toBe(true);
+  });
+
+  it('supports Route B2 SourceMap symbolication with cache/debugId, project alert rules, and Route B3 vitals/frustration analytics', async () => {
+    const project = await store.createProject({
+      name: 'Route B2B3 Test Project',
+      environment: 'prod',
+      visibility: 'team',
+    });
+
+    // 1. SourceMap v3 upload + on-demand symbolication + persistent cache + debug_id priority
+    const sourceCode = [
+      'export interface Order {',
+      '  id: string;',
+      '  price?: number;',
+      '}',
+      '',
+      'export function calculatePrice(order: Order) {',
+      '  return order.price!.toFixed(2);',
+      '}',
+      'export const DONE = true;',
+    ].join('\n');
+
+    const mapJson = JSON.stringify({
+      version: 3,
+      debugId: 'aaaaaaaa-bbbb-4ccc-addd-eeeeeeeeeeee',
+      sources: ['src/checkout/pricing.ts'],
+      sourcesContent: [sourceCode],
+      names: ['calculatePrice'],
+      // VLQ: genCol=10, srcIdx=0, origLine=6 (1-based line 7), origCol=12, nameIdx=0
+      mappings: 'UAMYA',
+    });
+    const gzMap = gzipSync(Buffer.from(mapJson, 'utf8'));
+    const objectKey = buildSourceMapObjectKey(project.id, '2.0.0', 'sha_test_1');
+    await blobs.putChunk(objectKey, new Uint8Array(gzMap));
+
+    await store.upsertReleaseSourceMap({
+      project_id: project.id,
+      release_version: '2.0.0',
+      file_name: 'pricing-1234.js.map',
+      url_path: '/assets/pricing-1234.js',
+      debug_id: 'aaaaaaaa-bbbb-4ccc-addd-eeeeeeeeeeee',
+      object_key: objectKey,
+      byte_size: gzMap.byteLength,
+      sha256: 'sha_test_1',
+      uploaded_by: 'ci-bot',
+    });
+
+    const symbolicator = new SourceMapSymbolicator(store, blobs);
+    const symFrames = await symbolicator.symbolicateFrames({
+      projectId: project.id,
+      releaseVersion: '2.0.0',
+      frames: [
+        {
+          file: 'https://cdn.other-domain.com/renamed/pricing.js',
+          fn: 't',
+          line: 1,
+          col: 11,
+          in_app: true,
+        },
+      ],
+      debugIdsByFile: {
+        'https://cdn.other-domain.com/renamed/pricing.js': 'aaaaaaaa-bbbb-4ccc-addd-eeeeeeeeeeee',
+      },
+    });
+    expect(symFrames[0].symbolicated).toBe(true);
+    expect(symFrames[0].orig_file).toBe('src/checkout/pricing.ts');
+    expect(symFrames[0].orig_fn).toBe('calculatePrice');
+    expect(symFrames[0].orig_line).toBe(7);
+    expect(symFrames[0].orig_col).toBe(13);
+    expect(symFrames[0].source_context?.line).toContain('order.price!.toFixed(2)');
+    expect(symFrames[0].source_context?.pre.length).toBeGreaterThan(0);
+
+    // Delete blob and verify persistent DB cache STILL resolves the same frame cleanly
+    await blobs.deleteChunks([objectKey]);
+    const symbolicatorFreshLru = new SourceMapSymbolicator(store, blobs);
+    const cachedFrames = await symbolicatorFreshLru.symbolicateFrames({
+      projectId: project.id,
+      releaseVersion: '2.0.0',
+      frames: [
+        {
+          file: 'https://cdn.other-domain.com/renamed/pricing.js',
+          fn: 't',
+          line: 1,
+          col: 11,
+          in_app: true,
+        },
+      ],
+      debugIdsByFile: {
+        'https://cdn.other-domain.com/renamed/pricing.js': 'aaaaaaaa-bbbb-4ccc-addd-eeeeeeeeeeee',
+      },
+    });
+    expect(cachedFrames[0].symbolicated).toBe(true);
+    expect(cachedFrames[0].orig_file).toBe('src/checkout/pricing.ts');
+
+    // 2. Route B3 Vitals, Soft-Nav, Long Task & Frustration analytics
+    const now = Date.now();
+    const t0 = now - 5 * 60_000;
+    await store.insertReplayChunkMeta({
+      project_id: project.id,
+      session_id: 'sess_frust_1',
+      tab_id: 'tab_1',
+      chunk_index: 0,
+      start_client_ts: t0,
+      end_client_ts: t0 + 30_000,
+      has_full_snapshot: true,
+      events_count: 10,
+      byte_size: 256,
+      object_key: 'replays/test_frust.json.gz',
+      created_at: new Date(t0).toISOString(),
+    });
+
+    await store.insertEvents([
+      makeEvent({
+        project_id: project.id,
+        session_id: 'sess_v1',
+        event_type: '$vital',
+        event_name: '$web_vital',
+        url_path: '/checkout',
+        release_version: '2.0.0',
+        device_type: 'desktop',
+        event_time_ms: t0 + 1_000,
+        client_ts: t0 + 1_000,
+        props_str: { metric: 'LCP', rating: 'poor', brand: 'novita', runtime_mode: 'wujie', module_key: '/checkout' },
+        props_num: { value: 4500 },
+      }),
+      makeEvent({
+        project_id: project.id,
+        session_id: 'sess_v2',
+        event_type: '$vital',
+        event_name: '$web_vital',
+        url_path: '/checkout',
+        release_version: '2.0.0',
+        device_type: 'desktop',
+        event_time_ms: t0 + 2_000,
+        client_ts: t0 + 2_000,
+        props_str: { metric: 'CLS', rating: 'good', brand: 'novita', runtime_mode: 'wujie', module_key: '/checkout' },
+        props_num: { value: 0.04 },
+      }),
+      makeEvent({
+        project_id: project.id,
+        session_id: 'sess_v1',
+        event_type: '$vital',
+        event_name: '$route_perf',
+        url_path: '/checkout',
+        release_version: '2.0.0',
+        event_time_ms: t0 + 3_000,
+        client_ts: t0 + 3_000,
+        props_str: {
+          from_module_key: '/pricing',
+          module_key: '/checkout',
+          transition_type: 'wujie_subapp',
+          brand: 'novita',
+          runtime_mode: 'wujie',
+        },
+        props_num: {
+          route_change_ms: 420,
+          api_settle_ms: 890,
+          long_task_count: 2,
+          total_blocking_ms: 180,
+        },
+      }),
+      makeEvent({
+        project_id: project.id,
+        session_id: 'sess_v1',
+        event_type: '$vital',
+        event_name: '$long_task',
+        url_path: '/checkout',
+        release_version: '2.0.0',
+        event_time_ms: t0 + 3_200,
+        client_ts: t0 + 3_200,
+        props_str: {
+          script_url: 'https://cdn.novita.ai/assets/heavy-table.js',
+          module_key: '/checkout',
+          brand: 'novita',
+        },
+        props_num: { duration_ms: 190, blocking_ms: 140 },
+      }),
+      makeEvent({
+        project_id: project.id,
+        session_id: 'sess_frust_1',
+        tab_id: 'tab_1',
+        anonymous_id: 'anon_frust_1',
+        event_type: '$frustration',
+        event_name: '$rage_click',
+        url_path: '/checkout',
+        release_version: '2.0.0',
+        event_time_ms: t0 + 10_000,
+        client_ts: t0 + 10_000,
+        props_str: {
+          target_selector: 'button[data-testid="pay-now"]',
+          target_tag: 'button',
+          module_key: '/checkout',
+          brand: 'novita',
+          runtime_mode: 'wujie',
+        },
+        props_num: { click_count: 4, window_ms: 650 },
+      }),
+    ]);
+
+    const vitals = await store.getWebVitalsSummary({
+      projectId: project.id,
+      fromTsMs: t0 - 60_000,
+      toTsMs: now + 60_000,
+    });
+    const lcp = vitals.metrics.find((m) => m.metric === 'LCP');
+    expect(lcp?.sample_count).toBe(1);
+    expect(lcp?.p75).toBe(4500);
+    expect(lcp?.rating).toBe('poor');
+    expect(vitals.by_module[0].key).toBe('/checkout');
+
+    const routes = await store.getRoutePerfSummary({
+      projectId: project.id,
+      fromTsMs: t0 - 60_000,
+      toTsMs: now + 60_000,
+    });
+    expect(routes.routes).toHaveLength(1);
+    expect(routes.routes[0].transition_type).toBe('wujie_subapp');
+    expect(routes.routes[0].route_change_p75_ms).toBe(420);
+    expect(routes.long_tasks_total).toBe(1);
+    expect(routes.long_task_scripts[0].script_url).toContain('heavy-table.js');
+
+    const frust = await store.getFrustrationSummary({
+      projectId: project.id,
+      fromTsMs: t0 - 60_000,
+      toTsMs: now + 60_000,
+    });
+    expect(frust.total_rage_clicks).toBe(1);
+    expect(frust.hotspots[0].target_selector).toBe('button[data-testid="pay-now"]');
+    expect(frust.hotspots[0].sample_has_replay).toBe(true);
+    expect(frust.hotspots[0].sample_seek_replay_offset_ms).toBe(8000);
+
+    // 3. Project Alert Rules: test push + vitals_regression evaluation + cooldown suppression
+    const rule = await store.createProjectAlertRule(project.id, {
+      name: 'LCP 劣化飞书告警',
+      rule_type: 'vitals_regression',
+      channel: 'feishu',
+      webhook_url: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-hook-123',
+      window_minutes: 30,
+      cooldown_minutes: 60,
+      threshold_count: 1,
+      threshold_latency_ms: 4000,
+    });
+
+    const deliveredBodies: Array<Record<string, unknown>> = [];
+    const mockFetch = (async (_url: string | URL, init?: RequestInit) => {
+      deliveredBodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+      return new Response(JSON.stringify({ code: 0, msg: 'success' }), { status: 200 });
+    }) as typeof fetch;
+
+    const testEv = await testProjectAlertRule({
+      project,
+      rule,
+      controlPlane: store,
+      publicConsoleUrl: 'https://prooftrace.example.com',
+      fetchFn: mockFetch,
+    });
+    expect(testEv.delivered).toBe(true);
+    expect(deliveredBodies[0].msg_type).toBe('interactive');
+
+    const eval1 = await evaluateProjectAlertRules({
+      project,
+      analytics: store,
+      controlPlane: store,
+      publicConsoleUrl: 'https://prooftrace.example.com',
+      fetchFn: mockFetch,
+    });
+    expect(eval1.evaluated_rules).toBe(1);
+    expect(eval1.triggered_events).toHaveLength(1);
+    expect(eval1.triggered_events[0].delivered).toBe(true);
+
+    // Immediate second evaluation must respect cooldown and trigger 0 alerts
+    const eval2 = await evaluateProjectAlertRules({
+      project,
+      analytics: store,
+      controlPlane: store,
+      publicConsoleUrl: 'https://prooftrace.example.com',
+      fetchFn: mockFetch,
+    });
+    expect(eval2.triggered_events).toHaveLength(0);
   });
 });

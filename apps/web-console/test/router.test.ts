@@ -20,6 +20,7 @@ import {
   buildProjectStabilityApiPath,
   buildProjectStabilityIssueDetailPath,
   buildProjectStabilityIssuesPath,
+  buildProjectStabilityVitalsPath,
   buildSwitchProjectPath,
   getPageTitleForPathname,
   parseConsolePathname,
@@ -165,6 +166,18 @@ describe('console route helpers', () => {
     expect(getPageTitleForPathname('/projects/proj_a/stability/api', 'Alpha')).toBe(
       'API 健康 · Alpha · ProofTrace'
     );
+    expect(getPageTitleForPathname('/projects/proj_a/stability/vitals', 'Alpha')).toBe(
+      '性能与体验 · Alpha · ProofTrace'
+    );
+    expect(parseConsolePathname('/projects/proj_a/stability/vitals')).toEqual({
+      scope: 'project',
+      projectId: 'proj_a',
+      tab: 'stability',
+      behaviorMode: null,
+      stabilityMode: 'vitals',
+      issueFingerprint: null,
+      sessionId: null,
+    });
   });
 
   it('builds distinct project-scoped URLs and preserves module context on project switch', () => {
@@ -182,6 +195,10 @@ describe('console route helpers', () => {
     );
     expect(buildSwitchProjectPath('/projects/proj_a/stability/api', 'proj_b')).toBe(
       '/projects/proj_b/stability/api'
+    );
+    expect(buildProjectStabilityVitalsPath('proj_a')).toBe('/projects/proj_a/stability/vitals');
+    expect(buildSwitchProjectPath('/projects/proj_a/stability/vitals', 'proj_b')).toBe(
+      '/projects/proj_b/stability/vitals'
     );
     expect(buildProjectFunnelPath('proj_b')).toBe('/projects/proj_b/behavior/funnel');
     expect(buildProjectSettingsPath('proj_a', 'sdk')).toBe('/projects/proj_a/settings?section=sdk');

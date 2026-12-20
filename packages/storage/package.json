@@ -15,8 +15,9 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@prooftrace/protocol": "workspace:*",
     "@clickhouse/client-web": "^1.26.0",
+    "@jridgewell/trace-mapping": "^0.3.31",
+    "@prooftrace/protocol": "workspace:*",
     "aws4fetch": "^1.0.20",
     "ioredis": "^6.2.0",
     "pg": "^8.23.1"

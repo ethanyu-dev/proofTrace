@@ -156,6 +156,36 @@ export interface ReplayMicroFrontendConfig {
   autoPauseOnHidden?: boolean;
 }
 
+export interface VitalsPluginConfig {
+  enabled?: boolean;
+  /** Deterministic session sampling rate (0..1) for Web Vitals, LoAF, and $route_perf. Default 1.0. */
+  sampleRate?: number;
+  /** Capture Long Animation Frames (LoAF) or fallback Long Tasks. Default true. */
+  captureLongTasks?: boolean;
+  /** Per-minute rate cap for $long_task events. Default 10. */
+  maxLongTasksPerMin?: number;
+  /** Capture SPA / Wujie soft-navigation `$route_perf` timings. Default true. */
+  captureRoutePerf?: boolean;
+  /** Minimum task duration in ms to report as a long task. Default 50. */
+  longTaskThresholdMs?: number;
+}
+
+export interface FrustrationPluginConfig {
+  enabled?: boolean;
+  /** Clicks within window & radius to emit `$rage_click`. Default 3. */
+  rageClickCount?: number;
+  /** Time window in ms for rage click detection. Default 1000. */
+  rageClickWindowMs?: number;
+  /** Pixel radius for rage click clustering. Default 30. */
+  rageClickRadiusPx?: number;
+  /** Wait time in ms after clicking an interactive element with no effect before emitting `$dead_click`. Default 1500. */
+  deadClickTimeoutMs?: number;
+  /** CSS selector for elements excluded from frustration detection. Default `[data-pt-no-frustration]`. */
+  ignoreSelector?: string;
+  /** Optional secondary DOM root (e.g. Wujie shadowRoot); defaults to `lifecycle.interactionRoot`. */
+  interactionRoot?: EventTarget | (() => EventTarget | null | undefined);
+}
+
 export interface ReplayPluginConfig {
   enabled?: boolean;
   mode?: ReplayMode; // 'off' | 'sample' | 'on_error' | 'always'
@@ -165,6 +195,8 @@ export interface ReplayPluginConfig {
   bufferWindowMs?: number; // default 60_000 (ring buffer for on_error mode)
   postTriggerMs?: number; // default 30_000 (continue uploading after trigger)
   triggerEvents?: string[]; // custom event names that also flush on_error buffer
+  /** When true (default), `$rage_click` and `$dead_click` also trigger retroactive flush in `on_error` mode. */
+  triggerOnFrustration?: boolean;
   maskAllInputs?: boolean; // default true
   blockClass?: string; // default 'rr-block'
   blockSelector?: string; // CSS selector for elements to block from recording
@@ -207,6 +239,8 @@ export interface TrackerConfig {
   console?: ConsolePluginConfig;
   error?: ErrorPluginConfig;
   network?: NetworkPluginConfig;
+  vitals?: VitalsPluginConfig;
+  frustration?: FrustrationPluginConfig;
   replay?: ReplayPluginConfig;
   plugins?: TrackerPlugin[];
 }

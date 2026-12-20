@@ -75,6 +75,8 @@ export const ErrorIssueDetailView: React.FC<ErrorIssueDetailViewProps> = ({
   const [error, setError] = useState('');
   const [selectedSampleIdx, setSelectedSampleIdx] = useState(0);
   const [showRawStack, setShowRawStack] = useState(false);
+  const [showMinifiedFrames, setShowMinifiedFrames] = useState(false);
+  const [expandedCtxFrames, setExpandedCtxFrames] = useState<Record<number, boolean>>({});
   const [copiedFp, setCopiedFp] = useState(false);
 
   const [dirUsers, setDirUsers] = useState<DirectoryUser[]>([]);
@@ -162,6 +164,11 @@ export const ErrorIssueDetailView: React.FC<ErrorIssueDetailViewProps> = ({
 
   const { issue, timeseries, breakdowns, samples } = detail;
   const activeSample = samples[selectedSampleIdx] ?? samples[0] ?? null;
+  const hasSymbolicatedFrames = Boolean(
+    activeSample?.frames.some((f) => f.symbolicated && f.orig_file)
+  );
+  const firstSymbolicatedIdx =
+    activeSample?.frames.findIndex((f) => f.symbolicated && f.source_context) ?? -1;
   const maxTsCount = Math.max(1, ...timeseries.map((t) => t.count));
 
   return (
@@ -392,6 +399,9 @@ export const ErrorIssueDetailView: React.FC<ErrorIssueDetailViewProps> = ({
                     {activeSample.handled ? 'handled' : 'unhandled'}
                   </span>
                 )}
+                {hasSymbolicatedFrames && (
+                  <span className="g-badge g-badge-green">SourceMap 已还原</span>
+                )}
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 {samples.length > 1 && (
@@ -399,7 +409,10 @@ export const ErrorIssueDetailView: React.FC<ErrorIssueDetailViewProps> = ({
                     className="g-select"
                     aria-label="选择错误样本"
                     value={selectedSampleIdx}
-                    onChange={(e) => setSelectedSampleIdx(Number(e.target.value))}
+                    onChange={(e) => {
+                      setSelectedSampleIdx(Number(e.target.value));
+                      setExpandedCtxFrames({});
+                    }}
                   >
                     {samples.map((s, idx) => (
                       <option key={s.event_id} value={idx}>
@@ -408,6 +421,15 @@ export const ErrorIssueDetailView: React.FC<ErrorIssueDetailViewProps> = ({
                       </option>
                     ))}
                   </select>
+                )}
+                {hasSymbolicatedFrames && !showRawStack && (
+                  <button
+                    type="button"
+                    className="g-btn g-btn-sm"
+                    onClick={() => setShowMinifiedFrames((v) => !v)}
+                  >
+                    {showMinifiedFrames ? '显示源码' : '查看压缩帧'}
+                  </button>
                 )}
                 <button
                   type="button"
@@ -471,27 +493,91 @@ export const ErrorIssueDetailView: React.FC<ErrorIssueDetailViewProps> = ({
 
                 {!showRawStack && activeSample.frames.length > 0 ? (
                   <div>
-                    {activeSample.frames.map((frame, i) => (
-                      <div
-                        key={`${frame.file}:${frame.line}:${frame.col}:${i}`}
-                        className={`v-stack-frame ${frame.in_app ? 'in-app' : ''}`}
-                      >
-                        <div className="v-stack-frame-head">
-                          <span className="geist-mono" style={{ fontWeight: 600 }}>
-                            {frame.fn || '<anonymous>'}
-                          </span>
-                          <span
-                            className={`g-badge ${frame.in_app ? 'g-badge-red' : 'g-badge-gray'}`}
-                          >
-                            {frame.in_app ? 'in-app' : 'vendor'}
-                          </span>
+                    {activeSample.frames.map((frame, i) => {
+                      const useOrig = Boolean(!showMinifiedFrames && frame.symbolicated && frame.orig_file);
+                      const displayFn = useOrig ? frame.orig_fn || frame.fn || '<anonymous>' : frame.fn || '<anonymous>';
+                      const displayFile = useOrig ? frame.orig_file! : frame.file;
+                      const displayLine = useOrig ? (frame.orig_line ?? 0) : frame.line;
+                      const displayCol = useOrig ? (frame.orig_col ?? 0) : frame.col;
+                      const hasCtx = Boolean(useOrig && frame.source_context);
+                      const isExpanded =
+                        expandedCtxFrames[i] !== undefined
+                          ? expandedCtxFrames[i]
+                          : i === firstSymbolicatedIdx;
+                      const startLineNo =
+                        displayLine - (frame.source_context?.pre.length ?? 0);
+
+                      return (
+                        <div
+                          key={`${frame.file}:${frame.line}:${frame.col}:${i}`}
+                          className={`v-stack-frame ${frame.in_app ? 'in-app' : ''}`}
+                        >
+                          <div className="v-stack-frame-head">
+                            <span className="geist-mono" style={{ fontWeight: 600 }}>
+                              {displayFn}
+                            </span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              {useOrig && (
+                                <span className="g-badge g-badge-green">SourceMap</span>
+                              )}
+                              {hasCtx && (
+                                <button
+                                  type="button"
+                                  className="g-btn g-btn-sm g-btn-ghost"
+                                  style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                                  onClick={() =>
+                                    setExpandedCtxFrames((prev) => ({
+                                      ...prev,
+                                      [i]: !isExpanded,
+                                    }))
+                                  }
+                                >
+                                  {isExpanded ? '收起源码' : '展开源码'}
+                                </button>
+                              )}
+                              <span
+                                className={`g-badge ${frame.in_app ? 'g-badge-red' : 'g-badge-gray'}`}
+                              >
+                                {frame.in_app ? 'in-app' : 'vendor'}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="v-stack-frame-file geist-mono">
+                            {displayFile}
+                            {displayLine > 0 ? `:${displayLine}:${displayCol}` : ''}
+                          </div>
+                          {useOrig && (
+                            <div
+                              className="geist-mono"
+                              style={{ fontSize: 10.5, color: 'var(--ds-gray-600)' }}
+                            >
+                              minified: {frame.file}
+                              {frame.line > 0 ? `:${frame.line}:${frame.col}` : ''}
+                            </div>
+                          )}
+                          {hasCtx && isExpanded && frame.source_context && (
+                            <div className="v-source-ctx geist-mono">
+                              {frame.source_context.pre.map((codeLine, idx) => (
+                                <div key={`pre-${idx}`} className="v-source-line">
+                                  <span className="v-source-line-num">{startLineNo + idx}</span>
+                                  <span>{codeLine}</span>
+                                </div>
+                              ))}
+                              <div className="v-source-line crash">
+                                <span className="v-source-line-num">{displayLine}</span>
+                                <span>{frame.source_context.line}</span>
+                              </div>
+                              {frame.source_context.post.map((codeLine, idx) => (
+                                <div key={`post-${idx}`} className="v-source-line">
+                                  <span className="v-source-line-num">{displayLine + idx + 1}</span>
+                                  <span>{codeLine}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </div>
-                        <div className="v-stack-frame-file geist-mono">
-                          {frame.file}
-                          {frame.line > 0 ? `:${frame.line}:${frame.col}` : ''}
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : (
                   <pre

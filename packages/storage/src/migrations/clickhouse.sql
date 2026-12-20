@@ -265,3 +265,45 @@ SELECT
 FROM events
 WHERE event_type = '$network'
 GROUP BY project_id, hour_bucket, brand, runtime_mode, release_version, module_key, method, api_route;
+
+CREATE TABLE IF NOT EXISTS vitals_hourly_agg (
+    project_id         LowCardinality(String),
+    hour_bucket        DateTime('UTC'),
+    brand              LowCardinality(String),
+    runtime_mode       LowCardinality(String),
+    release_version    LowCardinality(String),
+    module_key         LowCardinality(String),
+    device_type        LowCardinality(String),
+    metric_name        LowCardinality(String),
+    sample_count       SimpleAggregateFunction(sum, UInt64),
+    good_count         SimpleAggregateFunction(sum, UInt64),
+    ni_count           SimpleAggregateFunction(sum, UInt64),
+    poor_count         SimpleAggregateFunction(sum, UInt64),
+    value_tdigest      AggregateFunction(quantilesTDigest(0.5, 0.75, 0.9, 0.95), Float64)
+)
+ENGINE = AggregatingMergeTree
+PARTITION BY toYYYYMM(hour_bucket)
+ORDER BY (project_id, hour_bucket, metric_name, brand, runtime_mode, release_version, module_key, device_type)
+TTL toDateTime(hour_bucket) + INTERVAL 180 DAY;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS vitals_hourly_agg_mv TO vitals_hourly_agg AS
+SELECT
+    project_id,
+    toDateTime(toStartOfHour(event_time), 'UTC') AS hour_bucket,
+    toLowCardinality(props_str['brand']) AS brand,
+    toLowCardinality(props_str['runtime_mode']) AS runtime_mode,
+    release_version,
+    toLowCardinality(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path))) AS module_key,
+    toLowCardinality(if(toString(device_type) != '', toString(device_type), 'desktop')) AS device_type,
+    toLowCardinality(props_str['metric']) AS metric_name,
+    count() AS sample_count,
+    sum(toUInt64(props_str['rating'] = 'good')) AS good_count,
+    sum(toUInt64(props_str['rating'] = 'needs-improvement')) AS ni_count,
+    sum(toUInt64(props_str['rating'] = 'poor')) AS poor_count,
+    quantilesTDigestState(0.5, 0.75, 0.9, 0.95)(toFloat64(props_num['value'])) AS value_tdigest
+FROM events
+WHERE event_type = '$vital'
+  AND event_name = '$web_vital'
+  AND props_str['metric'] IN ('LCP', 'INP', 'CLS', 'FCP', 'TTFB')
+  AND mapContains(props_num, 'value')
+GROUP BY project_id, hour_bucket, brand, runtime_mode, release_version, module_key, device_type, metric_name;

@@ -805,6 +805,18 @@ const ConsoleApp: React.FC = () => {
                 ))}
               />
               <Route
+                path={ROUTES.projectStabilityVitals}
+                element={renderProjectView((proj) => (
+                  <LazyStabilityView
+                    project={proj}
+                    mode="vitals"
+                    issueFingerprint={null}
+                    authRequired={Boolean(authConfig?.auth_required)}
+                    onAuthExpired={handleAuthExpired}
+                  />
+                ))}
+              />
+              <Route
                 path={ROUTES.projectSessions}
                 element={renderProjectView((proj) => (
                   <LazySessionsListView

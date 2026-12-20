@@ -1,11 +1,23 @@
 import {
   DEFAULT_QUERY_BUCKETS_SEC,
+  SourceMapSymbolicator,
   SqlGuardError,
   buildMergedErrorIssueSummary,
   mergeErrorIssuesList,
   updateRequestContext,
   type StorageRuntime,
 } from '@prooftrace/storage';
+
+const symbolicatorByStorage = new WeakMap<StorageRuntime, SourceMapSymbolicator>();
+
+function getSymbolicator(storage: StorageRuntime): SourceMapSymbolicator {
+  let sym = symbolicatorByStorage.get(storage);
+  if (!sym) {
+    sym = new SourceMapSymbolicator(storage.controlPlane, storage.blobs);
+    symbolicatorByStorage.set(storage, sym);
+  }
+  return sym;
+}
 import type {
   ApiHealthSortBy,
   CohortDimension,
@@ -222,6 +234,24 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
         },
         hours: { type: 'number', description: 'Lookback window in hours (default: 168 = 7 days)' },
         limit: { type: 'number', description: 'Max endpoints or samples returned (default: 25)' },
+      },
+    },
+  },
+  {
+    name: 'get_web_vitals_report',
+    description:
+      'Inspect real-user frontend performance and experience signals: Core Web Vitals (LCP, INP, CLS, FCP, TTFB P50/P75/P95 & good/poor ratios by module, release, brand, device), SPA/Wujie soft-navigation route performance ($route_perf), Long Animation Frame blocking scripts ($long_task), and user frustration hotspots ($rage_click / $dead_click with replay seek offsets).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+        brand: { type: 'string', description: 'Optional brand filter' },
+        runtime_mode: { type: 'string', description: 'Optional runtime_mode filter (standalone | wujie)' },
+        release_version: { type: 'string', description: 'Optional release version filter' },
+        module_key: { type: 'string', description: 'Optional module_key filter' },
+        device_type: { type: 'string', description: 'Optional device_type filter (desktop | mobile | tablet)' },
+        hours: { type: 'number', description: 'Lookback window in hours (default: 168 = 7 days)' },
+        limit: { type: 'number', description: 'Max frustration hotspots returned (default: 20)' },
       },
     },
   },
@@ -447,6 +477,20 @@ export async function executeMcpTool(
                 top_modules: [],
                 sparkline: [],
               };
+          const symbolicator = getSymbolicator(storage);
+          const samples = await Promise.all(
+            detailAnalytics.samples.map(async (sample) => {
+              if (sample.frames.length === 0) return sample;
+              const releaseVersion = sample.release_version || issue.last_seen_release || '';
+              const frames = await symbolicator.symbolicateFrames({
+                projectId,
+                releaseVersion,
+                frames: sample.frames,
+                debugIdsByFile: sample.debug_ids,
+              });
+              return { ...sample, frames };
+            })
+          );
           return finish('ok', {
             data: {
               project_id: projectId,
@@ -455,7 +499,7 @@ export async function executeMcpTool(
               issue,
               timeseries: detailAnalytics.timeseries,
               breakdowns: detailAnalytics.breakdowns,
-              samples: detailAnalytics.samples,
+              samples,
             },
           });
         }
@@ -533,6 +577,44 @@ export async function executeMcpTool(
           limit: args.limit ? Math.min(50, Math.max(1, Number(args.limit))) : 25,
         });
         return finish('ok', { data: report });
+      }
+
+      case 'get_web_vitals_report': {
+        const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24 * 7);
+        const baseFilter = {
+          projectId,
+          fromTsMs,
+          toTsMs,
+          brand: args.brand ? String(args.brand) : undefined,
+          runtimeMode: args.runtime_mode ? String(args.runtime_mode) : undefined,
+          releaseVersion: args.release_version ? String(args.release_version) : undefined,
+          moduleKey: args.module_key ? String(args.module_key) : undefined,
+          deviceType: args.device_type ? String(args.device_type) : undefined,
+        };
+        const [vitals, route_perf, frustrations] = await Promise.all([
+          storage.analytics.getWebVitalsSummary(baseFilter),
+          storage.analytics.getRoutePerfSummary(baseFilter),
+          storage.analytics.getFrustrationSummary({
+            projectId,
+            fromTsMs,
+            toTsMs,
+            brand: baseFilter.brand,
+            runtimeMode: baseFilter.runtimeMode,
+            releaseVersion: baseFilter.releaseVersion,
+            moduleKey: baseFilter.moduleKey,
+            limit: args.limit ? Math.min(50, Math.max(1, Number(args.limit))) : 20,
+          }),
+        ]);
+        return finish('ok', {
+          data: {
+            project_id: projectId,
+            from_ts_ms: fromTsMs,
+            to_ts_ms: toTsMs,
+            vitals,
+            route_perf,
+            frustrations,
+          },
+        });
       }
 
       default:

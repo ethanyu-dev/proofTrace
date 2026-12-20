@@ -16,6 +16,7 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
   let tmpDir: string;
   let storage: StorageRuntime;
   let app: Hono;
+  const sentAlertWebhooks: Array<{ url: string; body: Record<string, unknown> }> = [];
 
   beforeAll(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'prooftrace-console-test-'));
@@ -28,7 +29,20 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
     });
     app = new Hono();
     app.route('/', createIngestGatewayApp({ storage, disableRateLimit: true }).app);
-    app.route('/', createConsoleApiApp({ storage, enableDemoApi: true }));
+    app.route(
+      '/',
+      createConsoleApiApp({
+        storage,
+        enableDemoApi: true,
+        alertFetchFn: (async (url: string | URL, init?: RequestInit) => {
+          sentAlertWebhooks.push({
+            url: String(url),
+            body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>,
+          });
+          return new Response(JSON.stringify({ code: 0 }), { status: 200 });
+        }) as typeof fetch,
+      })
+    );
   });
 
   afterAll(async () => {
@@ -705,5 +719,266 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
       result: { structuredContent: { samples: Array<{ trace_id: string }> } };
     };
     expect(mcpApiJson.result.structuredContent.samples[0].trace_id).toBe('tr_b1_biz_999');
+  });
+
+  it('serves Route B2 SourceMap upload + read-time symbolication + alert rules and Route B3 vitals/frustrations + MCP tool', async () => {
+    const t0 = Date.now() - 10_000;
+
+    // 1. Upload gzipped SourceMap v3 for release 4.0.0
+    const srcContent = [
+      'export function runCheckout(cart) {',
+      '  const items = cart.items;',
+      '  return items.total.toFixed(2);',
+      '}',
+    ].join('\n');
+    const rawMap = JSON.stringify({
+      version: 3,
+      debugId: 'deadbeef-1111-4222-a333-444444444444',
+      sources: ['src/pages/Checkout.tsx'],
+      sourcesContent: [srcContent],
+      names: ['runCheckout'],
+      // VLQ: genCol=10, srcIdx=0, origLine=2 (1-based line 3), origCol=9, nameIdx=0
+      mappings: 'UAESA',
+    });
+    const gzMap = gzipSync(strToU8(rawMap));
+
+    const uploadRes = await app.request('/api/projects/proj_demo/releases/4.0.0/sourcemaps', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/gzip',
+        'x-prooftrace-filename': 'checkout-400.js.map',
+        'x-prooftrace-url-path': '/assets/checkout-400.js',
+        'x-prooftrace-debug-id': 'deadbeef-1111-4222-a333-444444444444',
+      },
+      body: gzMap,
+    });
+    expect(uploadRes.status).toBe(201);
+
+    // Reject invalid non-v3 SourceMap payload
+    const badMapRes = await app.request('/api/projects/proj_demo/releases/4.0.0/sourcemaps', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ file_name: 'bad.map', url_path: '/bad.js', content: '{"hello":1}' }),
+    });
+    expect(badMapRes.status).toBe(400);
+
+    const listSmRes = await app.request('/api/projects/proj_demo/releases/sourcemaps');
+    expect(listSmRes.status).toBe(200);
+    const listSmJson = (await listSmRes.json()) as {
+      releases: Array<{ release_version: string; file_count: number }>;
+    };
+    expect(listSmJson.releases.some((r) => r.release_version === '4.0.0' && r.file_count === 1)).toBe(true);
+
+    // 2. Ingest minified error + B3 vitals, soft-nav, long task, and frustration events
+    const ingestRes = await app.request('/v1/e', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        api_key: DEFAULT_DEMO_API_KEY,
+        sdk: { name: '@prooftrace/sdk-web', version: '0.4.0' },
+        sent_at: Date.now(),
+        context: {
+          anonymous_id: 'anon_b2b3_1',
+          user_id: 'u_b2b3_1',
+          session_id: 'sess_b2b3_1',
+          tab_id: 'tab_1',
+          release: '4.0.0',
+        },
+        events: [
+          {
+            event_id: 'ev_b2_sym_1',
+            seq_id: 1,
+            client_ts: t0,
+            event_type: '$error',
+            event_name: '$js_error',
+            url: 'https://app.novita.ai/checkout',
+            path: '/checkout',
+            error_fingerprint: 'err_b2_sym_fp',
+            error_message: 'TypeError: Cannot read toFixed',
+            props: {
+              brand: 'novita',
+              runtime_mode: 'wujie',
+              module_key: '/checkout',
+              frames_json: JSON.stringify([
+                { file: 'https://cdn.novita.ai/assets/checkout-400.js', fn: 'r', line: 1, col: 10, in_app: true },
+              ]),
+              debug_ids: JSON.stringify({
+                'https://cdn.novita.ai/assets/checkout-400.js': 'deadbeef-1111-4222-a333-444444444444',
+              }),
+            },
+          },
+          {
+            event_id: 'ev_b3_lcp_1',
+            seq_id: 2,
+            client_ts: t0 + 500,
+            event_type: '$vital',
+            event_name: '$web_vital',
+            url: 'https://app.novita.ai/checkout',
+            path: '/checkout',
+            props: { metric: 'LCP', value: 4200, rating: 'poor', brand: 'novita', runtime_mode: 'wujie', module_key: '/checkout' },
+          },
+          {
+            event_id: 'ev_b3_route_1',
+            seq_id: 3,
+            client_ts: t0 + 800,
+            event_type: '$vital',
+            event_name: '$route_perf',
+            url: 'https://app.novita.ai/checkout',
+            path: '/checkout',
+            props: {
+              from_module_key: '/pricing',
+              module_key: '/checkout',
+              transition_type: 'wujie_subapp',
+              route_change_ms: 310,
+              api_settle_ms: 640,
+              long_task_count: 1,
+              total_blocking_ms: 90,
+              brand: 'novita',
+            },
+          },
+          {
+            event_id: 'ev_b3_rage_1',
+            seq_id: 4,
+            client_ts: t0 + 1200,
+            event_type: '$frustration',
+            event_name: '$rage_click',
+            url: 'https://app.novita.ai/checkout',
+            path: '/checkout',
+            props: {
+              target_selector: 'button[data-testid="confirm-pay"]',
+              target_tag: 'button',
+              module_key: '/checkout',
+              brand: 'novita',
+              click_count: 3,
+            },
+          },
+        ],
+      }),
+    });
+    expect(ingestRes.status).toBe(202);
+
+    // 3. Issue detail automatically returns symbolicated original TS/TSX frame + source_context!
+    const detailRes = await app.request('/api/projects/proj_demo/issues/err_b2_sym_fp?hours=24');
+    expect(detailRes.status).toBe(200);
+    const detailJson = (await detailRes.json()) as {
+      samples: Array<{
+        frames: Array<{
+          symbolicated?: boolean;
+          orig_file?: string;
+          orig_fn?: string;
+          orig_line?: number;
+          source_context?: { line: string };
+        }>;
+      }>;
+    };
+    expect(detailJson.samples[0].frames[0]).toMatchObject({
+      symbolicated: true,
+      orig_file: 'src/pages/Checkout.tsx',
+      orig_fn: 'runCheckout',
+      orig_line: 3,
+    });
+    expect(detailJson.samples[0].frames[0].source_context?.line).toContain('items.total.toFixed(2)');
+
+    // 4. Project Alert Rules: SSRF check + CRUD + test push + evaluate
+    const badRuleRes = await app.request('/api/projects/proj_demo/alert-rules', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Bad SSRF',
+        rule_type: 'error_spike',
+        webhook_url: 'http://169.254.169.254/latest/meta-data/',
+      }),
+    });
+    expect(badRuleRes.status).toBe(400);
+
+    const createRuleRes = await app.request('/api/projects/proj_demo/alert-rules', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Checkout LCP 劣化告警',
+        rule_type: 'vitals_regression',
+        channel: 'feishu',
+        webhook_url: 'https://open.feishu.cn/open-apis/bot/v2/hook/demo-123',
+        window_minutes: 60,
+        threshold_count: 1,
+        threshold_latency_ms: 4000,
+      }),
+    });
+    expect(createRuleRes.status).toBe(201);
+    const createdRuleId = ((await createRuleRes.json()) as { rule: { id: string } }).rule.id;
+
+    const testPushRes = await app.request(
+      `/api/projects/proj_demo/alert-rules/${createdRuleId}/test`,
+      { method: 'POST' }
+    );
+    expect(testPushRes.status).toBe(200);
+    expect(((await testPushRes.json()) as { delivered: boolean }).delivered).toBe(true);
+
+    const evalRes = await app.request('/api/projects/proj_demo/alert-rules/evaluate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ignore_cooldown: true }),
+    });
+    expect(evalRes.status).toBe(200);
+    const evalJson = (await evalRes.json()) as { triggered_events: Array<{ delivered: boolean }> };
+    expect(evalJson.triggered_events).toHaveLength(1);
+    expect(evalJson.triggered_events[0].delivered).toBe(true);
+    expect(sentAlertWebhooks.length).toBeGreaterThanOrEqual(2);
+
+    // 5. B3 HTTP endpoints & MCP get_web_vitals_report
+    const vitalsRes = await app.request('/api/projects/proj_demo/vitals/summary?hours=24&brand=novita');
+    expect(vitalsRes.status).toBe(200);
+    const vitalsJson = (await vitalsRes.json()) as {
+      metrics: Array<{ metric: string; p75: number }>;
+    };
+    expect(vitalsJson.metrics.find((m) => m.metric === 'LCP')?.p75).toBe(4200);
+
+    const routesRes = await app.request('/api/projects/proj_demo/vitals/routes?hours=24');
+    expect(routesRes.status).toBe(200);
+    const routesJson = (await routesRes.json()) as {
+      routes: Array<{ module_key: string; transition_type: string }>;
+    };
+    expect(routesJson.routes.some((r) => r.module_key === '/checkout')).toBe(true);
+
+    const frustRes = await app.request('/api/projects/proj_demo/frustrations?hours=24');
+    expect(frustRes.status).toBe(200);
+    const frustJson = (await frustRes.json()) as {
+      total_rage_clicks: number;
+      hotspots: Array<{ target_selector: string }>;
+    };
+    expect(frustJson.total_rage_clicks).toBe(1);
+    expect(frustJson.hotspots[0].target_selector).toBe('button[data-testid="confirm-pay"]');
+
+    const mcpVitalsRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 201,
+        method: 'tools/call',
+        params: {
+          name: 'get_web_vitals_report',
+          arguments: { project_id: 'proj_demo', hours: 24, brand: 'novita' },
+        },
+      }),
+    });
+    expect(mcpVitalsRes.status).toBe(200);
+    const mcpVitalsJson = (await mcpVitalsRes.json()) as {
+      result: {
+        structuredContent: {
+          vitals: { metrics: Array<{ metric: string; p75: number }> };
+          frustrations: { total_rage_clicks: number };
+        };
+      };
+    };
+    expect(mcpVitalsJson.result.structuredContent.vitals.metrics.find((m) => m.metric === 'LCP')?.p75).toBe(4200);
+    expect(mcpVitalsJson.result.structuredContent.frustrations.total_rage_clicks).toBe(1);
+
+    // 6. Delete release SourceMaps cleanly
+    const delSmRes = await app.request('/api/projects/proj_demo/releases/4.0.0/sourcemaps', {
+      method: 'DELETE',
+    });
+    expect(delSmRes.status).toBe(200);
+    expect(((await delSmRes.json()) as { deleted_count: number }).deleted_count).toBe(1);
   });
 });
