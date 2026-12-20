@@ -13,7 +13,9 @@ import type {
   ErrorIssueSparklinePoint,
   ErrorIssueStatus,
   ErrorIssueUpdateInput,
+  ErrorStackFrameSourceContext,
   EventSchemaEntry,
+  FrustrationSummaryResult,
   FunnelRequest,
   FunnelResult,
   FunnelStepSessionsRequest,
@@ -22,6 +24,10 @@ import type {
   ModuleUsageReport,
   NormalizedEvent,
   OverviewMetrics,
+  ProjectAlertEventRecord,
+  ProjectAlertRuleInput,
+  ProjectAlertRuleRecord,
+  ProjectAlertRuleType,
   ProjectConfig,
   ProjectEnvironment,
   ProjectInviteRecord,
@@ -30,8 +36,10 @@ import type {
   ProjectSemanticCatalog,
   ProjectVisibility,
   ReadonlyQueryResult,
+  ReleaseSourceMapRecord,
   ReplayChunkMeta,
   ReplayMode,
+  RoutePerfSummaryResult,
   SessionNarrativeResult,
   SessionSortBy,
   SessionSummary,
@@ -39,6 +47,7 @@ import type {
   UserActivitySummary,
   UserApiTokenRecord,
   UserRole,
+  WebVitalsSummaryResult,
 } from '@prooftrace/protocol';
 import type { ModuleUsageQueryFilter, UserActivityQueryFilter } from './analytics-compute.js';
 import type {
@@ -184,6 +193,69 @@ export interface ApiHealthDetailFilter {
   sampleLimit?: number;
 }
 
+export interface UpsertSourceMapInput {
+  id?: string;
+  project_id: string;
+  release_version: string;
+  file_name: string;
+  url_path: string;
+  debug_id?: string;
+  object_key: string;
+  byte_size: number;
+  sha256: string;
+  uploaded_by: string;
+}
+
+export interface SymbolicatedFrameCacheEntry {
+  project_id: string;
+  release_version: string;
+  frame_hash: string;
+  orig_file: string;
+  orig_fn: string;
+  orig_line: number;
+  orig_col: number;
+  source_context?: ErrorStackFrameSourceContext;
+  sourcemap_id: string;
+}
+
+export interface CreateProjectAlertEventInput {
+  id?: string;
+  rule_id: string;
+  project_id: string;
+  rule_type: ProjectAlertRuleType;
+  severity: 'warning' | 'critical';
+  title: string;
+  message: string;
+  fingerprint: string;
+  metric_value: string;
+  threshold_value: string;
+  delivered: boolean;
+  delivery_error?: string;
+  triggered_at?: string;
+}
+
+export interface VitalsQueryFilter {
+  projectId: string;
+  fromTsMs: number;
+  toTsMs: number;
+  brand?: string;
+  runtimeMode?: string;
+  releaseVersion?: string;
+  moduleKey?: string;
+  deviceType?: string;
+}
+
+export interface FrustrationQueryFilter {
+  projectId: string;
+  fromTsMs: number;
+  toTsMs: number;
+  brand?: string;
+  runtimeMode?: string;
+  releaseVersion?: string;
+  moduleKey?: string;
+  limit?: number;
+}
+
 export interface UpsertUserInput {
   provider: string;
   subject: string;
@@ -293,6 +365,11 @@ export interface AnalyticsStore {
   getApiHealthReport(filter: ApiHealthQueryFilter): Promise<ApiHealthSummary>;
   getApiHealthEndpointDetail(filter: ApiHealthDetailFilter): Promise<ApiHealthDetailResult>;
 
+  // Route B3: RUM Web Vitals, Soft-Nav & Frustration
+  getWebVitalsSummary(filter: VitalsQueryFilter): Promise<WebVitalsSummaryResult>;
+  getRoutePerfSummary(filter: VitalsQueryFilter): Promise<RoutePerfSummaryResult>;
+  getFrustrationSummary(filter: FrustrationQueryFilter): Promise<FrustrationSummaryResult>;
+
   /** GDPR / PIPL Right-to-be-Forgotten deletion; returns object keys to purge from blob storage. */
   deleteActorData(projectId: string, actorId: string): Promise<{ deletedObjectKeys: string[] }>;
   /** Purges all telemetry, identity mappings, and replay metadata for a deleted project. */
@@ -388,6 +465,47 @@ export interface ControlPlaneStore {
     fingerprints: string[],
     patch: ErrorIssueUpdateInput
   ): Promise<number>;
+
+  // Route B2: Release SourceMaps & Symbolication Cache
+  upsertReleaseSourceMap(input: UpsertSourceMapInput): Promise<ReleaseSourceMapRecord>;
+  listReleaseSourceMaps(projectId: string, releaseVersion?: string): Promise<ReleaseSourceMapRecord[]>;
+  findSourceMapForFrame(
+    projectId: string,
+    releaseVersion: string,
+    urlPathOrFile: string,
+    debugId?: string
+  ): Promise<ReleaseSourceMapRecord | null>;
+  deleteReleaseSourceMaps(
+    projectId: string,
+    releaseVersion: string
+  ): Promise<{ deletedCount: number; deletedObjectKeys: string[] }>;
+  getSymbolicatedFramesCache(
+    projectId: string,
+    releaseVersion: string,
+    frameHashes: string[]
+  ): Promise<Map<string, SymbolicatedFrameCacheEntry>>;
+  upsertSymbolicatedFramesCache(entries: SymbolicatedFrameCacheEntry[]): Promise<void>;
+
+  // Route B2: Project Alert Rules & Delivery Audit Log
+  listProjectAlertRules(projectId: string): Promise<ProjectAlertRuleRecord[]>;
+  getProjectAlertRule(projectId: string, ruleId: string): Promise<ProjectAlertRuleRecord | null>;
+  createProjectAlertRule(
+    projectId: string,
+    input: ProjectAlertRuleInput
+  ): Promise<ProjectAlertRuleRecord>;
+  updateProjectAlertRule(
+    projectId: string,
+    ruleId: string,
+    patch: Partial<ProjectAlertRuleInput>
+  ): Promise<ProjectAlertRuleRecord | null>;
+  deleteProjectAlertRule(projectId: string, ruleId: string): Promise<boolean>;
+  markProjectAlertRuleTriggered(
+    projectId: string,
+    ruleId: string,
+    triggeredAtIso: string
+  ): Promise<void>;
+  recordProjectAlertEvent(input: CreateProjectAlertEventInput): Promise<ProjectAlertEventRecord>;
+  listProjectAlertEvents(projectId: string, limit?: number): Promise<ProjectAlertEventRecord[]>;
 
   ping?(): Promise<DependencyHealth>;
   getPoolStats?(): PgPoolStats;

@@ -1,6 +1,6 @@
 import React, { lazy, Suspense } from 'react';
 import { NavLink } from 'react-router';
-import { Activity, ShieldAlert } from 'lucide-react';
+import { Activity, Gauge, ShieldAlert } from 'lucide-react';
 import type { ProjectConfig } from '@prooftrace/protocol';
 import { STABILITY_ROUTE_TABS, type StabilityMode } from './routes';
 import './stability.css';
@@ -14,12 +14,17 @@ const LazyErrorIssueDetailView = lazy(() =>
 const LazyApiHealthView = lazy(() =>
   import('./ApiHealthView').then((m) => ({ default: m.ApiHealthView }))
 );
+const LazyVitalsFrustrationView = lazy(() =>
+  import('./VitalsFrustrationView').then((m) => ({ default: m.VitalsFrustrationView }))
+);
 
 function preloadStabilitySubtab(mode: StabilityMode) {
   if (mode === 'issues') {
     void import('./ErrorIssuesView');
-  } else {
+  } else if (mode === 'api') {
     void import('./ApiHealthView');
+  } else {
+    void import('./VitalsFrustrationView');
   }
 }
 
@@ -47,7 +52,8 @@ export const StabilityView: React.FC<StabilityViewProps> = ({
         <h1 className="v-page-title">稳定性与性能</h1>
         <nav className="g-segmented" aria-label="稳定性模块视图">
           {STABILITY_ROUTE_TABS.map((item) => {
-            const Icon = item.mode === 'issues' ? ShieldAlert : Activity;
+            const Icon =
+              item.mode === 'issues' ? ShieldAlert : item.mode === 'api' ? Activity : Gauge;
             const isTabActive = mode === item.mode;
             return (
               <NavLink
@@ -74,7 +80,13 @@ export const StabilityView: React.FC<StabilityViewProps> = ({
           </section>
         }
       >
-        {mode === 'api' ? (
+        {mode === 'vitals' ? (
+          <LazyVitalsFrustrationView
+            key={project.id}
+            project={project}
+            onAuthExpired={onAuthExpired}
+          />
+        ) : mode === 'api' ? (
           <LazyApiHealthView
             key={project.id}
             project={project}

@@ -188,6 +188,53 @@ function matchesPatternList(value: string, patterns: Array<string | RegExp>): bo
   return false;
 }
 
+function collectFrameDebugIds(frames: ErrorStackFrame[]): string | undefined {
+  const registry = (globalThis as { _debugIds?: Record<string, unknown> })._debugIds;
+  if (!registry || typeof registry !== 'object') return undefined;
+  const entries = Object.entries(registry).filter(
+    (kv): kv is [string, string] => typeof kv[0] === 'string' && typeof kv[1] === 'string' && kv[1].length > 0
+  );
+  if (entries.length === 0) return undefined;
+
+  const matched: Record<string, string> = {};
+  let count = 0;
+  for (const frame of frames) {
+    if (!frame.file) continue;
+    let pathname = frame.file;
+    try {
+      if (/^https?:\/\//i.test(frame.file)) {
+        pathname = new URL(frame.file).pathname;
+      }
+    } catch {
+      pathname = frame.file.split('?')[0];
+    }
+    for (const [key, debugId] of entries) {
+      if (
+        key === frame.file ||
+        key === pathname ||
+        pathname.endsWith(key) ||
+        frame.file.endsWith(key)
+      ) {
+        if (!matched[frame.file]) {
+          matched[frame.file] = debugId;
+          count++;
+        }
+        if (count >= 16) break;
+      }
+    }
+    if (count >= 16) break;
+  }
+
+  if (count === 0 && entries.length <= 8) {
+    for (const [k, v] of entries) {
+      matched[k] = v;
+    }
+  }
+  if (Object.keys(matched).length === 0) return undefined;
+  const serialized = safeJsonStringify(matched, '');
+  return serialized && serialized.length <= 1024 ? serialized : undefined;
+}
+
 export class ErrorPlugin implements TrackerPlugin {
   readonly name = 'error';
   private kernel!: TrackerKernel;
@@ -393,6 +440,8 @@ export class ErrorPlugin implements TrackerPlugin {
       ? `${primaryFrame.fn && primaryFrame.fn !== '<anonymous>' ? `${primaryFrame.fn} (` : ''}${normalizedFile || primaryFrame.file}${primaryFrame.line ? `:${primaryFrame.line}` : ''}${primaryFrame.fn && primaryFrame.fn !== '<anonymous>' ? ')' : ''}`
       : normalizedFile || params.source || '';
 
+    const debugIdsJson = collectFrameDebugIds(frames);
+
     this.kernel.enqueueEvent({
       event_type: '$error',
       event_name: params.eventName,
@@ -406,6 +455,7 @@ export class ErrorPlugin implements TrackerPlugin {
         culprit: truncateString(culprit, 512),
         stack: truncateString(params.stack, 1800),
         frames_json: frames.length > 0 ? serializeBoundedPrefix(frames, 1800) : '[]',
+        ...(debugIdsJson ? { debug_ids: debugIdsJson } : {}),
         source: primaryFrame?.file || params.source || '',
         lineno: primaryFrame?.line ?? params.lineno ?? 0,
         colno: primaryFrame?.col ?? params.colno ?? 0,

@@ -582,4 +582,156 @@ describe('@prooftrace/sdk-web', () => {
     expect((bizErr?.props as Record<string, unknown>)?.api_route).toBe('/api/v1/discounts/:uuid');
     expect((bizErr?.props as Record<string, unknown>)?.biz_error_code).toBe('40001');
   });
+
+  it('captures Web Vitals, soft-nav $route_perf via markRouteReady, Rage/Dead clicks, Replay frustration flush, and error debug_ids', async () => {
+    const captured: Array<Record<string, unknown>> = [];
+    const replayUploads: number[] = [];
+
+    // Mock PerformanceObserver to feed synthetic LCP, CLS, INP, and LoAF entries
+    const observerCallbacks = new Map<string, (list: { getEntries: () => unknown[] }) => void>();
+    const origPerfObserver = globalThis.PerformanceObserver;
+    class FakePerformanceObserver {
+      static supportedEntryTypes = ['paint', 'largest-contentful-paint', 'layout-shift', 'event', 'long-animation-frame'];
+      constructor(private cb: (list: { getEntries: () => unknown[] }) => void) {}
+      observe(opts: { type: string }) {
+        observerCallbacks.set(opts.type, this.cb);
+      }
+      disconnect() {}
+    }
+    (globalThis as unknown as { PerformanceObserver: unknown }).PerformanceObserver =
+      FakePerformanceObserver;
+
+    // Register a Vite-style debugId map on globalThis
+    (globalThis as unknown as { _debugIds?: Record<string, string> })._debugIds = {
+      '/assets/checkout-a1b2.js': '99999999-8888-4777-a666-555555555555',
+    };
+
+    const baseFetch = globalThis.fetch;
+    window.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/v1/r')) {
+        replayUploads.push(1);
+        return new Response(JSON.stringify({ ok: true }), { status: 202 });
+      }
+      return baseFetch(input, init);
+    }) as unknown as typeof window.fetch;
+
+    let emitRrweb: ((ev: { type: number; data: unknown; timestamp: number }) => void) | null = null;
+    try {
+      tracker = createTracker({
+        apiKey: 'pk_test_b2_b3',
+        endpoint: 'http://ingest.test',
+        release: '3.0.0',
+        batchSize: 50,
+        flushIntervalMs: 60_000,
+        replay: { enabled: false },
+        vitals: { enabled: true, sampleRate: 1.0 },
+        frustration: { enabled: true, rageClickCount: 3, deadClickTimeoutMs: 320 },
+      });
+      // Attach ReplayPlugin in on_error mode with fake recorder to verify frustration retroactive flush
+      const { ReplayPlugin } = await import('../src/plugins/replay.js');
+      tracker.use(
+        new ReplayPlugin(
+          { mode: 'on_error', chunkIntervalMs: 60_000, triggerOnFrustration: true },
+          (opts) => {
+            emitRrweb = opts.emit;
+            return () => {};
+          }
+        )
+      );
+      tracker.onEvent((ev) => captured.push(ev as unknown as Record<string, unknown>));
+
+      // Seed a replay keyframe into ring buffer
+      const now = Date.now();
+      emitRrweb?.({ type: 4, data: { href: location.href }, timestamp: now - 1000 });
+      emitRrweb?.({ type: 2, data: { node: {} }, timestamp: now - 900 });
+
+      // Feed synthetic LCP, CLS, INP, and LoAF entries
+      const hero = document.createElement('img');
+      hero.setAttribute('data-testid', 'hero-banner');
+      document.body.appendChild(hero);
+      observerCallbacks.get('largest-contentful-paint')?.({
+        getEntries: () => [{ startTime: 1850, element: hero, size: 12000 }],
+      });
+      observerCallbacks.get('layout-shift')?.({
+        getEntries: () => [{ startTime: 200, value: 0.05, hadRecentInput: false, sources: [{ node: hero }] }],
+      });
+      observerCallbacks.get('event')?.({
+        getEntries: () => [{ interactionId: 7, duration: 140, name: 'click', target: hero }],
+      });
+      observerCallbacks.get('long-animation-frame')?.({
+        getEntries: () => [
+          {
+            duration: 180,
+            blockingDuration: 130,
+            scripts: [{ sourceURL: 'https://cdn.test/assets/grid.js', sourceFunctionName: 'sortRows', duration: 120 }],
+          },
+        ],
+      });
+
+      // Trigger SPA soft-nav + markRouteReady
+      history.pushState({}, '', '/checkout');
+      tracker.markRouteReady({ custom_stage: 'hydrated' });
+
+      // ErrorPlugin attaches debug_ids map when stack matches window._debugIds
+      const err = new Error('Boom');
+      err.stack = 'Error: Boom\n    at pay (https://app.test/assets/checkout-a1b2.js:1:10)';
+      tracker.captureException(err);
+      const errEv = captured.find((e) => e.event_type === '$error');
+      expect(String((errEv?.props as Record<string, unknown>)?.debug_ids)).toContain(
+        '99999999-8888-4777-a666-555555555555'
+      );
+
+      // Rage click on button triggers $rage_click AND triggers Replay on_error retroactive flush!
+      const btn = document.createElement('button');
+      btn.setAttribute('data-testid', 'submit-order');
+      btn.textContent = 'Sensitive User Secret Text';
+      document.body.appendChild(btn);
+
+      for (let i = 0; i < 3; i++) {
+        btn.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 50, clientY: 50 }));
+      }
+
+      // Benign opt-out element must NOT emit frustration
+      const ignoredBtn = document.createElement('button');
+      ignoredBtn.setAttribute('data-pt-no-frustration', 'true');
+      document.body.appendChild(ignoredBtn);
+      for (let i = 0; i < 4; i++) {
+        ignoredBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 10, clientY: 10 }));
+      }
+
+      // Dead click on another interactive button with no DOM/network/URL effect
+      const deadBtn = document.createElement('button');
+      deadBtn.setAttribute('data-testid', 'broken-cta');
+      document.body.appendChild(deadBtn);
+      deadBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 120, clientY: 120 }));
+      await new Promise((r) => setTimeout(r, 420));
+
+      // Flush vitals via pagehide / beacon flush
+      await tracker.flush(true);
+
+      const vitalEvents = captured.filter((e) => e.event_type === '$vital');
+      expect(vitalEvents.some((e) => e.event_name === '$web_vital' && (e.props as Record<string, unknown>).metric === 'LCP')).toBe(true);
+      expect(vitalEvents.some((e) => e.event_name === '$web_vital' && (e.props as Record<string, unknown>).metric === 'CLS')).toBe(true);
+      expect(vitalEvents.some((e) => e.event_name === '$web_vital' && (e.props as Record<string, unknown>).metric === 'INP')).toBe(true);
+      expect(vitalEvents.some((e) => e.event_name === '$long_task')).toBe(true);
+      expect(vitalEvents.some((e) => e.event_name === '$route_perf')).toBe(true);
+
+      const rage = captured.filter((e) => e.event_name === '$rage_click');
+      expect(rage).toHaveLength(1);
+      expect((rage[0].props as Record<string, unknown>).target_selector).toBe('button[data-testid="submit-order"]');
+      expect(JSON.stringify(rage[0])).not.toContain('Sensitive User Secret Text');
+
+      const dead = captured.filter((e) => e.event_name === '$dead_click');
+      expect(dead).toHaveLength(1);
+      expect((dead[0].props as Record<string, unknown>).target_selector).toBe('button[data-testid="broken-cta"]');
+
+      // Replay plugin retroactively flushed buffered chunks on frustration!
+      expect(replayUploads.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      (globalThis as unknown as { PerformanceObserver: unknown }).PerformanceObserver =
+        origPerfObserver;
+      delete (globalThis as unknown as { _debugIds?: Record<string, string> })._debugIds;
+    }
+  });
 });

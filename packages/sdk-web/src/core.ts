@@ -14,6 +14,8 @@ import { ConsolePlugin } from './plugins/console.js';
 import { LifecyclePlugin } from './plugins/lifecycle.js';
 import { ErrorPlugin } from './plugins/error.js';
 import { NetworkPlugin } from './plugins/network.js';
+import { VitalsPlugin } from './plugins/vitals.js';
+import { FrustrationPlugin } from './plugins/frustration.js';
 import { ReplayPlugin } from './plugins/replay.js';
 import { getViewportWindow } from './replay/microfrontend.js';
 import type {
@@ -54,6 +56,8 @@ export class BehaviorTracker implements TrackerKernel {
   private networkPlugin: NetworkPlugin | null = null;
   private errorPlugin: ErrorPlugin | null = null;
   private lifecyclePlugin: LifecyclePlugin | null = null;
+  private vitalsPlugin: VitalsPlugin | null = null;
+  private frustrationPlugin: FrustrationPlugin | null = null;
   private replayPlugin: ReplayPlugin | null = null;
   private readonly remoteConfigEnabled: boolean;
   private localReplayOverride = false;
@@ -99,6 +103,14 @@ export class BehaviorTracker implements TrackerKernel {
     if (config.lifecycle?.enabled !== false) {
       this.lifecyclePlugin = new LifecyclePlugin(config.lifecycle);
       this.use(this.lifecyclePlugin);
+    }
+    if (config.vitals?.enabled !== false) {
+      this.vitalsPlugin = new VitalsPlugin(config.vitals);
+      this.use(this.vitalsPlugin);
+    }
+    if (config.frustration?.enabled !== false) {
+      this.frustrationPlugin = new FrustrationPlugin(config.frustration);
+      this.use(this.frustrationPlugin);
     }
     if (config.replay?.enabled !== false) {
       this.replayPlugin = new ReplayPlugin(config.replay);
@@ -193,6 +205,14 @@ export class BehaviorTracker implements TrackerKernel {
    */
   trackPageview(rawHref?: string): void {
     this.lifecyclePlugin?.trackPageview(rawHref);
+  }
+
+  /**
+   * Marks the current SPA / Wujie soft-navigation route as business-ready, recording
+   * exact `route_change_ms` and emitting `$route_perf`.
+   */
+  markRouteReady(meta?: Record<string, unknown>): void {
+    this.vitalsPlugin?.markRouteReady(meta);
   }
 
   /**
@@ -351,10 +371,14 @@ export class BehaviorTracker implements TrackerKernel {
       this.replayPlugin.setConfig({
         mode: remoteCfg.replay_mode,
         sampleRate: remoteCfg.replay_sample_rate,
+        triggerOnFrustration: remoteCfg.replay_trigger_on_frustration,
       });
     }
     if (this.networkPlugin && typeof remoteCfg.network_health_sample_rate === 'number') {
       this.networkPlugin.setRemoteHealthSampleRate(remoteCfg.network_health_sample_rate);
+    }
+    if (this.vitalsPlugin && typeof remoteCfg.vitals_sample_rate === 'number') {
+      this.vitalsPlugin.setRemoteSampleRate(remoteCfg.vitals_sample_rate);
     }
     if (this.errorPlugin && Array.isArray(remoteCfg.error_ignore_patterns)) {
       this.errorPlugin.setRemoteIgnorePatterns(remoteCfg.error_ignore_patterns);
@@ -553,6 +577,8 @@ export class BehaviorTracker implements TrackerKernel {
     this.lifecyclePlugin = null;
     this.networkPlugin = null;
     this.errorPlugin = null;
+    this.vitalsPlugin = null;
+    this.frustrationPlugin = null;
     this.replayPlugin = null;
     this.eventListeners.clear();
   }

@@ -26,7 +26,10 @@ import {
   type ErrorIssueSampleEvent,
   type ErrorIssueStatus,
   type ErrorIssueUpdateInput,
+  type ErrorStackFrameSourceContext,
   type EventSchemaEntry,
+  type FrustrationHotspotRow,
+  type FrustrationSummaryResult,
   type FunnelDropoffError,
   type FunnelRequest,
   type FunnelResult,
@@ -34,9 +37,15 @@ import {
   type FunnelStepSessionsRequest,
   type FunnelStepSessionsResult,
   type IdentityMapping,
+  type LongTaskScriptRow,
   type ModuleUsageReport,
   type NormalizedEvent,
   type OverviewMetrics,
+  type ProjectAlertChannel,
+  type ProjectAlertEventRecord,
+  type ProjectAlertRuleInput,
+  type ProjectAlertRuleRecord,
+  type ProjectAlertRuleType,
   type ProjectConfig,
   type ProjectEnvironment,
   type ProjectInviteRecord,
@@ -45,14 +54,21 @@ import {
   type ProjectSemanticCatalog,
   type ProjectVisibility,
   type ReadonlyQueryResult,
+  type ReleaseSourceMapRecord,
   type ReplayChunkMeta,
   type ReplayMode,
+  type RoutePerfRow,
+  type RoutePerfSummaryResult,
   type SessionNarrativeResult,
   type SessionSummary,
   type TimelineEvent,
   type UserActivitySummary,
   type UserApiTokenRecord,
   type UserRole,
+  type WebVitalMetricName,
+  type WebVitalMetricSummary,
+  type WebVitalsBreakdownRow,
+  type WebVitalsSummaryResult,
 } from '@prooftrace/protocol';
 import {
   buildSessionNarrative,
@@ -65,9 +81,15 @@ import {
 } from '../analytics-compute.js';
 import { prepareSafeReadonlySql } from '../safe-sql.js';
 import {
+  ALL_WEB_VITAL_METRICS,
   buildBreakdownItems,
+  computeFloatPercentile,
   parseBreadcrumbsJson,
+  parseDebugIdsJson,
   parseFramesJson,
+  pickBestSourceMapMatch,
+  rateWebVital,
+  roundVitalMetricValue,
   shouldFlipResolvedToRegressed,
 } from '../stability-compute.js';
 import type {
@@ -76,6 +98,7 @@ import type {
   ApiHealthQueryFilter,
   ControlPlaneStore,
   CreateLoginStateInput,
+  CreateProjectAlertEventInput,
   CreateProjectInput,
   CreateProjectInviteInput,
   CreateSessionInput,
@@ -85,12 +108,16 @@ import type {
   ErrorIssueQueryFilter,
   ErrorIssueUpsertInput,
   ErrorIssueUpsertResult,
+  FrustrationQueryFilter,
   RedeemInviteResult,
   SessionFilter,
   SessionWithUser,
+  SymbolicatedFrameCacheEntry,
   UpdateProjectInput,
+  UpsertSourceMapInput,
   UpsertUserInput,
   UserApiTokenWithUser,
+  VitalsQueryFilter,
 } from '../interfaces.js';
 import type { DependencyHealth, EngineDiagnostics } from '../observability/alerts.js';
 
@@ -312,6 +339,76 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         created_at TEXT NOT NULL,
         PRIMARY KEY (project_id, session_id, tab_id, chunk_index)
       );
+
+      CREATE TABLE IF NOT EXISTS release_sourcemaps (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        release_version TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        url_path TEXT NOT NULL,
+        debug_id TEXT NOT NULL DEFAULT '',
+        object_key TEXT NOT NULL,
+        byte_size INTEGER NOT NULL DEFAULT 0,
+        sha256 TEXT NOT NULL,
+        uploaded_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        UNIQUE(project_id, release_version, url_path)
+      );
+      CREATE INDEX IF NOT EXISTS idx_sourcemaps_release ON release_sourcemaps (project_id, release_version, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_sourcemaps_debug_id ON release_sourcemaps (project_id, debug_id);
+
+      CREATE TABLE IF NOT EXISTS symbolicated_frames_cache (
+        project_id TEXT NOT NULL,
+        release_version TEXT NOT NULL,
+        frame_hash TEXT NOT NULL,
+        orig_file TEXT NOT NULL,
+        orig_fn TEXT NOT NULL DEFAULT '',
+        orig_line INTEGER NOT NULL DEFAULT 0,
+        orig_col INTEGER NOT NULL DEFAULT 0,
+        source_context TEXT NOT NULL DEFAULT '',
+        sourcemap_id TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, release_version, frame_hash)
+      );
+
+      CREATE TABLE IF NOT EXISTS project_alert_rules (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        rule_type TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        channel TEXT NOT NULL DEFAULT 'feishu',
+        webhook_url TEXT NOT NULL,
+        window_minutes INTEGER NOT NULL DEFAULT 15,
+        cooldown_minutes INTEGER NOT NULL DEFAULT 30,
+        threshold_count INTEGER NOT NULL DEFAULT 20,
+        threshold_rate_pct REAL NOT NULL DEFAULT 5.0,
+        threshold_latency_ms INTEGER NOT NULL DEFAULT 2000,
+        brand_filter TEXT NOT NULL DEFAULT '',
+        module_filter TEXT NOT NULL DEFAULT '',
+        api_route_filter TEXT NOT NULL DEFAULT '',
+        last_triggered_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_alert_rules_project ON project_alert_rules (project_id, enabled, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS project_alert_events (
+        id TEXT PRIMARY KEY,
+        rule_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        rule_type TEXT NOT NULL,
+        severity TEXT NOT NULL DEFAULT 'warning',
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        fingerprint TEXT NOT NULL DEFAULT '',
+        metric_value TEXT NOT NULL DEFAULT '',
+        threshold_value TEXT NOT NULL DEFAULT '',
+        delivered INTEGER NOT NULL DEFAULT 0,
+        delivery_error TEXT NOT NULL DEFAULT '',
+        triggered_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_alert_events_project ON project_alert_events (project_id, triggered_at DESC);
     `);
 
     // Backward-compatible schema upgrade for pre-existing local SQLite databases
@@ -502,6 +599,10 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     this.db.prepare('DELETE FROM event_schema_registry WHERE project_id = ?').run(projectId);
     this.db.prepare('DELETE FROM project_semantic_catalogs WHERE project_id = ?').run(projectId);
     this.db.prepare('DELETE FROM error_issues WHERE project_id = ?').run(projectId);
+    this.db.prepare('DELETE FROM symbolicated_frames_cache WHERE project_id = ?').run(projectId);
+    this.db.prepare('DELETE FROM release_sourcemaps WHERE project_id = ?').run(projectId);
+    this.db.prepare('DELETE FROM project_alert_events WHERE project_id = ?').run(projectId);
+    this.db.prepare('DELETE FROM project_alert_rules WHERE project_id = ?').run(projectId);
     const res = this.db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
     return Number(res.changes ?? 0) > 0;
   }
@@ -2809,6 +2910,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         component_stack: props.component_stack || '',
         handled: props.handled === 'true',
         frames: parseFramesJson(props.frames_json),
+        debug_ids: parseDebugIdsJson(props.debug_ids),
         breadcrumbs: parseBreadcrumbsJson(props.breadcrumbs),
         seek_replay_offset_ms: offsetMs,
         has_replay: offsetMs >= 0,
@@ -2828,7 +2930,6 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       samples,
     };
   }
-
   async getApiHealthReport(filter: ApiHealthQueryFilter): Promise<ApiHealthSummary> {
     const rows = this.db
       .prepare(
@@ -3231,6 +3332,829 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         release_version: buildBreakdownItems(releaseCounts, matched.length),
       },
       samples,
+    };
+  }
+
+  // ==================== Route B2: SourceMaps & Project Alert Rules ====================
+
+  private mapSourceMapRow(r: Record<string, unknown>): ReleaseSourceMapRecord {
+    return {
+      id: String(r.id),
+      project_id: String(r.project_id),
+      release_version: String(r.release_version),
+      file_name: String(r.file_name),
+      url_path: String(r.url_path),
+      debug_id: String(r.debug_id ?? ''),
+      object_key: String(r.object_key),
+      byte_size: Number(r.byte_size ?? 0),
+      sha256: String(r.sha256),
+      uploaded_by: String(r.uploaded_by ?? ''),
+      created_at: String(r.created_at),
+    };
+  }
+
+  async upsertReleaseSourceMap(input: UpsertSourceMapInput): Promise<ReleaseSourceMapRecord> {
+    const id = input.id ?? `sm_${crypto.randomBytes(8).toString('hex')}`;
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO release_sourcemaps (
+           id, project_id, release_version, file_name, url_path, debug_id,
+           object_key, byte_size, sha256, uploaded_by, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(project_id, release_version, url_path)
+         DO UPDATE SET
+           file_name = excluded.file_name,
+           debug_id = excluded.debug_id,
+           object_key = excluded.object_key,
+           byte_size = excluded.byte_size,
+           sha256 = excluded.sha256,
+           uploaded_by = excluded.uploaded_by,
+           created_at = excluded.created_at`
+      )
+      .run(
+        id,
+        input.project_id,
+        input.release_version,
+        input.file_name,
+        input.url_path,
+        input.debug_id ?? '',
+        input.object_key,
+        input.byte_size,
+        input.sha256,
+        input.uploaded_by,
+        createdAt
+      );
+    // Invalidate symbolication cache for this release when a map is updated
+    this.db
+      .prepare('DELETE FROM symbolicated_frames_cache WHERE project_id = ? AND release_version = ?')
+      .run(input.project_id, input.release_version);
+    const row = this.db
+      .prepare(
+        'SELECT * FROM release_sourcemaps WHERE project_id = ? AND release_version = ? AND url_path = ? LIMIT 1'
+      )
+      .get(input.project_id, input.release_version, input.url_path) as Record<string, unknown>;
+    return this.mapSourceMapRow(row);
+  }
+
+  async listReleaseSourceMaps(
+    projectId: string,
+    releaseVersion?: string
+  ): Promise<ReleaseSourceMapRecord[]> {
+    const rows = releaseVersion
+      ? (this.db
+          .prepare(
+            `SELECT * FROM release_sourcemaps
+             WHERE project_id = ? AND release_version = ?
+             ORDER BY created_at DESC, url_path ASC`
+          )
+          .all(projectId, releaseVersion) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT * FROM release_sourcemaps
+             WHERE project_id = ?
+             ORDER BY created_at DESC, release_version DESC, url_path ASC`
+          )
+          .all(projectId) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapSourceMapRow(r));
+  }
+
+  async findSourceMapForFrame(
+    projectId: string,
+    releaseVersion: string,
+    urlPathOrFile: string,
+    debugId?: string
+  ): Promise<ReleaseSourceMapRecord | null> {
+    if (debugId && debugId.trim()) {
+      const byDebugId = this.db
+        .prepare(
+          `SELECT * FROM release_sourcemaps
+           WHERE project_id = ? AND debug_id = ?
+           ORDER BY created_at DESC
+           LIMIT 1`
+        )
+        .get(projectId, debugId.trim()) as Record<string, unknown> | undefined;
+      if (byDebugId) return this.mapSourceMapRow(byDebugId);
+    }
+
+    if (releaseVersion) {
+      const releaseCandidates = await this.listReleaseSourceMaps(projectId, releaseVersion);
+      const best = pickBestSourceMapMatch(releaseCandidates, urlPathOrFile);
+      if (best) return best;
+    }
+
+    return null;
+  }
+
+  async deleteReleaseSourceMaps(
+    projectId: string,
+    releaseVersion: string
+  ): Promise<{ deletedCount: number; deletedObjectKeys: string[] }> {
+    const existing = await this.listReleaseSourceMaps(projectId, releaseVersion);
+    const deletedObjectKeys = existing.map((r) => r.object_key);
+    this.db
+      .prepare('DELETE FROM symbolicated_frames_cache WHERE project_id = ? AND release_version = ?')
+      .run(projectId, releaseVersion);
+    const res = this.db
+      .prepare('DELETE FROM release_sourcemaps WHERE project_id = ? AND release_version = ?')
+      .run(projectId, releaseVersion);
+    return { deletedCount: Number(res.changes ?? 0), deletedObjectKeys };
+  }
+
+  async getSymbolicatedFramesCache(
+    projectId: string,
+    releaseVersion: string,
+    frameHashes: string[]
+  ): Promise<Map<string, SymbolicatedFrameCacheEntry>> {
+    const out = new Map<string, SymbolicatedFrameCacheEntry>();
+    if (frameHashes.length === 0) return out;
+    const placeholders = frameHashes.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM symbolicated_frames_cache
+         WHERE project_id = ? AND release_version = ? AND frame_hash IN (${placeholders})`
+      )
+      .all(projectId, releaseVersion, ...frameHashes) as Array<Record<string, unknown>>;
+    for (const r of rows) {
+      let source_context: ErrorStackFrameSourceContext | undefined;
+      const rawCtx = String(r.source_context ?? '');
+      if (rawCtx) {
+        try {
+          source_context = JSON.parse(rawCtx) as ErrorStackFrameSourceContext;
+        } catch {
+          source_context = undefined;
+        }
+      }
+      const entry: SymbolicatedFrameCacheEntry = {
+        project_id: String(r.project_id),
+        release_version: String(r.release_version),
+        frame_hash: String(r.frame_hash),
+        orig_file: String(r.orig_file),
+        orig_fn: String(r.orig_fn ?? ''),
+        orig_line: Number(r.orig_line ?? 0),
+        orig_col: Number(r.orig_col ?? 0),
+        source_context,
+        sourcemap_id: String(r.sourcemap_id ?? ''),
+      };
+      out.set(entry.frame_hash, entry);
+    }
+    return out;
+  }
+
+  async upsertSymbolicatedFramesCache(entries: SymbolicatedFrameCacheEntry[]): Promise<void> {
+    if (entries.length === 0) return;
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT INTO symbolicated_frames_cache (
+         project_id, release_version, frame_hash, orig_file, orig_fn,
+         orig_line, orig_col, source_context, sourcemap_id, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(project_id, release_version, frame_hash)
+       DO UPDATE SET
+         orig_file = excluded.orig_file,
+         orig_fn = excluded.orig_fn,
+         orig_line = excluded.orig_line,
+         orig_col = excluded.orig_col,
+         source_context = excluded.source_context,
+         sourcemap_id = excluded.sourcemap_id,
+         created_at = excluded.created_at`
+    );
+    this.db.exec('BEGIN');
+    try {
+      for (const e of entries) {
+        stmt.run(
+          e.project_id,
+          e.release_version,
+          e.frame_hash,
+          e.orig_file,
+          e.orig_fn,
+          e.orig_line,
+          e.orig_col,
+          e.source_context ? JSON.stringify(e.source_context) : '',
+          e.sourcemap_id,
+          now
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  private mapProjectAlertRule(r: Record<string, unknown>): ProjectAlertRuleRecord {
+    return {
+      id: String(r.id),
+      project_id: String(r.project_id),
+      name: String(r.name),
+      rule_type: String(r.rule_type) as ProjectAlertRuleType,
+      enabled: Number(r.enabled) === 1,
+      channel: String(r.channel) as ProjectAlertChannel,
+      webhook_url: String(r.webhook_url),
+      window_minutes: Number(r.window_minutes),
+      cooldown_minutes: Number(r.cooldown_minutes),
+      threshold_count: Number(r.threshold_count),
+      threshold_rate_pct: Number(r.threshold_rate_pct),
+      threshold_latency_ms: Number(r.threshold_latency_ms),
+      brand_filter: String(r.brand_filter ?? ''),
+      module_filter: String(r.module_filter ?? ''),
+      api_route_filter: String(r.api_route_filter ?? ''),
+      last_triggered_at: r.last_triggered_at ? String(r.last_triggered_at) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    };
+  }
+
+  private mapProjectAlertEvent(r: Record<string, unknown>): ProjectAlertEventRecord {
+    return {
+      id: String(r.id),
+      rule_id: String(r.rule_id),
+      project_id: String(r.project_id),
+      rule_type: String(r.rule_type) as ProjectAlertRuleType,
+      severity: String(r.severity) === 'critical' ? 'critical' : 'warning',
+      title: String(r.title),
+      message: String(r.message),
+      fingerprint: String(r.fingerprint ?? ''),
+      metric_value: String(r.metric_value ?? ''),
+      threshold_value: String(r.threshold_value ?? ''),
+      delivered: Number(r.delivered) === 1,
+      delivery_error: String(r.delivery_error ?? ''),
+      triggered_at: String(r.triggered_at),
+    };
+  }
+
+  async listProjectAlertRules(projectId: string): Promise<ProjectAlertRuleRecord[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM project_alert_rules WHERE project_id = ? ORDER BY created_at DESC')
+      .all(projectId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapProjectAlertRule(r));
+  }
+
+  async getProjectAlertRule(
+    projectId: string,
+    ruleId: string
+  ): Promise<ProjectAlertRuleRecord | null> {
+    const row = this.db
+      .prepare('SELECT * FROM project_alert_rules WHERE project_id = ? AND id = ? LIMIT 1')
+      .get(projectId, ruleId) as Record<string, unknown> | undefined;
+    return row ? this.mapProjectAlertRule(row) : null;
+  }
+
+  async createProjectAlertRule(
+    projectId: string,
+    input: ProjectAlertRuleInput
+  ): Promise<ProjectAlertRuleRecord> {
+    const id = `ar_${crypto.randomBytes(8).toString('hex')}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO project_alert_rules (
+           id, project_id, name, rule_type, enabled, channel, webhook_url,
+           window_minutes, cooldown_minutes, threshold_count, threshold_rate_pct, threshold_latency_ms,
+           brand_filter, module_filter, api_route_filter, last_triggered_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+      )
+      .run(
+        id,
+        projectId,
+        input.name,
+        input.rule_type,
+        input.enabled === false ? 0 : 1,
+        input.channel ?? 'feishu',
+        input.webhook_url,
+        input.window_minutes ?? 15,
+        input.cooldown_minutes ?? 30,
+        input.threshold_count ?? 20,
+        input.threshold_rate_pct ?? 5,
+        input.threshold_latency_ms ?? 2000,
+        input.brand_filter ?? '',
+        input.module_filter ?? '',
+        input.api_route_filter ?? '',
+        now,
+        now
+      );
+    const created = await this.getProjectAlertRule(projectId, id);
+    return created!;
+  }
+
+  async updateProjectAlertRule(
+    projectId: string,
+    ruleId: string,
+    patch: Partial<ProjectAlertRuleInput>
+  ): Promise<ProjectAlertRuleRecord | null> {
+    const existing = await this.getProjectAlertRule(projectId, ruleId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE project_alert_rules
+         SET name = ?, rule_type = ?, enabled = ?, channel = ?, webhook_url = ?,
+             window_minutes = ?, cooldown_minutes = ?, threshold_count = ?,
+             threshold_rate_pct = ?, threshold_latency_ms = ?,
+             brand_filter = ?, module_filter = ?, api_route_filter = ?, updated_at = ?
+         WHERE project_id = ? AND id = ?`
+      )
+      .run(
+        patch.name ?? existing.name,
+        patch.rule_type ?? existing.rule_type,
+        (patch.enabled ?? existing.enabled) ? 1 : 0,
+        patch.channel ?? existing.channel,
+        patch.webhook_url ?? existing.webhook_url,
+        patch.window_minutes ?? existing.window_minutes,
+        patch.cooldown_minutes ?? existing.cooldown_minutes,
+        patch.threshold_count ?? existing.threshold_count,
+        patch.threshold_rate_pct ?? existing.threshold_rate_pct,
+        patch.threshold_latency_ms ?? existing.threshold_latency_ms,
+        patch.brand_filter ?? existing.brand_filter,
+        patch.module_filter ?? existing.module_filter,
+        patch.api_route_filter ?? existing.api_route_filter,
+        now,
+        projectId,
+        ruleId
+      );
+    return this.getProjectAlertRule(projectId, ruleId);
+  }
+
+  async deleteProjectAlertRule(projectId: string, ruleId: string): Promise<boolean> {
+    const res = this.db
+      .prepare('DELETE FROM project_alert_rules WHERE project_id = ? AND id = ?')
+      .run(projectId, ruleId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  async markProjectAlertRuleTriggered(
+    projectId: string,
+    ruleId: string,
+    triggeredAtIso: string
+  ): Promise<void> {
+    this.db
+      .prepare(
+        'UPDATE project_alert_rules SET last_triggered_at = ?, updated_at = ? WHERE project_id = ? AND id = ?'
+      )
+      .run(triggeredAtIso, triggeredAtIso, projectId, ruleId);
+  }
+
+  async recordProjectAlertEvent(
+    input: CreateProjectAlertEventInput
+  ): Promise<ProjectAlertEventRecord> {
+    const id = input.id ?? `ae_${crypto.randomBytes(8).toString('hex')}`;
+    const triggeredAt = input.triggered_at ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO project_alert_events (
+           id, rule_id, project_id, rule_type, severity, title, message,
+           fingerprint, metric_value, threshold_value, delivered, delivery_error, triggered_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.rule_id,
+        input.project_id,
+        input.rule_type,
+        input.severity,
+        input.title,
+        input.message,
+        input.fingerprint,
+        input.metric_value,
+        input.threshold_value,
+        input.delivered ? 1 : 0,
+        input.delivery_error ?? '',
+        triggeredAt
+      );
+    const row = this.db
+      .prepare('SELECT * FROM project_alert_events WHERE id = ? LIMIT 1')
+      .get(id) as Record<string, unknown>;
+    return this.mapProjectAlertEvent(row);
+  }
+
+  async listProjectAlertEvents(projectId: string, limit = 50): Promise<ProjectAlertEventRecord[]> {
+    const safeLimit = Math.max(1, Math.min(200, limit));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM project_alert_events
+         WHERE project_id = ?
+         ORDER BY triggered_at DESC
+         LIMIT ?`
+      )
+      .all(projectId, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapProjectAlertEvent(r));
+  }
+
+  // ==================== Route B3: RUM Web Vitals, Soft-Nav & Frustration ====================
+
+  async getWebVitalsSummary(filter: VitalsQueryFilter): Promise<WebVitalsSummaryResult> {
+    const rows = this.db
+      .prepare(
+        `SELECT url_path, release_version, device_type, props_str, props_num
+         FROM events
+         WHERE project_id = ?
+           AND event_type = '$vital'
+           AND event_name = '$web_vital'
+           AND event_time_ms >= ?
+           AND event_time_ms <= ?`
+      )
+      .all(filter.projectId, filter.fromTsMs, filter.toTsMs) as Array<Record<string, unknown>>;
+
+    interface MetricAcc {
+      values: number[];
+      good: number;
+      ni: number;
+      poor: number;
+    }
+    interface DimAcc {
+      total: number;
+      poor: number;
+      byMetric: Map<WebVitalMetricName, number[]>;
+    }
+
+    const metricMap = new Map<WebVitalMetricName, MetricAcc>();
+    for (const m of ALL_WEB_VITAL_METRICS) {
+      metricMap.set(m, { values: [], good: 0, ni: 0, poor: 0 });
+    }
+    const byModuleMap = new Map<string, DimAcc>();
+    const byReleaseMap = new Map<string, DimAcc>();
+    const byBrandMap = new Map<string, DimAcc>();
+    const byDeviceMap = new Map<string, DimAcc>();
+
+    const pushDim = (
+      map: Map<string, DimAcc>,
+      key: string,
+      metric: WebVitalMetricName,
+      val: number,
+      rating: string
+    ) => {
+      const k = key || '(unknown)';
+      const acc = map.get(k) ?? { total: 0, poor: 0, byMetric: new Map() };
+      acc.total++;
+      if (rating === 'poor') acc.poor++;
+      const list = acc.byMetric.get(metric) ?? [];
+      list.push(val);
+      acc.byMetric.set(metric, list);
+      map.set(k, acc);
+    };
+
+    for (const r of rows) {
+      const propsStr = JSON.parse(String(r.props_str || '{}')) as Record<string, string>;
+      const propsNum = JSON.parse(String(r.props_num || '{}')) as Record<string, number>;
+      const metricRaw = (propsStr.metric || '').toUpperCase() as WebVitalMetricName;
+      if (!metricMap.has(metricRaw)) continue;
+
+      const brand = propsStr.brand || '';
+      const runtimeMode = propsStr.runtime_mode || '';
+      const releaseVersion = String(r.release_version || '');
+      const moduleKey = propsStr.module_key || String(r.url_path || '/');
+      const deviceType = String(r.device_type || 'desktop');
+
+      if (filter.brand && brand !== filter.brand) continue;
+      if (filter.runtimeMode && runtimeMode !== filter.runtimeMode) continue;
+      if (filter.releaseVersion && releaseVersion !== filter.releaseVersion) continue;
+      if (filter.moduleKey && moduleKey !== filter.moduleKey) continue;
+      if (filter.deviceType && deviceType !== filter.deviceType) continue;
+
+      const val = Number(propsNum.value);
+      if (!Number.isFinite(val) || val < 0) continue;
+      const rating = rateWebVital(metricRaw, val);
+
+      const mAcc = metricMap.get(metricRaw)!;
+      mAcc.values.push(val);
+      if (rating === 'good') mAcc.good++;
+      else if (rating === 'needs-improvement') mAcc.ni++;
+      else mAcc.poor++;
+
+      pushDim(byModuleMap, moduleKey, metricRaw, val, rating);
+      pushDim(byReleaseMap, releaseVersion || '(unversioned)', metricRaw, val, rating);
+      pushDim(byBrandMap, brand || '(default)', metricRaw, val, rating);
+      pushDim(byDeviceMap, deviceType, metricRaw, val, rating);
+    }
+
+    const metrics: WebVitalMetricSummary[] = ALL_WEB_VITAL_METRICS.map((metric) => {
+      const acc = metricMap.get(metric)!;
+      const n = acc.values.length;
+      const denom = Math.max(1, n);
+      const p50 = roundVitalMetricValue(metric, computeFloatPercentile(acc.values, 50));
+      const p75 = roundVitalMetricValue(metric, computeFloatPercentile(acc.values, 75));
+      const p90 = roundVitalMetricValue(metric, computeFloatPercentile(acc.values, 90));
+      const p95 = roundVitalMetricValue(metric, computeFloatPercentile(acc.values, 95));
+      return {
+        metric,
+        sample_count: n,
+        p50,
+        p75,
+        p90,
+        p95,
+        good_pct: n > 0 ? Number(((acc.good / denom) * 100).toFixed(1)) : 0,
+        ni_pct: n > 0 ? Number(((acc.ni / denom) * 100).toFixed(1)) : 0,
+        poor_pct: n > 0 ? Number(((acc.poor / denom) * 100).toFixed(1)) : 0,
+        rating: n > 0 ? rateWebVital(metric, p75) : 'good',
+      };
+    });
+
+    const mapDim = (m: Map<string, DimAcc>): WebVitalsBreakdownRow[] =>
+      Array.from(m.entries())
+        .map(([key, acc]) => ({
+          key,
+          sample_count: acc.total,
+          lcp_p75: roundVitalMetricValue('LCP', computeFloatPercentile(acc.byMetric.get('LCP') ?? [], 75)),
+          inp_p75: roundVitalMetricValue('INP', computeFloatPercentile(acc.byMetric.get('INP') ?? [], 75)),
+          cls_p75: roundVitalMetricValue('CLS', computeFloatPercentile(acc.byMetric.get('CLS') ?? [], 75)),
+          ttfb_p75: roundVitalMetricValue('TTFB', computeFloatPercentile(acc.byMetric.get('TTFB') ?? [], 75)),
+          fcp_p75: roundVitalMetricValue('FCP', computeFloatPercentile(acc.byMetric.get('FCP') ?? [], 75)),
+          poor_pct: Number(((acc.poor / Math.max(1, acc.total)) * 100).toFixed(1)),
+        }))
+        .sort((a, b) => b.sample_count - a.sample_count || b.lcp_p75 - a.lcp_p75)
+        .slice(0, 30);
+
+    return {
+      project_id: filter.projectId,
+      from_ts_ms: filter.fromTsMs,
+      to_ts_ms: filter.toTsMs,
+      metrics,
+      by_module: mapDim(byModuleMap),
+      by_release: mapDim(byReleaseMap),
+      by_brand: mapDim(byBrandMap),
+      by_device: mapDim(byDeviceMap),
+    };
+  }
+
+  async getRoutePerfSummary(filter: VitalsQueryFilter): Promise<RoutePerfSummaryResult> {
+    const rows = this.db
+      .prepare(
+        `SELECT event_name, url_path, release_version, device_type, props_str, props_num
+         FROM events
+         WHERE project_id = ?
+           AND event_type = '$vital'
+           AND event_name IN ('$route_perf', '$long_task')
+           AND event_time_ms >= ?
+           AND event_time_ms <= ?`
+      )
+      .all(filter.projectId, filter.fromTsMs, filter.toTsMs) as Array<Record<string, unknown>>;
+
+    interface RouteAcc {
+      module_key: string;
+      from_module_key: string;
+      transition_type: string;
+      routeChanges: number[];
+      apiSettles: number[];
+      longTaskCounts: number[];
+      blockingMs: number[];
+      brands: Map<string, number>;
+    }
+    interface ScriptAcc {
+      count: number;
+      durations: number[];
+      blockingTotal: number;
+    }
+
+    const routeMap = new Map<string, RouteAcc>();
+    const scriptMap = new Map<string, ScriptAcc>();
+    let longTasksTotal = 0;
+
+    for (const r of rows) {
+      const propsStr = JSON.parse(String(r.props_str || '{}')) as Record<string, string>;
+      const propsNum = JSON.parse(String(r.props_num || '{}')) as Record<string, number>;
+      const brand = propsStr.brand || '';
+      const runtimeMode = propsStr.runtime_mode || '';
+      const releaseVersion = String(r.release_version || '');
+      const moduleKey = propsStr.module_key || String(r.url_path || '/');
+      const deviceType = String(r.device_type || 'desktop');
+
+      if (filter.brand && brand !== filter.brand) continue;
+      if (filter.runtimeMode && runtimeMode !== filter.runtimeMode) continue;
+      if (filter.releaseVersion && releaseVersion !== filter.releaseVersion) continue;
+      if (filter.moduleKey && moduleKey !== filter.moduleKey) continue;
+      if (filter.deviceType && deviceType !== filter.deviceType) continue;
+
+      if (String(r.event_name) === '$route_perf') {
+        const fromMod = propsStr.from_module_key || '';
+        const transType = propsStr.transition_type || 'spa_push';
+        const key = `${moduleKey}\0${fromMod}\0${transType}`;
+        const acc: RouteAcc = routeMap.get(key) ?? {
+          module_key: moduleKey,
+          from_module_key: fromMod,
+          transition_type: transType,
+          routeChanges: [],
+          apiSettles: [],
+          longTaskCounts: [],
+          blockingMs: [],
+          brands: new Map(),
+        };
+        const rc = Number(propsNum.route_change_ms ?? 0);
+        if (Number.isFinite(rc) && rc >= 0) acc.routeChanges.push(rc);
+        const settle = Number(propsNum.api_settle_ms ?? 0);
+        if (Number.isFinite(settle) && settle >= 0) acc.apiSettles.push(settle);
+        const ltc = Number(propsNum.long_task_count ?? 0);
+        if (Number.isFinite(ltc) && ltc >= 0) acc.longTaskCounts.push(ltc);
+        const block = Number(propsNum.total_blocking_ms ?? 0);
+        if (Number.isFinite(block) && block >= 0) acc.blockingMs.push(block);
+        if (brand) acc.brands.set(brand, (acc.brands.get(brand) ?? 0) + 1);
+        routeMap.set(key, acc);
+      } else if (String(r.event_name) === '$long_task') {
+        longTasksTotal++;
+        const scriptUrl = propsStr.script_url || '(inline/unknown)';
+        const dur = Number(propsNum.duration_ms ?? 0);
+        const blk = Number(propsNum.blocking_ms ?? Math.max(0, dur - 50));
+        const sAcc: ScriptAcc = scriptMap.get(scriptUrl) ?? { count: 0, durations: [], blockingTotal: 0 };
+        sAcc.count++;
+        if (Number.isFinite(dur) && dur >= 0) sAcc.durations.push(dur);
+        if (Number.isFinite(blk) && blk >= 0) sAcc.blockingTotal += blk;
+        scriptMap.set(scriptUrl, sAcc);
+      }
+    }
+
+    const routes: RoutePerfRow[] = Array.from(routeMap.values())
+      .map((acc) => {
+        const avgLt =
+          acc.longTaskCounts.length > 0
+            ? Number(
+                (
+                  acc.longTaskCounts.reduce((s, v) => s + v, 0) / acc.longTaskCounts.length
+                ).toFixed(2)
+              )
+            : 0;
+        const topBrands = Array.from(acc.brands.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 3)
+          .map(([k]) => k);
+        return {
+          module_key: acc.module_key,
+          from_module_key: acc.from_module_key,
+          transition_type: acc.transition_type,
+          sample_count: acc.routeChanges.length,
+          route_change_p50_ms: Math.round(computeFloatPercentile(acc.routeChanges, 50)),
+          route_change_p75_ms: Math.round(computeFloatPercentile(acc.routeChanges, 75)),
+          route_change_p95_ms: Math.round(computeFloatPercentile(acc.routeChanges, 95)),
+          api_settle_p75_ms: Math.round(computeFloatPercentile(acc.apiSettles, 75)),
+          avg_long_tasks: avgLt,
+          total_blocking_p75_ms: Math.round(computeFloatPercentile(acc.blockingMs, 75)),
+          top_brands: topBrands,
+        };
+      })
+      .sort((a, b) => b.route_change_p75_ms - a.route_change_p75_ms || b.sample_count - a.sample_count)
+      .slice(0, 40);
+
+    const long_task_scripts: LongTaskScriptRow[] = Array.from(scriptMap.entries())
+      .map(([script_url, s]) => ({
+        script_url,
+        count: s.count,
+        p95_ms: Math.round(computeFloatPercentile(s.durations, 95)),
+        total_blocking_ms: Math.round(s.blockingTotal),
+      }))
+      .sort((a, b) => b.total_blocking_ms - a.total_blocking_ms || b.count - a.count)
+      .slice(0, 20);
+
+    return {
+      project_id: filter.projectId,
+      from_ts_ms: filter.fromTsMs,
+      to_ts_ms: filter.toTsMs,
+      routes,
+      long_tasks_total: longTasksTotal,
+      long_task_scripts,
+    };
+  }
+
+  async getFrustrationSummary(filter: FrustrationQueryFilter): Promise<FrustrationSummaryResult> {
+    const rows = this.db
+      .prepare(
+        `SELECT
+           e.event_id, e.event_time, e.client_ts, e.event_name, e.session_id, e.tab_id,
+           e.url_path, e.release_version, e.props_str,
+           COALESCE(NULLIF(e.user_id, ''), NULLIF(m.canonical_user_id, ''), e.anonymous_id) AS resolved_actor_id
+         FROM events e
+         LEFT JOIN identity_mappings m
+           ON m.project_id = e.project_id AND m.anonymous_id = e.anonymous_id
+         WHERE e.project_id = ?
+           AND e.event_type = '$frustration'
+           AND e.event_name IN ('$rage_click', '$dead_click')
+           AND e.event_time_ms >= ?
+           AND e.event_time_ms <= ?
+         ORDER BY e.event_time_ms DESC`
+      )
+      .all(filter.projectId, filter.fromTsMs, filter.toTsMs) as Array<Record<string, unknown>>;
+
+    interface HotspotAcc {
+      event_name: '$rage_click' | '$dead_click';
+      target_selector: string;
+      target_tag: string;
+      module_key: string;
+      count: number;
+      actors: Set<string>;
+      sessions: Set<string>;
+      brands: Map<string, number>;
+      runtimeModes: Map<string, number>;
+      sample_session_id: string;
+      sample_tab_id: string;
+      sample_event_id: string;
+      sample_client_ts: number;
+      last_seen_at: string;
+    }
+
+    const hotspotMap = new Map<string, HotspotAcc>();
+    const allSessions = new Set<string>();
+    let totalRage = 0;
+    let totalDead = 0;
+
+    for (const r of rows) {
+      const props = JSON.parse(String(r.props_str || '{}')) as Record<string, string>;
+      const brand = props.brand || '';
+      const runtimeMode = props.runtime_mode || '';
+      const releaseVersion = String(r.release_version || '');
+      const moduleKey = props.module_key || String(r.url_path || '/');
+
+      if (filter.brand && brand !== filter.brand) continue;
+      if (filter.runtimeMode && runtimeMode !== filter.runtimeMode) continue;
+      if (filter.releaseVersion && releaseVersion !== filter.releaseVersion) continue;
+      if (filter.moduleKey && moduleKey !== filter.moduleKey) continue;
+
+      const evName = String(r.event_name) as '$rage_click' | '$dead_click';
+      if (evName === '$rage_click') totalRage++;
+      else totalDead++;
+
+      const sessionId = String(r.session_id || '');
+      const tabId = String(r.tab_id || 'default');
+      const actor = String(r.resolved_actor_id || '');
+      if (sessionId) allSessions.add(sessionId);
+
+      const selector = props.target_selector || '(unknown)';
+      const tag = props.target_tag || 'unknown';
+      const key = `${evName}\0${moduleKey}\0${selector}`;
+      const existing = hotspotMap.get(key);
+      if (!existing) {
+        const acc: HotspotAcc = {
+          event_name: evName,
+          target_selector: selector,
+          target_tag: tag,
+          module_key: moduleKey,
+          count: 1,
+          actors: new Set(actor ? [actor] : []),
+          sessions: new Set(sessionId ? [sessionId] : []),
+          brands: new Map(brand ? [[brand, 1]] : []),
+          runtimeModes: new Map(runtimeMode ? [[runtimeMode, 1]] : []),
+          sample_session_id: sessionId,
+          sample_tab_id: tabId,
+          sample_event_id: String(r.event_id || ''),
+          sample_client_ts: Number(r.client_ts || 0),
+          last_seen_at: String(r.event_time || ''),
+        };
+        hotspotMap.set(key, acc);
+      } else {
+        existing.count++;
+        if (actor) existing.actors.add(actor);
+        if (sessionId) existing.sessions.add(sessionId);
+        if (brand) existing.brands.set(brand, (existing.brands.get(brand) ?? 0) + 1);
+        if (runtimeMode)
+          existing.runtimeModes.set(runtimeMode, (existing.runtimeModes.get(runtimeMode) ?? 0) + 1);
+      }
+    }
+
+    const limit = Math.max(1, Math.min(100, filter.limit ?? 30));
+    const sorted = Array.from(hotspotMap.values())
+      .sort((a, b) => b.count - a.count || b.sessions.size - a.sessions.size)
+      .slice(0, limit);
+
+    const replayMap = this.getReplayStartMapForSessions(
+      filter.projectId,
+      sorted.map((s) => s.sample_session_id)
+    );
+
+    const hotspots: FrustrationHotspotRow[] = sorted.map((acc) => {
+      const replayStart = replayMap.get(`${acc.sample_session_id}\0${acc.sample_tab_id}`) ?? 0;
+      const offsetMs = computeReplaySeekOffsetMs({
+        targetEventClientTs: acc.sample_client_ts,
+        replayStartClientTs: replayStart,
+      });
+      return {
+        event_name: acc.event_name,
+        target_selector: acc.target_selector,
+        target_tag: acc.target_tag,
+        module_key: acc.module_key,
+        count: acc.count,
+        affected_actors: acc.actors.size,
+        affected_sessions: acc.sessions.size,
+        top_brands: Array.from(acc.brands.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 3)
+          .map(([k]) => k),
+        top_runtime_modes: Array.from(acc.runtimeModes.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 3)
+          .map(([k]) => k),
+        sample_session_id: acc.sample_session_id,
+        sample_tab_id: acc.sample_tab_id,
+        sample_event_id: acc.sample_event_id,
+        sample_seek_replay_offset_ms: offsetMs,
+        sample_has_replay: offsetMs >= 0,
+        last_seen_at: acc.last_seen_at,
+      };
+    });
+
+    return {
+      project_id: filter.projectId,
+      from_ts_ms: filter.fromTsMs,
+      to_ts_ms: filter.toTsMs,
+      total_rage_clicks: totalRage,
+      total_dead_clicks: totalDead,
+      affected_sessions: allSessions.size,
+      hotspots,
     };
   }
 

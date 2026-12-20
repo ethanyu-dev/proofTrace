@@ -9,6 +9,8 @@ import {
   type CohortCompareRequest,
   type CohortCompareResult,
   type ErrorIssueSampleEvent,
+  type FrustrationHotspotRow,
+  type FrustrationSummaryResult,
   type FunnelDropoffError,
   type FunnelRequest,
   type FunnelResult,
@@ -16,15 +18,22 @@ import {
   type FunnelStepSessionsRequest,
   type FunnelStepSessionsResult,
   type IdentityMapping,
+  type LongTaskScriptRow,
   type ModuleUsageReport,
   type NormalizedEvent,
   type OverviewMetrics,
   type ReadonlyQueryResult,
   type ReplayChunkMeta,
+  type RoutePerfRow,
+  type RoutePerfSummaryResult,
   type SessionNarrativeResult,
   type SessionSummary,
   type TimelineEvent,
   type UserActivitySummary,
+  type WebVitalMetricName,
+  type WebVitalMetricSummary,
+  type WebVitalsBreakdownRow,
+  type WebVitalsSummaryResult,
 } from '@prooftrace/protocol';
 import {
   buildSessionNarrative,
@@ -36,9 +45,13 @@ import {
   type UserActivityQueryFilter,
 } from '../analytics-compute.js';
 import {
+  ALL_WEB_VITAL_METRICS,
   buildBreakdownItems,
   parseBreadcrumbsJson,
+  parseDebugIdsJson,
   parseFramesJson,
+  rateWebVital,
+  roundVitalMetricValue,
 } from '../stability-compute.js';
 import { prepareSafeReadonlySql } from '../safe-sql.js';
 import type {
@@ -48,7 +61,9 @@ import type {
   ErrorIssueAggregateRow,
   ErrorIssueDetailAnalytics,
   ErrorIssueQueryFilter,
+  FrustrationQueryFilter,
   SessionFilter,
+  VitalsQueryFilter,
 } from '../interfaces.js';
 import {
   DEFAULT_QUERY_BUCKETS_SEC,
@@ -495,6 +510,48 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       FROM events
       WHERE event_type = '$network'
       GROUP BY project_id, hour_bucket, brand, runtime_mode, release_version, module_key, method, api_route`,
+
+      `CREATE TABLE IF NOT EXISTS vitals_hourly_agg (
+        project_id       LowCardinality(String),
+        hour_bucket      DateTime('UTC'),
+        brand            LowCardinality(String),
+        runtime_mode     LowCardinality(String),
+        release_version  LowCardinality(String),
+        module_key       LowCardinality(String),
+        device_type      LowCardinality(String),
+        metric_name      LowCardinality(String),
+        sample_count     SimpleAggregateFunction(sum, UInt64),
+        good_count       SimpleAggregateFunction(sum, UInt64),
+        ni_count         SimpleAggregateFunction(sum, UInt64),
+        poor_count       SimpleAggregateFunction(sum, UInt64),
+        value_tdigest    AggregateFunction(quantilesTDigest(0.5, 0.75, 0.9, 0.95), Float64)
+      )
+      ENGINE = AggregatingMergeTree
+      PARTITION BY toYYYYMM(hour_bucket)
+      ORDER BY (project_id, hour_bucket, metric_name, brand, runtime_mode, release_version, module_key, device_type)
+      TTL toDateTime(hour_bucket) + INTERVAL 180 DAY`,
+
+      `CREATE MATERIALIZED VIEW IF NOT EXISTS vitals_hourly_agg_mv TO vitals_hourly_agg AS
+      SELECT
+        project_id,
+        toDateTime(toStartOfHour(event_time), 'UTC') AS hour_bucket,
+        toLowCardinality(props_str['brand']) AS brand,
+        toLowCardinality(props_str['runtime_mode']) AS runtime_mode,
+        release_version,
+        toLowCardinality(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path))) AS module_key,
+        toLowCardinality(if(toString(device_type) != '', toString(device_type), 'desktop')) AS device_type,
+        toLowCardinality(props_str['metric']) AS metric_name,
+        count() AS sample_count,
+        sum(toUInt64(props_str['rating'] = 'good')) AS good_count,
+        sum(toUInt64(props_str['rating'] = 'needs-improvement')) AS ni_count,
+        sum(toUInt64(props_str['rating'] = 'poor')) AS poor_count,
+        quantilesTDigestState(0.5, 0.75, 0.9, 0.95)(toFloat64(props_num['value'])) AS value_tdigest
+      FROM events
+      WHERE event_type = '$vital'
+        AND event_name = '$web_vital'
+        AND props_str['metric'] IN ('LCP', 'INP', 'CLS', 'FCP', 'TTFB')
+        AND mapContains(props_num, 'value')
+      GROUP BY project_id, hour_bucket, brand, runtime_mode, release_version, module_key, device_type, metric_name`,
     ];
 
     for (const query of ddls) {
@@ -2147,6 +2204,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         component_stack: props.component_stack || '',
         handled: props.handled === 'true',
         frames: parseFramesJson(props.frames_json),
+        debug_ids: parseDebugIdsJson(props.debug_ids),
         breadcrumbs: parseBreadcrumbsJson(props.breadcrumbs),
         seek_replay_offset_ms: offsetMs,
         has_replay: offsetMs >= 0,
@@ -2835,11 +2893,441 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       query_params: { projectId },
     });
     await this.client.command({
+      query: `ALTER TABLE vitals_hourly_agg DELETE WHERE project_id = {projectId:String}`,
+      query_params: { projectId },
+    });
+    await this.client.command({
       query: `ALTER TABLE events DELETE WHERE project_id = {projectId:String}`,
       query_params: { projectId },
     });
 
     return { deletedObjectKeys };
+  }
+
+  // ==================== Route B3: RUM Web Vitals, Soft-Nav & Frustration ====================
+
+  async getWebVitalsSummary(filter: VitalsQueryFilter): Promise<WebVitalsSummaryResult> {
+    const fromIso = toClickHouseDateTime(new Date(filter.fromTsMs).toISOString());
+    const toIso = toClickHouseDateTime(new Date(filter.toTsMs).toISOString());
+    const params: Record<string, unknown> = { projectId: filter.projectId, fromIso, toIso };
+    const mvConds = [
+      `project_id = {projectId:String}`,
+      `hour_bucket >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))`,
+      `hour_bucket <= toDateTime(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))`,
+    ];
+    if (filter.brand) {
+      mvConds.push(`brand = {brand:String}`);
+      params.brand = filter.brand;
+    }
+    if (filter.runtimeMode) {
+      mvConds.push(`runtime_mode = {runtimeMode:String}`);
+      params.runtimeMode = filter.runtimeMode;
+    }
+    if (filter.releaseVersion) {
+      mvConds.push(`release_version = {releaseVersion:String}`);
+      params.releaseVersion = filter.releaseVersion;
+    }
+    if (filter.moduleKey) {
+      mvConds.push(`module_key = {moduleKey:String}`);
+      params.moduleKey = filter.moduleKey;
+    }
+    if (filter.deviceType) {
+      mvConds.push(`device_type = {deviceType:String}`);
+      params.deviceType = filter.deviceType;
+    }
+    const mvWhere = mvConds.join(' AND ');
+
+    const parseVitalQuantiles = (raw: unknown): [number, number, number, number] => {
+      if (!Array.isArray(raw)) return [0, 0, 0, 0];
+      return [0, 1, 2, 3].map((i) => {
+        const v = Number(raw[i]);
+        return Number.isFinite(v) ? v : 0;
+      }) as [number, number, number, number];
+    };
+
+    const queryDim = async (
+      opName: string,
+      dimExpr: string,
+      fallbackLabel: string
+    ): Promise<WebVitalsBreakdownRow[]> => {
+      const rows = await this.queryJsonRows<Record<string, unknown>>(opName, filter.projectId, {
+        query: `
+          SELECT
+            if(${dimExpr} != '', toString(${dimExpr}), '${fallbackLabel}') AS dim_key,
+            toString(metric_name) AS metric_name,
+            sum(sample_count) AS sample_count,
+            sum(poor_count) AS poor_count,
+            quantilesTDigestMerge(0.5, 0.75, 0.9, 0.95)(value_tdigest) AS quantiles
+          FROM vitals_hourly_agg
+          WHERE ${mvWhere}
+          GROUP BY dim_key, metric_name
+          LIMIT 500
+        `,
+        query_params: params,
+      });
+
+      const byKey = new Map<
+        string,
+        {
+          total: number;
+          poor: number;
+          p75ByMetric: Partial<Record<WebVitalMetricName, number>>;
+        }
+      >();
+      for (const r of rows) {
+        const key = String(r.dim_key || fallbackLabel);
+        const metric = String(r.metric_name || '').toUpperCase() as WebVitalMetricName;
+        const cnt = Number(r.sample_count ?? 0);
+        const poor = Number(r.poor_count ?? 0);
+        const [, p75] = parseVitalQuantiles(r.quantiles);
+        const acc = byKey.get(key) ?? { total: 0, poor: 0, p75ByMetric: {} };
+        acc.total += cnt;
+        acc.poor += poor;
+        if (ALL_WEB_VITAL_METRICS.includes(metric)) {
+          acc.p75ByMetric[metric] = roundVitalMetricValue(metric, p75);
+        }
+        byKey.set(key, acc);
+      }
+
+      return Array.from(byKey.entries())
+        .map(([key, acc]) => ({
+          key,
+          sample_count: acc.total,
+          lcp_p75: acc.p75ByMetric.LCP ?? 0,
+          inp_p75: acc.p75ByMetric.INP ?? 0,
+          cls_p75: acc.p75ByMetric.CLS ?? 0,
+          ttfb_p75: acc.p75ByMetric.TTFB ?? 0,
+          fcp_p75: acc.p75ByMetric.FCP ?? 0,
+          poor_pct: Number(((acc.poor / Math.max(1, acc.total)) * 100).toFixed(1)),
+        }))
+        .sort((a, b) => b.sample_count - a.sample_count || b.lcp_p75 - a.lcp_p75)
+        .slice(0, 30);
+    };
+
+    const [metricRows, by_module, by_release, by_brand, by_device] = await Promise.all([
+      this.queryJsonRows<Record<string, unknown>>('vitals_summary_metrics', filter.projectId, {
+        query: `
+          SELECT
+            toString(metric_name) AS metric_name,
+            sum(sample_count) AS sample_count,
+            sum(good_count) AS good_count,
+            sum(ni_count) AS ni_count,
+            sum(poor_count) AS poor_count,
+            quantilesTDigestMerge(0.5, 0.75, 0.9, 0.95)(value_tdigest) AS quantiles
+          FROM vitals_hourly_agg
+          WHERE ${mvWhere}
+          GROUP BY metric_name
+        `,
+        query_params: params,
+      }),
+      queryDim('vitals_by_module', 'module_key', '/'),
+      queryDim('vitals_by_release', 'release_version', '(unversioned)'),
+      queryDim('vitals_by_brand', 'brand', '(default)'),
+      queryDim('vitals_by_device', 'device_type', 'desktop'),
+    ]);
+
+    const byMetric = new Map<WebVitalMetricName, Record<string, unknown>>();
+    for (const r of metricRows) {
+      const m = String(r.metric_name || '').toUpperCase() as WebVitalMetricName;
+      if (ALL_WEB_VITAL_METRICS.includes(m)) {
+        byMetric.set(m, r);
+      }
+    }
+
+    const metrics: WebVitalMetricSummary[] = ALL_WEB_VITAL_METRICS.map((metric) => {
+      const r = byMetric.get(metric);
+      const n = Number(r?.sample_count ?? 0);
+      const good = Number(r?.good_count ?? 0);
+      const ni = Number(r?.ni_count ?? 0);
+      const poor = Number(r?.poor_count ?? 0);
+      const denom = Math.max(1, n);
+      const [rawP50, rawP75, rawP90, rawP95] = parseVitalQuantiles(r?.quantiles);
+      const p50 = roundVitalMetricValue(metric, rawP50);
+      const p75 = roundVitalMetricValue(metric, rawP75);
+      const p90 = roundVitalMetricValue(metric, rawP90);
+      const p95 = roundVitalMetricValue(metric, rawP95);
+      return {
+        metric,
+        sample_count: n,
+        p50,
+        p75,
+        p90,
+        p95,
+        good_pct: n > 0 ? Number(((good / denom) * 100).toFixed(1)) : 0,
+        ni_pct: n > 0 ? Number(((ni / denom) * 100).toFixed(1)) : 0,
+        poor_pct: n > 0 ? Number(((poor / denom) * 100).toFixed(1)) : 0,
+        rating: n > 0 ? rateWebVital(metric, p75) : 'good',
+      };
+    });
+
+    return {
+      project_id: filter.projectId,
+      from_ts_ms: filter.fromTsMs,
+      to_ts_ms: filter.toTsMs,
+      metrics,
+      by_module,
+      by_release,
+      by_brand,
+      by_device,
+    };
+  }
+
+  async getRoutePerfSummary(filter: VitalsQueryFilter): Promise<RoutePerfSummaryResult> {
+    const fromIso = toClickHouseDateTime(new Date(filter.fromTsMs).toISOString());
+    const toIso = toClickHouseDateTime(new Date(filter.toTsMs).toISOString());
+    const params: Record<string, unknown> = { projectId: filter.projectId, fromIso, toIso };
+    const conds = [
+      `project_id = {projectId:String}`,
+      `event_type = '$vital'`,
+      `event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')`,
+      `event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')`,
+    ];
+    if (filter.brand) {
+      conds.push(`props_str['brand'] = {brand:String}`);
+      params.brand = filter.brand;
+    }
+    if (filter.runtimeMode) {
+      conds.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
+      params.runtimeMode = filter.runtimeMode;
+    }
+    if (filter.releaseVersion) {
+      conds.push(`release_version = {releaseVersion:String}`);
+      params.releaseVersion = filter.releaseVersion;
+    }
+    if (filter.moduleKey) {
+      conds.push(`if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) = {moduleKey:String}`);
+      params.moduleKey = filter.moduleKey;
+    }
+    if (filter.deviceType) {
+      conds.push(`toString(device_type) = {deviceType:String}`);
+      params.deviceType = filter.deviceType;
+    }
+    const baseWhere = conds.join(' AND ');
+
+    const [routeRows, ltSummaryRows, ltScriptRows] = await Promise.all([
+      this.queryJsonRows<Record<string, unknown>>('route_perf_summary', filter.projectId, {
+        query: `
+          SELECT
+            if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) AS module_key,
+            props_str['from_module_key'] AS from_module_key,
+            if(props_str['transition_type'] != '', props_str['transition_type'], 'spa_push') AS transition_type,
+            count() AS sample_count,
+            quantilesTDigest(0.5, 0.75, 0.95)(toFloat64(props_num['route_change_ms'])) AS rc_quantiles,
+            quantileTDigest(0.75)(toFloat64(props_num['api_settle_ms'])) AS api_settle_p75,
+            avg(toFloat64(props_num['long_task_count'])) AS avg_long_tasks,
+            quantileTDigest(0.75)(toFloat64(props_num['total_blocking_ms'])) AS total_blocking_p75,
+            groupUniqArrayIf(3)(props_str['brand'], props_str['brand'] != '') AS top_brands
+          FROM events
+          WHERE ${baseWhere} AND event_name = '$route_perf'
+          GROUP BY module_key, from_module_key, transition_type
+          ORDER BY rc_quantiles[2] DESC, sample_count DESC
+          LIMIT 40
+        `,
+        query_params: params,
+      }),
+      this.queryJsonRows<{ cnt: string | number }>('long_tasks_total', filter.projectId, {
+        query: `
+          SELECT count() AS cnt
+          FROM events
+          WHERE ${baseWhere} AND event_name = '$long_task'
+        `,
+        query_params: params,
+      }),
+      this.queryJsonRows<Record<string, unknown>>('long_tasks_scripts', filter.projectId, {
+        query: `
+          SELECT
+            if(props_str['script_url'] != '', props_str['script_url'], '(inline/unknown)') AS script_url,
+            count() AS cnt,
+            quantileTDigest(0.95)(toFloat64(props_num['duration_ms'])) AS p95_ms,
+            sum(if(mapContains(props_num, 'blocking_ms'), toFloat64(props_num['blocking_ms']), greatest(0.0, toFloat64(props_num['duration_ms']) - 50.0))) AS total_blocking_ms
+          FROM events
+          WHERE ${baseWhere} AND event_name = '$long_task'
+          GROUP BY script_url
+          ORDER BY total_blocking_ms DESC, cnt DESC
+          LIMIT 20
+        `,
+        query_params: params,
+      }),
+    ]);
+
+    const routes: RoutePerfRow[] = routeRows.map((r) => {
+      const q = Array.isArray(r.rc_quantiles) ? r.rc_quantiles : [0, 0, 0];
+      const safeNum = (v: unknown) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? Math.round(n) : 0;
+      };
+      const avgLt = Number(r.avg_long_tasks ?? 0);
+      return {
+        module_key: String(r.module_key || '/'),
+        from_module_key: String(r.from_module_key || ''),
+        transition_type: String(r.transition_type || 'spa_push'),
+        sample_count: Number(r.sample_count ?? 0),
+        route_change_p50_ms: safeNum(q[0]),
+        route_change_p75_ms: safeNum(q[1]),
+        route_change_p95_ms: safeNum(q[2]),
+        api_settle_p75_ms: safeNum(r.api_settle_p75),
+        avg_long_tasks: Number.isFinite(avgLt) ? Number(avgLt.toFixed(2)) : 0,
+        total_blocking_p75_ms: safeNum(r.total_blocking_p75),
+        top_brands: Array.isArray(r.top_brands) ? r.top_brands.map(String) : [],
+      };
+    });
+
+    const long_task_scripts: LongTaskScriptRow[] = ltScriptRows.map((r) => ({
+      script_url: String(r.script_url || '(inline/unknown)'),
+      count: Number(r.cnt ?? 0),
+      p95_ms: Number.isFinite(Number(r.p95_ms)) ? Math.round(Number(r.p95_ms)) : 0,
+      total_blocking_ms: Number.isFinite(Number(r.total_blocking_ms))
+        ? Math.round(Number(r.total_blocking_ms))
+        : 0,
+    }));
+
+    return {
+      project_id: filter.projectId,
+      from_ts_ms: filter.fromTsMs,
+      to_ts_ms: filter.toTsMs,
+      routes,
+      long_tasks_total: Number(ltSummaryRows[0]?.cnt ?? 0),
+      long_task_scripts,
+    };
+  }
+
+  async getFrustrationSummary(filter: FrustrationQueryFilter): Promise<FrustrationSummaryResult> {
+    const fromIso = toClickHouseDateTime(new Date(filter.fromTsMs).toISOString());
+    const toIso = toClickHouseDateTime(new Date(filter.toTsMs).toISOString());
+    const limit = Math.max(1, Math.min(100, filter.limit ?? 30));
+    const params: Record<string, unknown> = {
+      projectId: filter.projectId,
+      fromIso,
+      toIso,
+      limit,
+    };
+    const conds = [
+      `project_id = {projectId:String}`,
+      `event_type = '$frustration'`,
+      `event_name IN ('$rage_click', '$dead_click')`,
+      `event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')`,
+      `event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')`,
+    ];
+    if (filter.brand) {
+      conds.push(`props_str['brand'] = {brand:String}`);
+      params.brand = filter.brand;
+    }
+    if (filter.runtimeMode) {
+      conds.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
+      params.runtimeMode = filter.runtimeMode;
+    }
+    if (filter.releaseVersion) {
+      conds.push(`release_version = {releaseVersion:String}`);
+      params.releaseVersion = filter.releaseVersion;
+    }
+    if (filter.moduleKey) {
+      conds.push(`if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) = {moduleKey:String}`);
+      params.moduleKey = filter.moduleKey;
+    }
+    const whereSql = conds.join(' AND ');
+
+    const [totalsRows, hotspotRows] = await Promise.all([
+      this.queryJsonRows<Record<string, unknown>>('frustration_totals', filter.projectId, {
+        query: `
+          SELECT
+            countIf(event_name = '$rage_click') AS total_rage_clicks,
+            countIf(event_name = '$dead_click') AS total_dead_clicks,
+            uniq(session_id) AS affected_sessions
+          FROM events
+          WHERE ${whereSql}
+        `,
+        query_params: params,
+      }),
+      this.queryJsonRows<Record<string, unknown>>('frustration_hotspots', filter.projectId, {
+        query: `
+          SELECT
+            toString(event_name) AS event_name,
+            if(props_str['target_selector'] != '', props_str['target_selector'], '(unknown)') AS target_selector,
+            if(props_str['target_tag'] != '', props_str['target_tag'], 'unknown') AS target_tag,
+            if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) AS module_key,
+            count() AS cnt,
+            uniq(coalesce(nullIf(user_id, ''), nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''), anonymous_id)) AS affected_actors,
+            uniq(session_id) AS affected_sessions,
+            groupUniqArrayIf(3)(props_str['brand'], props_str['brand'] != '') AS top_brands,
+            groupUniqArrayIf(3)(props_str['runtime_mode'], props_str['runtime_mode'] != '') AS top_runtime_modes,
+            argMax(session_id, event_time) AS sample_session_id,
+            argMax(tab_id, event_time) AS sample_tab_id,
+            argMax(toString(event_id), event_time) AS sample_event_id,
+            argMax(client_ts, event_time) AS sample_client_ts,
+            max(event_time) AS last_seen_at
+          FROM events
+          WHERE ${whereSql}
+          GROUP BY event_name, target_selector, target_tag, module_key
+          ORDER BY cnt DESC, affected_sessions DESC
+          LIMIT {limit:UInt32}
+        `,
+        query_params: params,
+      }),
+    ]);
+
+    const sessionIds = Array.from(
+      new Set(hotspotRows.map((r) => String(r.sample_session_id || '')).filter(Boolean))
+    );
+    const replayStartMap = new Map<string, number>();
+    if (sessionIds.length > 0) {
+      const replayRows = await this.queryJsonRows<{
+        session_id: string;
+        tab_id: string;
+        start_ts: string | number;
+      }>('frustration_replay_starts', filter.projectId, {
+        query: `
+          SELECT session_id, tab_id, min(start_client_ts) AS start_ts
+          FROM replay_chunks_meta
+          WHERE project_id = {projectId:String} AND session_id IN ({sessionIds:Array(String)})
+          GROUP BY session_id, tab_id
+        `,
+        query_params: { projectId: filter.projectId, sessionIds },
+      });
+      for (const rr of replayRows) {
+        replayStartMap.set(`${rr.session_id}\0${rr.tab_id}`, Number(rr.start_ts ?? 0));
+      }
+    }
+
+    const hotspots: FrustrationHotspotRow[] = hotspotRows.map((r) => {
+      const sessionId = String(r.sample_session_id || '');
+      const tabId = String(r.sample_tab_id || 'default');
+      const replayStart = replayStartMap.get(`${sessionId}\0${tabId}`) ?? 0;
+      const offsetMs = computeReplaySeekOffsetMs({
+        targetEventClientTs: Number(r.sample_client_ts ?? 0),
+        replayStartClientTs: replayStart,
+      });
+      return {
+        event_name:
+          String(r.event_name) === '$dead_click' ? '$dead_click' : '$rage_click',
+        target_selector: String(r.target_selector || '(unknown)'),
+        target_tag: String(r.target_tag || 'unknown'),
+        module_key: String(r.module_key || '/'),
+        count: Number(r.cnt ?? 0),
+        affected_actors: Number(r.affected_actors ?? 0),
+        affected_sessions: Number(r.affected_sessions ?? 0),
+        top_brands: Array.isArray(r.top_brands) ? r.top_brands.map(String) : [],
+        top_runtime_modes: Array.isArray(r.top_runtime_modes)
+          ? r.top_runtime_modes.map(String)
+          : [],
+        sample_session_id: sessionId,
+        sample_tab_id: tabId,
+        sample_event_id: String(r.sample_event_id || ''),
+        sample_seek_replay_offset_ms: offsetMs,
+        sample_has_replay: offsetMs >= 0,
+        last_seen_at: parseClickHouseUtcIso(r.last_seen_at),
+      };
+    });
+
+    const t = totalsRows[0];
+    return {
+      project_id: filter.projectId,
+      from_ts_ms: filter.fromTsMs,
+      to_ts_ms: filter.toTsMs,
+      total_rage_clicks: Number(t?.total_rage_clicks ?? 0),
+      total_dead_clicks: Number(t?.total_dead_clicks ?? 0),
+      affected_sessions: Number(t?.affected_sessions ?? 0),
+      hotspots,
+    };
   }
 
   async ping(): Promise<DependencyHealth> {

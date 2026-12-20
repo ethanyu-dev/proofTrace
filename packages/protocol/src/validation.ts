@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { truncateString } from './privacy.js';
+import type { WebVitalMetricName, WebVitalRating } from './types.js';
 
 export const MAX_EVENTS_PER_BATCH = 200;
 export const MAX_PROPS_KEYS = 64;
@@ -18,6 +19,8 @@ export const EventTypeSchema = z.enum([
   '$error',
   '$network',
   '$identify',
+  '$vital',
+  '$frustration',
 ]);
 
 export const EventContextSchema = z.object({
@@ -201,6 +204,69 @@ export const UserRoleSchema = z.enum(['member', 'admin']);
 export const ApiTokenScopeSchema = z.enum(['read', 'write', 'admin']);
 export const ErrorIssueStatusSchema = z.enum(['open', 'resolved', 'ignored', 'regressed']);
 export const ErrorIssueLevelSchema = z.enum(['fatal', 'error', 'warning']);
+export const ProjectAlertRuleTypeSchema = z.enum([
+  'error_regression',
+  'error_spike',
+  'api_degradation',
+  'vitals_regression',
+]);
+export const ProjectAlertChannelSchema = z.enum(['feishu', 'webhook']);
+export const WebVitalMetricNameSchema = z.enum(['LCP', 'INP', 'CLS', 'FCP', 'TTFB']);
+
+export const MAX_SOURCEMAP_COMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB gzipped
+export const MAX_SOURCEMAP_DECOMPRESSED_BYTES = 80 * 1024 * 1024; // 80 MB unzipped guard
+
+/**
+ * Google Core Web Vitals standard thresholds.
+ */
+export const WEB_VITAL_THRESHOLDS: Record<WebVitalMetricName, { good: number; poor: number }> = {
+  LCP: { good: 2500, poor: 4000 },
+  INP: { good: 200, poor: 500 },
+  CLS: { good: 0.1, poor: 0.25 },
+  FCP: { good: 1800, poor: 3000 },
+  TTFB: { good: 800, poor: 1800 },
+};
+
+export function rateWebVital(metric: WebVitalMetricName, value: number): WebVitalRating {
+  const t = WEB_VITAL_THRESHOLDS[metric];
+  if (!t || !Number.isFinite(value)) return 'needs-improvement';
+  if (value <= t.good) return 'good';
+  if (value > t.poor) return 'poor';
+  return 'needs-improvement';
+}
+
+/**
+ * Validates outbound project alert webhook URLs (http/https only; blocks cloud metadata endpoints).
+ */
+export function isValidWebhookUrl(raw: string): boolean {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.length > 1024) return false;
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host === '127.0.0.1' ||
+      host.startsWith('127.') ||
+      host === '169.254.169.254' ||
+      host.startsWith('169.254.') ||
+      host === 'metadata.google.internal' ||
+      host === 'metadata.goog' ||
+      host === '0.0.0.0' ||
+      host === '[::]' ||
+      host === '[::1]' ||
+      host.startsWith('[fe80:')
+    ) {
+      return false;
+    }
+    return Boolean(host);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Validates optional project trace deep-link templates (e.g. `https://grafana.internal/explore?traceId={{trace_id}}`).

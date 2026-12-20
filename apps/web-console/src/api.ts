@@ -14,12 +14,17 @@ import type {
   ErrorIssueSortBy,
   ErrorIssueStatus,
   ErrorIssueUpdateInput,
+  FrustrationSummaryResult,
   FunnelRequest,
   FunnelResult,
   FunnelStepSessionsRequest,
   FunnelStepSessionsResult,
   ModuleUsageReport,
   OverviewMetrics,
+  ProjectAlertEvaluationOutcome,
+  ProjectAlertEventRecord,
+  ProjectAlertRuleInput,
+  ProjectAlertRuleRecord,
   ProjectConfig,
   ProjectEnvironment,
   ProjectInviteRecord,
@@ -28,14 +33,17 @@ import type {
   ProjectSemanticCatalog,
   ProjectVisibility,
   ReadonlyQueryResult,
+  ReleaseSourceMapSummary,
   ReplayChunkMeta,
   ReplayMode,
+  RoutePerfSummaryResult,
   SessionNarrativeResult,
   SessionSortBy,
   SessionSummary,
   TimelineEvent,
   UserActivitySummary,
   UserApiTokenRecord,
+  WebVitalsSummaryResult,
 } from '@prooftrace/protocol';
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || '';
@@ -577,6 +585,139 @@ export const consoleApi = {
     if (params.sampleLimit) sp.set('sampleLimit', String(params.sampleLimit));
     return requestJson<ApiHealthDetailResult>(
       `/api/projects/${encodeURIComponent(params.projectId)}/api-health/detail?${sp.toString()}`
+    );
+  },
+
+  // Route B2: Release SourceMaps & Project Alert Rules
+  listReleaseSourceMaps: (projectId: string, release?: string) => {
+    const qs = release ? `?release=${encodeURIComponent(release)}` : '';
+    return requestJson<{
+      project_id: string;
+      total_files: number;
+      releases: ReleaseSourceMapSummary[];
+    }>(`/api/projects/${encodeURIComponent(projectId)}/releases/sourcemaps${qs}`);
+  },
+
+  deleteReleaseSourceMaps: (projectId: string, releaseVersion: string) =>
+    requestJson<{ deleted: boolean; release_version: string; deleted_count: number }>(
+      `/api/projects/${encodeURIComponent(projectId)}/releases/${encodeURIComponent(releaseVersion)}/sourcemaps`,
+      { method: 'DELETE' }
+    ),
+
+  listProjectAlertRules: (projectId: string) =>
+    requestJson<{
+      project_id: string;
+      rules: ProjectAlertRuleRecord[];
+      recent_events: ProjectAlertEventRecord[];
+    }>(`/api/projects/${encodeURIComponent(projectId)}/alert-rules`),
+
+  createProjectAlertRule: (projectId: string, payload: ProjectAlertRuleInput) =>
+    requestJson<{ rule: ProjectAlertRuleRecord }>(
+      `/api/projects/${encodeURIComponent(projectId)}/alert-rules`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  updateProjectAlertRule: (
+    projectId: string,
+    ruleId: string,
+    payload: Partial<ProjectAlertRuleInput>
+  ) =>
+    requestJson<{ rule: ProjectAlertRuleRecord }>(
+      `/api/projects/${encodeURIComponent(projectId)}/alert-rules/${encodeURIComponent(ruleId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  deleteProjectAlertRule: (projectId: string, ruleId: string) =>
+    requestJson<{ deleted: boolean; id: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/alert-rules/${encodeURIComponent(ruleId)}`,
+      { method: 'DELETE' }
+    ),
+
+  testProjectAlertRule: (projectId: string, ruleId: string) =>
+    requestJson<{ event: ProjectAlertEventRecord; delivered: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/alert-rules/${encodeURIComponent(ruleId)}/test`,
+      { method: 'POST' }
+    ),
+
+  evaluateProjectAlertRules: (projectId: string, ignoreCooldown = false) =>
+    requestJson<ProjectAlertEvaluationOutcome>(
+      `/api/projects/${encodeURIComponent(projectId)}/alert-rules/evaluate`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ ignore_cooldown: ignoreCooldown }),
+      }
+    ),
+
+  // Route B3: RUM Web Vitals, Soft-Nav & Frustration
+  getWebVitalsSummary: (params: {
+    projectId: string;
+    hours?: number;
+    brand?: string;
+    runtimeMode?: string;
+    release?: string;
+    moduleKey?: string;
+    deviceType?: string;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params.hours) sp.set('hours', String(params.hours));
+    if (params.brand) sp.set('brand', params.brand);
+    if (params.runtimeMode) sp.set('runtimeMode', params.runtimeMode);
+    if (params.release) sp.set('release', params.release);
+    if (params.moduleKey) sp.set('moduleKey', params.moduleKey);
+    if (params.deviceType) sp.set('deviceType', params.deviceType);
+    const qs = sp.toString();
+    return requestJson<WebVitalsSummaryResult>(
+      `/api/projects/${encodeURIComponent(params.projectId)}/vitals/summary${qs ? `?${qs}` : ''}`
+    );
+  },
+
+  getRoutePerfSummary: (params: {
+    projectId: string;
+    hours?: number;
+    brand?: string;
+    runtimeMode?: string;
+    release?: string;
+    moduleKey?: string;
+    deviceType?: string;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params.hours) sp.set('hours', String(params.hours));
+    if (params.brand) sp.set('brand', params.brand);
+    if (params.runtimeMode) sp.set('runtimeMode', params.runtimeMode);
+    if (params.release) sp.set('release', params.release);
+    if (params.moduleKey) sp.set('moduleKey', params.moduleKey);
+    if (params.deviceType) sp.set('deviceType', params.deviceType);
+    const qs = sp.toString();
+    return requestJson<RoutePerfSummaryResult>(
+      `/api/projects/${encodeURIComponent(params.projectId)}/vitals/routes${qs ? `?${qs}` : ''}`
+    );
+  },
+
+  getFrustrationSummary: (params: {
+    projectId: string;
+    hours?: number;
+    brand?: string;
+    runtimeMode?: string;
+    release?: string;
+    moduleKey?: string;
+    limit?: number;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params.hours) sp.set('hours', String(params.hours));
+    if (params.brand) sp.set('brand', params.brand);
+    if (params.runtimeMode) sp.set('runtimeMode', params.runtimeMode);
+    if (params.release) sp.set('release', params.release);
+    if (params.moduleKey) sp.set('moduleKey', params.moduleKey);
+    if (params.limit) sp.set('limit', String(params.limit));
+    const qs = sp.toString();
+    return requestJson<FrustrationSummaryResult>(
+      `/api/projects/${encodeURIComponent(params.projectId)}/frustrations${qs ? `?${qs}` : ''}`
     );
   },
 };

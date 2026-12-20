@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import {
@@ -7,7 +8,12 @@ import {
   ErrorIssueStatusSchema,
   EventTypeSchema,
   isValidTraceUrlTemplate,
+  isValidWebhookUrl,
   MAX_REPLAY_DECOMPRESSED_BYTES,
+  MAX_SOURCEMAP_COMPRESSED_BYTES,
+  MAX_SOURCEMAP_DECOMPRESSED_BYTES,
+  ProjectAlertChannelSchema,
+  ProjectAlertRuleTypeSchema,
   ProjectEnvironmentSchema,
   ProjectMemberRoleSchema,
   ProjectSemanticCatalogInputSchema,
@@ -18,18 +24,24 @@ import {
   type ErrorIssueSortBy,
   type ErrorIssueStatus,
   type ErrorIssueSummary,
+  type ReleaseSourceMapSummary,
 } from '@prooftrace/protocol';
 import {
   DEFAULT_HTTP_BUCKETS_SEC,
+  SourceMapSymbolicator,
   SqlGuardError,
   buildMergedErrorIssueSummary,
+  buildSourceMapObjectKey,
   evaluateOperationalAlerts,
+  evaluateProjectAlertRules,
   extractOrCreateRequestIds,
   isMetricsAuthorized,
   mergeErrorIssuesList,
+  normalizeSourceMapUrlPath,
   runWithRequestContext,
   safeGunzipStreamWithLimit,
   sanitizeDependenciesForProbe,
+  testProjectAlertRule,
   updateRequestContext,
   type OpsAlert,
   type ProjectMetricsSignal,
@@ -64,6 +76,8 @@ export interface ConsoleApiOptions {
   disableMetricsRoute?: boolean;
   /** Slow query warning log threshold in ms (default 1000ms) */
   slowQueryMs?: number;
+  /** Optional fetch implementation for outbound project alert webhook delivery (useful for tests) */
+  alertFetchFn?: typeof fetch;
 }
 
 const KNOWN_STATIC_API_ROUTES = new Set([
@@ -128,7 +142,23 @@ function normalizeConsoleRoute(pathname: string): string {
     if (rest.length === 1) return '/api/projects/:projectId';
     if (rest[1] === 'members' && rest.length >= 3) return '/api/projects/:projectId/members/:userId';
     if (rest[1] === 'invites' && rest.length >= 3) return '/api/projects/:projectId/invites/:inviteId';
-    if (['members', 'invites', 'rotate-key', 'catalog'].includes(rest[1] || '')) {
+    if (rest[1] === 'issues' && rest.length >= 3) {
+      return rest[2] === 'bulk' ? '/api/projects/:projectId/issues/bulk' : '/api/projects/:projectId/issues/:fingerprint';
+    }
+    if (rest[1] === 'api-health' && rest[2] === 'detail') return '/api/projects/:projectId/api-health/detail';
+    if (rest[1] === 'releases') {
+      return rest.length >= 4 ? '/api/projects/:projectId/releases/:release/sourcemaps' : '/api/projects/:projectId/releases/sourcemaps';
+    }
+    if (rest[1] === 'alert-rules') {
+      if (rest[2] === 'evaluate') return '/api/projects/:projectId/alert-rules/evaluate';
+      if (rest.length >= 4 && rest[3] === 'test') return '/api/projects/:projectId/alert-rules/:ruleId/test';
+      if (rest.length >= 3) return '/api/projects/:projectId/alert-rules/:ruleId';
+      return '/api/projects/:projectId/alert-rules';
+    }
+    if (rest[1] === 'vitals') {
+      return rest[2] === 'routes' ? '/api/projects/:projectId/vitals/routes' : '/api/projects/:projectId/vitals/summary';
+    }
+    if (['members', 'invites', 'rotate-key', 'catalog', 'issues', 'api-health', 'frustrations'].includes(rest[1] || '')) {
       return `/api/projects/:projectId/${rest[1]}`;
     }
     return '/api/projects/:projectId/other';
@@ -199,6 +229,29 @@ const BulkUpdateErrorIssuesSchema = z.object({
   resolved_in_release: z.string().trim().max(128).optional(),
   ignored_until: z.string().trim().max(64).nullable().optional(),
 });
+
+const CreateProjectAlertRuleSchema = z.object({
+  name: z.string().trim().min(1).max(128),
+  rule_type: ProjectAlertRuleTypeSchema,
+  enabled: z.boolean().optional(),
+  channel: ProjectAlertChannelSchema.default('feishu'),
+  webhook_url: z
+    .string()
+    .trim()
+    .min(8)
+    .max(1024)
+    .refine(isValidWebhookUrl, 'Webhook URL must be a valid public http(s) URL'),
+  window_minutes: z.number().int().min(1).max(1440).optional(),
+  cooldown_minutes: z.number().int().min(1).max(1440).optional(),
+  threshold_count: z.number().int().min(1).max(1_000_000).optional(),
+  threshold_rate_pct: z.number().min(0.1).max(100).optional(),
+  threshold_latency_ms: z.number().int().min(50).max(600_000).optional(),
+  brand_filter: z.string().trim().max(128).optional(),
+  module_filter: z.string().trim().max(256).optional(),
+  api_route_filter: z.string().trim().max(256).optional(),
+});
+
+const UpdateProjectAlertRuleSchema = CreateProjectAlertRuleSchema.partial();
 
 const CreateApiTokenSchema = z.object({
   name: z.string().trim().min(1).max(128),
@@ -273,6 +326,7 @@ const AgentSqlRequestSchema = z.object({
 export function createConsoleApiApp(options: ConsoleApiOptions) {
   const { storage, onProjectMutated, getGatewayAlertSignals, isDraining } = options;
   const auth = new AuthService(storage, options.auth);
+  const symbolicator = new SourceMapSymbolicator(storage.controlPlane, storage.blobs);
   const logger = storage.logger.child('console-api');
   const slowQueryMs = options.slowQueryMs ?? Number(process.env.SLOW_QUERY_MS ?? 1000);
   const app = new Hono();
@@ -800,8 +854,13 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const { project } = await auth.assertProjectAccess(principal, projectId, 'delete');
 
     const { deletedObjectKeys } = await storage.analytics.deleteProjectData(projectId);
-    if (deletedObjectKeys.length > 0) {
-      await storage.blobs.deleteChunks(deletedObjectKeys);
+    const sourceMaps = await storage.controlPlane.listReleaseSourceMaps(projectId);
+    const allBlobKeys = [
+      ...deletedObjectKeys,
+      ...sourceMaps.map((sm) => sm.object_key),
+    ];
+    if (allBlobKeys.length > 0) {
+      await storage.blobs.deleteChunks(allBlobKeys);
     }
     await storage.controlPlane.deleteProject(projectId);
     auth.invalidateAccessCache({ projectId });
@@ -1341,6 +1400,23 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
           sparkline: [],
         };
 
+    const shouldSymbolicate = c.req.query('symbolicate') !== 'false';
+    const samples = shouldSymbolicate
+      ? await Promise.all(
+          detailAnalytics.samples.map(async (sample) => {
+            if (sample.frames.length === 0) return sample;
+            const releaseVersion = sample.release_version || issue.last_seen_release || '';
+            const frames = await symbolicator.symbolicateFrames({
+              projectId,
+              releaseVersion,
+              frames: sample.frames,
+              debugIdsByFile: sample.debug_ids,
+            });
+            return { ...sample, frames };
+          })
+        )
+      : detailAnalytics.samples;
+
     const response: ErrorIssueDetail = {
       project_id: projectId,
       from_ts_ms: fromTsMs,
@@ -1348,7 +1424,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       issue,
       timeseries: detailAnalytics.timeseries,
       breakdowns: detailAnalytics.breakdowns,
-      samples: detailAnalytics.samples,
+      samples,
     };
     return c.json(response);
   });
@@ -1482,6 +1558,386 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       sampleLimit,
     });
     return c.json(detail);
+  });
+
+  // ==================== Route B2: Release SourceMaps & Project Alert Rules ====================
+
+  app.post('/api/projects/:projectId/releases/:release/sourcemaps', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const release = safeDecodeParam(c.req.param('release')).trim().slice(0, 128);
+    if (!release) {
+      return c.json({ error: 'Release version is required' }, 400);
+    }
+    await auth.assertProjectAccess(principal, projectId, 'edit');
+    updateRequestContext({ projectId });
+
+    const contentLength = Number(c.req.header('content-length') || 0);
+    if (contentLength > MAX_SOURCEMAP_COMPRESSED_BYTES) {
+      return c.json(
+        { error: `SourceMap payload exceeds maximum limit (${MAX_SOURCEMAP_COMPRESSED_BYTES} bytes)` },
+        413
+      );
+    }
+
+    const contentType = (c.req.header('content-type') || '').toLowerCase();
+    let fileName = (c.req.header('x-prooftrace-filename') || '').trim();
+    let rawUrlPath = (c.req.header('x-prooftrace-url-path') || '').trim();
+    let debugId = (c.req.header('x-prooftrace-debug-id') || '').trim();
+    let rawMapBytes: Buffer;
+    let gzipBytes: Buffer;
+
+    try {
+      if (contentType.includes('application/json') && !c.req.header('x-prooftrace-url-path')) {
+        const body = (await c.req.json()) as {
+          file_name?: string;
+          url_path?: string;
+          debug_id?: string;
+          content?: string | Record<string, unknown>;
+        };
+        if (!body || typeof body !== 'object' || !body.content) {
+          return c.json({ error: 'Invalid JSON SourceMap upload payload (content required)' }, 400);
+        }
+        fileName = (body.file_name || fileName || 'bundle.js.map').trim();
+        rawUrlPath = (body.url_path || rawUrlPath || `/${fileName}`).trim();
+        debugId = (body.debug_id || debugId || '').trim();
+        const jsonText =
+          typeof body.content === 'string' ? body.content : JSON.stringify(body.content);
+        rawMapBytes = Buffer.from(jsonText, 'utf8');
+        if (rawMapBytes.byteLength > MAX_SOURCEMAP_DECOMPRESSED_BYTES) {
+          return c.json({ error: 'Decompressed SourceMap exceeds 80MB limit' }, 413);
+        }
+        gzipBytes = gzipSync(rawMapBytes, { level: 6 });
+      } else {
+        const arrBuf = await c.req.arrayBuffer();
+        const incoming = Buffer.from(arrBuf);
+        if (incoming.byteLength === 0) {
+          return c.json({ error: 'Empty SourceMap body' }, 400);
+        }
+        if (incoming.byteLength > MAX_SOURCEMAP_COMPRESSED_BYTES) {
+          return c.json({ error: 'SourceMap payload exceeds 25MB limit' }, 413);
+        }
+        const isGzip =
+          (incoming.length >= 2 && incoming[0] === 0x1f && incoming[1] === 0x8b) ||
+          contentType.includes('gzip');
+        if (isGzip) {
+          gzipBytes = incoming;
+          rawMapBytes = gunzipSync(incoming, {
+            maxOutputLength: MAX_SOURCEMAP_DECOMPRESSED_BYTES,
+          });
+        } else {
+          rawMapBytes = incoming;
+          if (rawMapBytes.byteLength > MAX_SOURCEMAP_DECOMPRESSED_BYTES) {
+            return c.json({ error: 'SourceMap exceeds 80MB limit' }, 413);
+          }
+          gzipBytes = gzipSync(rawMapBytes, { level: 6 });
+        }
+      }
+    } catch (err) {
+      return c.json(
+        {
+          error: `Failed to decode SourceMap payload: ${err instanceof Error ? err.message : String(err)}`,
+        },
+        400
+      );
+    }
+
+    let parsedMap: Record<string, unknown>;
+    try {
+      parsedMap = JSON.parse(rawMapBytes.toString('utf8')) as Record<string, unknown>;
+      const validV3 =
+        parsedMap &&
+        typeof parsedMap === 'object' &&
+        parsedMap.version === 3 &&
+        (typeof parsedMap.mappings === 'string' || Array.isArray(parsedMap.sections));
+      if (!validV3) {
+        return c.json({ error: 'Invalid SourceMap v3 JSON (expected version: 3 and mappings)' }, 400);
+      }
+    } catch {
+      return c.json({ error: 'SourceMap body is not valid JSON' }, 400);
+    }
+
+    if (!debugId) {
+      const mapDebugId =
+        typeof parsedMap.debugId === 'string'
+          ? parsedMap.debugId
+          : typeof parsedMap.debug_id === 'string'
+            ? parsedMap.debug_id
+            : '';
+      debugId = mapDebugId.trim();
+    }
+
+    const urlPath = normalizeSourceMapUrlPath(rawUrlPath || fileName || '/bundle.js');
+    const safeFileName = (fileName || `${urlPath.split('/').pop() || 'bundle.js'}.map`).slice(0, 256);
+    const sha256 = crypto.createHash('sha256').update(rawMapBytes).digest('hex');
+    const objectKey = buildSourceMapObjectKey(projectId, release, sha256);
+
+    await storage.blobs.putChunk(objectKey, new Uint8Array(gzipBytes));
+    const uploadedBy =
+      principal.kind === 'open_local'
+        ? 'local'
+        : principal.user.name || principal.user.id;
+    const record = await storage.controlPlane.upsertReleaseSourceMap({
+      project_id: projectId,
+      release_version: release,
+      file_name: safeFileName,
+      url_path: urlPath,
+      debug_id: debugId.slice(0, 128),
+      object_key: objectKey,
+      byte_size: gzipBytes.byteLength,
+      sha256,
+      uploaded_by: uploadedBy,
+    });
+    symbolicator.invalidateCacheForRelease(projectId, release);
+
+    return c.json({ sourcemap: record }, 201);
+  });
+
+  app.get('/api/projects/:projectId/releases/sourcemaps', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    updateRequestContext({ projectId });
+
+    const releaseFilter = c.req.query('release') || undefined;
+    const rows = await storage.controlPlane.listReleaseSourceMaps(projectId, releaseFilter);
+    const grouped = new Map<string, ReleaseSourceMapSummary>();
+    for (const r of rows) {
+      const existing = grouped.get(r.release_version);
+      if (!existing) {
+        grouped.set(r.release_version, {
+          release_version: r.release_version,
+          file_count: 1,
+          total_bytes: r.byte_size,
+          latest_uploaded_at: r.created_at,
+          files: [r],
+        });
+      } else {
+        existing.file_count++;
+        existing.total_bytes += r.byte_size;
+        if (r.created_at > existing.latest_uploaded_at) {
+          existing.latest_uploaded_at = r.created_at;
+        }
+        existing.files.push(r);
+      }
+    }
+    const releases = Array.from(grouped.values()).sort((a, b) =>
+      b.latest_uploaded_at.localeCompare(a.latest_uploaded_at)
+    );
+    return c.json({
+      project_id: projectId,
+      total_files: rows.length,
+      releases,
+    });
+  });
+
+  app.delete('/api/projects/:projectId/releases/:release/sourcemaps', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const release = safeDecodeParam(c.req.param('release'));
+    await auth.assertProjectAccess(principal, projectId, 'edit');
+    updateRequestContext({ projectId });
+
+    const { deletedCount, deletedObjectKeys } = await storage.controlPlane.deleteReleaseSourceMaps(
+      projectId,
+      release
+    );
+    if (deletedObjectKeys.length > 0) {
+      await storage.blobs.deleteChunks(deletedObjectKeys);
+    }
+    symbolicator.invalidateCacheForRelease(projectId, release);
+
+    return c.json({
+      deleted: true,
+      release_version: release,
+      deleted_count: deletedCount,
+    });
+  });
+
+  app.get('/api/projects/:projectId/alert-rules', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const { effectiveRole } = await auth.assertProjectAccess(principal, projectId, 'read');
+    updateRequestContext({ projectId });
+
+    const [rawRules, recent_events] = await Promise.all([
+      storage.controlPlane.listProjectAlertRules(projectId),
+      storage.controlPlane.listProjectAlertEvents(projectId, 30),
+    ]);
+    const canSeeSecrets = effectiveRole !== 'viewer';
+    const rules = canSeeSecrets
+      ? rawRules
+      : rawRules.map((r) => {
+          let maskedUrl = 'https://••••••';
+          try {
+            const u = new URL(r.webhook_url);
+            maskedUrl = `${u.protocol}//${u.host}/••••••`;
+          } catch {
+            // keep default mask
+          }
+          return { ...r, webhook_url: maskedUrl };
+        });
+    return c.json({ project_id: projectId, rules, recent_events });
+  });
+
+  app.post('/api/projects/:projectId/alert-rules', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'edit');
+    updateRequestContext({ projectId });
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = CreateProjectAlertRuleSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid alert rule payload', details: parsed.error.issues }, 400);
+    }
+    const rule = await storage.controlPlane.createProjectAlertRule(projectId, parsed.data);
+    return c.json({ rule }, 201);
+  });
+
+  app.patch('/api/projects/:projectId/alert-rules/:ruleId', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const ruleId = safeDecodeParam(c.req.param('ruleId'));
+    await auth.assertProjectAccess(principal, projectId, 'edit');
+    updateRequestContext({ projectId });
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = UpdateProjectAlertRuleSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid alert rule update payload', details: parsed.error.issues }, 400);
+    }
+    const updated = await storage.controlPlane.updateProjectAlertRule(
+      projectId,
+      ruleId,
+      parsed.data
+    );
+    if (!updated) return c.json({ error: 'Alert rule not found' }, 404);
+    return c.json({ rule: updated });
+  });
+
+  app.delete('/api/projects/:projectId/alert-rules/:ruleId', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const ruleId = safeDecodeParam(c.req.param('ruleId'));
+    await auth.assertProjectAccess(principal, projectId, 'edit');
+    updateRequestContext({ projectId });
+
+    const deleted = await storage.controlPlane.deleteProjectAlertRule(projectId, ruleId);
+    if (!deleted) return c.json({ error: 'Alert rule not found' }, 404);
+    return c.json({ deleted: true, id: ruleId });
+  });
+
+  app.post('/api/projects/:projectId/alert-rules/:ruleId/test', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const ruleId = safeDecodeParam(c.req.param('ruleId'));
+    const { project } = await auth.assertProjectAccess(principal, projectId, 'edit');
+    updateRequestContext({ projectId });
+
+    const rule = await storage.controlPlane.getProjectAlertRule(projectId, ruleId);
+    if (!rule) return c.json({ error: 'Alert rule not found' }, 404);
+    const origin = auth.resolvePublicOrigin(c);
+    const event = await testProjectAlertRule({
+      controlPlane: storage.controlPlane,
+      project,
+      rule,
+      publicConsoleUrl: origin,
+      fetchFn: options.alertFetchFn,
+    });
+    return c.json({ event, delivered: event.delivered });
+  });
+
+  app.post('/api/projects/:projectId/alert-rules/evaluate', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const { project } = await auth.assertProjectAccess(principal, projectId, 'edit');
+    updateRequestContext({ projectId });
+
+    const body = (await c.req.json().catch(() => ({}))) as { ignore_cooldown?: boolean } | null;
+    const origin = auth.resolvePublicOrigin(c);
+    const outcome = await evaluateProjectAlertRules({
+      controlPlane: storage.controlPlane,
+      analytics: storage.analytics,
+      project,
+      publicConsoleUrl: origin,
+      fetchFn: options.alertFetchFn,
+      ignoreCooldown: Boolean(body?.ignore_cooldown),
+    });
+    return c.json(outcome);
+  });
+
+  // ==================== Route B3: RUM Web Vitals, Soft-Nav & Frustration ====================
+
+  app.get('/api/projects/:projectId/vitals/summary', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    updateRequestContext({ projectId });
+
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
+    const now = Date.now();
+    const summary = await storage.analytics.getWebVitalsSummary({
+      projectId,
+      fromTsMs: now - hours * 3_600_000,
+      toTsMs: now + 60_000,
+      brand: c.req.query('brand') || undefined,
+      runtimeMode: c.req.query('runtimeMode') || undefined,
+      releaseVersion: c.req.query('release') || undefined,
+      moduleKey: c.req.query('moduleKey') || undefined,
+      deviceType: c.req.query('deviceType') || undefined,
+    });
+    return c.json(summary);
+  });
+
+  app.get('/api/projects/:projectId/vitals/routes', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    updateRequestContext({ projectId });
+
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
+    const now = Date.now();
+    const routes = await storage.analytics.getRoutePerfSummary({
+      projectId,
+      fromTsMs: now - hours * 3_600_000,
+      toTsMs: now + 60_000,
+      brand: c.req.query('brand') || undefined,
+      runtimeMode: c.req.query('runtimeMode') || undefined,
+      releaseVersion: c.req.query('release') || undefined,
+      moduleKey: c.req.query('moduleKey') || undefined,
+      deviceType: c.req.query('deviceType') || undefined,
+    });
+    return c.json(routes);
+  });
+
+  app.get('/api/projects/:projectId/frustrations', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    updateRequestContext({ projectId });
+
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
+    const limit = parseBoundedInt(c.req.query('limit'), 30, 1, 100);
+    const now = Date.now();
+    const frustrations = await storage.analytics.getFrustrationSummary({
+      projectId,
+      fromTsMs: now - hours * 3_600_000,
+      toTsMs: now + 60_000,
+      brand: c.req.query('brand') || undefined,
+      runtimeMode: c.req.query('runtimeMode') || undefined,
+      releaseVersion: c.req.query('release') || undefined,
+      moduleKey: c.req.query('moduleKey') || undefined,
+      limit,
+    });
+    return c.json(frustrations);
   });
 
   // ==================== Phase 1: User Dwell & Module Usage Analytics ====================

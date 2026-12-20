@@ -7,7 +7,13 @@ import type {
   ErrorIssueRecord,
   ErrorIssueStatus,
   ErrorIssueUpdateInput,
+  ErrorStackFrameSourceContext,
   EventSchemaEntry,
+  ProjectAlertChannel,
+  ProjectAlertEventRecord,
+  ProjectAlertRuleInput,
+  ProjectAlertRuleRecord,
+  ProjectAlertRuleType,
   ProjectConfig,
   ProjectEnvironment,
   ProjectInviteRecord,
@@ -15,6 +21,7 @@ import type {
   ProjectMemberRole,
   ProjectSemanticCatalog,
   ProjectVisibility,
+  ReleaseSourceMapRecord,
   ReplayMode,
   UserApiTokenRecord,
   UserRole,
@@ -22,6 +29,7 @@ import type {
 import type {
   ControlPlaneStore,
   CreateLoginStateInput,
+  CreateProjectAlertEventInput,
   CreateProjectInput,
   CreateProjectInviteInput,
   CreateSessionInput,
@@ -30,11 +38,13 @@ import type {
   ErrorIssueUpsertResult,
   RedeemInviteResult,
   SessionWithUser,
+  SymbolicatedFrameCacheEntry,
   UpdateProjectInput,
+  UpsertSourceMapInput,
   UpsertUserInput,
   UserApiTokenWithUser,
 } from '../interfaces.js';
-import { shouldFlipResolvedToRegressed } from '../stability-compute.js';
+import { pickBestSourceMapMatch, shouldFlipResolvedToRegressed } from '../stability-compute.js';
 import { DEFAULT_DEMO_API_KEY, DEFAULT_DEMO_PROJECT_ID } from './sqlite-store.js';
 import {
   DEFAULT_QUERY_BUCKETS_SEC,
@@ -312,6 +322,92 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     );
     await this.pool.query(
       `CREATE INDEX IF NOT EXISTS idx_error_issues_project_last_seen ON error_issues (project_id, last_seen_at DESC);`
+    );
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS release_sourcemaps (
+        id                 VARCHAR(64) PRIMARY KEY,
+        project_id         VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        release_version    VARCHAR(128) NOT NULL,
+        file_name          VARCHAR(256) NOT NULL,
+        url_path           VARCHAR(512) NOT NULL,
+        debug_id           VARCHAR(128) NOT NULL DEFAULT '',
+        object_key         VARCHAR(512) NOT NULL,
+        byte_size          INT NOT NULL DEFAULT 0,
+        sha256             VARCHAR(64) NOT NULL,
+        uploaded_by        VARCHAR(128) NOT NULL DEFAULT '',
+        created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (project_id, release_version, url_path)
+      );
+    `);
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_release_sourcemaps_proj_rel ON release_sourcemaps (project_id, release_version);`
+    );
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_release_sourcemaps_debug_id ON release_sourcemaps (project_id, debug_id) WHERE debug_id != '';`
+    );
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS symbolicated_frames_cache (
+        project_id         VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        release_version    VARCHAR(128) NOT NULL,
+        frame_hash         VARCHAR(64) NOT NULL,
+        orig_file          VARCHAR(512) NOT NULL,
+        orig_fn            VARCHAR(256) NOT NULL DEFAULT '',
+        orig_line          INT NOT NULL DEFAULT 0,
+        orig_col           INT NOT NULL DEFAULT 0,
+        context_json       TEXT NOT NULL DEFAULT '',
+        sourcemap_id       VARCHAR(64) NOT NULL DEFAULT '',
+        created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (project_id, release_version, frame_hash)
+      );
+    `);
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS project_alert_rules (
+        id                   VARCHAR(64) PRIMARY KEY,
+        project_id           VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name                 VARCHAR(128) NOT NULL,
+        rule_type            VARCHAR(32) NOT NULL CHECK (rule_type IN ('error_regression', 'error_spike', 'api_degradation', 'vitals_regression')),
+        enabled              BOOLEAN NOT NULL DEFAULT true,
+        channel              VARCHAR(16) NOT NULL DEFAULT 'feishu' CHECK (channel IN ('feishu', 'webhook')),
+        webhook_url          TEXT NOT NULL,
+        window_minutes       INT NOT NULL DEFAULT 5,
+        cooldown_minutes     INT NOT NULL DEFAULT 30,
+        threshold_count      INT NOT NULL DEFAULT 20,
+        threshold_rate_pct   DOUBLE PRECISION NOT NULL DEFAULT 5.0,
+        threshold_latency_ms INT NOT NULL DEFAULT 2500,
+        brand_filter         VARCHAR(128) NOT NULL DEFAULT '',
+        module_filter        VARCHAR(256) NOT NULL DEFAULT '',
+        api_route_filter     VARCHAR(256) NOT NULL DEFAULT '',
+        last_triggered_at    TIMESTAMPTZ,
+        created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+    `);
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_project_alert_rules_project ON project_alert_rules (project_id, enabled);`
+    );
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS project_alert_events (
+        id                 VARCHAR(64) PRIMARY KEY,
+        rule_id            VARCHAR(64) NOT NULL,
+        project_id         VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        rule_type          VARCHAR(32) NOT NULL,
+        severity           VARCHAR(16) NOT NULL DEFAULT 'warning',
+        title              VARCHAR(256) NOT NULL,
+        message            TEXT NOT NULL,
+        fingerprint        VARCHAR(128) NOT NULL DEFAULT '',
+        metric_value       VARCHAR(128) NOT NULL DEFAULT '',
+        threshold_value    VARCHAR(128) NOT NULL DEFAULT '',
+        delivered          BOOLEAN NOT NULL DEFAULT false,
+        delivery_error     TEXT NOT NULL DEFAULT '',
+        triggered_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+    `);
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_project_alert_events_project_time ON project_alert_events (project_id, triggered_at DESC);`
     );
 
     if (this.seedDemoProject) {
@@ -1211,6 +1307,376 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       if (res) updated++;
     }
     return updated;
+  }
+
+  // ==================== Route B2: Release SourceMaps & Symbolication Cache ====================
+
+  async upsertReleaseSourceMap(input: UpsertSourceMapInput): Promise<ReleaseSourceMapRecord> {
+    const id = input.id ?? `sm_${crypto.randomBytes(8).toString('hex')}`;
+    const res = await this.pool.query(
+      `INSERT INTO release_sourcemaps (
+         id, project_id, release_version, file_name, url_path, debug_id,
+         object_key, byte_size, sha256, uploaded_by, created_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+       ON CONFLICT (project_id, release_version, url_path) DO UPDATE SET
+         file_name = EXCLUDED.file_name,
+         debug_id = EXCLUDED.debug_id,
+         object_key = EXCLUDED.object_key,
+         byte_size = EXCLUDED.byte_size,
+         sha256 = EXCLUDED.sha256,
+         uploaded_by = EXCLUDED.uploaded_by,
+         created_at = now()
+       RETURNING *`,
+      [
+        id,
+        input.project_id,
+        input.release_version.slice(0, 128),
+        input.file_name.slice(0, 256),
+        input.url_path.slice(0, 512),
+        (input.debug_id ?? '').slice(0, 128),
+        input.object_key.slice(0, 512),
+        Math.max(0, Math.floor(input.byte_size)),
+        input.sha256.slice(0, 64),
+        input.uploaded_by.slice(0, 128),
+      ]
+    );
+    // Invalidate cached frames for this release since a map was uploaded/replaced
+    await this.pool.query(
+      `DELETE FROM symbolicated_frames_cache WHERE project_id = $1 AND release_version = $2`,
+      [input.project_id, input.release_version.slice(0, 128)]
+    );
+    return this.mapSourceMap(res.rows[0]);
+  }
+
+  async listReleaseSourceMaps(
+    projectId: string,
+    releaseVersion?: string
+  ): Promise<ReleaseSourceMapRecord[]> {
+    const res = releaseVersion
+      ? await this.pool.query(
+          `SELECT * FROM release_sourcemaps WHERE project_id = $1 AND release_version = $2 ORDER BY created_at DESC`,
+          [projectId, releaseVersion]
+        )
+      : await this.pool.query(
+          `SELECT * FROM release_sourcemaps WHERE project_id = $1 ORDER BY created_at DESC LIMIT 1000`,
+          [projectId]
+        );
+    return res.rows.map((r) => this.mapSourceMap(r));
+  }
+
+  async findSourceMapForFrame(
+    projectId: string,
+    releaseVersion: string,
+    urlPathOrFile: string,
+    debugId?: string
+  ): Promise<ReleaseSourceMapRecord | null> {
+    if (debugId && debugId.trim()) {
+      const byDebug = await this.pool.query(
+        `SELECT * FROM release_sourcemaps WHERE project_id = $1 AND debug_id = $2 ORDER BY created_at DESC LIMIT 1`,
+        [projectId, debugId.trim()]
+      );
+      if (byDebug.rows[0]) return this.mapSourceMap(byDebug.rows[0]);
+    }
+    if (!releaseVersion || !releaseVersion.trim()) return null;
+    const candidates = await this.listReleaseSourceMaps(projectId, releaseVersion.trim());
+    return pickBestSourceMapMatch(candidates, urlPathOrFile);
+  }
+
+  async deleteReleaseSourceMaps(
+    projectId: string,
+    releaseVersion: string
+  ): Promise<{ deletedCount: number; deletedObjectKeys: string[] }> {
+    const existing = await this.listReleaseSourceMaps(projectId, releaseVersion);
+    if (existing.length === 0) return { deletedCount: 0, deletedObjectKeys: [] };
+    await this.pool.query(
+      `DELETE FROM release_sourcemaps WHERE project_id = $1 AND release_version = $2`,
+      [projectId, releaseVersion]
+    );
+    await this.pool.query(
+      `DELETE FROM symbolicated_frames_cache WHERE project_id = $1 AND release_version = $2`,
+      [projectId, releaseVersion]
+    );
+    return {
+      deletedCount: existing.length,
+      deletedObjectKeys: existing.map((m) => m.object_key),
+    };
+  }
+
+  async getSymbolicatedFramesCache(
+    projectId: string,
+    releaseVersion: string,
+    frameHashes: string[]
+  ): Promise<Map<string, SymbolicatedFrameCacheEntry>> {
+    const map = new Map<string, SymbolicatedFrameCacheEntry>();
+    if (frameHashes.length === 0) return map;
+    const res = await this.pool.query(
+      `SELECT * FROM symbolicated_frames_cache
+       WHERE project_id = $1 AND release_version = $2 AND frame_hash = ANY($3::text[])`,
+      [projectId, releaseVersion, frameHashes]
+    );
+    for (const r of res.rows) {
+      let source_context: ErrorStackFrameSourceContext | undefined;
+      if (r.context_json) {
+        try {
+          source_context = JSON.parse(String(r.context_json)) as ErrorStackFrameSourceContext;
+        } catch {
+          source_context = undefined;
+        }
+      }
+      map.set(String(r.frame_hash), {
+        project_id: String(r.project_id),
+        release_version: String(r.release_version),
+        frame_hash: String(r.frame_hash),
+        orig_file: String(r.orig_file),
+        orig_fn: String(r.orig_fn ?? ''),
+        orig_line: Number(r.orig_line ?? 0),
+        orig_col: Number(r.orig_col ?? 0),
+        source_context,
+        sourcemap_id: String(r.sourcemap_id ?? ''),
+      });
+    }
+    return map;
+  }
+
+  async upsertSymbolicatedFramesCache(entries: SymbolicatedFrameCacheEntry[]): Promise<void> {
+    if (entries.length === 0) return;
+    for (const e of entries) {
+      await this.pool.query(
+        `INSERT INTO symbolicated_frames_cache (
+           project_id, release_version, frame_hash, orig_file, orig_fn,
+           orig_line, orig_col, context_json, sourcemap_id, created_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+         ON CONFLICT (project_id, release_version, frame_hash) DO UPDATE SET
+           orig_file = EXCLUDED.orig_file,
+           orig_fn = EXCLUDED.orig_fn,
+           orig_line = EXCLUDED.orig_line,
+           orig_col = EXCLUDED.orig_col,
+           context_json = EXCLUDED.context_json,
+           sourcemap_id = EXCLUDED.sourcemap_id,
+           created_at = now()`,
+        [
+          e.project_id,
+          e.release_version,
+          e.frame_hash,
+          e.orig_file.slice(0, 512),
+          e.orig_fn.slice(0, 256),
+          e.orig_line,
+          e.orig_col,
+          e.source_context ? JSON.stringify(e.source_context) : '',
+          e.sourcemap_id.slice(0, 64),
+        ]
+      );
+    }
+  }
+
+  // ==================== Route B2: Project Alert Rules & Delivery Audit ====================
+
+  async listProjectAlertRules(projectId: string): Promise<ProjectAlertRuleRecord[]> {
+    const res = await this.pool.query(
+      `SELECT * FROM project_alert_rules WHERE project_id = $1 ORDER BY created_at DESC`,
+      [projectId]
+    );
+    return res.rows.map((r) => this.mapAlertRule(r));
+  }
+
+  async getProjectAlertRule(
+    projectId: string,
+    ruleId: string
+  ): Promise<ProjectAlertRuleRecord | null> {
+    const res = await this.pool.query(
+      `SELECT * FROM project_alert_rules WHERE project_id = $1 AND id = $2 LIMIT 1`,
+      [projectId, ruleId]
+    );
+    return res.rows[0] ? this.mapAlertRule(res.rows[0]) : null;
+  }
+
+  async createProjectAlertRule(
+    projectId: string,
+    input: ProjectAlertRuleInput
+  ): Promise<ProjectAlertRuleRecord> {
+    const id = `alr_${crypto.randomBytes(8).toString('hex')}`;
+    const res = await this.pool.query(
+      `INSERT INTO project_alert_rules (
+         id, project_id, name, rule_type, enabled, channel, webhook_url,
+         window_minutes, cooldown_minutes, threshold_count, threshold_rate_pct, threshold_latency_ms,
+         brand_filter, module_filter, api_route_filter, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, now(), now())
+       RETURNING *`,
+      [
+        id,
+        projectId,
+        input.name.slice(0, 128),
+        input.rule_type,
+        input.enabled !== false,
+        input.channel ?? 'feishu',
+        input.webhook_url.slice(0, 1024),
+        input.window_minutes ?? 5,
+        input.cooldown_minutes ?? 30,
+        input.threshold_count ?? 20,
+        input.threshold_rate_pct ?? 5,
+        input.threshold_latency_ms ?? 2500,
+        (input.brand_filter ?? '').slice(0, 64),
+        (input.module_filter ?? '').slice(0, 128),
+        (input.api_route_filter ?? '').slice(0, 256),
+      ]
+    );
+    return this.mapAlertRule(res.rows[0]);
+  }
+
+  async updateProjectAlertRule(
+    projectId: string,
+    ruleId: string,
+    patch: Partial<ProjectAlertRuleInput>
+  ): Promise<ProjectAlertRuleRecord | null> {
+    const existing = await this.getProjectAlertRule(projectId, ruleId);
+    if (!existing) return null;
+    const res = await this.pool.query(
+      `UPDATE project_alert_rules
+       SET name = $3, rule_type = $4, enabled = $5, channel = $6, webhook_url = $7,
+           window_minutes = $8, cooldown_minutes = $9, threshold_count = $10,
+           threshold_rate_pct = $11, threshold_latency_ms = $12,
+           brand_filter = $13, module_filter = $14, api_route_filter = $15,
+           updated_at = now()
+       WHERE project_id = $1 AND id = $2
+       RETURNING *`,
+      [
+        projectId,
+        ruleId,
+        (patch.name ?? existing.name).slice(0, 128),
+        patch.rule_type ?? existing.rule_type,
+        patch.enabled !== undefined ? patch.enabled : existing.enabled,
+        patch.channel ?? existing.channel,
+        (patch.webhook_url ?? existing.webhook_url).slice(0, 1024),
+        patch.window_minutes ?? existing.window_minutes,
+        patch.cooldown_minutes ?? existing.cooldown_minutes,
+        patch.threshold_count ?? existing.threshold_count,
+        patch.threshold_rate_pct ?? existing.threshold_rate_pct,
+        patch.threshold_latency_ms ?? existing.threshold_latency_ms,
+        (patch.brand_filter ?? existing.brand_filter).slice(0, 64),
+        (patch.module_filter ?? existing.module_filter).slice(0, 128),
+        (patch.api_route_filter ?? existing.api_route_filter).slice(0, 256),
+      ]
+    );
+    return res.rows[0] ? this.mapAlertRule(res.rows[0]) : null;
+  }
+
+  async deleteProjectAlertRule(projectId: string, ruleId: string): Promise<boolean> {
+    const res = await this.pool.query(
+      `DELETE FROM project_alert_rules WHERE project_id = $1 AND id = $2`,
+      [projectId, ruleId]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async markProjectAlertRuleTriggered(
+    projectId: string,
+    ruleId: string,
+    triggeredAtIso: string
+  ): Promise<void> {
+    await this.pool.query(
+      `UPDATE project_alert_rules SET last_triggered_at = $3::timestamptz, updated_at = now()
+       WHERE project_id = $1 AND id = $2`,
+      [projectId, ruleId, triggeredAtIso]
+    );
+  }
+
+  async recordProjectAlertEvent(
+    input: CreateProjectAlertEventInput
+  ): Promise<ProjectAlertEventRecord> {
+    const id = input.id ?? `ale_${crypto.randomBytes(8).toString('hex')}`;
+    const res = await this.pool.query(
+      `INSERT INTO project_alert_events (
+         id, rule_id, project_id, rule_type, severity, title, message,
+         fingerprint, metric_value, threshold_value, delivered, delivery_error, triggered_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, COALESCE($13::timestamptz, now()))
+       RETURNING *`,
+      [
+        id,
+        input.rule_id,
+        input.project_id,
+        input.rule_type,
+        input.severity,
+        input.title.slice(0, 256),
+        input.message.slice(0, 4000),
+        input.fingerprint.slice(0, 128),
+        input.metric_value.slice(0, 128),
+        input.threshold_value.slice(0, 128),
+        input.delivered,
+        (input.delivery_error ?? '').slice(0, 1024),
+        input.triggered_at ?? null,
+      ]
+    );
+    return this.mapAlertEvent(res.rows[0]);
+  }
+
+  async listProjectAlertEvents(
+    projectId: string,
+    limit = 30
+  ): Promise<ProjectAlertEventRecord[]> {
+    const res = await this.pool.query(
+      `SELECT * FROM project_alert_events WHERE project_id = $1 ORDER BY triggered_at DESC LIMIT $2`,
+      [projectId, Math.max(1, Math.min(200, limit))]
+    );
+    return res.rows.map((r) => this.mapAlertEvent(r));
+  }
+
+  private mapSourceMap(row: Record<string, unknown>): ReleaseSourceMapRecord {
+    return {
+      id: String(row.id),
+      project_id: String(row.project_id),
+      release_version: String(row.release_version),
+      file_name: String(row.file_name),
+      url_path: String(row.url_path),
+      debug_id: String(row.debug_id ?? ''),
+      object_key: String(row.object_key),
+      byte_size: Number(row.byte_size ?? 0),
+      sha256: String(row.sha256),
+      uploaded_by: String(row.uploaded_by ?? ''),
+      created_at: new Date(String(row.created_at)).toISOString(),
+    };
+  }
+
+  private mapAlertRule(row: Record<string, unknown>): ProjectAlertRuleRecord {
+    return {
+      id: String(row.id),
+      project_id: String(row.project_id),
+      name: String(row.name),
+      rule_type: String(row.rule_type) as ProjectAlertRuleType,
+      enabled: Boolean(row.enabled),
+      channel: String(row.channel || 'feishu') as ProjectAlertChannel,
+      webhook_url: String(row.webhook_url),
+      window_minutes: Number(row.window_minutes ?? 5),
+      cooldown_minutes: Number(row.cooldown_minutes ?? 30),
+      threshold_count: Number(row.threshold_count ?? 20),
+      threshold_rate_pct: Number(row.threshold_rate_pct ?? 5),
+      threshold_latency_ms: Number(row.threshold_latency_ms ?? 2500),
+      brand_filter: String(row.brand_filter ?? ''),
+      module_filter: String(row.module_filter ?? ''),
+      api_route_filter: String(row.api_route_filter ?? ''),
+      last_triggered_at: row.last_triggered_at
+        ? new Date(String(row.last_triggered_at)).toISOString()
+        : null,
+      created_at: new Date(String(row.created_at)).toISOString(),
+      updated_at: new Date(String(row.updated_at)).toISOString(),
+    };
+  }
+
+  private mapAlertEvent(row: Record<string, unknown>): ProjectAlertEventRecord {
+    return {
+      id: String(row.id),
+      rule_id: String(row.rule_id),
+      project_id: String(row.project_id),
+      rule_type: String(row.rule_type) as ProjectAlertRuleType,
+      severity: String(row.severity || 'warning') as 'warning' | 'critical',
+      title: String(row.title),
+      message: String(row.message),
+      fingerprint: String(row.fingerprint ?? ''),
+      metric_value: String(row.metric_value ?? ''),
+      threshold_value: String(row.threshold_value ?? ''),
+      delivered: Boolean(row.delivered),
+      delivery_error: String(row.delivery_error ?? ''),
+      triggered_at: new Date(String(row.triggered_at)).toISOString(),
+    };
   }
 
   private mapErrorIssue(row: Record<string, unknown>): ErrorIssueRecord {

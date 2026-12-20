@@ -420,6 +420,107 @@ describe.skipIf(!TEST_CLICKHOUSE_URL)('ClickHouse AnalyticsStore real integratio
     expect(apiDetail.samples).toHaveLength(1);
     expect(apiDetail.samples[0].trace_id).toBe('tr_ch_502');
 
+    // Route B2 (PostgreSQL SourceMaps & Alert Rules) + Route B3 (ClickHouse vitals_hourly_agg MV, route_perf, frustrations)
+    const smRec = await pgStore.upsertReleaseSourceMap({
+      project_id: projectId,
+      release_version: '2.0.0',
+      file_name: 'app.js.map',
+      url_path: '/assets/app.js',
+      debug_id: 'ch-pg-debug-id-1',
+      object_key: `sourcemaps/${projectId}/2.0.0/sha1.map.gz`,
+      byte_size: 1024,
+      sha256: 'sha1',
+      uploaded_by: 'ci',
+    });
+    expect(smRec.debug_id).toBe('ch-pg-debug-id-1');
+    const foundSm = await pgStore.findSourceMapForFrame(
+      projectId,
+      '2.0.0',
+      'https://cdn.example.com/assets/app.js',
+      'ch-pg-debug-id-1'
+    );
+    expect(foundSm?.id).toBe(smRec.id);
+
+    const alertRule = await pgStore.createProjectAlertRule(projectId, {
+      name: 'PG Integration Rule',
+      rule_type: 'error_spike',
+      channel: 'webhook',
+      webhook_url: 'https://hooks.example.com/notify',
+      threshold_count: 5,
+    });
+    expect((await pgStore.listProjectAlertRules(projectId)).some((r) => r.id === alertRule.id)).toBe(
+      true
+    );
+
+    await chStore.insertEvents([
+      makeEvent({
+        project_id: projectId,
+        session_id: 'sess_b3_1',
+        anonymous_id: 'anon_b3_1',
+        event_type: '$vital',
+        event_name: '$web_vital',
+        url_path: '/pricing',
+        release_version: '2.0.0',
+        device_type: 'desktop',
+        event_time_ms: baseTs + 40_000,
+        client_ts: baseTs + 40_000,
+        props_str: { metric: 'LCP', rating: 'needs-improvement', brand: 'novita', runtime_mode: 'wujie', module_key: '/pricing' },
+        props_num: { value: 2900 },
+      }),
+      makeEvent({
+        project_id: projectId,
+        session_id: 'sess_b3_1',
+        anonymous_id: 'anon_b3_1',
+        event_type: '$vital',
+        event_name: '$route_perf',
+        url_path: '/checkout',
+        release_version: '2.0.0',
+        event_time_ms: baseTs + 41_000,
+        client_ts: baseTs + 41_000,
+        props_str: { from_module_key: '/pricing', module_key: '/checkout', transition_type: 'wujie_subapp', brand: 'novita' },
+        props_num: { route_change_ms: 350, api_settle_ms: 720, long_task_count: 1, total_blocking_ms: 95 },
+      }),
+      makeEvent({
+        project_id: projectId,
+        session_id: 'sess_b3_1',
+        anonymous_id: 'anon_b3_1',
+        event_type: '$frustration',
+        event_name: '$rage_click',
+        url_path: '/checkout',
+        release_version: '2.0.0',
+        event_time_ms: baseTs + 42_000,
+        client_ts: baseTs + 42_000,
+        props_str: { target_selector: 'button#submit', target_tag: 'button', module_key: '/checkout', brand: 'novita' },
+        props_num: { click_count: 3, window_ms: 500 },
+      }),
+    ]);
+
+    const chVitals = await chStore.getWebVitalsSummary({
+      projectId,
+      fromTsMs: baseTs - 60_000,
+      toTsMs: Date.now() + 60_000,
+    });
+    const chLcp = chVitals.metrics.find((m) => m.metric === 'LCP');
+    expect(chLcp?.sample_count).toBe(1);
+    expect(chLcp?.p75).toBeGreaterThanOrEqual(2800);
+
+    const chRoutes = await chStore.getRoutePerfSummary({
+      projectId,
+      fromTsMs: baseTs - 60_000,
+      toTsMs: Date.now() + 60_000,
+    });
+    expect(chRoutes.routes.some((r) => r.module_key === '/checkout' && r.transition_type === 'wujie_subapp')).toBe(
+      true
+    );
+
+    const chFrust = await chStore.getFrustrationSummary({
+      projectId,
+      fromTsMs: baseTs - 60_000,
+      toTsMs: Date.now() + 60_000,
+    });
+    expect(chFrust.total_rage_clicks).toBe(1);
+    expect(chFrust.hotspots[0].target_selector).toBe('button#submit');
+
     await expect(
       chStore.runReadonlySql(
         projectId,

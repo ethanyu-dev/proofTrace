@@ -1,4 +1,5 @@
 import {
+  rateWebVital,
   truncateString,
   type ErrorIssueListResult,
   type ErrorIssueRecord,
@@ -6,7 +7,9 @@ import {
   type ErrorIssueSummary,
   type ErrorStackFrame,
   type NormalizedEvent,
+  type ReleaseSourceMapRecord,
   type StabilityBreakdownItem,
+  type WebVitalMetricName,
 } from '@prooftrace/protocol';
 import type {
   ErrorIssueAggregateRow,
@@ -300,3 +303,85 @@ export function mergeErrorIssuesList(
     has_more: offset + sliced.length < filtered.length,
   };
 }
+
+export const ALL_WEB_VITAL_METRICS: readonly WebVitalMetricName[] = [
+  'LCP',
+  'INP',
+  'CLS',
+  'FCP',
+  'TTFB',
+] as const;
+
+export function roundVitalMetricValue(metric: WebVitalMetricName, raw: number): number {
+  if (!Number.isFinite(raw)) return 0;
+  return metric === 'CLS' ? Number(raw.toFixed(3)) : Math.round(raw);
+}
+
+export function computeFloatPercentile(values: number[], p: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+  if (sorted.length === 0) return 0;
+  if (p <= 0) return sorted[0];
+  if (p >= 100) return sorted[sorted.length - 1];
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return sorted[idx];
+}
+
+export function pickBestSourceMapMatch(
+  candidates: ReleaseSourceMapRecord[],
+  rawUrlOrFile: string
+): ReleaseSourceMapRecord | null {
+  if (candidates.length === 0) return null;
+  let cleaned = (rawUrlOrFile || '').trim();
+  try {
+    if (/^https?:\/\//i.test(cleaned)) {
+      cleaned = new URL(cleaned).pathname || cleaned;
+    } else {
+      cleaned = cleaned.split('#')[0].split('?')[0];
+    }
+  } catch {
+    cleaned = cleaned.split('#')[0].split('?')[0];
+  }
+  cleaned = cleaned.replace(/\\/g, '/');
+  if (!cleaned.startsWith('/')) cleaned = `/${cleaned}`;
+  const baseName = cleaned.split('/').pop() || '';
+
+  // 1. Exact url_path match
+  const exact = candidates.find((c) => c.url_path === cleaned);
+  if (exact) return exact;
+  // 2. Suffix path match (handles CDN/sub-app path prefixes like /sub-app/assets/index.js vs /assets/index.js)
+  const suffix = candidates.find(
+    (c) => cleaned.endsWith(c.url_path) || c.url_path.endsWith(cleaned)
+  );
+  if (suffix) return suffix;
+  // 3. Basename match (handles dist root differences)
+  if (baseName) {
+    const byBase = candidates.find(
+      (c) => c.file_name === baseName || c.file_name === `${baseName}.map` || c.url_path.endsWith(`/${baseName}`)
+    );
+    if (byBase) return byBase;
+  }
+  return null;
+}
+
+export function parseDebugIdsJson(raw: string | undefined): Record<string, string> | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const out: Record<string, string> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && k && v) {
+        out[k] = v;
+        count++;
+        if (count >= 64) break;
+      }
+    }
+    return count > 0 ? out : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export { rateWebVital };

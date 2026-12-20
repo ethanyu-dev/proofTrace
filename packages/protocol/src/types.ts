@@ -6,7 +6,9 @@ export type EventType =
   | 'custom'
   | '$error'
   | '$network'
-  | '$identify';
+  | '$identify'
+  | '$vital'
+  | '$frustration';
 
 export type ReplayMode = 'off' | 'sample' | 'on_error' | 'always';
 
@@ -626,12 +628,26 @@ export type ErrorIssueStatus = 'open' | 'resolved' | 'ignored' | 'regressed';
 export type ErrorIssueLevel = 'fatal' | 'error' | 'warning';
 export type ErrorIssueSortBy = 'last_seen' | 'occurrences' | 'affected_actors' | 'first_seen';
 
+export interface ErrorStackFrameSourceContext {
+  pre: string[];
+  line: string;
+  post: string[];
+}
+
 export interface ErrorStackFrame {
   file: string;
   fn: string;
   line: number;
   col: number;
   in_app: boolean;
+  /** True when mapped to original source via an uploaded SourceMap */
+  symbolicated?: boolean;
+  orig_file?: string;
+  orig_fn?: string;
+  orig_line?: number;
+  orig_col?: number;
+  debug_id?: string;
+  source_context?: ErrorStackFrameSourceContext;
 }
 
 export interface ErrorIssueRecord {
@@ -709,6 +725,7 @@ export interface ErrorIssueSampleEvent {
   component_stack: string;
   handled: boolean;
   frames: ErrorStackFrame[];
+  debug_ids?: Record<string, string>;
   breadcrumbs: Array<{
     ts: number;
     category: string;
@@ -839,4 +856,192 @@ export interface ApiHealthDetailResult {
     release_version: StabilityBreakdownItem[];
   };
   samples: ApiHealthSample[];
+}
+
+// ==================== Route B2: SourceMaps & Project Alert Rules ====================
+
+export interface ReleaseSourceMapRecord {
+  id: string;
+  project_id: string;
+  release_version: string;
+  file_name: string;
+  url_path: string;
+  debug_id: string;
+  object_key: string;
+  byte_size: number;
+  sha256: string;
+  uploaded_by: string;
+  created_at: string;
+}
+
+export interface ReleaseSourceMapSummary {
+  release_version: string;
+  file_count: number;
+  total_bytes: number;
+  latest_uploaded_at: string;
+  files: ReleaseSourceMapRecord[];
+}
+
+export type ProjectAlertRuleType =
+  | 'error_regression'
+  | 'error_spike'
+  | 'api_degradation'
+  | 'vitals_regression';
+
+export type ProjectAlertChannel = 'feishu' | 'webhook';
+
+export interface ProjectAlertRuleRecord {
+  id: string;
+  project_id: string;
+  name: string;
+  rule_type: ProjectAlertRuleType;
+  enabled: boolean;
+  channel: ProjectAlertChannel;
+  webhook_url: string;
+  window_minutes: number;
+  cooldown_minutes: number;
+  threshold_count: number;
+  threshold_rate_pct: number;
+  threshold_latency_ms: number;
+  brand_filter: string;
+  module_filter: string;
+  api_route_filter: string;
+  last_triggered_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectAlertRuleInput {
+  name: string;
+  rule_type: ProjectAlertRuleType;
+  enabled?: boolean;
+  channel?: ProjectAlertChannel;
+  webhook_url: string;
+  window_minutes?: number;
+  cooldown_minutes?: number;
+  threshold_count?: number;
+  threshold_rate_pct?: number;
+  threshold_latency_ms?: number;
+  brand_filter?: string;
+  module_filter?: string;
+  api_route_filter?: string;
+}
+
+export interface ProjectAlertEventRecord {
+  id: string;
+  rule_id: string;
+  project_id: string;
+  rule_type: ProjectAlertRuleType;
+  severity: 'warning' | 'critical';
+  title: string;
+  message: string;
+  fingerprint: string;
+  metric_value: string;
+  threshold_value: string;
+  delivered: boolean;
+  delivery_error: string;
+  triggered_at: string;
+}
+
+export interface ProjectAlertEvaluationOutcome {
+  evaluated_rules: number;
+  triggered_events: ProjectAlertEventRecord[];
+}
+
+// ==================== Route B3: RUM Web Vitals, Soft-Nav & Frustration ====================
+
+export type WebVitalMetricName = 'LCP' | 'INP' | 'CLS' | 'FCP' | 'TTFB';
+export type WebVitalRating = 'good' | 'needs-improvement' | 'poor';
+
+export interface WebVitalMetricSummary {
+  metric: WebVitalMetricName;
+  sample_count: number;
+  p50: number;
+  p75: number;
+  p90: number;
+  p95: number;
+  good_pct: number;
+  ni_pct: number;
+  poor_pct: number;
+  rating: WebVitalRating;
+}
+
+export interface WebVitalsBreakdownRow {
+  key: string;
+  sample_count: number;
+  lcp_p75: number;
+  inp_p75: number;
+  cls_p75: number;
+  ttfb_p75: number;
+  fcp_p75: number;
+  poor_pct: number;
+}
+
+export interface WebVitalsSummaryResult {
+  project_id: string;
+  from_ts_ms: number;
+  to_ts_ms: number;
+  metrics: WebVitalMetricSummary[];
+  by_module: WebVitalsBreakdownRow[];
+  by_release: WebVitalsBreakdownRow[];
+  by_brand: WebVitalsBreakdownRow[];
+  by_device: WebVitalsBreakdownRow[];
+}
+
+export interface RoutePerfRow {
+  module_key: string;
+  from_module_key: string;
+  transition_type: string;
+  sample_count: number;
+  route_change_p50_ms: number;
+  route_change_p75_ms: number;
+  route_change_p95_ms: number;
+  api_settle_p75_ms: number;
+  avg_long_tasks: number;
+  total_blocking_p75_ms: number;
+  top_brands: string[];
+}
+
+export interface LongTaskScriptRow {
+  script_url: string;
+  count: number;
+  p95_ms: number;
+  total_blocking_ms: number;
+}
+
+export interface RoutePerfSummaryResult {
+  project_id: string;
+  from_ts_ms: number;
+  to_ts_ms: number;
+  routes: RoutePerfRow[];
+  long_tasks_total: number;
+  long_task_scripts: LongTaskScriptRow[];
+}
+
+export interface FrustrationHotspotRow {
+  event_name: '$rage_click' | '$dead_click';
+  target_selector: string;
+  target_tag: string;
+  module_key: string;
+  count: number;
+  affected_actors: number;
+  affected_sessions: number;
+  top_brands: string[];
+  top_runtime_modes: string[];
+  sample_session_id: string;
+  sample_tab_id: string;
+  sample_event_id: string;
+  sample_seek_replay_offset_ms: number;
+  sample_has_replay: boolean;
+  last_seen_at: string;
+}
+
+export interface FrustrationSummaryResult {
+  project_id: string;
+  from_ts_ms: number;
+  to_ts_ms: number;
+  total_rage_clicks: number;
+  total_dead_clicks: number;
+  affected_sessions: number;
+  hotspots: FrustrationHotspotRow[];
 }

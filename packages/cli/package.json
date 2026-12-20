@@ -1,0 +1,53 @@
+{
+  "name": "@prooftrace/cli",
+  "version": "0.3.2",
+  "description": "ProofTrace CLI and Vite build plugin for secure SourceMap upload and debugId injection.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ethanyu-dev/proofTrace.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/ethanyu-dev/proofTrace#readme",
+  "bugs": {
+    "url": "https://github.com/ethanyu-dev/proofTrace/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "prooftrace",
+    "cli",
+    "sourcemaps",
+    "vite",
+    "observability"
+  ],
+  "bin": {
+    "prooftrace": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./vite": {
+      "types": "./dist/vite.d.ts",
+      "import": "./dist/vite.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup src/index.ts src/cli.ts src/vite.ts --format esm --clean && tsc --emitDeclarationOnly",
+    "typecheck": "tsc --noEmit"
+  }
+}

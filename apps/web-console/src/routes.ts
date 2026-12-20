@@ -12,7 +12,7 @@ export type ProjectTabKey =
 export type WorkspaceTabKey = 'projects' | 'tokens' | 'guide';
 export type TabKey = ProjectTabKey | WorkspaceTabKey | 'login';
 export type BehaviorMode = 'funnel' | 'user';
-export type StabilityMode = 'issues' | 'api';
+export type StabilityMode = 'issues' | 'api' | 'vitals';
 
 export const ROUTES = {
   login: '/login',
@@ -26,6 +26,7 @@ export const ROUTES = {
   projectStabilityIssues: '/projects/:projectId/stability/issues',
   projectStabilityIssueDetail: '/projects/:projectId/stability/issues/:fingerprint',
   projectStabilityApi: '/projects/:projectId/stability/api',
+  projectStabilityVitals: '/projects/:projectId/stability/vitals',
   projectSessions: '/projects/:projectId/sessions',
   projectSessionDetail: '/projects/:projectId/sessions/:sessionId',
   projectBehavior: '/projects/:projectId/behavior',
@@ -176,6 +177,10 @@ export function buildProjectStabilityApiPath(
   if (opts?.route) sp.set('route', opts.route);
   const qs = sp.toString();
   return qs ? `${base}?${qs}` : base;
+}
+
+export function buildProjectStabilityVitalsPath(projectId: string): string {
+  return `${buildProjectBasePath(projectId)}/stability/vitals`;
 }
 
 export function buildProjectSessionsPath(
@@ -338,6 +343,11 @@ export const STABILITY_ROUTE_TABS: readonly StabilityRouteTab[] = [
     label: 'API 健康',
     buildPath: (pid) => buildProjectStabilityApiPath(pid),
   },
+  {
+    mode: 'vitals',
+    label: '性能与体验',
+    buildPath: buildProjectStabilityVitalsPath,
+  },
 ];
 
 export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
@@ -418,6 +428,17 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
           tab: 'stability',
           behaviorMode: null,
           stabilityMode: 'api',
+          issueFingerprint: null,
+          sessionId: null,
+        };
+      }
+      if (sub === 'vitals') {
+        return {
+          scope: 'project',
+          projectId,
+          tab: 'stability',
+          behaviorMode: null,
+          stabilityMode: 'vitals',
           issueFingerprint: null,
           sessionId: null,
         };
@@ -526,9 +547,9 @@ export function buildSwitchProjectPath(currentPathname: string, targetProjectId:
     case 'analytics':
       return buildProjectAnalyticsPath(targetProjectId);
     case 'stability':
-      return parsed.stabilityMode === 'api'
-        ? buildProjectStabilityApiPath(targetProjectId)
-        : buildProjectStabilityIssuesPath(targetProjectId);
+      if (parsed.stabilityMode === 'api') return buildProjectStabilityApiPath(targetProjectId);
+      if (parsed.stabilityMode === 'vitals') return buildProjectStabilityVitalsPath(targetProjectId);
+      return buildProjectStabilityIssuesPath(targetProjectId);
     case 'sessions':
       return buildProjectSessionsPath(targetProjectId);
     case 'behavior':
@@ -600,9 +621,11 @@ export function getPageTitleForPathname(pathname: string, projectName?: string):
     sectionTitle =
       parsed.stabilityMode === 'api'
         ? 'API 健康'
-        : parsed.issueFingerprint
-          ? '错误详情'
-          : '错误追踪';
+        : parsed.stabilityMode === 'vitals'
+          ? '性能与体验'
+          : parsed.issueFingerprint
+            ? '错误详情'
+            : '错误追踪';
   } else if (parsed.tab === 'behavior') {
     sectionTitle = parsed.behaviorMode === 'user' ? '用户旅程' : '转化漏斗';
   } else {
