@@ -176,6 +176,69 @@ describe.skipIf(!TEST_DATABASE_URL)('PostgreSQL ControlPlaneStore real integrati
     const metaPg = await pgStore.getErrorIssueMeta(project.id, 'err_pg_test_1');
     expect(metaPg?.status).toBe('regressed');
 
+    // Route B2: PostgreSQL SourceMaps, symbolication cache, and project alert rules/events
+    const smRec = await pgStore.upsertReleaseSourceMap({
+      project_id: project.id,
+      release_version: '2.0.0',
+      file_name: 'app.js.map',
+      url_path: '/assets/app.js',
+      debug_id: 'ch-pg-debug-id-1',
+      object_key: `sourcemaps/${project.id}/2.0.0/sha1.map.gz`,
+      byte_size: 1024,
+      sha256: 'sha1',
+      uploaded_by: 'ci',
+    });
+    expect(smRec.debug_id).toBe('ch-pg-debug-id-1');
+    const foundSm = await pgStore.findSourceMapForFrame(
+      project.id,
+      '2.0.0',
+      'https://cdn.example.com/assets/app.js',
+      'ch-pg-debug-id-1'
+    );
+    expect(foundSm?.id).toBe(smRec.id);
+
+    await pgStore.upsertSymbolicatedFramesCache([
+      {
+        project_id: project.id,
+        release_version: '2.0.0',
+        frame_hash: 'fh_pg_test_1',
+        orig_file: 'src/App.tsx',
+        orig_fn: 'renderApp',
+        orig_line: 42,
+        orig_col: 7,
+        source_context: { pre: ['const a = 1;'], line: 'return a.toFixed();', post: ['}'] },
+        sourcemap_id: smRec.id,
+      },
+    ]);
+    const cachedFrames = await pgStore.getSymbolicatedFramesCache(project.id, '2.0.0', ['fh_pg_test_1']);
+    expect(cachedFrames.get('fh_pg_test_1')?.orig_file).toBe('src/App.tsx');
+
+    const alertRule = await pgStore.createProjectAlertRule(project.id, {
+      name: 'PG Integration Rule',
+      rule_type: 'error_spike',
+      channel: 'webhook',
+      webhook_url: 'https://hooks.example.com/notify',
+      threshold_count: 5,
+    });
+    expect((await pgStore.listProjectAlertRules(project.id)).some((r) => r.id === alertRule.id)).toBe(
+      true
+    );
+    const alertEv = await pgStore.recordProjectAlertEvent({
+      rule_id: alertRule.id,
+      project_id: project.id,
+      rule_type: 'error_spike',
+      severity: 'warning',
+      title: 'Test alert',
+      message: 'Triggered in PG integration',
+      fingerprint: 'err_pg_test_1',
+      metric_value: '10',
+      threshold_value: '5',
+      delivered: true,
+    });
+    expect((await pgStore.listProjectAlertEvents(project.id)).some((e) => e.id === alertEv.id)).toBe(
+      true
+    );
+
     const deleted = await pgStore.deleteProject(project.id);
     expect(deleted).toBe(true);
   });
@@ -420,38 +483,7 @@ describe.skipIf(!TEST_CLICKHOUSE_URL)('ClickHouse AnalyticsStore real integratio
     expect(apiDetail.samples).toHaveLength(1);
     expect(apiDetail.samples[0].trace_id).toBe('tr_ch_502');
 
-    // Route B2 (PostgreSQL SourceMaps & Alert Rules) + Route B3 (ClickHouse vitals_hourly_agg MV, route_perf, frustrations)
-    const smRec = await pgStore.upsertReleaseSourceMap({
-      project_id: projectId,
-      release_version: '2.0.0',
-      file_name: 'app.js.map',
-      url_path: '/assets/app.js',
-      debug_id: 'ch-pg-debug-id-1',
-      object_key: `sourcemaps/${projectId}/2.0.0/sha1.map.gz`,
-      byte_size: 1024,
-      sha256: 'sha1',
-      uploaded_by: 'ci',
-    });
-    expect(smRec.debug_id).toBe('ch-pg-debug-id-1');
-    const foundSm = await pgStore.findSourceMapForFrame(
-      projectId,
-      '2.0.0',
-      'https://cdn.example.com/assets/app.js',
-      'ch-pg-debug-id-1'
-    );
-    expect(foundSm?.id).toBe(smRec.id);
-
-    const alertRule = await pgStore.createProjectAlertRule(projectId, {
-      name: 'PG Integration Rule',
-      rule_type: 'error_spike',
-      channel: 'webhook',
-      webhook_url: 'https://hooks.example.com/notify',
-      threshold_count: 5,
-    });
-    expect((await pgStore.listProjectAlertRules(projectId)).some((r) => r.id === alertRule.id)).toBe(
-      true
-    );
-
+    // Route B3: ClickHouse vitals_hourly_agg MV, route_perf, and frustrations
     await chStore.insertEvents([
       makeEvent({
         project_id: projectId,
