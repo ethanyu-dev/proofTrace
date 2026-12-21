@@ -907,6 +907,35 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
     expect(createRuleRes.status).toBe(201);
     const createdRuleId = ((await createRuleRes.json()) as { rule: { id: string } }).rule.id;
 
+    const createWebhookRuleRes = await app.request('/api/projects/proj_demo/alert-rules', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: '通用 Webhook 回归告警',
+        rule_type: 'error_regression',
+        channel: 'webhook',
+        webhook_url: 'https://hooks.example.com/prooftrace/alerts',
+      }),
+    });
+    expect(createWebhookRuleRes.status).toBe(201);
+    const webhookRuleId = ((await createWebhookRuleRes.json()) as { rule: { id: string } }).rule.id;
+
+    // Partial PATCH (toggle enabled) must preserve channel='webhook' instead of resetting to 'feishu'
+    const patchWebhookRes = await app.request(
+      `/api/projects/proj_demo/alert-rules/${webhookRuleId}`,
+      {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      }
+    );
+    expect(patchWebhookRes.status).toBe(200);
+    const patchedWebhookRule = (
+      (await patchWebhookRes.json()) as { rule: { enabled: boolean; channel: string } }
+    ).rule;
+    expect(patchedWebhookRule.enabled).toBe(false);
+    expect(patchedWebhookRule.channel).toBe('webhook');
+
     const testPushRes = await app.request(
       `/api/projects/proj_demo/alert-rules/${createdRuleId}/test`,
       { method: 'POST' }

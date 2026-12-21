@@ -236,11 +236,11 @@ const BulkUpdateErrorIssuesSchema = z.object({
   ignored_until: z.string().trim().max(64).nullable().optional(),
 });
 
-const CreateProjectAlertRuleSchema = z.object({
+const ProjectAlertRuleBaseSchema = z.object({
   name: z.string().trim().min(1).max(128),
   rule_type: ProjectAlertRuleTypeSchema,
   enabled: z.boolean().optional(),
-  channel: ProjectAlertChannelSchema.default('feishu'),
+  channel: ProjectAlertChannelSchema,
   webhook_url: z
     .string()
     .trim()
@@ -257,7 +257,11 @@ const CreateProjectAlertRuleSchema = z.object({
   api_route_filter: z.string().trim().max(256).optional(),
 });
 
-const UpdateProjectAlertRuleSchema = CreateProjectAlertRuleSchema.partial();
+const CreateProjectAlertRuleSchema = ProjectAlertRuleBaseSchema.extend({
+  channel: ProjectAlertChannelSchema.default('feishu'),
+});
+
+const UpdateProjectAlertRuleSchema = ProjectAlertRuleBaseSchema.partial();
 
 const CreateApiTokenSchema = z.object({
   name: z.string().trim().min(1).max(128),
