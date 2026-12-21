@@ -19,9 +19,22 @@
 - **RUM 性能监控（Web Vitals / LoAF / 软路由）与挫败信号**：内置 `VitalsPlugin` 自动采集 `LCP / INP / CLS / FCP / TTFB`、主线程长任务（LoAF）及 SPA / Wujie 软路由耗时（支持 `markRouteReady()`）；内置 `FrustrationPlugin` 自动识别连点挫败（`$rage_click`）与无响应点击（`$dead_click`），默认触发 `on_error` 录屏回溯现场。
 - **`rrweb` 视觉级会话回放与时间轴联动**：结构化事件入 ClickHouse、Gzip 压缩录像切片入 S3/R2/MinIO；支持全量/比例录制与省 85%+ 成本的 **`on_error` 60 秒环形缓冲回溯录制**；点击时间轴任意事件自动跳至事故发生前 2 秒回放；支持 Wujie / qiankun 微前端 ShadowRoot 零改动宿主录制与可选 Host Bridge。
 - **[转化漏斗与用户旅程](./docs/behavior-analysis.md)**　从总览的「分析入门」开始，按三步引导选用 8 个业务模板之一、核对项目事件、追踪流失（含 ClickHouse / SQLite 关联异常线索）和用户旅程。
-- **项目级稳定性告警（飞书 / Webhook）与 AI Agent MCP**：支持按项目配置 `new_issue`、`error_rate_spike`、`api_error_rate`、`lcp_p75` 告警规则，内置每 60 秒自动巡检调度器（`PROJECT_ALERT_SCHEDULER_ENABLED`，支持多副本原子冷却防抖）推送带深链的飞书卡片；内置 MCP Server 暴露 `triage_error_issues`、`get_api_health_report`、`get_web_vitals_report` 等工具供 Cursor / Claude / 内置 Agent Workbench 排查定位。
+- **项目级稳定性告警（飞书 / Webhook）与 AI Agent MCP**：支持按项目配置 `error_regression`、`error_spike`、`api_degradation`、`vitals_regression` 四类告警规则，内置每 60 秒自动巡检调度器（`PROJECT_ALERT_SCHEDULER_ENABLED`，基于数据库原子冷却防抖实现多副本安全）推送带深链的飞书卡片；内置 MCP Server（Streamable HTTP `/mcp` 与 Stdio）暴露 9 个工具（含 `triage_error_issues`、`get_api_health_report`、`get_web_vitals_report`、`run_readonly_sql` 等）供 Cursor / Claude / Antigravity / 内置 Agent Workbench 排查定位。
 - **企业飞书 SSO、多环境 Project 与团队协作**：支持接入企业飞书 OAuth 登录（租户隔离 + 单次 State 防重放 + HttpOnly Cookie + CSRF 校验）；任何成员均可自助创建 `dev / test / staging / prod` 多环境 Project 与上报 API Key（支持一键轮换并即时失效网关缓存）、通过成员管理或可过期飞书邀请链接协作，以及签发个人 MCP/API Bearer Token（`pt_pat_*`）供 AI Agent 安全调用。
 - **Geist 控制台主题**　默认跟随设备明暗模式。右上角可手动选择浅色或深色，点显示器恢复跟随。[Design Tokens 开发指南](./packages/design-tokens/README.md)列出主题变量、状态色、字体、圆角、焦点和共用控件。
+
+## 架构概览与设计文档
+
+![ProofTrace 架构概览](./docs/images/overview-architecture.png)
+
+| 文档 | 内容说明 |
+| --- | --- |
+| **[系统架构设计](./docs/architecture.md)** | 分层架构、Monorepo 依赖、ClickHouse/PostgreSQL/S3 冷热存储与物化视图、飞书 SSO 与 RBAC、按需 SourceMap 符号化、双层告警、SafeSQL 沙箱与 MCP 工具设计 |
+| **[数据采集与上报链路设计](./docs/collection-design.md)** | 10 大事件协议契约、双 Map 无 Schema 拆分、身份与多 Tab 活跃时长算法、时钟漂移校准、异常聚类指纹、API 无偏采样、Web Vitals/挫败信号、网关高防限流与 Worker 消费可靠性 |
+| **[SDK 与构建期工具链设计](./docs/sdk-design.md)** | `@prooftrace/sdk-web` 微内核与 7 大插件、离线重试传输层、`rrweb` 60s 环形缓冲与 Wujie/qiankun 微前端录制三层策略、`sdk-react`、`sdk-nextjs` 与 `@prooftrace/cli` |
+| **[漏斗与用户旅程](./docs/behavior-analysis.md)** | 转化漏斗、8 套业务模板、流失归因与用户旅程操作说明与指标口径 |
+| **[微前端业务接入实战](./docs/admin-cloudplatform-integration.md)** | 多品牌 + Wujie 微前端零业务页面侵入接入、写操作采集、Catalog 同步与 MCP 配置示例 |
+| **Package 手册** | [`@prooftrace/protocol`](./packages/protocol/README.md) · [`@prooftrace/sdk-web`](./packages/sdk-web/README.md) · [`@prooftrace/sdk-react`](./packages/sdk-react/README.md) · [`@prooftrace/sdk-nextjs`](./packages/sdk-nextjs/README.md) · [`@prooftrace/cli`](./packages/cli/README.md) · [`@prooftrace/design-tokens`](./packages/design-tokens/README.md) |
 
 ## 技术栈
 
@@ -112,7 +125,7 @@ npx @prooftrace/cli sourcemaps upload \
 使用 [deploy/railway/railway.toml](./deploy/railway/railway.toml) 部署主服务，并在 Railway 同一项目下添加 ClickHouse、PostgreSQL、Redis 与 MinIO/S3 插件即可通过内网私有地址自动互联。
 
 ### 3. Docker Compose / Kubernetes
-- **Docker Compose 全栈一键拉起**（ClickHouse LTS + PostgreSQL 19 + Redis 8 + MinIO + Gateway + Worker + Console）：
+- **Docker Compose 全栈一键拉起**（ClickHouse LTS + PostgreSQL 17 + Redis 8 + MinIO + Gateway + Worker + Console API + Web Console）：
   ```bash
   docker compose -f deploy/docker/docker-compose.yml up --build
   ```
