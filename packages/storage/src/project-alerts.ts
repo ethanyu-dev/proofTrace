@@ -5,6 +5,7 @@ import type {
   ProjectConfig,
 } from '@prooftrace/protocol';
 import type { AnalyticsStore, ControlPlaneStore } from './interfaces.js';
+import type { MetricsRegistry, StructuredLogger } from './observability/index.js';
 import { mergeErrorIssuesList } from './stability-compute.js';
 
 export interface ProjectAlertDeliveryPayload {
@@ -315,6 +316,22 @@ export async function evaluateProjectAlertRules(params: {
 
     if (!candidate) continue;
 
+    const nowIso = new Date().toISOString();
+    if (ignoreCooldown) {
+      await controlPlane.markProjectAlertRuleTriggered(project.id, rule.id, nowIso);
+    } else {
+      const claimed = await controlPlane.claimProjectAlertRuleTrigger(
+        project.id,
+        rule.id,
+        nowIso,
+        rule.cooldown_minutes
+      );
+      if (!claimed) {
+        // Another replica already claimed this rule within the cooldown window
+        continue;
+      }
+    }
+
     const payload: ProjectAlertDeliveryPayload = {
       project_id: project.id,
       project_name: project.name,
@@ -324,8 +341,6 @@ export async function evaluateProjectAlertRules(params: {
       ...candidate,
     };
     const delivery = await deliverProjectAlert(rule, payload, fetchFn);
-    const nowIso = new Date().toISOString();
-    await controlPlane.markProjectAlertRuleTriggered(project.id, rule.id, nowIso);
     const eventRecord = await controlPlane.recordProjectAlertEvent({
       rule_id: rule.id,
       project_id: project.id,
@@ -346,5 +361,171 @@ export async function evaluateProjectAlertRules(params: {
   return {
     evaluated_rules: rules.length,
     triggered_events,
+  };
+}
+
+export interface ProjectAlertsCycleResult {
+  projects_checked: number;
+  evaluated_rules: number;
+  triggered_events: ProjectAlertEventRecord[];
+  errors: Array<{ project_id: string; error: string }>;
+  duration_ms: number;
+}
+
+/**
+ * Evaluates enabled project stability alert rules across all projects that currently have
+ * at least one enabled rule. Per-project failures are isolated so one bad project never stalls others.
+ */
+export async function runProjectAlertsEvaluationCycle(params: {
+  analytics: AnalyticsStore;
+  controlPlane: ControlPlaneStore;
+  publicConsoleUrl?: string;
+  fetchFn?: typeof fetch;
+  ignoreCooldown?: boolean;
+  logger?: StructuredLogger;
+  metrics?: MetricsRegistry;
+}): Promise<ProjectAlertsCycleResult> {
+  const { analytics, controlPlane, publicConsoleUrl, fetchFn, ignoreCooldown, logger, metrics } =
+    params;
+  const startedAt = performance.now();
+  const projectIds = await controlPlane.listProjectIdsWithEnabledAlertRules();
+  const triggered_events: ProjectAlertEventRecord[] = [];
+  const errors: Array<{ project_id: string; error: string }> = [];
+  let evaluated_rules = 0;
+
+  const evalCounter = metrics?.counter(
+    'prooftrace_project_alert_rules_evaluated_total',
+    'Total project stability alert rule evaluations'
+  );
+  const triggerCounter = metrics?.counter(
+    'prooftrace_project_alert_events_triggered_total',
+    'Total project stability alert notifications triggered'
+  );
+
+  for (const projectId of projectIds) {
+    try {
+      const project = await controlPlane.getProjectById(projectId);
+      if (!project) continue;
+      const outcome = await evaluateProjectAlertRules({
+        project,
+        analytics,
+        controlPlane,
+        publicConsoleUrl,
+        fetchFn,
+        ignoreCooldown,
+      });
+      evaluated_rules += outcome.evaluated_rules;
+      evalCounter?.inc({ project_id: project.id }, outcome.evaluated_rules);
+      for (const ev of outcome.triggered_events) {
+        triggered_events.push(ev);
+        triggerCounter?.inc({
+          project_id: project.id,
+          rule_type: ev.rule_type,
+          delivered: ev.delivered ? 'true' : 'false',
+        });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      errors.push({ project_id: projectId, error: message });
+      logger?.warn('Project stability alert evaluation failed for project', {
+        project_id: projectId,
+        err,
+      });
+    }
+  }
+
+  const duration_ms = Number((performance.now() - startedAt).toFixed(2));
+  if (triggered_events.length > 0 || errors.length > 0) {
+    logger?.info('Project stability alert cycle finished', {
+      projects_checked: projectIds.length,
+      evaluated_rules,
+      triggered_count: triggered_events.length,
+      error_count: errors.length,
+      duration_ms,
+    });
+  }
+
+  return {
+    projects_checked: projectIds.length,
+    evaluated_rules,
+    triggered_events,
+    errors,
+    duration_ms,
+  };
+}
+
+export interface ProjectAlertSchedulerHandle {
+  stop: () => void;
+  runNow: () => Promise<ProjectAlertsCycleResult | null>;
+}
+
+/**
+ * Starts a re-entrancy-safe background interval loop that periodically evaluates all enabled
+ * project stability alert rules. Multi-replica safe via atomic DB cooldown claiming.
+ */
+export function startProjectAlertScheduler(params: {
+  analytics: AnalyticsStore;
+  controlPlane: ControlPlaneStore;
+  intervalMs?: number;
+  initialDelayMs?: number;
+  publicConsoleUrl?: string;
+  fetchFn?: typeof fetch;
+  logger?: StructuredLogger;
+  metrics?: MetricsRegistry;
+}): ProjectAlertSchedulerHandle {
+  const rawInterval = params.intervalMs ?? 60_000;
+  const intervalMs = Number.isFinite(rawInterval) ? Math.max(100, rawInterval) : 60_000;
+  const rawInitial = params.initialDelayMs;
+  const initialDelayMs =
+    rawInitial !== undefined && Number.isFinite(rawInitial)
+      ? Math.max(0, rawInitial)
+      : Math.min(15_000, intervalMs);
+  let stopped = false;
+  let running = false;
+
+  const tick = async (): Promise<ProjectAlertsCycleResult | null> => {
+    if (stopped || running) return null;
+    running = true;
+    try {
+      return await runProjectAlertsEvaluationCycle({
+        analytics: params.analytics,
+        controlPlane: params.controlPlane,
+        publicConsoleUrl: params.publicConsoleUrl,
+        fetchFn: params.fetchFn,
+        logger: params.logger,
+        metrics: params.metrics,
+      });
+    } catch (err) {
+      params.logger?.warn('Project stability alert scheduler tick failed', { err });
+      return null;
+    } finally {
+      running = false;
+    }
+  };
+
+  let initTimer: ReturnType<typeof setTimeout> | null = null;
+  if (initialDelayMs > 0) {
+    initTimer = setTimeout(() => {
+      initTimer = null;
+      void tick();
+    }, initialDelayMs);
+    initTimer.unref();
+  }
+
+  const intervalTimer = setInterval(() => {
+    void tick();
+  }, intervalMs);
+  intervalTimer.unref();
+
+  return {
+    stop: () => {
+      stopped = true;
+      if (initTimer) {
+        clearTimeout(initTimer);
+        initTimer = null;
+      }
+      clearInterval(intervalTimer);
+    },
+    runNow: () => tick(),
   };
 }

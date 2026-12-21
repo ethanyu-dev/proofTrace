@@ -1203,6 +1203,9 @@ export const tracker = createTracker({
                         value={ruleWebhook}
                         onChange={(e) => setRuleWebhook(e.target.value)}
                       />
+                      <span className="v-field-hint" style={{ fontSize: 11.5, color: 'var(--ds-gray-700)', marginTop: 4 }}>
+                        已启用规则由服务端后台每分钟自动轮询评估并按冷却时间防重推送；飞书机器人若开启关键词校验，配置关键词 <code className="geist-mono">ProofTrace</code> 即可通过。
+                      </span>
                     </label>
                     <label className="v-field">
                       <span className="v-field-label">检测窗口 (分钟)</span>

@@ -223,6 +223,21 @@ describe.skipIf(!TEST_DATABASE_URL)('PostgreSQL ControlPlaneStore real integrati
     expect((await pgStore.listProjectAlertRules(project.id)).some((r) => r.id === alertRule.id)).toBe(
       true
     );
+    expect(await pgStore.listProjectIdsWithEnabledAlertRules()).toContain(project.id);
+    const pgClaim1 = await pgStore.claimProjectAlertRuleTrigger(
+      project.id,
+      alertRule.id,
+      new Date().toISOString(),
+      30
+    );
+    expect(pgClaim1).toBe(true);
+    const pgClaim2 = await pgStore.claimProjectAlertRuleTrigger(
+      project.id,
+      alertRule.id,
+      new Date().toISOString(),
+      30
+    );
+    expect(pgClaim2).toBe(false);
     const alertEv = await pgStore.recordProjectAlertEvent({
       rule_id: alertRule.id,
       project_id: project.id,

@@ -3682,6 +3682,15 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     return Number(res.changes ?? 0) > 0;
   }
 
+  async listProjectIdsWithEnabledAlertRules(): Promise<string[]> {
+    const rows = this.db
+      .prepare(
+        'SELECT DISTINCT project_id FROM project_alert_rules WHERE enabled = 1 ORDER BY project_id ASC'
+      )
+      .all() as Array<{ project_id: string }>;
+    return rows.map((r) => String(r.project_id));
+  }
+
   async markProjectAlertRuleTriggered(
     projectId: string,
     ruleId: string,
@@ -3692,6 +3701,30 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         'UPDATE project_alert_rules SET last_triggered_at = ?, updated_at = ? WHERE project_id = ? AND id = ?'
       )
       .run(triggeredAtIso, triggeredAtIso, projectId, ruleId);
+  }
+
+  async claimProjectAlertRuleTrigger(
+    projectId: string,
+    ruleId: string,
+    triggeredAtIso: string,
+    cooldownMinutes: number
+  ): Promise<boolean> {
+    const triggeredMs = Date.parse(triggeredAtIso);
+    const cutoffIso = new Date(
+      (Number.isFinite(triggeredMs) ? triggeredMs : Date.now()) -
+        Math.max(1, cooldownMinutes) * 60_000
+    ).toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE project_alert_rules
+         SET last_triggered_at = ?, updated_at = ?
+         WHERE project_id = ?
+           AND id = ?
+           AND enabled = 1
+           AND (last_triggered_at IS NULL OR last_triggered_at <= ?)`
+      )
+      .run(triggeredAtIso, triggeredAtIso, projectId, ruleId, cutoffIso);
+    return Number(res.changes ?? 0) > 0;
   }
 
   async recordProjectAlertEvent(
