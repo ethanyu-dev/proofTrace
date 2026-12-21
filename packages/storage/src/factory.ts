@@ -34,17 +34,43 @@ export interface StorageRuntime {
   close(): Promise<void>;
 }
 
+export class DisabledReplayBlobStore implements ReplayBlobStore {
+  async init(): Promise<void> {
+    // No-op: blob storage is explicitly disabled for services that do not handle replay/sourcemap blobs.
+  }
+
+  async putChunk(): Promise<void> {
+    throw new Error('Replay blob storage is disabled (BLOB_DRIVER=none) for this service');
+  }
+
+  async getChunk(): Promise<Uint8Array | null> {
+    throw new Error('Replay blob storage is disabled (BLOB_DRIVER=none) for this service');
+  }
+
+  async deleteChunks(): Promise<void> {
+    throw new Error('Replay blob storage is disabled (BLOB_DRIVER=none) for this service');
+  }
+}
+
+const NON_RETRYABLE_INIT_ERRNO_CODES = new Set(['EACCES', 'EPERM', 'EROFS', 'ENOTDIR']);
+
+export function isNonRetryableInitError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as NodeJS.ErrnoException).code;
+  return typeof code === 'string' && NON_RETRYABLE_INIT_ERRNO_CODES.has(code);
+}
+
 /**
  * Environment-driven storage factory supporting:
  * - Vercel Serverless: STORAGE_DRIVER=clickhouse + QUEUE_DRIVER=direct (async_insert=1) + BLOB_DRIVER=s3
- * - Railway / K8s:     STORAGE_DRIVER=clickhouse + QUEUE_DRIVER=redis  + BLOB_DRIVER=s3
+ * - Railway / K8s:     STORAGE_DRIVER=clickhouse + QUEUE_DRIVER=redis  + BLOB_DRIVER=s3 (or none for ingest-worker)
  * - Local Zero-Dep:    STORAGE_DRIVER=sqlite     + QUEUE_DRIVER=direct + BLOB_DRIVER=local (default)
  */
 export async function createStorageFromEnv(
   env: Record<string, string | undefined> = process.env
 ): Promise<StorageRuntime> {
   const storageDriver = env.STORAGE_DRIVER ?? (env.CLICKHOUSE_URL ? 'clickhouse' : 'sqlite');
-  const blobDriver = env.BLOB_DRIVER ?? (env.S3_ENDPOINT ? 's3' : 'local');
+  const blobDriver = (env.BLOB_DRIVER ?? (env.S3_ENDPOINT ? 's3' : 'local')).trim().toLowerCase();
   const queueDriver = env.QUEUE_DRIVER ?? (env.REDIS_URL ? 'redis' : 'direct');
   const deployMode = env.DEPLOY_MODE ?? (env.VERCEL ? 'serverless' : 'container');
   const dataDir = env.LOCAL_DATA_DIR ?? path.resolve(process.cwd(), '.data');
@@ -130,8 +156,14 @@ export async function createStorageFromEnv(
       metrics,
       logger: logger.child('s3'),
     });
-  } else {
+  } else if (blobDriver === 'none' || blobDriver === 'disabled') {
+    blobs = new DisabledReplayBlobStore();
+  } else if (blobDriver === 'local') {
     blobs = new LocalFsReplayBlobStore(path.join(dataDir, 'replays'));
+  } else {
+    throw new Error(
+      `Unsupported BLOB_DRIVER "${env.BLOB_DRIVER}". Expected one of: s3, local, none`
+    );
   }
 
   let queue: IngestQueueAdapter;
@@ -164,7 +196,7 @@ export async function createStorageFromEnv(
         await fn();
         return;
       } catch (err) {
-        if (attempt === maxAttempts) throw err;
+        if (attempt === maxAttempts || isNonRetryableInitError(err)) throw err;
         const delayMs = Math.min(5000, attempt * 1000);
         logger.warn(`storage init retry`, {
           component: label,

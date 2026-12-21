@@ -38,6 +38,7 @@ FROM node:26-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=4000
+RUN mkdir -p /app/.data && chown node:node /app /app/.data
 COPY --from=builder --chown=node:node /app ./
 
 USER node
