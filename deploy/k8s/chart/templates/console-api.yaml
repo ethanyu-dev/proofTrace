@@ -70,6 +70,10 @@ spec:
             - name: FEISHU_ALLOWED_TENANTS
               value: "{{ .Values.consoleApi.feishuAllowedTenants }}"
             {{- end }}
+            {{- if .Values.consoleApi.trustedReplayStyleOrigins }}
+            - name: TRUSTED_REPLAY_STYLE_ORIGINS
+              value: "{{ .Values.consoleApi.trustedReplayStyleOrigins }}"
+            {{- end }}
             - name: STORAGE_DRIVER
               value: "{{ .Values.config.storageDriver }}"
             - name: QUEUE_DRIVER

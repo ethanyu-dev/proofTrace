@@ -186,6 +186,29 @@ export interface FrustrationPluginConfig {
   interactionRoot?: EventTarget | (() => EventTarget | null | undefined);
 }
 
+export type ReplayMaskInputOptions = Partial<{
+  color: boolean;
+  date: boolean;
+  'datetime-local': boolean;
+  email: boolean;
+  month: boolean;
+  number: boolean;
+  range: boolean;
+  search: boolean;
+  tel: boolean;
+  text: boolean;
+  time: boolean;
+  url: boolean;
+  week: boolean;
+  textarea: boolean;
+  select: boolean;
+  password: boolean;
+}>;
+
+export type ReplayMaskInputFn = (text: string, element: HTMLElement) => string;
+
+export type ReplayMaskTextFn = (text: string, element: HTMLElement | null) => string;
+
 export interface ReplayPluginConfig {
   enabled?: boolean;
   mode?: ReplayMode; // 'off' | 'sample' | 'on_error' | 'always'
@@ -197,11 +220,17 @@ export interface ReplayPluginConfig {
   triggerEvents?: string[]; // custom event names that also flush on_error buffer
   /** When true (default), `$rage_click` and `$dead_click` also trigger retroactive flush in `on_error` mode. */
   triggerOnFrustration?: boolean;
-  maskAllInputs?: boolean; // default true
+  maskAllInputs?: boolean; // default true (unless maskInputOptions is explicitly specified)
+  /** Granular input masking map (active when `maskAllInputs` is not `true`; defaults `password: true`). */
+  maskInputOptions?: ReplayMaskInputOptions;
+  /** Custom formatter for masked input values (e.g. partial redaction or `[REDACTED]`). */
+  maskInputFn?: ReplayMaskInputFn;
   blockClass?: string; // default 'rr-block'
   blockSelector?: string; // CSS selector for elements to block from recording
   maskTextClass?: string; // default 'rr-mask'
   maskTextSelector?: string; // CSS selector for text nodes to mask
+  /** Custom formatter for masked text nodes matching `maskTextClass` / `maskTextSelector`. */
+  maskTextFn?: ReplayMaskTextFn;
   ignoreClass?: string; // default 'rr-ignore'
   ignoreSelector?: string; // CSS selector for form inputs to ignore
   inlineStylesheet?: boolean; // default true

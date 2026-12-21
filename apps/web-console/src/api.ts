@@ -35,6 +35,7 @@ import type {
   ReadonlyQueryResult,
   ReleaseSourceMapSummary,
   ReplayChunkMeta,
+  ReplayCssDiagnostics,
   ReplayMode,
   RoutePerfSummaryResult,
   SessionNarrativeResult,
@@ -141,6 +142,7 @@ export interface ReplayStreamResponse {
   start_client_ts: number;
   end_client_ts: number;
   events: Array<Record<string, unknown>>;
+  css_diagnostics?: ReplayCssDiagnostics;
 }
 
 export interface ActorTimelineResponse {

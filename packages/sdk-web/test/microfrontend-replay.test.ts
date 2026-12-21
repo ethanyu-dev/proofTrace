@@ -818,4 +818,126 @@ describe('Micro-frontend Session Replay (Wujie / qiankun / iframe)', () => {
     // Dynamic ShadowRoot mutation replayed accurately!
     expect(replayedShadowRoot.querySelector('#wujie-toast')?.textContent).toBe('Saved in ShadowDOM');
   });
+
+  it('supports fine-grained maskTextFn, maskInputOptions, and maskInputFn across ReplayPlugin, HostReplayBridge, and CrossRealmHostRecorder', async () => {
+    // 1. ReplayPlugin forwards maskTextFn / maskInputFn / maskInputOptions and auto-disables maskAllInputs when maskInputOptions is explicitly supplied
+    let capturedOpts: Record<string, unknown> | null = null;
+    const maskTextFn = (text: string) => text.replace(/sk_[A-Za-z0-9_]+/g, '[REDACTED]');
+    const maskInputFn = (text: string) => `[LEN:${text.length}]`;
+    const plugin = new ReplayPlugin(
+      {
+        mode: 'always',
+        maskInputOptions: { email: true, tel: true },
+        maskInputFn,
+        maskTextSelector: '[data-pt-mask]',
+        maskTextFn,
+      },
+      (opts) => {
+        capturedOpts = opts as unknown as Record<string, unknown>;
+        return () => {};
+      }
+    );
+    tracker = createTracker({
+      apiKey: 'pk_test_mask',
+      endpoint: 'http://ingest.test',
+      replay: { enabled: false },
+      plugins: [plugin],
+    });
+    cleanups.push(() => {
+      tracker?.destroy();
+      tracker = null;
+    });
+
+    expect(capturedOpts?.maskAllInputs).toBe(false);
+    expect(capturedOpts?.maskInputOptions).toEqual({ password: true, email: true, tel: true });
+    expect(capturedOpts?.maskInputFn).toBe(maskInputFn);
+    expect(capturedOpts?.maskTextFn).toBe(maskTextFn);
+
+    // 2. HostReplayBridge composes maskTextFn and merges maskInputOptions strictly across subscribers
+    const bridgeRecordCalls: Array<Record<string, unknown>> = [];
+    const uninstall = installHostReplayBridge({
+      targetWindow: window,
+      maskAllInputs: false,
+      maskInputOptions: { email: true },
+      maskTextFn: (t) => t.replace(/sk_\w+/g, '[KEY]'),
+      recorderFn: (opts) => {
+        bridgeRecordCalls.push(opts);
+        return () => {};
+      },
+    });
+    cleanups.push(uninstall);
+
+    const bridge = (window as unknown as { __PROOFTRACE_REPLAY_BRIDGE__: { record: (o: Record<string, unknown>) => (() => void) | undefined } }).__PROOFTRACE_REPLAY_BRIDGE__;
+    const stopSub1 = bridge.record({
+      emit: () => {},
+      maskAllInputs: false,
+      maskInputOptions: { tel: true },
+      maskTextFn: (t) => t.replace(/alice@example\.com/g, '[EMAIL]'),
+    });
+    cleanups.push(() => stopSub1?.());
+
+    expect(bridgeRecordCalls).toHaveLength(1);
+    expect(bridgeRecordCalls[0].maskAllInputs).toBe(false);
+    expect(bridgeRecordCalls[0].maskInputOptions).toEqual({ password: true, email: true, tel: true });
+    const composedTextFn = bridgeRecordCalls[0].maskTextFn as (t: string, el: HTMLElement | null) => string;
+    expect(composedTextFn('key=sk_12345 user=alice@example.com', null)).toBe('key=[KEY] user=[EMAIL]');
+
+    // 3. CrossRealmHostRecorder applies maskTextFn, maskInputOptions, maskInputFn, and preserves public copy/buttons/images
+    const container = document.createElement('div');
+    container.innerHTML = `
+      <nav id="pub-nav">Pricing Docs</nav>
+      <button id="pub-btn">Get Started</button>
+      <img id="pub-img" src="https://www.example.com/hero.png" />
+      <span data-pt-mask id="secret-span">Token: sk_live_secret999</span>
+      <div data-terminal id="web-terminal">export API_KEY=sk_terminal_secret</div>
+      <input id="pub-search" type="search" value="gpu cloud" />
+      <input id="priv-email" type="email" value="alice@example.com" />
+      <input id="priv-pass" type="password" value="hunter2" />
+    `;
+    document.body.appendChild(container);
+    cleanups.push(() => container.remove());
+
+    const recorded: RrwebEvent[] = [];
+    const controller = createCrossRealmHostRecorder({
+      hostWindow: window,
+      hostDocument: document,
+      emit: (ev) => recorded.push(ev),
+      blockSelector: '[data-terminal]',
+      maskTextSelector: '[data-pt-mask]',
+      maskTextFn,
+      maskInputOptions: { email: true },
+      maskInputFn,
+    });
+    cleanups.push(() => controller.stop());
+
+    const snap = recorded.find((e) => e.type === 2) as { data: { node: SerializedNode } } | undefined;
+    expect(snap).toBeDefined();
+    const rootNode = snap!.data.node;
+
+    // Public nav, button, image preserved
+    const pubNav = findNodeInTree(rootNode, (n) => n.attributes?.id === 'pub-nav');
+    expect(pubNav?.childNodes?.[0]?.textContent).toBe('Pricing Docs');
+    const pubBtn = findNodeInTree(rootNode, (n) => n.attributes?.id === 'pub-btn');
+    expect(pubBtn?.childNodes?.[0]?.textContent).toBe('Get Started');
+    const pubImg = findNodeInTree(rootNode, (n) => n.attributes?.id === 'pub-img');
+    expect(pubImg?.attributes?.src).toBe('https://www.example.com/hero.png');
+
+    // Secret text masked via maskTextFn
+    const secretSpan = findNodeInTree(rootNode, (n) => n.attributes?.id === 'secret-span');
+    expect(secretSpan?.childNodes?.[0]?.textContent).toBe('Token: [REDACTED]');
+
+    // Terminal completely blocked (placeholder box, no children!)
+    const term = findNodeInTree(rootNode, (n) => (n.attributes?.rr_width !== undefined) && n.tagName === 'div');
+    expect(term).not.toBeNull();
+    expect(term?.childNodes).toEqual([]);
+    expect(JSON.stringify(rootNode)).not.toContain('sk_terminal_secret');
+
+    // Granular input masking: search unmasked, email & password masked via maskInputFn
+    const pubSearch = findNodeInTree(rootNode, (n) => n.attributes?.id === 'pub-search');
+    const privEmail = findNodeInTree(rootNode, (n) => n.attributes?.id === 'priv-email');
+    const privPass = findNodeInTree(rootNode, (n) => n.attributes?.id === 'priv-pass');
+    expect(pubSearch?.attributes?.value).toBe('gpu cloud');
+    expect(privEmail?.attributes?.value).toBe('[LEN:17]');
+    expect(privPass?.attributes?.value).toBe('[LEN:7]');
+  });
 });

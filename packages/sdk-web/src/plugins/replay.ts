@@ -3,6 +3,9 @@ import type { ReplayMode } from '@prooftrace/protocol';
 import { compressGzipAsync } from '../transport.js';
 import type {
   MicroFrontendRuntime,
+  ReplayMaskInputFn,
+  ReplayMaskInputOptions,
+  ReplayMaskTextFn,
   ReplayMicroFrontendConfig,
   ReplayPluginConfig,
   ReplayRecordingStrategy,
@@ -41,10 +44,13 @@ export type RrwebRecordFn = (options: {
   emit: (event: RrwebEvent, isCheckout?: boolean) => void;
   checkoutEveryNms?: number;
   maskAllInputs?: boolean;
+  maskInputOptions?: ReplayMaskInputOptions;
+  maskInputFn?: ReplayMaskInputFn;
   blockClass?: string;
   blockSelector?: string;
   maskTextClass?: string;
   maskTextSelector?: string;
+  maskTextFn?: ReplayMaskTextFn;
   ignoreClass?: string;
   ignoreSelector?: string;
   inlineStylesheet?: boolean;
@@ -92,10 +98,13 @@ export class ReplayPlugin implements TrackerPlugin {
   private readonly triggerEvents: Set<string>;
   private triggerOnFrustration: boolean;
   private readonly maskAllInputs: boolean;
+  private readonly maskInputOptions?: ReplayMaskInputOptions;
+  private readonly maskInputFn?: ReplayMaskInputFn;
   private readonly blockClass: string;
   private readonly blockSelector?: string;
   private readonly maskTextClass: string;
   private readonly maskTextSelector?: string;
+  private readonly maskTextFn?: ReplayMaskTextFn;
   private readonly ignoreClass: string;
   private readonly ignoreSelector?: string;
   private readonly inlineStylesheet: boolean;
@@ -143,11 +152,17 @@ export class ReplayPlugin implements TrackerPlugin {
     this.postTriggerMs = config.postTriggerMs ?? 30_000;
     this.triggerEvents = new Set(config.triggerEvents ?? []);
     this.triggerOnFrustration = config.triggerOnFrustration !== false;
-    this.maskAllInputs = config.maskAllInputs ?? true;
+    const hasMaskInputOptions = config.maskInputOptions !== undefined;
+    this.maskAllInputs = config.maskAllInputs ?? !hasMaskInputOptions;
+    this.maskInputOptions = hasMaskInputOptions
+      ? { password: true, ...config.maskInputOptions }
+      : undefined;
+    this.maskInputFn = config.maskInputFn;
     this.blockClass = config.blockClass ?? 'rr-block';
     this.blockSelector = config.blockSelector;
     this.maskTextClass = config.maskTextClass ?? 'rr-mask';
     this.maskTextSelector = config.maskTextSelector;
+    this.maskTextFn = config.maskTextFn;
     this.ignoreClass = config.ignoreClass ?? 'rr-ignore';
     this.ignoreSelector = config.ignoreSelector;
     this.inlineStylesheet = config.inlineStylesheet ?? true;
@@ -367,10 +382,13 @@ export class ReplayPlugin implements TrackerPlugin {
         emit,
         checkoutEveryNms: checkoutMs,
         maskAllInputs: this.maskAllInputs,
+        maskInputOptions: this.maskInputOptions,
+        maskInputFn: this.maskInputFn,
         blockClass: this.blockClass,
         blockSelector: this.blockSelector,
         maskTextClass: this.maskTextClass,
         maskTextSelector: this.maskTextSelector,
+        maskTextFn: this.maskTextFn,
         ignoreClass: this.ignoreClass,
         ignoreSelector: this.ignoreSelector,
         inlineStylesheet: this.inlineStylesheet,
@@ -402,9 +420,14 @@ export class ReplayPlugin implements TrackerPlugin {
         targetWindow: env.hostWindow,
         blockSelector: this.blockSelector,
         maskAllInputs: this.maskAllInputs,
+        maskInputOptions: this.maskInputOptions,
+        maskInputFn: this.maskInputFn,
         blockClass: this.blockClass,
         maskTextClass: this.maskTextClass,
+        maskTextSelector: this.maskTextSelector,
+        maskTextFn: this.maskTextFn,
         ignoreClass: this.ignoreClass,
+        ignoreSelector: this.ignoreSelector,
         inlineStylesheet: this.inlineStylesheet,
         collectFonts: this.collectFonts,
         recordCanvas: this.recordCanvas,
@@ -446,10 +469,13 @@ export class ReplayPlugin implements TrackerPlugin {
         emit,
         checkoutEveryNms: checkoutMs,
         maskAllInputs: this.maskAllInputs,
+        maskInputOptions: this.maskInputOptions,
+        maskInputFn: this.maskInputFn,
         blockClass: this.blockClass,
         blockSelector: this.blockSelector,
         maskTextClass: this.maskTextClass,
         maskTextSelector: this.maskTextSelector,
+        maskTextFn: this.maskTextFn,
         ignoreClass: this.ignoreClass,
         ignoreSelector: this.ignoreSelector,
         inlineStylesheet: this.inlineStylesheet,
@@ -488,10 +514,13 @@ export class ReplayPlugin implements TrackerPlugin {
         emit,
         checkoutEveryNms: checkoutMs,
         maskAllInputs: this.maskAllInputs,
+        maskInputOptions: this.maskInputOptions,
+        maskInputFn: this.maskInputFn,
         blockClass: this.blockClass,
         blockSelector: this.blockSelector,
         maskTextClass: this.maskTextClass,
         maskTextSelector: this.maskTextSelector,
+        maskTextFn: this.maskTextFn,
         ignoreClass: this.ignoreClass,
         ignoreSelector: this.ignoreSelector,
         inlineStylesheet: this.inlineStylesheet,
@@ -551,8 +580,11 @@ export class ReplayPlugin implements TrackerPlugin {
         input: 'last',
       },
     };
+    if (this.maskInputOptions) recordOpts.maskInputOptions = this.maskInputOptions;
+    if (this.maskInputFn) recordOpts.maskInputFn = this.maskInputFn;
     if (effectiveBlockSelector) recordOpts.blockSelector = effectiveBlockSelector;
     if (this.maskTextSelector) recordOpts.maskTextSelector = this.maskTextSelector;
+    if (this.maskTextFn) recordOpts.maskTextFn = this.maskTextFn;
     if (this.ignoreSelector) recordOpts.ignoreSelector = this.ignoreSelector;
     if (this.slimDOMOptions !== undefined) recordOpts.slimDOMOptions = this.slimDOMOptions;
 

@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
 
 const PORT = Number(process.env.PORT ?? 8080);
 const HOST = process.env.HOST ?? '::';
@@ -21,13 +23,153 @@ const DRAIN_DELAY_MS = Number(
 
 let draining = false;
 
-const SECURITY_HEADERS = {
-  'X-Content-Type-Options': 'nosniff',
-  'X-Frame-Options': 'SAMEORIGIN',
-  'Referrer-Policy': 'strict-origin-when-cross-origin',
-  'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self' https: http:; frame-src 'self' blob: data:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'",
-};
+function isLocalhostHost(hostname) {
+  const lower = String(hostname || '').toLowerCase();
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '[::1]' || lower === '::1';
+}
+
+export function parseCspOriginSources(raw, { allowLocalhostHttp = false } = {}) {
+  if (!raw || typeof raw !== 'string') return { origins: [], rejected: [] };
+  const tokens = raw
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const origins = [];
+  const rejected = [];
+  const seen = new Set();
+
+  for (const token of tokens) {
+    if (/[\s;,'"`]/.test(token) || token === '*' || /^https?:$/i.test(token)) {
+      rejected.push(token);
+      continue;
+    }
+
+    // Valid CSP3 HTTPS subdomain wildcard: https://*.example.com or *.example.com
+    const wildcardMatch = token.match(/^(?:https:\/\/)?\*\.([a-z0-9.-]+)$/i);
+    if (wildcardMatch) {
+      const base = wildcardMatch[1].toLowerCase().replace(/^\.+|\.+$/g, '');
+      if (!base || !base.includes('.') || base.includes('..')) {
+        rejected.push(token);
+        continue;
+      }
+      const normalized = `https://*.${base}`;
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        origins.push(normalized);
+      }
+      continue;
+    }
+
+    let parsed;
+    try {
+      parsed = new URL(token);
+    } catch {
+      rejected.push(token);
+      continue;
+    }
+    if (parsed.username || parsed.password || parsed.hostname.includes('*')) {
+      rejected.push(token);
+      continue;
+    }
+    if (parsed.protocol === 'https:') {
+      const normalized = parsed.origin.toLowerCase();
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        origins.push(normalized);
+      }
+      continue;
+    }
+    if (parsed.protocol === 'http:' && allowLocalhostHttp && isLocalhostHost(parsed.hostname)) {
+      const normalized = parsed.origin.toLowerCase();
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        origins.push(normalized);
+      }
+      continue;
+    }
+    rejected.push(token);
+  }
+
+  return { origins, rejected };
+}
+
+/**
+ * Builds the Web Console Content-Security-Policy header.
+ *
+ * Security model (Option 2 — zero-restart project CSS support + app-layer replay CSS sanitization):
+ * - High-risk directives (`default-src`, `script-src`, `frame-ancestors`, `base-uri`, `form-action`)
+ *   remain strictly locked down to `'self'`.
+ * - By default, `style-src` and `font-src` permit `https:` so `rrweb-player` can render static CSS
+ *   and self-hosted fonts from any project's trusted `allowed_origins` (enforced per-project by
+ *   `console-api`'s replay CSS sanitizer) without restarting `web-console` for each new site.
+ * - Operators who want browser-level origin lockdown on top can explicitly set
+ *   `CSP_TRUSTED_STYLE_ORIGINS` (and optionally `CSP_TRUSTED_FONT_ORIGINS`).
+ */
+export function buildContentSecurityPolicy(env = process.env, onWarn) {
+  const allowLocalhostHttp = env.NODE_ENV !== 'production';
+  const rawStyle = (env.CSP_TRUSTED_STYLE_ORIGINS ?? '').trim();
+  const rawFont = (env.CSP_TRUSTED_FONT_ORIGINS ?? '').trim();
+
+  let styleSrc;
+  if (rawStyle) {
+    const parsedStyle = parseCspOriginSources(rawStyle, { allowLocalhostHttp });
+    if (parsedStyle.rejected.length > 0) {
+      onWarn?.('Ignored invalid CSP_TRUSTED_STYLE_ORIGINS entries', {
+        rejected: parsedStyle.rejected,
+      });
+    }
+    const sources = ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'];
+    for (const o of parsedStyle.origins) {
+      if (!sources.includes(o)) sources.push(o);
+    }
+    styleSrc = `style-src ${sources.join(' ')}`;
+  } else {
+    styleSrc = "style-src 'self' 'unsafe-inline' https:";
+  }
+
+  let fontSrc;
+  if (rawFont || rawStyle) {
+    const parsedFont = parseCspOriginSources(rawFont || rawStyle, { allowLocalhostHttp });
+    if (rawFont && parsedFont.rejected.length > 0) {
+      onWarn?.('Ignored invalid CSP_TRUSTED_FONT_ORIGINS entries', {
+        rejected: parsedFont.rejected,
+      });
+    }
+    const sources = ["'self'", 'https://fonts.gstatic.com', 'data:'];
+    for (const o of parsedFont.origins) {
+      if (!sources.includes(o)) sources.push(o);
+    }
+    fontSrc = `font-src ${sources.join(' ')}`;
+  } else {
+    fontSrc = "font-src 'self' https: data:";
+  }
+
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    styleSrc,
+    fontSrc,
+    "img-src 'self' data: https:",
+    "connect-src 'self' https: http:",
+    "frame-src 'self' blob: data:",
+    "frame-ancestors 'self'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join('; ');
+}
+
+export function buildSecurityHeaders(env = process.env, onWarn) {
+  return {
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'SAMEORIGIN',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Content-Security-Policy': buildContentSecurityPolicy(env, onWarn),
+  };
+}
+
+const SECURITY_HEADERS = buildSecurityHeaders(process.env, (msg, fields) =>
+  logJson('warn', msg, fields)
+);
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -357,31 +499,42 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  logJson('info', 'static-server started', {
-    host: HOST,
-    port: PORT,
-    dist: DIST_DIR,
-    api: CONSOLE_API_URL || 'unset',
-    ingest: INGEST_GATEWAY_URL || 'unset',
-  });
-});
-
-let shuttingDown = false;
-const shutdown = (signal) => {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  draining = true;
-  logJson('info', 'static-server shutting down', { signal, drain_delay_ms: DRAIN_DELAY_MS });
-  const closeNow = () => {
-    server.close(() => process.exit(0));
-  };
-  if (DRAIN_DELAY_MS > 0) {
-    setTimeout(closeNow, DRAIN_DELAY_MS).unref();
-  } else {
-    closeNow();
+function isDirectEntrypoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return fsSync.realpathSync(fileURLToPath(import.meta.url)) === fsSync.realpathSync(process.argv[1]);
+  } catch {
+    return path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
   }
-  setTimeout(() => process.exit(1), Math.max(8_000, DRAIN_DELAY_MS + 8_000)).unref();
-};
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+if (isDirectEntrypoint()) {
+  server.listen(PORT, HOST, () => {
+    logJson('info', 'static-server started', {
+      host: HOST,
+      port: PORT,
+      dist: DIST_DIR,
+      api: CONSOLE_API_URL || 'unset',
+      ingest: INGEST_GATEWAY_URL || 'unset',
+    });
+  });
+
+  let shuttingDown = false;
+  const shutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    draining = true;
+    logJson('info', 'static-server shutting down', { signal, drain_delay_ms: DRAIN_DELAY_MS });
+    const closeNow = () => {
+      server.close(() => process.exit(0));
+    };
+    if (DRAIN_DELAY_MS > 0) {
+      setTimeout(closeNow, DRAIN_DELAY_MS).unref();
+    } else {
+      closeNow();
+    }
+    setTimeout(() => process.exit(1), Math.max(8_000, DRAIN_DELAY_MS + 8_000)).unref();
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+}

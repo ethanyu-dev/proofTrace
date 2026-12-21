@@ -997,4 +997,122 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
     expect(delSmRes.status).toBe(200);
     expect(((await delSmRes.json()) as { deleted_count: number }).deleted_count).toBe(1);
   });
+
+  it('sanitizes external replay stylesheets against project allowed_origins and returns css_diagnostics', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Official Website',
+        environment: 'prod',
+        allowed_origins: ['https://www.novita.ai', '*.novita.ai'],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      project: { id: string; public_api_key: string };
+    };
+
+    const t0 = Date.now() - 5_000;
+    const replayEvents = [
+      {
+        type: 4,
+        timestamp: t0,
+        data: { href: 'https://www.novita.ai/', width: 1440, height: 900 },
+      },
+      {
+        type: 2,
+        timestamp: t0 + 10,
+        data: {
+          node: {
+            type: 0,
+            id: 1,
+            childNodes: [
+              {
+                type: 2,
+                id: 2,
+                tagName: 'head',
+                attributes: {},
+                childNodes: [
+                  {
+                    type: 2,
+                    id: 3,
+                    tagName: 'link',
+                    attributes: {
+                      rel: 'stylesheet',
+                      href: '/_next/static/css/site.css',
+                      crossorigin: 'anonymous',
+                      integrity: 'sha384-fake',
+                    },
+                  },
+                  {
+                    type: 2,
+                    id: 4,
+                    tagName: 'link',
+                    attributes: {
+                      rel: 'stylesheet',
+                      href: 'https://cdn.novita.ai/assets/layout.css',
+                    },
+                  },
+                  {
+                    type: 2,
+                    id: 5,
+                    tagName: 'link',
+                    attributes: {
+                      rel: 'stylesheet',
+                      href: 'https://untrusted-tracker.evil/steal.css',
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    ];
+
+    const uploadRes = await app.request('/v1/r', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://www.novita.ai',
+        'Content-Type': 'application/gzip',
+        'X-Api-Key': created.project.public_api_key,
+        'X-Session-Id': 'sess_css_sanitize_1',
+        'X-Tab-Id': 'tab_site',
+        'X-Chunk-Index': '0',
+        'X-Start-Client-Ts': String(t0),
+        'X-End-Client-Ts': String(t0 + 100),
+        'X-Has-Full-Snapshot': '1',
+        'X-Events-Count': String(replayEvents.length),
+      },
+      body: gzipSync(strToU8(JSON.stringify(replayEvents))),
+    });
+    expect(uploadRes.status).toBe(202);
+
+    const streamRes = await app.request(
+      `/api/replays/sess_css_sanitize_1/stream?projectId=${created.project.id}`
+    );
+    expect(streamRes.status).toBe(200);
+    const streamJson = (await streamRes.json()) as {
+      events: Array<{ type: number; data: { node?: { childNodes: Array<{ childNodes: Array<{ attributes: Record<string, unknown> }> }> } } }>;
+      css_diagnostics: {
+        allowed_external_stylesheets: number;
+        blocked_external_stylesheets: number;
+        blocked_origins: string[];
+      };
+    };
+
+    const headLinks = streamJson.events[1].data.node!.childNodes[0].childNodes;
+    expect(headLinks[0].attributes.href).toBe('https://www.novita.ai/_next/static/css/site.css');
+    expect(headLinks[0].attributes.crossorigin).toBeUndefined();
+    expect(headLinks[0].attributes.integrity).toBeUndefined();
+    expect(headLinks[0].attributes.referrerpolicy).toBe('no-referrer');
+    expect(headLinks[1].attributes.href).toBe('https://cdn.novita.ai/assets/layout.css');
+    expect(headLinks[2].attributes.href).toBeUndefined();
+    expect(headLinks[2].attributes['data-pt-blocked-stylesheet']).toBe('untrusted');
+
+    expect(streamJson.css_diagnostics.allowed_external_stylesheets).toBe(2);
+    expect(streamJson.css_diagnostics.blocked_external_stylesheets).toBe(1);
+    expect(streamJson.css_diagnostics.blocked_origins).toEqual(['https://untrusted-tracker.evil']);
+  });
 });

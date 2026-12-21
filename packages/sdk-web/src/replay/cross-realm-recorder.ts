@@ -1,3 +1,8 @@
+import type {
+  ReplayMaskInputFn,
+  ReplayMaskInputOptions,
+  ReplayMaskTextFn,
+} from '../types.js';
 import {
   WUJIE_SANDBOX_IFRAME_SELECTOR,
   mergeSelectors,
@@ -96,10 +101,13 @@ export interface CrossRealmRecorderOptions {
   emit: (event: RrwebEventLike, isCheckout?: boolean) => void;
   checkoutEveryNms?: number;
   maskAllInputs?: boolean;
+  maskInputOptions?: ReplayMaskInputOptions;
+  maskInputFn?: ReplayMaskInputFn;
   blockClass?: string;
   blockSelector?: string;
   maskTextClass?: string;
   maskTextSelector?: string;
+  maskTextFn?: ReplayMaskTextFn;
   ignoreClass?: string;
   ignoreSelector?: string;
   inlineStylesheet?: boolean;
@@ -235,7 +243,30 @@ export function createCrossRealmHostRecorder(
   options: CrossRealmRecorderOptions
 ): CrossRealmRecorderController {
   const { hostWindow, hostDocument } = options;
-  const maskAllInputs = options.maskAllInputs ?? true;
+  const maskAllInputs =
+    options.maskAllInputs ?? (options.maskInputOptions === undefined);
+  const maskInputOptions: ReplayMaskInputOptions = maskAllInputs
+    ? {
+        color: true,
+        date: true,
+        'datetime-local': true,
+        email: true,
+        month: true,
+        number: true,
+        range: true,
+        search: true,
+        tel: true,
+        text: true,
+        time: true,
+        url: true,
+        week: true,
+        textarea: true,
+        select: true,
+        password: true,
+      }
+    : { password: true, ...(options.maskInputOptions ?? {}) };
+  const maskInputFn = options.maskInputFn;
+  const maskTextFn = options.maskTextFn;
   const blockClass = options.blockClass ?? 'rr-block';
   const maskTextClass = options.maskTextClass ?? 'rr-mask';
   const ignoreClass = options.ignoreClass ?? 'rr-ignore';
@@ -396,6 +427,37 @@ export function createCrossRealmHostRecorder(
 
   const isInputIgnored = (el: Element): boolean => {
     return hasClassName(el, ignoreClass) || matchesSelectorSafe(el, options.ignoreSelector);
+  };
+
+  const shouldMaskInputControl = (el: Element, tagName: string, inputType: string): boolean => {
+    if (maskAllInputs || isNodeMaskedText(el)) return true;
+    const optsMap = maskInputOptions as Record<string, boolean | undefined>;
+    if (optsMap[tagName]) return true;
+    if (tagName === 'input' && inputType && optsMap[inputType]) return true;
+    return false;
+  };
+
+  const applyMaskText = (value: string, parent: Node | null): string => {
+    if (maskTextFn) {
+      try {
+        const el = isElementNode(parent) ? (parent as unknown as HTMLElement) : null;
+        return maskTextFn(value, el);
+      } catch {
+        return value.replace(/[\S]/g, '*');
+      }
+    }
+    return value.replace(/[\S]/g, '*');
+  };
+
+  const applyMaskInput = (value: string, el: Element): string => {
+    if (maskInputFn) {
+      try {
+        return maskInputFn(value, el as unknown as HTMLElement);
+      } catch {
+        return maskString(value);
+      }
+    }
+    return maskString(value);
   };
 
   const shouldSlimExclude = (el: Element, tagName: string): boolean => {
@@ -632,7 +694,7 @@ export function createCrossRealmHostRecorder(
         if (!ctx.cssCaptured && parentTag === 'style' && text) {
           text = absolutifyCssUrls(text, ctx.baseUrl);
         } else if (parentTag !== 'style' && text && isNodeMaskedText(parent)) {
-          text = text.replace(/[\S]/g, '*');
+          text = applyMaskText(text, parent);
         }
         const serialized: SerializedNode = {
           type: NODE_TYPE_TEXT,
@@ -722,18 +784,16 @@ export function createCrossRealmHostRecorder(
             } else if (inputType !== 'submit' && inputType !== 'button') {
               const val = formEl.value ?? '';
               if (val) {
-                const shouldMask =
-                  maskAllInputs ||
-                  inputType === 'password' ||
-                  isNodeMaskedText(el);
-                attributes.value = shouldMask ? maskString(val) : val;
+                const shouldMask = shouldMaskInputControl(el, tagName, inputType);
+                attributes.value = shouldMask ? applyMaskInput(val, el) : val;
               }
             }
           }
 
           if (tagName === 'option') {
             const optEl = el as HTMLOptionElement;
-            if (optEl.selected && !maskAllInputs) attributes.selected = true;
+            const maskSelect = maskAllInputs || Boolean(maskInputOptions.select);
+            if (optEl.selected && !maskSelect) attributes.selected = true;
             else delete attributes.selected;
           }
 
@@ -1010,8 +1070,8 @@ export function createCrossRealmHostRecorder(
     const isCheckable = inputType === 'checkbox' || inputType === 'radio';
     const rawVal = el.value ?? '';
     const shouldMask =
-      !isCheckable && (maskAllInputs || inputType === 'password' || isNodeMaskedText(target));
-    const text = shouldMask ? maskString(rawVal) : rawVal;
+      !isCheckable && shouldMaskInputControl(target, tag, inputType);
+    const text = shouldMask ? applyMaskInput(rawVal, target) : rawVal;
 
     safeEmit({
       type: EVENT_TYPE_INCREMENTAL,
@@ -1168,7 +1228,7 @@ export function createCrossRealmHostRecorder(
           } else if (parentTag === 'script') {
             value = 'SCRIPT_PLACEHOLDER';
           } else if (value && isNodeMaskedText(parent)) {
-            value = value.replace(/[\S]/g, '*');
+            value = applyMaskText(value, parent);
           }
           texts.push({ id, value });
         } else if (rec.type === 'attributes' && rec.attributeName && isElementNode(rec.target)) {
