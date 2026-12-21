@@ -55,7 +55,7 @@ const DEFAULT_GOOGLE_FONTS_ORIGIN = 'https://fonts.googleapis.com';
 const MAX_BLOCKED_ORIGINS = 20;
 const CSS_WS_OR_COMMENT = '(?:\\s|/\\*[\\s\\S]*?\\*/)';
 const CSS_IMPORT_RULE_RE = new RegExp(
-  `@import(?:${CSS_WS_OR_COMMENT}+url\\(${CSS_WS_OR_COMMENT}*(?:"([^"]+)"|'([^']+)'|([^)\\s"']+))${CSS_WS_OR_COMMENT}*\\)|${CSS_WS_OR_COMMENT}*(?:"([^"]+)"|'([^']+)'))([^;\\n}]*)(?:;|$)`,
+  `@import(?:${CSS_WS_OR_COMMENT}+url\\(${CSS_WS_OR_COMMENT}*(?:"([^"]+)"|'([^']+)'|([^)\\s"']+))${CSS_WS_OR_COMMENT}*\\)|${CSS_WS_OR_COMMENT}*(?:"([^"]+)"|'([^']+)'))([^;\\r\\n}]*)(?:;|(?=[}\\r\\n])|$)`,
   'gi'
 );
 

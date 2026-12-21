@@ -792,7 +792,7 @@ export function createCrossRealmHostRecorder(
 
           if (tagName === 'option') {
             const optEl = el as HTMLOptionElement;
-            const maskSelect = maskAllInputs || Boolean(maskInputOptions.select);
+            const maskSelect = maskAllInputs || Boolean(maskInputOptions.select) || isNodeMaskedText(el);
             if (optEl.selected && !maskSelect) attributes.selected = true;
             else delete attributes.selected;
           }

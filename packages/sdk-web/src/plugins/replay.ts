@@ -581,10 +581,28 @@ export class ReplayPlugin implements TrackerPlugin {
       },
     };
     if (this.maskInputOptions) recordOpts.maskInputOptions = this.maskInputOptions;
-    if (this.maskInputFn) recordOpts.maskInputFn = this.maskInputFn;
+    if (this.maskInputFn) {
+      const fn = this.maskInputFn;
+      recordOpts.maskInputFn = (text: string, el: HTMLElement) => {
+        try {
+          return fn(text, el);
+        } catch {
+          return '*'.repeat(text.length);
+        }
+      };
+    }
     if (effectiveBlockSelector) recordOpts.blockSelector = effectiveBlockSelector;
     if (this.maskTextSelector) recordOpts.maskTextSelector = this.maskTextSelector;
-    if (this.maskTextFn) recordOpts.maskTextFn = this.maskTextFn;
+    if (this.maskTextFn) {
+      const fn = this.maskTextFn;
+      recordOpts.maskTextFn = (text: string, el: HTMLElement | null) => {
+        try {
+          return fn(text, el);
+        } catch {
+          return text.replace(/[\S]/g, '*');
+        }
+      };
+    }
     if (this.ignoreSelector) recordOpts.ignoreSelector = this.ignoreSelector;
     if (this.slimDOMOptions !== undefined) recordOpts.slimDOMOptions = this.slimDOMOptions;
 

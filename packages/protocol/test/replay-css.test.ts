@@ -333,6 +333,37 @@ describe('@prooftrace/protocol replay CSS sanitization', () => {
     expect(diagnostics.allowed_external_stylesheets).toBe(1);
     expect(diagnostics.blocked_external_stylesheets).toBe(4);
 
+    // Also catches @import terminated by newline or closing brace without semicolon
+    const braceRes = sanitizeReplayEventsCss(
+      [
+        {
+          type: 2,
+          timestamp: 1_000,
+          data: {
+            node: {
+              type: 2,
+              id: 1,
+              tagName: 'style',
+              attributes: {},
+              childNodes: [
+                {
+                  type: 3,
+                  id: 2,
+                  textContent: '@import url("https://evil.test/brace.css")}\n@import "https://evil.test/nl.css"\n.ok{color:red}',
+                },
+              ],
+            },
+          },
+        },
+      ],
+      { allowedOrigins: ['https://site.example.com'] }
+    );
+    const braceStyle = (braceRes.events[0].data as { node: { childNodes: Array<{ textContent: string }> } })
+      .node.childNodes[0].textContent;
+    expect(braceStyle).not.toContain('evil.test');
+    expect(braceStyle).toContain('.ok{color:red}');
+    expect(braceRes.diagnostics.blocked_imports).toBe(2);
+
     expect(parseOriginListEnv(' https://a.com, https://b.com\n*.c.com ')).toEqual([
       'https://a.com',
       'https://b.com',

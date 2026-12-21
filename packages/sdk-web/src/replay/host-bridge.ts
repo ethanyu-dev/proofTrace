@@ -236,36 +236,32 @@ export function installHostReplayBridge(options: HostReplayBridgeOptions = {}): 
     const maskTextFn: ReplayMaskTextFn | undefined =
       textFns.length === 0
         ? undefined
-        : textFns.length === 1
-          ? textFns[0]
-          : (text, el) => {
-              let out = text;
-              for (const fn of textFns) {
-                try {
-                  out = fn(out, el);
-                } catch {
-                  return out.replace(/[\S]/g, '*');
-                }
+        : (text, el) => {
+            let out = text;
+            for (const fn of textFns) {
+              try {
+                out = fn(out, el);
+              } catch {
+                return out.replace(/[\S]/g, '*');
               }
-              return out;
-            };
+            }
+            return out;
+          };
 
     const maskInputFn: ReplayMaskInputFn | undefined =
       inputFns.length === 0
         ? undefined
-        : inputFns.length === 1
-          ? inputFns[0]
-          : (text, el) => {
-              let out = text;
-              for (const fn of inputFns) {
-                try {
-                  out = fn(out, el);
-                } catch {
-                  return '*'.repeat(out.length);
-                }
+        : (text, el) => {
+            let out = text;
+            for (const fn of inputFns) {
+              try {
+                out = fn(out, el);
+              } catch {
+                return '*'.repeat(out.length);
               }
-              return out;
-            };
+            }
+            return out;
+          };
 
     const signature = JSON.stringify({
       maskAllInputs,
