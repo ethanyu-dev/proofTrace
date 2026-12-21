@@ -28,6 +28,7 @@ import {
   resolveProjectIdFromPathname,
   resolveTabFromPathname,
   sanitizeLoginNext,
+  STABILITY_ROUTE_TABS,
 } from '../src/routes';
 
 vi.mock('../src/ReplayViewer', () => ({ ReplayViewer: () => null }));
@@ -166,9 +167,21 @@ describe('console route helpers', () => {
     expect(getPageTitleForPathname('/projects/proj_a/stability/api', 'Alpha')).toBe(
       'API 健康 · Alpha · ProofTrace'
     );
+    expect(getPageTitleForPathname('/projects/proj_a/stability', 'Alpha')).toBe(
+      '性能与体验 · Alpha · ProofTrace'
+    );
     expect(getPageTitleForPathname('/projects/proj_a/stability/vitals', 'Alpha')).toBe(
       '性能与体验 · Alpha · ProofTrace'
     );
+    expect(parseConsolePathname('/projects/proj_a/stability')).toEqual({
+      scope: 'project',
+      projectId: 'proj_a',
+      tab: 'stability',
+      behaviorMode: null,
+      stabilityMode: 'vitals',
+      issueFingerprint: null,
+      sessionId: null,
+    });
     expect(parseConsolePathname('/projects/proj_a/stability/vitals')).toEqual({
       scope: 'project',
       projectId: 'proj_a',
@@ -178,6 +191,11 @@ describe('console route helpers', () => {
       issueFingerprint: null,
       sessionId: null,
     });
+    expect(STABILITY_ROUTE_TABS.map((t) => ({ mode: t.mode, label: t.label }))).toEqual([
+      { mode: 'vitals', label: '性能与体验' },
+      { mode: 'issues', label: '错误追踪' },
+      { mode: 'api', label: 'API 健康' },
+    ]);
   });
 
   it('builds distinct project-scoped URLs and preserves module context on project switch', () => {
@@ -197,8 +215,14 @@ describe('console route helpers', () => {
       '/projects/proj_b/stability/api'
     );
     expect(buildProjectStabilityVitalsPath('proj_a')).toBe('/projects/proj_a/stability/vitals');
+    expect(buildSwitchProjectPath('/projects/proj_a/stability', 'proj_b')).toBe(
+      '/projects/proj_b/stability/vitals'
+    );
     expect(buildSwitchProjectPath('/projects/proj_a/stability/vitals', 'proj_b')).toBe(
       '/projects/proj_b/stability/vitals'
+    );
+    expect(buildProjectSessionsPath('proj_a', { hasReplay: false })).toBe(
+      '/projects/proj_a/sessions?replay=0'
     );
     expect(buildProjectFunnelPath('proj_b')).toBe('/projects/proj_b/behavior/funnel');
     expect(buildProjectSettingsPath('proj_a', 'sdk')).toBe('/projects/proj_a/settings?section=sdk');
@@ -434,6 +458,33 @@ describe('console frontend router integration', () => {
       project_id: 'proj_a',
       invites: [],
     });
+    vi.spyOn(consoleApi, 'getWebVitalsSummary').mockResolvedValue({
+      project_id: 'proj_a',
+      from_ts_ms: 0,
+      to_ts_ms: 0,
+      metrics: [],
+      by_module: [],
+      by_release: [],
+      by_brand: [],
+      by_device: [],
+    });
+    vi.spyOn(consoleApi, 'getRoutePerfSummary').mockResolvedValue({
+      project_id: 'proj_a',
+      from_ts_ms: 0,
+      to_ts_ms: 0,
+      routes: [],
+      long_tasks_total: 0,
+      long_task_scripts: [],
+    });
+    vi.spyOn(consoleApi, 'getFrustrationSummary').mockResolvedValue({
+      project_id: 'proj_a',
+      from_ts_ms: 0,
+      to_ts_ms: 0,
+      total_rage_clicks: 0,
+      total_dead_clicks: 0,
+      affected_sessions: 0,
+      hotspots: [],
+    });
   });
 
   afterEach(() => {
@@ -506,7 +557,7 @@ describe('console frontend router integration', () => {
 
     expect(currentPath).toBe('/projects/proj_a/sessions?event=submit_order');
     expect(consoleApi.listSessions).toHaveBeenLastCalledWith(
-      expect.objectContaining({ projectId: 'proj_a', eventName: 'submit_order' })
+      expect.objectContaining({ projectId: 'proj_a', eventName: 'submit_order', hasReplay: true })
     );
   });
 
@@ -530,7 +581,7 @@ describe('console frontend router integration', () => {
     // Switches cleanly to Beta's sessions list, leaving Alpha's session detail behind
     expect(currentPath).toBe('/projects/proj_b/sessions');
     expect(consoleApi.listSessions).toHaveBeenLastCalledWith(
-      expect.objectContaining({ projectId: 'proj_b' })
+      expect.objectContaining({ projectId: 'proj_b', hasReplay: true })
     );
   });
 

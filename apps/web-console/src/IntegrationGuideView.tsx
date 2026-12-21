@@ -26,7 +26,7 @@ import { HighlightedCode, type CodeLanguage } from './codeHighlight';
 import { ENV_META } from './projectMeta';
 import {
   buildProjectSettingsPath,
-  buildProjectStabilityIssuesPath,
+  buildProjectStabilityVitalsPath,
   ROUTES,
 } from './routes';
 
@@ -2400,7 +2400,7 @@ const SECRET_PATTERNS = [
                         <>
                           {' '}
                           <Link
-                            to={buildProjectStabilityIssuesPath(selectedProject.id)}
+                            to={buildProjectStabilityVitalsPath(selectedProject.id)}
                             className="v-inline-link"
                           >
                             稳定性与性能面板

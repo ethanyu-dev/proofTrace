@@ -36,6 +36,7 @@ import {
   buildProjectStabilityApiPath,
   buildProjectStabilityIssueDetailPath,
   buildProjectStabilityIssuesPath,
+  buildProjectStabilityVitalsPath,
   buildSwitchProjectPath,
   getPageTitleForPathname,
   LEGACY_ROUTES,
@@ -94,7 +95,7 @@ function preloadProjectTab(tabKey: ProjectTabKey): void {
       break;
     case 'stability':
       void loadStabilityView();
-      void import('./ErrorIssuesView');
+      void import('./VitalsFrustrationView');
       break;
     case 'sessions':
       void loadSessionsListView();
@@ -762,7 +763,7 @@ const ConsoleApp: React.FC = () => {
               <Route
                 path={ROUTES.projectStability}
                 element={renderProjectView((proj) => (
-                  <Navigate to={buildProjectStabilityIssuesPath(proj.id)} replace />
+                  <Navigate to={buildProjectStabilityVitalsPath(proj.id)} replace />
                 ))}
               />
               <Route
@@ -808,6 +809,7 @@ const ConsoleApp: React.FC = () => {
                 path={ROUTES.projectStabilityVitals}
                 element={renderProjectView((proj) => (
                   <LazyStabilityView
+                    key={proj.id}
                     project={proj}
                     mode="vitals"
                     issueFingerprint={null}
