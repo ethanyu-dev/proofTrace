@@ -38,7 +38,16 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   return (
     <html lang="en">
       <body>
-        <ProofTraceNextProvider>{children}</ProofTraceNextProvider>
+        <ProofTraceNextProvider
+          config={{
+            network: { healthSampleRate: 0.1 },
+            vitals: { enabled: true },
+            frustration: { enabled: true },
+            replay: { triggerOnFrustration: true },
+          }}
+        >
+          {children}
+        </ProofTraceNextProvider>
       </body>
     </html>
   );
@@ -104,6 +113,11 @@ import { createNextRequestErrorHandler } from '@prooftrace/sdk-nextjs/server';
 
 export const onRequestError = createNextRequestErrorHandler();
 ```
+
+## 4. Production SourceMaps & Web Vitals (v0.4.0)
+
+- Core Web Vitals (`LCP`, `INP`, `CLS`, `FCP`, `TTFB`), LoAF long tasks, and frustration signals (`$rage_click`, `$dead_click`) are enabled automatically in `v0.4.0` and link directly to `on_error` session replays (`replay.triggerOnFrustration`).
+- To symbolicate minified production stacks without exposing `.map` files publicly, enable `productionBrowserSourceMaps: true` in `next.config.ts` and upload `.next/static` during CI with [`@prooftrace/cli`](https://www.npmjs.com/package/@prooftrace/cli) using `--delete-after-upload` and the same `release` SHA injected by `withProofTrace()`.
 
 ## License
 

@@ -718,6 +718,23 @@ describe('console frontend router integration', () => {
     expect(host.textContent).toContain('useSavePricingRule');
     expect(host.textContent).toContain('trackApiAction');
 
+    // Switch to 稳定性与 SourceMap section and verify v0.4.0 CLI/Vite/Vitals/MCP guidance
+    const stabilityNav = host.querySelector<HTMLButtonElement>('[data-testid="guide-nav-stability"]')!;
+    await act(async () => stabilityNav.click());
+    expect(currentPath).toBe('/guide?section=stability');
+    expect(host.textContent).toContain('@prooftrace/cli');
+    expect(host.textContent).toContain('prooftraceSourceMapPlugin');
+    expect(host.textContent).toContain('proj_a');
+    expect(host.textContent).toContain('healthSampleRate');
+    expect(host.textContent).toContain('markRouteReady');
+    expect(host.textContent).toContain('triage_error_issues');
+    expect(host.textContent).toContain('get_web_vitals_report');
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="stability-sourcemap-tab-cli"]')!.click();
+    });
+    expect(host.textContent).toContain('sourcemaps upload');
+    expect(host.textContent).toContain('--delete-after-upload');
+
     // Deep link with ?project=proj_b pre-fills Beta's API key
     await mountAt('/guide?section=html&project=proj_b');
     expect(host.textContent).toContain('pk_test_beta_1234567890');
