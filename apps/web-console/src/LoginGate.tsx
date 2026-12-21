@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router';
-import { KeyRound, LogIn, ShieldCheck } from 'lucide-react';
+import { KeyRound, LogIn } from 'lucide-react';
 import type { AuthConfig, CurrentUser } from '@prooftrace/protocol';
 import { BrandLogo } from './BrandLogo';
 import { AmbientBackdrop } from './AmbientBackdrop';
@@ -179,19 +179,6 @@ export const LoginGate: React.FC<LoginGateProps> = ({
             </button>
           </form>
         )}
-
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 6,
-            fontSize: 11.5,
-            color: 'var(--ds-gray-700)',
-          }}
-        >
-          <ShieldCheck size={13} />
-          同企业成员首次飞书登录自动建号，可直接创建多环境 Project 与上报 Key
-        </div>
       </div>
     </div>
   );
