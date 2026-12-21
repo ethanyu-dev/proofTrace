@@ -1515,8 +1515,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         input.threshold_count ?? 20,
         input.threshold_rate_pct ?? 5,
         input.threshold_latency_ms ?? 2500,
-        (input.brand_filter ?? '').slice(0, 64),
-        (input.module_filter ?? '').slice(0, 128),
+        (input.brand_filter ?? '').slice(0, 128),
+        (input.module_filter ?? '').slice(0, 256),
         (input.api_route_filter ?? '').slice(0, 256),
       ]
     );

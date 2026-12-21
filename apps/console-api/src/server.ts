@@ -92,10 +92,10 @@ async function main() {
     process.env.PROJECT_ALERT_SCHEDULER_ENABLED !== '0' &&
     process.env.DEPLOY_MODE !== 'serverless';
   if (projectAlertSchedulerEnabled) {
-    const projectIntervalMs = Math.max(
-      15_000,
-      Number(process.env.PROJECT_ALERT_CHECK_INTERVAL_MS ?? 60_000)
-    );
+    const parsedInterval = Number(process.env.PROJECT_ALERT_CHECK_INTERVAL_MS ?? 60_000);
+    const projectIntervalMs = Number.isFinite(parsedInterval)
+      ? Math.max(15_000, parsedInterval)
+      : 60_000;
     projectAlertScheduler = startProjectAlertScheduler({
       analytics: storage.analytics,
       controlPlane: storage.controlPlane,

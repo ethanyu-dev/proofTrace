@@ -473,9 +473,13 @@ export function startProjectAlertScheduler(params: {
   logger?: StructuredLogger;
   metrics?: MetricsRegistry;
 }): ProjectAlertSchedulerHandle {
-  const intervalMs = Math.max(100, params.intervalMs ?? 60_000);
+  const rawInterval = params.intervalMs ?? 60_000;
+  const intervalMs = Number.isFinite(rawInterval) ? Math.max(100, rawInterval) : 60_000;
+  const rawInitial = params.initialDelayMs;
   const initialDelayMs =
-    params.initialDelayMs !== undefined ? Math.max(0, params.initialDelayMs) : Math.min(15_000, intervalMs);
+    rawInitial !== undefined && Number.isFinite(rawInitial)
+      ? Math.max(0, rawInitial)
+      : Math.min(15_000, intervalMs);
   let stopped = false;
   let running = false;
 
