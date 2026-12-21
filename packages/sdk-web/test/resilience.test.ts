@@ -336,4 +336,45 @@ describe('@prooftrace/sdk-web API outage resilience', () => {
     tracker.track('still_safe');
     await expect(tracker.flush()).resolves.toBeUndefined();
   });
+
+  it('synchronously snapshots in-progress replay chunks under old sessionId during reset()', async () => {
+    const replaySessionIds: string[] = [];
+
+    window.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/r') && init?.headers) {
+        const hdrs = new Headers(init.headers);
+        const sid = hdrs.get('x-session-id');
+        if (sid) replaySessionIds.push(sid);
+      }
+      return new Response(JSON.stringify({ accepted: true }), { status: 202 });
+    }) as unknown as typeof window.fetch;
+
+    let emitRrweb!: (ev: RrwebEvent, isCheckout?: boolean) => void;
+    const mockReplay = new ReplayPlugin(
+      { mode: 'always', chunkIntervalMs: 60_000 },
+      ({ emit }) => {
+        emitRrweb = emit;
+        return () => {};
+      }
+    );
+
+    tracker = createTracker({
+      apiKey: 'pk_reset_replay_sid',
+      endpoint: 'http://ingest.reset.test',
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      remoteConfig: false,
+      replay: { enabled: false },
+      plugins: [mockReplay],
+    });
+
+    const oldSessionId = tracker.getSessionId();
+    emitRrweb({ type: 4, data: { width: 1280, height: 720 }, timestamp: Date.now() }, false);
+    emitRrweb({ type: 2, data: { node: {} }, timestamp: Date.now() + 10 }, false);
+
+    await tracker.reset();
+    expect(tracker.getSessionId()).not.toBe(oldSessionId);
+    expect(replaySessionIds).toEqual([oldSessionId]);
+  });
 });

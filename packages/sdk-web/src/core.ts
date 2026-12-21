@@ -338,11 +338,21 @@ export class BehaviorTracker implements TrackerKernel {
    * with a slow flush, and awaits bounded flush completion.
    */
   async reset(): Promise<void> {
-    const replayPromise = this.replayPlugin
-      ? Promise.resolve()
-          .then(() => this.replayPlugin?.onFlush(false))
-          .catch(() => {})
-      : Promise.resolve();
+    // Synchronously trigger replay plugin flush(es) BEFORE ids.reset() / onReset() so in-progress
+    // rrweb frames are sealed with the OLD session_id/tab_id rather than wiped by onReset().
+    const replayPromises: Array<Promise<unknown>> = [];
+    for (const p of this.plugins) {
+      if ((p === this.replayPlugin || p.name === 'replay') && p.onFlush) {
+        try {
+          const res = p.onFlush(false);
+          if (res && typeof (res as Promise<void>).then === 'function') {
+            replayPromises.push((res as Promise<void>).catch(() => {}));
+          }
+        } catch {
+          // Isolate plugin flush errors
+        }
+      }
+    }
     const transportPromise = this.transport.flush(false).catch(() => {});
 
     this.ids.reset();
@@ -355,7 +365,7 @@ export class BehaviorTracker implements TrackerKernel {
       }
     }
 
-    const work = Promise.all([replayPromise, transportPromise]).then(() => undefined);
+    const work = Promise.all([...replayPromises, transportPromise]).then(() => undefined);
     await raceWithTimeout(work, this.resolveFlushTimeoutMs());
   }
 
@@ -370,11 +380,6 @@ export class BehaviorTracker implements TrackerKernel {
       this.lifecyclePlugin?.flushPageLeave(reason);
     } catch {
       // Ignore lifecycle flush errors
-    }
-    try {
-      this.vitalsPlugin?.onFlush(true);
-    } catch {
-      // Ignore vitals flush errors
     }
 
     // If local cloned-body inspections are in flight, let them finish briefly (<=50ms, no ingest call)

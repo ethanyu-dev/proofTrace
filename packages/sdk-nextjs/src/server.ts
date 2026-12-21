@@ -414,6 +414,18 @@ export class ServerTracker {
       return { ok: false, skipped: true, error: 'fetch is unavailable' };
     }
 
+    let bodyStr: string;
+    try {
+      const envelope = this.buildEnvelope(events, ctx);
+      bodyStr = JSON.stringify(envelope);
+    } catch (err) {
+      return {
+        ok: false,
+        skipped: true,
+        error: err instanceof Error ? err.message : 'Failed to serialize event batch',
+      };
+    }
+
     const slot = this.acquireSlot();
     if (!slot) {
       return {
@@ -422,19 +434,6 @@ export class ServerTracker {
         error: this.isCircuitOpen()
           ? 'ProofTrace ingest circuit open'
           : 'ProofTrace max in-flight requests reached',
-      };
-    }
-
-    let bodyStr: string;
-    try {
-      const envelope = this.buildEnvelope(events, ctx);
-      bodyStr = JSON.stringify(envelope);
-    } catch (err) {
-      this.releaseSlot(slot, 'non_retriable');
-      return {
-        ok: false,
-        skipped: true,
-        error: err instanceof Error ? err.message : 'Failed to serialize event batch',
       };
     }
 
