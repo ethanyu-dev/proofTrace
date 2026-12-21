@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import {
   AlertTriangle,
@@ -11,10 +11,7 @@ import {
   FileCode2,
   Link2,
   Lock,
-  Play,
-  Plus,
   RefreshCw,
-  Send,
   Settings,
   Trash2,
   UserPlus,
@@ -22,10 +19,6 @@ import {
 } from 'lucide-react';
 import type {
   DirectoryUser,
-  ProjectAlertChannel,
-  ProjectAlertEventRecord,
-  ProjectAlertRuleRecord,
-  ProjectAlertRuleType,
   ProjectConfig,
   ProjectEnvironment,
   ProjectInviteRecord,
@@ -37,6 +30,7 @@ import type {
 } from '@prooftrace/protocol';
 import { consoleApi } from './api';
 import { HighlightedCode } from './codeHighlight';
+import { ProjectAlertsSection } from './ProjectAlertsSection';
 import {
   ENV_META,
   percentToSampleRate,
@@ -99,6 +93,14 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
 
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [copiedId, setCopiedId] = useState('');
+  const navRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const activeBtn = navRef.current?.querySelector('.v-settings-nav-item.active');
+    if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+      activeBtn.scrollIntoView({ block: 'nearest', inline: 'center' });
+    }
+  }, [activeSection]);
 
   // Edit Project Form
   const [editName, setEditName] = useState(project.name);
@@ -128,23 +130,6 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
   // SourceMaps (Route B2)
   const [smReleases, setSmReleases] = useState<ReleaseSourceMapSummary[]>([]);
   const [smLoading, setSmLoading] = useState(false);
-
-  // Project Alert Rules (Route B2)
-  const [alertRules, setAlertRules] = useState<ProjectAlertRuleRecord[]>([]);
-  const [alertEvents, setAlertEvents] = useState<ProjectAlertEventRecord[]>([]);
-  const [alertsLoading, setAlertsLoading] = useState(false);
-  const [ruleName, setRuleName] = useState('');
-  const [ruleType, setRuleType] = useState<ProjectAlertRuleType>('error_spike');
-  const [ruleChannel, setRuleChannel] = useState<ProjectAlertChannel>('feishu');
-  const [ruleWebhook, setRuleWebhook] = useState('');
-  const [ruleWindow, setRuleWindow] = useState(15);
-  const [ruleCooldown, setRuleCooldown] = useState(30);
-  const [ruleThresholdCount, setRuleThresholdCount] = useState(20);
-  const [ruleThresholdRate, setRuleThresholdRate] = useState(5);
-  const [ruleThresholdLatency, setRuleThresholdLatency] = useState(2500);
-  const [ruleBrandFilter, setRuleBrandFilter] = useState('');
-  const [ruleModuleFilter, setRuleModuleFilter] = useState('');
-  const [ruleApiRouteFilter, setRuleApiRouteFilter] = useState('');
 
   const copyText = (id: string, value: string) => {
     void navigator.clipboard?.writeText(value);
@@ -206,28 +191,13 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
     }
   }, [project.id]);
 
-  const loadAlertRules = useCallback(async () => {
-    setAlertsLoading(true);
-    try {
-      const res = await consoleApi.listProjectAlertRules(project.id);
-      setAlertRules(res.rules);
-      setAlertEvents(res.recent_events);
-    } catch {
-      // Ignore
-    } finally {
-      setAlertsLoading(false);
-    }
-  }, [project.id]);
-
   useEffect(() => {
     if (activeSection === 'members') {
       void loadCollab();
     } else if (activeSection === 'sourcemaps') {
       void loadSourceMaps();
-    } else if (activeSection === 'alerts') {
-      void loadAlertRules();
     }
-  }, [activeSection, loadCollab, loadSourceMaps, loadAlertRules]);
+  }, [activeSection, loadCollab, loadSourceMaps]);
 
   useEffect(() => {
     if (activeSection === 'members') {
@@ -446,7 +416,7 @@ export const tracker = createTracker({
       )}
 
       <div className="v-settings-layout">
-        <aside className="v-settings-nav" aria-label="项目设置分组">
+        <aside ref={navRef} className="v-settings-nav" aria-label="项目设置分组">
           {navItems.map(({ key, label, icon: Icon, danger }) => (
             <button
               key={key}
@@ -1138,386 +1108,7 @@ export const tracker = createTracker({
 
           {/* Project Stability Alert Rules (Route B2) */}
           {activeSection === 'alerts' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-              {canEdit && (
-                <section className="g-card">
-                  <div className="v-card-head">
-                    <span className="v-card-title">新建稳定性告警规则</span>
-                    <button
-                      type="button"
-                      className="g-btn g-btn-sm"
-                      disabled={alertsLoading}
-                      onClick={async () => {
-                        setAlertsLoading(true);
-                        try {
-                          const outcome = await consoleApi.evaluateProjectAlertRules(
-                            project.id,
-                            false
-                          );
-                          setNotice({
-                            kind: 'ok',
-                            text: `已评估 ${outcome.evaluated_rules} 条规则，触发 ${outcome.triggered_events.length} 条告警`,
-                          });
-                          await loadAlertRules();
-                        } catch (err) {
-                          setNotice({
-                            kind: 'err',
-                            text: err instanceof Error ? err.message : '规则评估失败',
-                          });
-                        } finally {
-                          setAlertsLoading(false);
-                        }
-                      }}
-                    >
-                      <Play size={12} /> 立即评估规则
-                    </button>
-                  </div>
-                  <form
-                    className="v-card-body"
-                    style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}
-                    onSubmit={async (e) => {
-                      e.preventDefault();
-                      if (!ruleName.trim() || !ruleWebhook.trim()) return;
-                      try {
-                        await consoleApi.createProjectAlertRule(project.id, {
-                          name: ruleName.trim(),
-                          rule_type: ruleType,
-                          channel: ruleChannel,
-                          webhook_url: ruleWebhook.trim(),
-                          window_minutes: ruleWindow,
-                          cooldown_minutes: ruleCooldown,
-                          threshold_count: ruleThresholdCount,
-                          threshold_rate_pct: ruleThresholdRate,
-                          threshold_latency_ms: ruleThresholdLatency,
-                          brand_filter: ruleBrandFilter.trim(),
-                          module_filter: ruleModuleFilter.trim(),
-                          api_route_filter: ruleApiRouteFilter.trim(),
-                        });
-                        setRuleName('');
-                        setRuleWebhook('');
-                        setNotice({ kind: 'ok', text: '已创建项目告警规则' });
-                        await loadAlertRules();
-                      } catch (err) {
-                        setNotice({
-                          kind: 'err',
-                          text: err instanceof Error ? err.message : '创建规则失败',
-                        });
-                      }
-                    }}
-                  >
-                    <label className="v-field">
-                      <span className="v-field-label">规则名称</span>
-                      <input
-                        className="g-input"
-                        required
-                        placeholder="如：生产报错激增告警"
-                        value={ruleName}
-                        onChange={(e) => setRuleName(e.target.value)}
-                      />
-                    </label>
-                    <label className="v-field">
-                      <span className="v-field-label">触发条件类型</span>
-                      <select
-                        className="g-select"
-                        value={ruleType}
-                        onChange={(e) => setRuleType(e.target.value as ProjectAlertRuleType)}
-                      >
-                        <option value="error_regression">已解决错误回归 (error_regression)</option>
-                        <option value="error_spike">高频报错激增 (error_spike)</option>
-                        <option value="api_degradation">API 错误率/慢接口劣化 (api_degradation)</option>
-                        <option value="vitals_regression">Web Vitals LCP 劣化 (vitals_regression)</option>
-                      </select>
-                    </label>
-                    <label className="v-field">
-                      <span className="v-field-label">通知渠道</span>
-                      <select
-                        className="g-select"
-                        value={ruleChannel}
-                        onChange={(e) => setRuleChannel(e.target.value as ProjectAlertChannel)}
-                      >
-                        <option value="feishu">飞书群机器人卡片 (Feishu)</option>
-                        <option value="webhook">通用 JSON Webhook</option>
-                      </select>
-                    </label>
-                    <label className="v-field" style={{ gridColumn: '1 / -1' }}>
-                      <span className="v-field-label">Webhook URL</span>
-                      <input
-                        className="g-input geist-mono"
-                        type="url"
-                        required
-                        placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
-                        value={ruleWebhook}
-                        onChange={(e) => setRuleWebhook(e.target.value)}
-                      />
-                      <span className="v-field-hint" style={{ fontSize: 11.5, color: 'var(--ds-gray-700)', marginTop: 4 }}>
-                        已启用规则由服务端后台每分钟自动轮询评估并按冷却时间防重推送；飞书机器人若开启关键词校验，配置关键词 <code className="geist-mono">ProofTrace</code> 即可通过。
-                      </span>
-                    </label>
-                    <label className="v-field">
-                      <span className="v-field-label">检测窗口 (分钟)</span>
-                      <input
-                        className="g-input"
-                        type="number"
-                        min={1}
-                        max={1440}
-                        value={ruleWindow}
-                        onChange={(e) => setRuleWindow(Number(e.target.value))}
-                      />
-                    </label>
-                    <label className="v-field">
-                      <span className="v-field-label">静默冷却 (分钟)</span>
-                      <input
-                        className="g-input"
-                        type="number"
-                        min={1}
-                        max={1440}
-                        value={ruleCooldown}
-                        onChange={(e) => setRuleCooldown(Number(e.target.value))}
-                      />
-                    </label>
-                    <label className="v-field">
-                      <span className="v-field-label">
-                        {ruleType === 'api_degradation' || ruleType === 'vitals_regression'
-                          ? '最小样本量 (min samples)'
-                          : '次数阈值 (count)'}
-                      </span>
-                      <input
-                        className="g-input"
-                        type="number"
-                        min={1}
-                        value={ruleThresholdCount}
-                        onChange={(e) => setRuleThresholdCount(Number(e.target.value))}
-                      />
-                    </label>
-                    {ruleType === 'api_degradation' && (
-                      <>
-                        <label className="v-field">
-                          <span className="v-field-label">错误率阈值 (%)</span>
-                          <input
-                            className="g-input"
-                            type="number"
-                            step="0.5"
-                            min={0.1}
-                            max={100}
-                            value={ruleThresholdRate}
-                            onChange={(e) => setRuleThresholdRate(Number(e.target.value))}
-                          />
-                        </label>
-                        <label className="v-field">
-                          <span className="v-field-label">P95 延迟阈值 (ms)</span>
-                          <input
-                            className="g-input"
-                            type="number"
-                            min={50}
-                            value={ruleThresholdLatency}
-                            onChange={(e) => setRuleThresholdLatency(Number(e.target.value))}
-                          />
-                        </label>
-                        <label className="v-field">
-                          <span className="v-field-label">API 路由筛选 (可选)</span>
-                          <input
-                            className="g-input geist-mono"
-                            placeholder="/api/v1/orders/:id"
-                            value={ruleApiRouteFilter}
-                            onChange={(e) => setRuleApiRouteFilter(e.target.value)}
-                          />
-                        </label>
-                      </>
-                    )}
-                    {ruleType === 'vitals_regression' && (
-                      <label className="v-field">
-                        <span className="v-field-label">LCP P75 阈值 (ms)</span>
-                        <input
-                          className="g-input"
-                          type="number"
-                          min={100}
-                          value={ruleThresholdLatency}
-                          onChange={(e) => setRuleThresholdLatency(Number(e.target.value))}
-                        />
-                      </label>
-                    )}
-                    <label className="v-field">
-                      <span className="v-field-label">品牌筛选 (可选)</span>
-                      <input
-                        className="g-input"
-                        placeholder="留空覆盖全部品牌"
-                        value={ruleBrandFilter}
-                        onChange={(e) => setRuleBrandFilter(e.target.value)}
-                      />
-                    </label>
-                    <label className="v-field">
-                      <span className="v-field-label">模块筛选 (可选)</span>
-                      <input
-                        className="g-input geist-mono"
-                        placeholder="如 /checkout"
-                        value={ruleModuleFilter}
-                        onChange={(e) => setRuleModuleFilter(e.target.value)}
-                      />
-                    </label>
-                    <div style={{ gridColumn: '1 / -1', display: 'flex', justifyContent: 'flex-end' }}>
-                      <button type="submit" className="g-btn g-btn-primary g-btn-sm">
-                        <Plus size={12} /> 添加告警规则
-                      </button>
-                    </div>
-                  </form>
-                </section>
-              )}
-
-              <section className="g-card">
-                <div className="v-card-head">
-                  <span className="v-card-title">已配置规则 ({alertRules.length})</span>
-                  <button
-                    type="button"
-                    className="g-btn g-btn-sm"
-                    disabled={alertsLoading}
-                    onClick={() => void loadAlertRules()}
-                  >
-                    <RefreshCw size={12} /> 刷新
-                  </button>
-                </div>
-                <div className="v-card-body" style={{ padding: 0 }}>
-                  {alertRules.length === 0 ? (
-                    <div className="v-empty">暂无告警规则。配置飞书机器人或 Webhook 后可自动推送线上回归与劣化通知。</div>
-                  ) : (
-                    <table className="v-table">
-                      <thead>
-                        <tr>
-                          <th>规则 / 类型</th>
-                          <th>渠道与阈值</th>
-                          <th>状态</th>
-                          {canEdit && <th style={{ textAlign: 'right' }}>操作</th>}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {alertRules.map((rule) => (
-                          <tr key={rule.id}>
-                            <td>
-                              <div style={{ fontWeight: 600, fontSize: 13 }}>{rule.name}</div>
-                              <div className="geist-mono" style={{ fontSize: 11, color: 'var(--ds-gray-700)' }}>
-                                {rule.rule_type} · 窗口 {rule.window_minutes}m · 冷却 {rule.cooldown_minutes}m
-                              </div>
-                            </td>
-                            <td className="geist-mono" style={{ fontSize: 11.5 }}>
-                              <span className="g-badge g-badge-blue" style={{ marginRight: 6 }}>
-                                {rule.channel}
-                              </span>
-                              {rule.rule_type === 'api_degradation'
-                                ? `err≥${rule.threshold_rate_pct}% / p95≥${rule.threshold_latency_ms}ms`
-                                : rule.rule_type === 'vitals_regression'
-                                  ? `LCP p75≥${rule.threshold_latency_ms}ms`
-                                  : `count≥${rule.threshold_count}`}
-                            </td>
-                            <td>
-                              <span
-                                className={`g-badge ${rule.enabled ? 'g-badge-green' : 'g-badge-gray'}`}
-                              >
-                                {rule.enabled ? '已启用' : '已暂停'}
-                              </span>
-                            </td>
-                            {canEdit && (
-                              <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                                <div style={{ display: 'inline-flex', gap: 6 }}>
-                                  <button
-                                    type="button"
-                                    className="g-btn g-btn-sm"
-                                    onClick={async () => {
-                                      try {
-                                        const res = await consoleApi.testProjectAlertRule(
-                                          project.id,
-                                          rule.id
-                                        );
-                                        setNotice({
-                                          kind: res.delivered ? 'ok' : 'err',
-                                          text: res.delivered
-                                            ? `测试消息已成功推送至「${rule.name}」`
-                                            : `推送失败：${res.event.delivery_error || 'Webhook 返回异常'}`,
-                                        });
-                                        await loadAlertRules();
-                                      } catch (err) {
-                                        setNotice({
-                                          kind: 'err',
-                                          text: err instanceof Error ? err.message : '测试发送失败',
-                                        });
-                                      }
-                                    }}
-                                  >
-                                    <Send size={11} /> 测试
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="g-btn g-btn-sm"
-                                    onClick={async () => {
-                                      await consoleApi.updateProjectAlertRule(project.id, rule.id, {
-                                        enabled: !rule.enabled,
-                                      });
-                                      await loadAlertRules();
-                                    }}
-                                  >
-                                    {rule.enabled ? '暂停' : '启用'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="g-btn g-btn-sm"
-                                    onClick={async () => {
-                                      await consoleApi.deleteProjectAlertRule(project.id, rule.id);
-                                      await loadAlertRules();
-                                    }}
-                                  >
-                                    <Trash2 size={11} />
-                                  </button>
-                                </div>
-                              </td>
-                            )}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  )}
-                </div>
-              </section>
-
-              {alertEvents.length > 0 && (
-                <section className="g-card">
-                  <div className="v-card-head">
-                    <span className="v-card-title">最近告警推送日志 ({alertEvents.length})</span>
-                  </div>
-                  <div className="v-card-body" style={{ padding: 0 }}>
-                    <table className="v-table">
-                      <thead>
-                        <tr>
-                          <th>时间</th>
-                          <th>标题 / 指标</th>
-                          <th>投递结果</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {alertEvents.slice(0, 15).map((ev) => (
-                          <tr key={ev.id}>
-                            <td className="geist-mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
-                              {ev.triggered_at.slice(0, 19).replace('T', ' ')}
-                            </td>
-                            <td>
-                              <div style={{ fontSize: 12.5, fontWeight: 500 }}>{ev.title}</div>
-                              <div className="geist-mono" style={{ fontSize: 11, color: 'var(--ds-gray-700)' }}>
-                                {ev.metric_value} (阈值 {ev.threshold_value})
-                              </div>
-                            </td>
-                            <td>
-                              <span
-                                className={`g-badge ${ev.delivered ? 'g-badge-green' : 'g-badge-red'}`}
-                                title={ev.delivery_error || ''}
-                              >
-                                {ev.delivered ? '已送达' : '失败'}
-                              </span>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-              )}
-            </div>
+            <ProjectAlertsSection project={project} canEdit={canEdit} onNotice={setNotice} />
           )}
 
           {/* Danger Zone */}
