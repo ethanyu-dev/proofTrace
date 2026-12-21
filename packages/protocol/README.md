@@ -12,10 +12,13 @@ npm install @prooftrace/protocol
 
 ## Exports
 
-- **Telemetry & Analytics Contracts**: `BatchEnvelope`, `RawTelemetryEvent`, `NormalizedEvent`, `ModuleResolution`, `UserActivitySummary`, `ModuleUsageReport`, `CohortCompareResult`, `SessionNarrativeResult`, `ProjectConfig`, `ProjectSemanticCatalog`
-- **Validation Schemas**: `BatchEnvelopeSchema`, `ReplayChunkHeadersSchema`, `ProjectSemanticCatalogInputSchema`
+- **Telemetry & Analytics Contracts**: `BatchEnvelope`, `RawTelemetryEvent`, `NormalizedEvent`, `ModuleResolution`, `UserActivitySummary`, `ModuleUsageReport`, `CohortCompareResult`, `SessionNarrativeResult`, `ProjectConfig`, `RemoteSdkConfig`, `ProjectSemanticCatalog`, `FunnelRequest`, `FunnelResult`, `FunnelStepSessionsRequest`
+- **Stability, SourceMaps, Alerts & RUM Contracts**: `ErrorIssueRecord`, `ErrorIssueSummary`, `ErrorIssueDetail`, `ErrorStackFrame`, `ApiHealthSummary`, `ApiHealthDetailResult`, `ReleaseSourceMapRecord`, `ProjectAlertRuleRecord`, `ProjectAlertEventRecord`, `WebVitalsSummaryResult`, `RoutePerfSummaryResult`, `FrustrationSummaryResult`
+- **Validation Schemas & Guardrails**: `BatchEnvelopeSchema`, `ReplayChunkHeadersSchema`, `ProjectSemanticCatalogInputSchema`, `ErrorIssueStatusSchema`, `ProjectAlertRuleTypeSchema`, `WebVitalMetricNameSchema`, `isValidWebhookUrl`, `isValidTraceUrlTemplate`
 - **Privacy & URL Helpers**: `sanitizeUrl`, `sanitizeProperties`, `extractDomain`, `truncateString`, `maskIpAddress`
-- **Dwell & Module Helpers**: `mergeActiveIntervals`, `computePercentile`, `deriveDefaultModuleFromPath`, `calibrateEventTimestamp`
+- **Dwell, Clock, Routing & Vitals Helpers**: `mergeActiveIntervals`, `computePercentile`, `stripRouterBasename`, `deriveDefaultModuleFromPath`, `normalizeApiRoute`, `calibrateEventTimestamp`, `computeReplaySeekOffsetMs`, `WEB_VITAL_THRESHOLDS`, `rateWebVital`
+
+For full protocol and architecture details, see the [ProofTrace Design Docs](https://github.com/ethanyu-dev/proofTrace/tree/main/docs).
 
 ## License
 
