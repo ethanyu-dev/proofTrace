@@ -11,51 +11,7 @@
 
 ProofTrace 将采集流量严格拆分为 **结构化遥测通道（`/v1/e`）**、**视觉回放切片通道（`/v1/r`）** 与 **远程配置通道（`/v1/config`）** 三条路径，避免大体积录像阻塞高实时性的行为与异常事件。
 
-```mermaid
-sequenceDiagram
-  autonumber
-  participant SDK as 浏览器 SDK / Next.js Server
-  participant GW as ingest-gateway
-  participant RL as Redis Lua / 本地限流
-  participant Q as Redis Streams / DirectAsync
-  participant WK as ingest-worker
-  participant CH as ClickHouse
-  participant PG as PostgreSQL
-  participant S3 as S3 / R2 / MinIO
-
-  Note over SDK,GW: 1. 启动同步远程项目采样配置
-  SDK->>GW: GET /v1/config (X-Api-Key)
-  GW-->>SDK: 200 { project_id, config: { replay_mode, replay_sample_rate } }
-
-  Note over SDK,CH: 2. 结构化事件批量上报 (/v1/e)
-  SDK->>GW: POST /v1/e (JSON 或 Gzip, <=512KB, <=200条)
-  GW->>GW: X-Api-Key 前置鉴权 + Origin 校验 + 流式大小限制 + Gunzip + Zod 校验
-  GW->>RL: 三维限流 (Project QPS / Session Burst / Masked IP)
-  GW->>GW: 时钟漂移校准 + URL/属性脱敏 + API路由归一化 + 2000基数防溢出
-  GW->>Q: enqueue({ events, identities, schemas })
-  GW-->>SDK: 202 { accepted, config } (Serverless 下经 waitUntil 立即返回)
-
-  alt 容器 / K8s 模式 (Redis Streams)
-    WK->>Q: XREADGROUP 批量拉取 + 定期 XAUTOCLAIM 恢复超时 PEL
-    WK->>WK: 内存攒批 (2000行 或 1.5s) + 去重 identities / schemas / issues
-    WK->>CH: insertEvents(asyncInsert=false) + upsertIdentityMappings
-    WK->>PG: upsertEventSchemas (10m去重) + upsertErrorIssues (60s去重)
-    WK->>Q: XACK (失败时单条毒丸隔离，超 5 次入 DLQ)
-  else Serverless / 本地模式 (Direct)
-    Q->>CH: insertEvents(async_insert=1) + upsertIdentityMappings
-    Q->>PG: upsertEventSchemas + upsertErrorIssues
-  end
-
-  Note over SDK,S3: 3. rrweb 回放切片上报 (/v1/r)
-  SDK->>GW: POST /v1/r (application/gzip <=2MB, 元数据在 X-* Headers)
-  GW->>GW: 鉴权 + Origin + replay_mode 检查 + 回放三维限流 + 流式 Zip-Bomb 校验(<=15MB)
-  par 并行持久化
-    GW->>S3: putChunk(replays/{proj}/{date}/{sess}/{tab}_{idx}_{ts}.json.gz)
-  and
-    GW->>CH: insertReplayChunkMeta(...)
-  end
-  GW-->>SDK: 202 { accepted, object_key, byte_size, config }
-```
+![端到端采集与入库全链路时序](./images/collection-pipeline.png)
 
 ---
 
@@ -243,21 +199,7 @@ sequenceDiagram
 
 在容器与 Kubernetes 生产部署中，[`apps/ingest-worker/src/worker.ts`](../apps/ingest-worker/src/worker.ts) 作为 Redis Streams Consumer Group 消费者保障高吞吐与不丢数据：
 
-```mermaid
-stateDiagram-v2
-  [*] --> Poll: XREADGROUP (COUNT 100, BLOCK 1000ms)
-  Poll --> Buffer: 入内存缓冲 + 合并去重 identities/schemas
-  Buffer --> Poll: 未达阈值 (<2000条 且 <1.5s)
-  Buffer --> FlushBatch: 达攒批阈值 (size / timeout / shutdown)
-  FlushBatch --> Ack: ClickHouse 写入成功 + PG 最佳努力同步
-  Ack --> Poll: XACK 释放 PEL
-  FlushBatch --> PoisonIsolate: 整批 ClickHouse 写入失败 (messages > 1)
-  PoisonIsolate --> PartialAck: 逐条重放：健康消息落盘并 XACK
-  PartialAck --> PEL: 坏消息留守 PEL
-  PEL --> Reclaim: 每 15s XAUTOCLAIM 空闲 > 30s 消息
-  Reclaim --> Buffer: 投递次数 < 5 次，重新进入缓冲
-  Reclaim --> DLQ: 投递次数 >= 5 次，写入 DLQ 死信流并 XACK + 告警
-```
+![Ingest Worker 消费与容错状态机](./images/worker-lifecycle.png)
 
 核心工程机制：
 - **ClickHouse 友好攒批**：默认攒满 `2000` 条事件或满 `1.5s`（`BATCH_FLUSH_SIZE` / `BATCH_FLUSH_MS`）触发一次同步批量写入（`asyncInsert: false`），并在批内按 `(project_id, anonymous_id)` 去重身份映射，配合 10 分钟 Schema 缓存与 60 秒 Error Issue 缓存显著降低 PostgreSQL 写放大。

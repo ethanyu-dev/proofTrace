@@ -25,69 +25,7 @@ ProofTrace 面向 **百万～千万级日事件**、**秒级准实时可见** �
 
 ## 2. 总体分层架构
 
-```mermaid
-flowchart TB
-  subgraph Client["端侧采集与构建期工具链"]
-    SDK["@prooftrace/sdk-web / sdk-react / sdk-nextjs"]
-    CLI["@prooftrace/cli & Vite 插件 (Hidden SourceMaps)"]
-  end
-
-  subgraph Ingest["采集接入与异步消费层"]
-    GW["ingest-gateway (Hono 5)\n/v1/e · /v1/r · /v1/config"]
-    RL["HybridRateLimiter\n(Redis Lua 分布式令牌桶 / 本地降级)"]
-    Q["队列抽象层\nRedis Streams (容器/K8s) 或 DirectAsync (Serverless/本地)"]
-    WK["ingest-worker\n攒批 2000行/1.5s · 毒丸隔离 · XAUTOCLAIM · DLQ"]
-  end
-
-  subgraph Storage["冷热分层存储层 (@prooftrace/storage)"]
-    CH[("ClickHouse\nevents · identity_dict · 5x MV\nreplay_chunks_meta")]
-    PG[("PostgreSQL\nusers · projects · RBAC\nerror_issues · sourcemaps · alert_rules")]
-    S3[("S3 / R2 / MinIO\nreplays/*.json.gz\nsourcemaps/*.map.gz")]
-  end
-
-  SQLite[("本地零依赖替代模式\nnode:sqlite + LocalFS (.data)")]
-
-  subgraph Query["查询、治理与 AI 协议层 (console-api)"]
-    API["Console REST API (/api/*)"]
-    AUTH["AuthService\n飞书 OAuth · HttpOnly Session · CSRF · RBAC · PAT"]
-    SYM["SourceMapSymbolicator\n读时符号化 + 24-LRU + DB 帧缓存"]
-    ALERT["双层告警调度器\n运维告警 + 项目稳定性 60s 巡检"]
-    MCP["MCP Server\nStreamable HTTP (/mcp) · Stdio · SafeSQL 沙箱"]
-  end
-
-  subgraph Consumer["展示与消费层"]
-    UI["web-console (React 19 + Geist)\n总览 · 停留模块 · 稳定性 · 会话回放 · 漏斗旅程 · Agent 工作台"]
-    AGENT["外部 AI Agent (Cursor / Claude / Antigravity)"]
-    FEISHU["飞书机器人卡片 / Webhook · Prometheus"]
-  end
-
-  SDK -- "POST /v1/e (JSON/Gzip)\nPOST /v1/r (Gzip)\nGET /v1/config" --> GW
-  CLI -- "POST /api/projects/:id/releases/:rel/sourcemaps" --> API
-  GW --> RL
-  GW -- "事件批次" --> Q
-  GW -- "回放切片" --> S3
-  GW -- "切片索引" --> CH
-  Q -- "Redis Streams 模式" --> WK
-  Q -. "Direct 模式 (async_insert=1)" .-> CH
-  WK --> CH
-  WK --> PG
-
-  UI --> API
-  AGENT --> MCP
-  API --> AUTH
-  API --> SYM
-  API --> CH
-  API --> PG
-  API --> S3
-  MCP --> CH
-  MCP --> PG
-  MCP --> SYM
-  ALERT --> CH
-  ALERT --> PG
-  ALERT --> FEISHU
-
-  Storage -. "本地开发降级" .- SQLite
-```
+![ProofTrace 总体分层架构](./images/architecture-layers.png)
 
 ---
 
@@ -95,41 +33,7 @@ flowchart TB
 
 仓库采用 pnpm Monorepo 组织，分为基础包（`packages/`）与可部署应用（`apps/`），保持严格的单向依赖：
 
-```mermaid
-flowchart LR
-  PROTO["@prooftrace/protocol\n类型 · Zod · 脱敏 · 时钟校准 · 路由归一化"]
-  STORAGE["@prooftrace/storage\n存储接口 · CH/PG/SQLite/Redis/S3 · 符号化 · 告警 · SafeSQL"]
-  SDK_WEB["@prooftrace/sdk-web\n微内核 · 7 大插件 · 传输 · 微前端录屏"]
-  SDK_REACT["@prooftrace/sdk-react\nProvider · StrictMode 单例 · Hooks · ErrorBoundary"]
-  SDK_NEXT["@prooftrace/sdk-nextjs\nwithProofTrace 反代 · App Router · Server SDK"]
-  CLI["@prooftrace/cli\nSourceMap CLI & Vite 插件"]
-  TOKENS["@prooftrace/design-tokens\nVercel Geist 主题与基础变量"]
-
-  GW["apps/ingest-gateway"]
-  WK["apps/ingest-worker"]
-  CAPI["apps/console-api"]
-  WUI["apps/web-console"]
-  DEMO["apps/demo-site"]
-
-  PROTO --> STORAGE
-  PROTO --> SDK_WEB
-  PROTO --> SDK_NEXT
-  SDK_WEB --> SDK_REACT
-  SDK_REACT --> SDK_NEXT
-
-  PROTO --> GW
-  STORAGE --> GW
-  PROTO --> WK
-  STORAGE --> WK
-  PROTO --> CAPI
-  STORAGE --> CAPI
-  GW --> CAPI
-
-  PROTO --> WUI
-  TOKENS --> WUI
-  SDK_WEB --> DEMO
-  TOKENS --> DEMO
-```
+![ProofTrace Monorepo 模块依赖拓扑](./images/monorepo-dependencies.png)
 
 | 模块路径 | 包名 / 应用 | 核心职责 |
 | --- | --- | --- |
@@ -244,18 +148,7 @@ flowchart LR
 
 为避免大型 `.map` 文件（单个可达数十 MB）拖垮采集热路径，ProofTrace 将符号化严格放在**读路径**（查看 Issue 详情或调用 `triage_error_issues` MCP 工具时）：
 
-```mermaid
-flowchart LR
-  Frame["压缩态堆栈帧\n(file, line, col, debugId?)"] --> Hash["SHA-256 帧哈希"]
-  Hash --> L2{"查 DB\nsymbolicated_frames_cache"}
-  L2 -- "命中" --> Out["返回源码路径、函数名\n行号与前后 5 行上下文"]
-  L2 -- "未命中" --> Match["按 debug_id 优先\n或 (release, url_path) 匹配\nrelease_sourcemaps"]
-  Match --> L1{"查进程内\nTraceMap LRU (上限 24)"}
-  L1 -- "未命中" --> S3["拉取 .map.gz\n限 80MB 解压构建 TraceMap"]
-  S3 --> Resolve["originalPositionFor\n(EXACT -> LEAST_UPPER_BOUND)"]
-  L1 -- "命中" --> Resolve
-  Resolve --> Persist["写回 DB 帧缓存"] --> Out
-```
+![读时按需 SourceMap 符号化流程](./images/sourcemap-symbolication.png)
 
 - **精准匹配优先级**：优先使用 `@prooftrace/cli/vite` 注入并由 `ErrorPlugin` 采集的 `debugId` 精确匹配，次之使用 `(project_id, release_version, normalized_url_path)` 匹配，确保即使 CDN 域名变更或相同版本号重建也能准确还原。
 - **Zip-Bomb 防护**：上传阶段限制压缩包 ≤ 25 MB，解析解压阶段硬限制 ≤ 80 MB。

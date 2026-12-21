@@ -12,41 +12,7 @@
 
 ProofTrace 客户端生态按照“协议底座 → 浏览器微内核 → 框架适配 → 构建期符号化”四层解耦，确保每个包职责单一、按需引入、无冗余体积：
 
-```mermaid
-flowchart TB
-  subgraph Core["基础协议层"]
-    PROTO["@prooftrace/protocol\n类型契约 · URL/属性脱敏 · 路由归一化 · Web Vitals 阈值"]
-  end
-
-  subgraph Browser["零框架浏览器微内核"]
-    WEB["@prooftrace/sdk-web\nBehaviorTracker (TrackerKernel) + IdentitySessionManager + EventTransport"]
-    P1["NetworkPlugin"]
-    P2["ConsolePlugin"]
-    P3["ErrorPlugin"]
-    P4["LifecyclePlugin"]
-    P5["VitalsPlugin"]
-    P6["FrustrationPlugin"]
-    P7["ReplayPlugin (+ MicroFrontend)"]
-    WEB --> P1 & P2 & P3 & P4 & P5 & P6 & P7
-  end
-
-  subgraph Frameworks["框架一等公民适配层"]
-    REACT["@prooftrace/sdk-react\nStrictMode 单例 · ProofTraceProvider · Typed Hooks\nErrorBoundary · React 19 Root Handlers · data-pt-event"]
-    NEXT_C["@prooftrace/sdk-nextjs (Client)\nProofTraceNextProvider · 动态路由归一化 · SSG/ISR 友好"]
-    NEXT_CFG["@prooftrace/sdk-nextjs/config\nwithProofTrace() 同源反代 /__pt/v1/* + Release SHA 注入"]
-    NEXT_S["@prooftrace/sdk-nextjs/server\n零 DOM ServerTracker · Cookie 会话串联 · instrumentation.ts"]
-  end
-
-  subgraph Build["构建期符号化工具链"]
-    CLI["@prooftrace/cli\nsourcemaps upload (CLI & API)"]
-    VITE["@prooftrace/cli/vite\nHidden SourceMap + debugId 注入 + 自动上传清理"]
-  end
-
-  PROTO --> WEB
-  PROTO --> NEXT_S
-  WEB --> REACT
-  REACT --> NEXT_C
-```
+![ProofTrace SDK 家族分层架构](./images/sdk-layered-architecture.png)
 
 | 包名 | 适用场景 | 体积与依赖策略 |
 | --- | --- | --- |
@@ -123,22 +89,7 @@ export interface TrackerPlugin {
 
 ### 4.1 批量调度与通道自适应
 
-```mermaid
-flowchart TD
-  EQ["事件入队 enqueue()"] --> Check{"达到 batchSize (15)\n或 3s 定时器\n或页面隐藏/卸载?"}
-  Check -- "是" --> Slice["按协议上限 200条/包 切分"]
-  Slice --> Mode{"useBeacon == true\n且字节 <= 60KB?"}
-  Mode -- "是 (pagehide / visibilitychange)" --> Beacon["navigator.sendBeacon\n(Blob text/plain 免 CORS 预检)"]
-  Beacon -- "成功" --> Done["完成"]
-  Beacon -- "失败/不可用" --> Fetch
-  Mode -- "否" --> Gzip{"非 Beacon 且\nUTF-8 > 1KB?"}
-  Gzip -- "是" --> Comp["优先 off-thread CompressionStream('gzip')\n降级 fflate.gzipSync(level:6)"] --> Fetch
-  Gzip -- "否" --> Fetch["原生 nativeFetch POST /v1/e\n(<=60KB 时开启 keepalive:true)"]
-  Fetch --> Status{"HTTP 状态码"}
-  Status -- "200 / 202" --> Sync["重置退避计数\n解析响应中远程 config"] --> Done
-  Status -- "其他 4xx (非 429)" --> Drop["不可重试校验错误，丢弃"]
-  Status -- "429 / 5xx / 网络异常" --> IDB["持久化至 IndexedDB\nprooftrace_offline_v1 (最多50批)"] --> Retry["指数退避调度重试\nmin(60s, 2s*2^n + jitter) 或 Retry-After"]
-```
+![EventTransport 批量调度与离线重试流程](./images/transport-delivery.png)
 
 关键工程细节：
 - **卸载时序防中断**：`BehaviorTracker.flush(true)` 在 `pagehide`/`visibilitychange(hidden)` 时，**第一时间同步触发事件队列的 `sendBeacon`**，再并发等待各插件的 `onFlush(true)`（如回放异步 Gzip 封片），防止异步压缩尚未完成前浏览器终止页面导致结构化事件丢失。
@@ -177,17 +128,7 @@ flowchart TD
 
 ProofTrace 在 `packages/sdk-web/src/replay/` 内置了完整的环境感知与三层降级架构：
 
-```mermaid
-flowchart TD
-  Start["ReplayPlugin 启动\ndetectMicroFrontendEnvironment()"] --> Env{"探测运行环境"}
-  Env -- "Wujie / qiankun\n且宿主已安装 Host Bridge" --> A["策略 A: host_bridge\ninstallHostReplayBridge()"]
-  Env -- "Wujie (ShadowDOM 模式)\n且宿主零改动" --> B["策略 B: cross_realm_host\ncreateCrossRealmHostRecorder()"]
-  Env -- "Standalone / qiankun 无桥接 /\nWujie degrade / 标准 iframe" --> C["策略 C: native\n原生 rrweb.record()"]
-
-  A --> A1["宿主 Realm 单实例多路复用\n零订阅零开销 · 隐私配置最严合并\n新子应用加入自动补发 FullSnapshot"]
-  B --> B1["跨 Realm 完整遍历宿主 DOM + ShadowRoot\n内联 ShadowRoot 样式表 & 重写相对 URL\n排除 0x0 沙箱 iframe · alive 保活隐藏自动暂停"]
-  C --> C1["qiankun 共享文档单录制器互斥锁\n跨源 iframe 支持 recordCrossOriginIframes"]
-```
+![微前端三层自适应录制策略](./images/microfrontend-replay-strategy.png)
 
 1. **策略 A — 可选宿主多路复用桥接（`host-bridge.ts`，最佳保真度）**：
    - 宿主仅需 1 行 `installHostReplayBridge()`（或在宿主自己的 ProofTrace 上设置 `replay.exposeHostBridge: true`），在 `window.__PROOFTRACE_REPLAY_BRIDGE__` 暴露标准桥接协议；
@@ -259,26 +200,7 @@ flowchart TD
 
 为在生产环境**既不向公网暴露 `.map` 源码，又能精确还原压缩后的混淆堆栈**，[`packages/cli`](../packages/cli) 提供了独立 CLI 与 Vite 插件两种自动化集成方式：
 
-```mermaid
-sequenceDiagram
-  autonumber
-  participant Build as Vite / CI 构建
-  participant Plugin as @prooftrace/cli (Vite 插件 / CLI)
-  participant API as console-api
-  participant S3 as S3 / R2 对象存储
-  participant Browser as 用户浏览器 (ErrorPlugin)
-
-  Build->>Plugin: config() 自动开启 build.sourcemap = 'hidden'
-  Build->>Plugin: generateBundle() 生成 chunk.js + chunk.js.map
-  Plugin->>Plugin: 生成确定性 debugId 写入 .map，并在 chunk.js 尾部追加 window._debugIds 注册代码
-  Plugin->>API: closeBundle() / sourcemaps upload (Gzip 并发上传, Bearer pt_pat_*)
-  API->>S3: 存储 sourcemaps/{project}/{release}/{sha256}.map.gz
-  API->>API: 写入 PG release_sourcemaps 索引 (debug_id + url_path)
-  Plugin->>Build: 删除本地 .map 文件并剥离 sourceMappingURL 注释
-
-  Browser->>Browser: 发生异常 -> ErrorPlugin 从 window._debugIds 收集匹配帧的 debug_ids 上报
-  Note over API,S3: 控制台查看 Issue 时由 SourceMapSymbolicator 按 debugId 优先读时还原源码上下文
-```
+![Hidden SourceMap 构建上传与还原时序](./images/sourcemap-ci-pipeline.png)
 
 核心设计要点：
 - **不破坏原始行列号映射**：Vite 插件（`@prooftrace/cli/vite`）将 `window._debugIds[urlPath] = debugId` 的 IIFE 严格追加到每个 Chunk 的**末尾**，保证原有代码的每一行每一列映射与 `.map` 文件保持 100% 精确一致。

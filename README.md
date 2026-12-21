@@ -25,17 +25,7 @@
 
 ## 架构概览与设计文档
 
-```mermaid
-flowchart LR
-  SDK["Web / React / Next.js SDK\n+ SourceMap CLI"] --> GW["ingest-gateway\n鉴权 · 限流 · 脱敏 · 校准"]
-  GW --> Q["Redis Streams / Direct"]
-  Q --> WK["ingest-worker\n攒批 · 毒丸隔离 · DLQ"]
-  WK --> CH[("ClickHouse\n明细 + identity_dict + 5x MV")]
-  WK --> PG[("PostgreSQL\n控制面 · RBAC · Issues · Alerts")]
-  GW --> S3[("S3 / R2 / MinIO\nrrweb 切片 · SourceMaps")]
-  CH & PG & S3 --> CAPI["console-api\n查询 · 读时符号化 · 60s 告警 · MCP"]
-  CAPI --> UI["web-console (React 19) /\nAI Agent / 飞书卡片"]
-```
+![ProofTrace 架构概览](./docs/images/overview-architecture.png)
 
 | 文档 | 内容说明 |
 | --- | --- |
