@@ -5,6 +5,7 @@ import type {
   RemoteSdkConfig,
   ReplayMode,
 } from '@prooftrace/protocol';
+import type { CircuitBreakerConfig } from './types.js';
 
 const VALID_REPLAY_MODES = new Set<ReplayMode>(['off', 'sample', 'on_error', 'always']);
 
@@ -49,22 +50,69 @@ function parseRemoteSdkConfig(payload: unknown): RemoteSdkConfig | null {
   return result;
 }
 
+function parseRetryAfterMs(headerVal: string | null | undefined): number | null {
+  if (!headerVal) return null;
+  const trimmed = headerVal.trim();
+  if (!trimmed) return null;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, dateMs - Date.now());
+  }
+  return null;
+}
+
+function readResponseHeader(res: Response, name: string): string | null {
+  try {
+    return typeof res.headers?.get === 'function' ? res.headers.get(name) : null;
+  } catch {
+    return null;
+  }
+}
+
+function isBrowserOffline(): boolean {
+  try {
+    return typeof navigator !== 'undefined' && navigator.onLine === false;
+  } catch {
+    return false;
+  }
+}
+
 const IDB_NAME = 'prooftrace_offline_v1';
 const IDB_STORE = 'pending_batches';
 const MAX_OFFLINE_BATCHES = 50;
 const MAX_EVENTS_PER_ENVELOPE = 200;
 const BEACON_MAX_BYTES = 60 * 1024; // Safe ceiling under 64KB UTF-8 browser limit
 const MAX_RETRY_BACKOFF_MS = 60_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
+const DEFAULT_MAX_IN_FLIGHT = 3;
+const DEFAULT_MAX_QUEUE_SIZE = 500;
+const DEFAULT_FAILURE_THRESHOLD = 3;
+const DEFAULT_BASE_COOLDOWN_MS = 15_000;
+const DEFAULT_MAX_COOLDOWN_MS = 120_000;
 
 export interface TransportConfig {
   endpoint: string;
   apiKey: string;
   batchSize: number;
   flushIntervalMs: number;
+  requestTimeoutMs?: number;
+  maxInFlightRequests?: number;
+  maxQueueSize?: number;
+  circuitBreaker?: CircuitBreakerConfig;
   debug?: boolean;
   getEnvelopeBase: () => Omit<BatchEnvelope, 'events' | 'sent_at'>;
   onRemoteConfig?: (config: RemoteSdkConfig) => void;
 }
+
+interface RequestSlot {
+  isHalfOpenProbe: boolean;
+}
+
+type RequestOutcome = 'success' | 'transient_failure' | 'non_retriable';
 
 /**
  * Compresses string or bytes using native off-thread CompressionStream('gzip') when available,
@@ -130,6 +178,7 @@ class OfflineIdbQueue {
           };
           req.onsuccess = () => resolve(req.result);
           req.onerror = () => resolve(null);
+          req.onblocked = () => resolve(null);
         } catch {
           resolve(null);
         }
@@ -157,6 +206,7 @@ class OfflineIdbQueue {
         };
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
       } catch {
         resolve();
       }
@@ -189,6 +239,7 @@ class OfflineIdbQueue {
           }
         };
         cursorReq.onerror = () => resolve([]);
+        tx.onabort = () => resolve([]);
       } catch {
         resolve([]);
       }
@@ -204,6 +255,7 @@ class OfflineIdbQueue {
         tx.objectStore(IDB_STORE).delete(id);
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
       } catch {
         resolve();
       }
@@ -216,30 +268,69 @@ export class EventTransport {
   private timer: ReturnType<typeof setInterval> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly offlineQueue = new OfflineIdbQueue();
-  private readonly nativeFetch: typeof fetch;
+  private readonly nativeFetch: typeof fetch | null;
   private onlineListener: (() => void) | null = null;
   private retryAttempts = 0;
   private drainingOffline = false;
+  private stopped = false;
   private inFlightFlushes = new Set<Promise<void>>();
+
+  // Resilience controls: per-request timeout, bounded concurrency/queue, circuit breaker
+  private readonly requestTimeoutMs: number;
+  private readonly maxInFlightRequests: number;
+  private readonly maxQueueSize: number;
+  private readonly failureThreshold: number;
+  private readonly baseCooldownMs: number;
+  private readonly maxCooldownMs: number;
+  private activeRequests = 0;
+  private consecutiveFailures = 0;
+  private openTrips = 0;
+  private circuitOpenUntilTs = 0;
+  private halfOpenProbeInFlight = false;
 
   constructor(private readonly config: TransportConfig) {
     // Capture unpatched native fetch BEFORE NetworkPlugin monkey-patches window.fetch!
     this.nativeFetch =
       typeof window !== 'undefined' && typeof window.fetch === 'function'
         ? window.fetch.bind(window)
-        : fetch;
+        : typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function'
+          ? globalThis.fetch.bind(globalThis)
+          : null;
+
+    this.requestTimeoutMs =
+      config.requestTimeoutMs !== undefined
+        ? Math.max(0, config.requestTimeoutMs)
+        : DEFAULT_REQUEST_TIMEOUT_MS;
+    this.maxInFlightRequests = Math.max(1, config.maxInFlightRequests ?? DEFAULT_MAX_IN_FLIGHT);
+    this.maxQueueSize = Math.max(1, config.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE);
+    this.failureThreshold = Math.max(
+      1,
+      config.circuitBreaker?.failureThreshold ?? DEFAULT_FAILURE_THRESHOLD
+    );
+    this.baseCooldownMs = Math.max(
+      0,
+      config.circuitBreaker?.baseCooldownMs ?? DEFAULT_BASE_COOLDOWN_MS
+    );
+    this.maxCooldownMs = Math.max(
+      this.baseCooldownMs,
+      config.circuitBreaker?.maxCooldownMs ?? DEFAULT_MAX_COOLDOWN_MS
+    );
   }
 
   start(): void {
+    this.stopped = false;
     if (this.timer || typeof window === 'undefined') return;
     this.timer = setInterval(() => {
-      if (this.queue.length > 0) {
+      if (this.queue.length > 0 && this.activeRequests < this.maxInFlightRequests) {
         void this.flush(false);
       }
     }, this.config.flushIntervalMs);
 
     this.onlineListener = () => {
       this.retryAttempts = 0;
+      if (this.circuitOpenUntilTs > 0) {
+        this.circuitOpenUntilTs = Date.now();
+      }
       void this.drainOffline();
     };
     window.addEventListener('online', this.onlineListener);
@@ -248,6 +339,7 @@ export class EventTransport {
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -266,18 +358,170 @@ export class EventTransport {
     return this.queue.length;
   }
 
+  getActiveRequestCount(): number {
+    return this.activeRequests;
+  }
+
+  /**
+   * Returns true while the circuit breaker is shedding load (within cooldown or while a single
+   * half-open recovery probe is already in flight).
+   */
+  isCircuitOpen(now = Date.now()): boolean {
+    if (this.circuitOpenUntilTs === 0) return false;
+    if (now < this.circuitOpenUntilTs) return true;
+    return this.halfOpenProbeInFlight;
+  }
+
+  /**
+   * Cheap pre-check used by plugins (e.g. ReplayPlugin) to skip serialization & gzip work
+   * whenever the ingest API is offline, circuit-broken, or at max in-flight concurrency.
+   */
+  canAttemptRequest(now = Date.now()): boolean {
+    if (!this.nativeFetch) return false;
+    if (isBrowserOffline()) return false;
+    if (this.isCircuitOpen(now)) return false;
+    if (this.activeRequests >= this.maxInFlightRequests) return false;
+    return true;
+  }
+
+  private acquireRequestSlot(): RequestSlot | null {
+    const now = Date.now();
+    if (!this.canAttemptRequest(now)) return null;
+    const isHalfOpenProbe = this.circuitOpenUntilTs > 0;
+    if (isHalfOpenProbe) {
+      this.halfOpenProbeInFlight = true;
+    }
+    this.activeRequests += 1;
+    return { isHalfOpenProbe };
+  }
+
+  private releaseRequestSlot(
+    slot: RequestSlot,
+    outcome: RequestOutcome,
+    retryAfterMs: number | null = null
+  ): void {
+    this.activeRequests = Math.max(0, this.activeRequests - 1);
+    if (slot.isHalfOpenProbe) {
+      this.halfOpenProbeInFlight = false;
+    }
+
+    if (outcome === 'success') {
+      const wasDegraded =
+        this.openTrips > 0 || this.consecutiveFailures > 0 || this.circuitOpenUntilTs > 0;
+      this.retryAttempts = 0;
+      this.consecutiveFailures = 0;
+      this.openTrips = 0;
+      this.circuitOpenUntilTs = 0;
+      if (wasDegraded && !this.stopped) {
+        void this.drainOffline();
+      }
+      return;
+    }
+
+    if (outcome === 'non_retriable') {
+      // Server responded quickly (4xx validation/auth error); endpoint is reachable
+      this.retryAttempts = 0;
+      this.consecutiveFailures = 0;
+      this.openTrips = 0;
+      this.circuitOpenUntilTs = 0;
+      return;
+    }
+
+    // Transient failure (network error, timeout/abort, 5xx, 429)
+    this.retryAttempts += 1;
+    this.consecutiveFailures += 1;
+    if (slot.isHalfOpenProbe || this.consecutiveFailures >= this.failureThreshold) {
+      this.openTrips += 1;
+      const expBackoff = Math.min(
+        this.maxCooldownMs,
+        this.baseCooldownMs * 2 ** Math.min(this.openTrips - 1, 10)
+      );
+      const cooldownMs =
+        retryAfterMs !== null
+          ? Math.min(this.maxCooldownMs, Math.max(expBackoff, retryAfterMs))
+          : expBackoff;
+      this.circuitOpenUntilTs = Date.now() + cooldownMs;
+    }
+  }
+
+  private async fetchJsonWithTimeout(
+    url: string,
+    init: RequestInit,
+    parseJson: boolean
+  ): Promise<{ res: Response; json: unknown }> {
+    const fetchFn = this.nativeFetch;
+    if (!fetchFn) {
+      throw new Error('fetch is unavailable');
+    }
+
+    const timeoutMs = this.requestTimeoutMs;
+    const controller =
+      timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+
+    const workPromise = (async () => {
+      const res = await fetchFn(url, {
+        ...init,
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      let json: unknown = null;
+      if (parseJson && (res.ok || res.status === 202) && typeof res.json === 'function') {
+        json = await res.json().catch(() => null);
+      }
+      return { res, json };
+    })();
+
+    if (!(timeoutMs > 0)) {
+      return workPromise;
+    }
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        if (settled) return;
+        try {
+          controller?.abort();
+        } catch {
+          // Ignore abort errors
+        }
+        reject(new Error(`ProofTrace request timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    });
+
+    try {
+      const result = await Promise.race([workPromise, timeoutPromise]);
+      settled = true;
+      return result;
+    } catch (err) {
+      settled = true;
+      // Suppress late rejection from workPromise if timeoutPromise won the race
+      void workPromise.catch(() => {});
+      throw err;
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    }
+  }
+
   enqueue(event: RawTelemetryEvent): void {
+    if (this.queue.length >= this.maxQueueSize) {
+      const overflow = this.queue.length - this.maxQueueSize + 1;
+      this.queue.splice(0, overflow);
+    }
     this.queue.push(event);
-    if (this.queue.length >= this.config.batchSize) {
+    if (this.queue.length >= this.config.batchSize && this.activeRequests < this.maxInFlightRequests) {
       void this.flush(false);
     }
   }
 
   private scheduleRetry(retryAfterMs?: number): void {
-    if (typeof window === 'undefined' || this.retryTimer) return;
+    if (this.stopped || typeof window === 'undefined' || this.retryTimer) return;
     const expDelay = Math.min(MAX_RETRY_BACKOFF_MS, 2_000 * 2 ** Math.min(this.retryAttempts, 5));
     const jitter = Math.floor(Math.random() * 500);
-    const delay = Math.max(expDelay + jitter, retryAfterMs ?? 0);
+    const circuitRemaining = Math.max(0, this.circuitOpenUntilTs - Date.now());
+    const delay = Math.max(expDelay + jitter, retryAfterMs ?? 0, circuitRemaining);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       void this.drainOffline();
@@ -330,12 +574,12 @@ export class EventTransport {
   }
 
   private async drainOffline(): Promise<void> {
-    if (this.drainingOffline) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (this.stopped || this.drainingOffline || isBrowserOffline() || this.isCircuitOpen()) return;
     this.drainingOffline = true;
     try {
       const pending = await this.offlineQueue.peekAll();
       for (const item of pending) {
+        if (this.stopped || isBrowserOffline() || this.isCircuitOpen()) break;
         const res = await this.deliverEnvelope({ ...item.payload, sent_at: Date.now() }, false);
         if (res.ok) {
           await this.offlineQueue.deleteKey(item.id);
@@ -345,6 +589,8 @@ export class EventTransport {
           break;
         }
       }
+    } catch {
+      // Never surface background offline drain errors
     } finally {
       this.drainingOffline = false;
     }
@@ -354,24 +600,47 @@ export class EventTransport {
     envelope: BatchEnvelope,
     useBeacon: boolean
   ): Promise<{ ok: boolean; retryAfterMs?: number }> {
+    if (isBrowserOffline() || this.isCircuitOpen()) {
+      return { ok: false };
+    }
+
     const url = `${this.config.endpoint.replace(/\/+$/, '')}/v1/e`;
-    const jsonStr = JSON.stringify(envelope);
+    let jsonStr: string;
+    try {
+      jsonStr = JSON.stringify(envelope);
+    } catch {
+      // Unserializable payload: drop cleanly rather than retrying forever
+      return { ok: true };
+    }
+
     const utf8Bytes = strToU8(jsonStr);
     const fitsKeepalive = utf8Bytes.byteLength <= BEACON_MAX_BYTES;
 
-    // On pagehide/visibilitychange: sendBeacon with text/plain avoids CORS preflight!
+    // On pagehide/visibilitychange/unmount: sendBeacon with text/plain avoids CORS preflight!
     if (
       useBeacon &&
       fitsKeepalive &&
       typeof navigator !== 'undefined' &&
       typeof navigator.sendBeacon === 'function'
     ) {
-      const blob = new Blob([jsonStr], { type: 'text/plain;charset=UTF-8' });
-      if (blob.size <= BEACON_MAX_BYTES) {
-        const sent = navigator.sendBeacon(url, blob);
-        if (sent) return { ok: true };
+      try {
+        const blob = new Blob([jsonStr], { type: 'text/plain;charset=UTF-8' });
+        if (blob.size <= BEACON_MAX_BYTES) {
+          const sent = navigator.sendBeacon(url, blob);
+          if (sent) return { ok: true };
+        }
+      } catch {
+        // Fall through to bounded fetch fallback
       }
     }
+
+    const slot = this.acquireRequestSlot();
+    if (!slot) {
+      return { ok: false };
+    }
+
+    let outcome: RequestOutcome = 'transient_failure';
+    let retryAfterMs: number | null = null;
 
     try {
       const shouldGzip = !useBeacon && utf8Bytes.byteLength > 1024;
@@ -389,37 +658,43 @@ export class EventTransport {
         headers['Content-Encoding'] = 'gzip';
       }
 
-      // Never pass keepalive: true when body exceeds 60KB UTF-8 (browsers throw TypeError >64KB)
-      const canKeepalive = bodyByteLength <= BEACON_MAX_BYTES;
-      const res = await this.nativeFetch(url, {
-        method: 'POST',
-        headers,
-        body,
-        keepalive: canKeepalive,
-      });
+      // Only pass keepalive: true during unload/beacon flushes (and <= 60KB UTF-8) so normal
+      // requests never exhaust the browser's shared 64KB global keepalive/sendBeacon budget.
+      const canKeepalive = useBeacon && bodyByteLength <= BEACON_MAX_BYTES;
+      const { res, json } = await this.fetchJsonWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers,
+          body,
+          keepalive: canKeepalive,
+        },
+        Boolean(this.config.onRemoteConfig)
+      );
 
       if (res.ok || res.status === 202) {
-        this.retryAttempts = 0;
-        if (this.config.onRemoteConfig && typeof res.json === 'function') {
-          const data = await res.json().catch(() => null);
-          const remoteCfg = parseRemoteSdkConfig(data);
+        outcome = 'success';
+        if (this.config.onRemoteConfig) {
+          const remoteCfg = parseRemoteSdkConfig(json);
           if (remoteCfg) this.config.onRemoteConfig(remoteCfg);
         }
         return { ok: true };
       }
       if (res.status >= 400 && res.status < 500 && res.status !== 429) {
-        // Non-retriable validation error
+        // Non-retriable validation / auth error
+        outcome = 'non_retriable';
         return { ok: true };
       }
-      this.retryAttempts++;
-      const retryAfterSec = Number(res.headers?.get?.('retry-after') || 0);
+      retryAfterMs = parseRetryAfterMs(readResponseHeader(res, 'retry-after'));
       return {
         ok: false,
-        retryAfterMs: Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec * 1000 : undefined,
+        retryAfterMs: retryAfterMs ?? undefined,
       };
     } catch {
-      this.retryAttempts++;
+      outcome = 'transient_failure';
       return { ok: false };
+    } finally {
+      this.releaseRequestSlot(slot, outcome, retryAfterMs);
     }
   }
 
@@ -432,59 +707,104 @@ export class EventTransport {
       endClientTs: number;
       hasFullSnapshot: boolean;
       eventsCount: number;
+      useBeacon?: boolean;
     },
     gzipPayload: Uint8Array
   ): Promise<boolean> {
+    const slot = this.acquireRequestSlot();
+    if (!slot) {
+      return false;
+    }
+
     const url = `${this.config.endpoint.replace(/\/+$/, '')}/v1/r`;
+    let outcome: RequestOutcome = 'transient_failure';
+    let retryAfterMs: number | null = null;
+
     try {
-      const res = await this.nativeFetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/gzip',
-          'X-Api-Key': this.config.apiKey,
-          'X-Session-Id': meta.sessionId,
-          'X-Tab-Id': meta.tabId,
-          'X-Chunk-Index': String(meta.chunkIndex),
-          'X-Start-Client-Ts': String(meta.startClientTs),
-          'X-End-Client-Ts': String(meta.endClientTs),
-          'X-Has-Full-Snapshot': meta.hasFullSnapshot ? '1' : '0',
-          'X-Events-Count': String(meta.eventsCount),
+      const { res, json } = await this.fetchJsonWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/gzip',
+            'X-Api-Key': this.config.apiKey,
+            'X-Session-Id': meta.sessionId,
+            'X-Tab-Id': meta.tabId,
+            'X-Chunk-Index': String(meta.chunkIndex),
+            'X-Start-Client-Ts': String(meta.startClientTs),
+            'X-End-Client-Ts': String(meta.endClientTs),
+            'X-Has-Full-Snapshot': meta.hasFullSnapshot ? '1' : '0',
+            'X-Events-Count': String(meta.eventsCount),
+          },
+          body: gzipPayload as unknown as BodyInit,
+          keepalive: Boolean(meta.useBeacon) && gzipPayload.byteLength <= BEACON_MAX_BYTES,
         },
-        body: gzipPayload as unknown as BodyInit,
-        keepalive: gzipPayload.byteLength <= BEACON_MAX_BYTES,
-      });
+        Boolean(this.config.onRemoteConfig)
+      );
+
       if (res.ok || res.status === 202) {
-        if (this.config.onRemoteConfig && typeof res.json === 'function') {
-          const data = await res.json().catch(() => null);
-          const remoteCfg = parseRemoteSdkConfig(data);
+        outcome = 'success';
+        if (this.config.onRemoteConfig) {
+          const remoteCfg = parseRemoteSdkConfig(json);
           if (remoteCfg) this.config.onRemoteConfig(remoteCfg);
         }
         return true;
       }
+      if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+        outcome = 'non_retriable';
+        return false;
+      }
+      retryAfterMs = parseRetryAfterMs(readResponseHeader(res, 'retry-after'));
       return false;
     } catch {
+      outcome = 'transient_failure';
       return false;
+    } finally {
+      this.releaseRequestSlot(slot, outcome, retryAfterMs);
     }
   }
 
   async fetchRemoteConfig(): Promise<RemoteSdkConfig | null> {
-    const url = `${this.config.endpoint.replace(/\/+$/, '')}/v1/config`;
-    try {
-      const res = await this.nativeFetch(url, {
-        method: 'GET',
-        headers: {
-          'X-Api-Key': this.config.apiKey,
-        },
-      });
-      if (!res.ok || typeof res.json !== 'function') return null;
-      const data = await res.json().catch(() => null);
-      const remoteCfg = parseRemoteSdkConfig(data);
-      if (remoteCfg) {
-        this.config.onRemoteConfig?.(remoteCfg);
-      }
-      return remoteCfg;
-    } catch {
+    const slot = this.acquireRequestSlot();
+    if (!slot) {
       return null;
+    }
+
+    const url = `${this.config.endpoint.replace(/\/+$/, '')}/v1/config`;
+    let outcome: RequestOutcome = 'transient_failure';
+    let retryAfterMs: number | null = null;
+
+    try {
+      const { res, json } = await this.fetchJsonWithTimeout(
+        url,
+        {
+          method: 'GET',
+          headers: {
+            'X-Api-Key': this.config.apiKey,
+          },
+        },
+        true
+      );
+
+      if (res.ok) {
+        outcome = 'success';
+        const remoteCfg = parseRemoteSdkConfig(json);
+        if (remoteCfg) {
+          this.config.onRemoteConfig?.(remoteCfg);
+        }
+        return remoteCfg;
+      }
+      if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+        outcome = 'non_retriable';
+        return null;
+      }
+      retryAfterMs = parseRetryAfterMs(readResponseHeader(res, 'retry-after'));
+      return null;
+    } catch {
+      outcome = 'transient_failure';
+      return null;
+    } finally {
+      this.releaseRequestSlot(slot, outcome, retryAfterMs);
     }
   }
 }

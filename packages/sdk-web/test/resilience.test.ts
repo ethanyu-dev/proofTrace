@@ -1,0 +1,339 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  createTracker,
+  ReplayPlugin,
+  type BehaviorTracker,
+  type RrwebEvent,
+} from '../src/index.js';
+
+describe('@prooftrace/sdk-web API outage resilience', () => {
+  let origFetch: typeof window.fetch;
+  let origSendBeacon: typeof navigator.sendBeacon | undefined;
+  let tracker: BehaviorTracker | null = null;
+  let extraTracker: BehaviorTracker | null = null;
+
+  beforeEach(() => {
+    window.localStorage?.clear();
+    window.sessionStorage?.clear();
+    origFetch = window.fetch;
+    origSendBeacon = navigator.sendBeacon;
+  });
+
+  afterEach(() => {
+    tracker?.destroy();
+    tracker = null;
+    extraTracker?.destroy();
+    extraTracker = null;
+    window.fetch = origFetch;
+    Object.defineProperty(navigator, 'sendBeacon', {
+      value: origSendBeacon,
+      configurable: true,
+      writable: true,
+    });
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('aborts hanging ingest requests and never blocks flush(), reset(), or unmount()', async () => {
+    let abortCount = 0;
+    let fetchCalls = 0;
+
+    window.fetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      fetchCalls++;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          abortCount++;
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }) as unknown as typeof window.fetch;
+
+    // Force fetch fallback on unmount by disabling sendBeacon
+    Object.defineProperty(navigator, 'sendBeacon', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+
+    const prePatchFetch = window.fetch;
+    tracker = createTracker({
+      apiKey: 'pk_resilience_hang',
+      endpoint: 'http://ingest.hang.test',
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      requestTimeoutMs: 120,
+      flushTimeoutMs: 40,
+      replay: { enabled: false },
+    });
+
+    // 1. await flush() resolves within flushTimeoutMs even while API hangs
+    tracker.track('checkout_completed', { amount: 99 });
+    const flushStart = Date.now();
+    await tracker.flush();
+    const flushElapsed = Date.now() - flushStart;
+    expect(flushElapsed).toBeLessThan(120);
+    expect(fetchCalls).toBeGreaterThanOrEqual(1);
+
+    // 2. reset() rotates identity IMMEDIATELY without waiting for the hung flush,
+    //    so a subsequent identify() for the next user is never clobbered.
+    tracker.identify('user_before_logout');
+    const oldAnon = tracker.getAnonymousId();
+    const oldSess = tracker.getSessionId();
+
+    const resetPromise = tracker.reset();
+    // Immediately after calling reset() (synchronously), old user_id is cleared & IDs rotated
+    expect(tracker.getUserId()).toBe('');
+    expect(tracker.getAnonymousId()).not.toBe(oldAnon);
+    expect(tracker.getSessionId()).not.toBe(oldSess);
+
+    // Next user signs in immediately while old reset flush is still pending
+    tracker.identify('user_after_login');
+    await resetPromise;
+    expect(tracker.getUserId()).toBe('user_after_login');
+
+    // 3. unmount() immediately tears down patches/listeners synchronously and resolves within flushTimeoutMs
+    const unmountStart = Date.now();
+    const unmountPromise = tracker.unmount('spa_unmount');
+    expect(window.fetch).toBe(prePatchFetch);
+    await unmountPromise;
+    expect(Date.now() - unmountStart).toBeLessThan(120);
+
+    // Wait past requestTimeoutMs to confirm AbortController cancelled the hanging fetches
+    await new Promise((r) => setTimeout(r, 160));
+    expect(abortCount).toBeGreaterThanOrEqual(1);
+  });
+
+  it('opens circuit breaker with exponential backoff during 5xx outages and recovers via half-open probe', async () => {
+    vi.useFakeTimers();
+    let apiStatus = 503;
+    const requestedUrls: string[] = [];
+
+    window.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      if (apiStatus >= 500) {
+        return new Response('<html>503 Service Unavailable</html>', {
+          status: apiStatus,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      return new Response(JSON.stringify({ accepted: true }), {
+        status: 202,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof window.fetch;
+
+    let emitRrweb!: (ev: RrwebEvent, isCheckout?: boolean) => void;
+    const mockReplay = new ReplayPlugin(
+      {
+        mode: 'always',
+        chunkIntervalMs: 60_000,
+      },
+      ({ emit }) => {
+        emitRrweb = emit;
+        return () => {};
+      }
+    );
+
+    tracker = createTracker({
+      apiKey: 'pk_resilience_cb',
+      endpoint: 'http://ingest.cb.test',
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      remoteConfig: false,
+      requestTimeoutMs: 1_000,
+      flushTimeoutMs: 500,
+      circuitBreaker: {
+        failureThreshold: 2,
+        baseCooldownMs: 10_000,
+        maxCooldownMs: 40_000,
+      },
+      replay: { enabled: false },
+      plugins: [mockReplay],
+    });
+
+    // Failure #1 & #2 -> trips circuit breaker (cooldown = 10s)
+    tracker.track('ev_1');
+    await tracker.flush();
+    expect(tracker.canSendTelemetry()).toBe(true);
+
+    tracker.track('ev_2');
+    await tracker.flush();
+    expect(tracker.canSendTelemetry()).toBe(false);
+    const callsWhenOpened = requestedUrls.length;
+
+    // While circuit is open: events, replay chunks, and remote config must make ZERO network calls
+    tracker.track('ev_during_outage');
+    emitRrweb({ type: 4, data: { width: 1280, height: 720 }, timestamp: Date.now() }, false);
+    emitRrweb({ type: 2, data: { node: {} }, timestamp: Date.now() + 10 }, false);
+    await tracker.flush();
+    await tracker.syncRemoteConfig();
+    expect(requestedUrls.length).toBe(callsWhenOpened);
+
+    // Advance 10s -> half-open probe fires and still gets 503 -> doubles cooldown to 20s
+    vi.advanceTimersByTime(10_000);
+    expect(tracker.canSendTelemetry()).toBe(true);
+    tracker.track('ev_probe_fail');
+    await tracker.flush();
+    expect(requestedUrls.length).toBe(callsWhenOpened + 1);
+    expect(tracker.canSendTelemetry()).toBe(false);
+
+    // After 15s (< 20s doubled cooldown), circuit must STILL be open
+    vi.advanceTimersByTime(15_000);
+    expect(tracker.canSendTelemetry()).toBe(false);
+    tracker.track('ev_still_cooling');
+    await tracker.flush();
+    expect(requestedUrls.length).toBe(callsWhenOpened + 1);
+
+    // Restore API and advance remaining 5s (total 20s) -> half-open probe succeeds and closes circuit
+    apiStatus = 202;
+    vi.advanceTimersByTime(5_000);
+    expect(tracker.canSendTelemetry()).toBe(true);
+    tracker.track('ev_recovered');
+    await tracker.flush();
+    expect(tracker.canSendTelemetry()).toBe(true);
+    expect(requestedUrls.length).toBe(callsWhenOpened + 2);
+  });
+
+  it('bounds concurrent in-flight requests and in-memory queue size when API hangs', async () => {
+    let activeNow = 0;
+    let peakActive = 0;
+    const resolvers: Array<() => void> = [];
+
+    window.fetch = vi.fn(() => {
+      activeNow++;
+      peakActive = Math.max(peakActive, activeNow);
+      return new Promise<Response>((resolve) => {
+        resolvers.push(() => {
+          activeNow--;
+          resolve(new Response(JSON.stringify({ accepted: true }), { status: 202 }));
+        });
+      });
+    }) as unknown as typeof window.fetch;
+
+    tracker = createTracker({
+      apiKey: 'pk_resilience_cap',
+      endpoint: 'http://ingest.cap.test',
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      remoteConfig: false,
+      requestTimeoutMs: 5_000,
+      flushTimeoutMs: 20,
+      maxInFlightRequests: 2,
+      maxQueueSize: 5,
+      replay: { enabled: false },
+    });
+
+    // Trigger 5 flushes concurrently while API hangs
+    for (let i = 0; i < 5; i++) {
+      tracker.track(`burst_${i}`);
+      void tracker.flush();
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    expect(peakActive).toBeLessThanOrEqual(2);
+
+    // Enqueue 12 more events while all 2 slots are occupied -> in-memory queue stays capped at 5
+    for (let i = 0; i < 12; i++) {
+      tracker.track(`queued_${i}`);
+    }
+    expect(tracker.getState().queuedEvents).toBeLessThanOrEqual(5);
+
+    // Cleanly release pending mock requests
+    for (const r of resolvers) r();
+  });
+
+  it('sets keepalive: true ONLY on beacon/unload flushes under 60KB, never on normal flushes', async () => {
+    const capturedInits: Array<{ url: string; keepalive: boolean | undefined }> = [];
+
+    window.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      capturedInits.push({ url, keepalive: init?.keepalive });
+      return new Response(JSON.stringify({ accepted: true }), { status: 202 });
+    }) as unknown as typeof window.fetch;
+
+    // Disable sendBeacon so useBeacon=true falls back to fetch
+    Object.defineProperty(navigator, 'sendBeacon', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+
+    tracker = createTracker({
+      apiKey: 'pk_resilience_keepalive',
+      endpoint: 'http://ingest.ka.test',
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      remoteConfig: false,
+      replay: { enabled: false },
+    });
+
+    // 1. Normal flush -> keepalive must be false
+    tracker.track('normal_click');
+    await tracker.flush(false);
+    expect(capturedInits[0]?.keepalive).toBe(false);
+
+    // 2. Unload/beacon small flush -> keepalive must be true
+    tracker.track('small_unload');
+    await tracker.flush(true);
+    expect(capturedInits[1]?.keepalive).toBe(true);
+
+    // 3. Unload/beacon oversized UTF-8 flush (> 60KB bytes) -> keepalive must be false
+    tracker.track('huge_unload', { blob: '中'.repeat(25_000) });
+    await tracker.flush(true);
+    expect(capturedInits[2]?.keepalive).toBe(false);
+  });
+
+  it('handles non-JSON 200 HTML maintenance pages and ignores same-origin /v1/config across multiple trackers', async () => {
+    const fetchedUrls: string[] = [];
+
+    window.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      fetchedUrls.push(url);
+      if (url.includes('/__pt/v1/config')) {
+        return new Response('<html>Maintenance</html>', {
+          status: 503,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      return new Response('<html>OK Maintenance</html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }) as unknown as typeof window.fetch;
+
+    const sameOriginEndpoint = `${window.location.origin}/__pt`;
+    const firstTrackerEvents: Array<{ event_type: string; event_name: string }> = [];
+
+    tracker = createTracker({
+      apiKey: 'pk_host_proxy',
+      endpoint: sameOriginEndpoint,
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      remoteConfig: false,
+      replay: { enabled: false },
+    });
+    tracker.onEvent((ev) => firstTrackerEvents.push(ev));
+
+    // Second tracker initializes after first tracker patched window.fetch and calls /__pt/v1/config
+    extraTracker = createTracker({
+      apiKey: 'pk_sub_proxy',
+      endpoint: sameOriginEndpoint,
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      remoteConfig: true,
+      replay: { enabled: false },
+    });
+
+    const cfg = await extraTracker.syncRemoteConfig();
+    expect(cfg).toBeNull();
+    expect(fetchedUrls.some((u) => u.endsWith('/__pt/v1/config'))).toBe(true);
+
+    // First tracker's NetworkPlugin must NOT record the failed /__pt/v1/config as a client $api_error!
+    expect(firstTrackerEvents.some((e) => e.event_type === '$network')).toBe(false);
+
+    // 200 HTML response on /v1/e must not throw either
+    tracker.track('still_safe');
+    await expect(tracker.flush()).resolves.toBeUndefined();
+  });
+});

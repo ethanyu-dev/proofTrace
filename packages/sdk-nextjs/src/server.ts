@@ -14,6 +14,20 @@ export const NEXTJS_SERVER_SDK_VERSION: string =
     : '0.3.0';
 
 const DEFAULT_INGEST_ENDPOINT = 'https://ingest.prooftrace.dev';
+const DEFAULT_SERVER_TIMEOUT_MS = 2_000;
+const DEFAULT_SERVER_MAX_IN_FLIGHT = 20;
+const DEFAULT_SERVER_FAILURE_THRESHOLD = 3;
+const DEFAULT_SERVER_BASE_COOLDOWN_MS = 15_000;
+const DEFAULT_SERVER_MAX_COOLDOWN_MS = 120_000;
+
+export interface ServerCircuitBreakerConfig {
+  /** Consecutive transient failures before opening the circuit (default 3). */
+  failureThreshold?: number;
+  /** Initial cooldown in milliseconds after circuit opens (default 15000). */
+  baseCooldownMs?: number;
+  /** Maximum exponential backoff cooldown in milliseconds (default 120000). */
+  maxCooldownMs?: number;
+}
 
 export type HeadersLike =
   | Headers
@@ -27,8 +41,12 @@ export interface ServerTrackerConfig {
   endpoint?: string;
   /** Defaults to `process.env.PROOFTRACE_RELEASE || process.env.NEXT_PUBLIC_PROOFTRACE_RELEASE`. */
   release?: string;
-  /** HTTP request timeout in milliseconds (default 5000). */
+  /** HTTP request timeout in milliseconds (default 2000). */
   timeoutMs?: number;
+  /** Maximum concurrent in-flight server ingest requests (default 20). */
+  maxInFlightRequests?: number;
+  /** Circuit breaker configuration to fail open in 0ms during ingest outages. */
+  circuitBreaker?: ServerCircuitBreakerConfig;
   /** Default global properties attached to every server event. */
   globalProperties?: Record<string, unknown>;
   /** Optional custom fetch implementation (useful for testing or custom runtimes). */
@@ -174,6 +192,29 @@ function fnv1aHex(input: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
+function parseRetryAfterMs(headerVal: string | null | undefined): number | null {
+  if (!headerVal) return null;
+  const trimmed = headerVal.trim();
+  if (!trimmed) return null;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, dateMs - Date.now());
+  }
+  return null;
+}
+
+function readResponseHeader(res: Response, name: string): string | null {
+  try {
+    return typeof res.headers?.get === 'function' ? res.headers.get(name) : null;
+  } catch {
+    return null;
+  }
+}
+
 function resolveEnvConfig(config?: ServerTrackerConfig) {
   const env = typeof process !== 'undefined' ? process.env : undefined;
   const apiKey = (
@@ -197,26 +238,61 @@ function resolveEnvConfig(config?: ServerTrackerConfig) {
     ''
   ).trim();
 
+  const baseCooldownMs = Math.max(
+    0,
+    config?.circuitBreaker?.baseCooldownMs ?? DEFAULT_SERVER_BASE_COOLDOWN_MS
+  );
+  const maxCooldownMs = Math.max(
+    baseCooldownMs,
+    config?.circuitBreaker?.maxCooldownMs ?? DEFAULT_SERVER_MAX_COOLDOWN_MS
+  );
+
   return {
     apiKey,
     endpoint: endpoint || DEFAULT_INGEST_ENDPOINT,
     release,
-    timeoutMs: config?.timeoutMs ?? 5_000,
+    timeoutMs:
+      config?.timeoutMs !== undefined ? Math.max(0, config.timeoutMs) : DEFAULT_SERVER_TIMEOUT_MS,
+    maxInFlightRequests: Math.max(
+      1,
+      config?.maxInFlightRequests ?? DEFAULT_SERVER_MAX_IN_FLIGHT
+    ),
+    failureThreshold: Math.max(
+      1,
+      config?.circuitBreaker?.failureThreshold ?? DEFAULT_SERVER_FAILURE_THRESHOLD
+    ),
+    baseCooldownMs,
+    maxCooldownMs,
     globalProperties: config?.globalProperties ?? {},
     fetchFn: config?.fetchFn ?? globalThis.fetch,
     debug: config?.debug ?? false,
   };
 }
 
+interface ServerRequestSlot {
+  isHalfOpenProbe: boolean;
+}
+
+type ServerRequestOutcome = 'success' | 'transient_failure' | 'non_retriable';
+
 export class ServerTracker {
   private readonly apiKey: string;
   private readonly endpoint: string;
   private readonly release: string;
   private readonly timeoutMs: number;
+  private readonly maxInFlightRequests: number;
+  private readonly failureThreshold: number;
+  private readonly baseCooldownMs: number;
+  private readonly maxCooldownMs: number;
   private readonly globalProperties: Record<string, unknown>;
-  private readonly fetchFn: typeof fetch;
+  private readonly fetchFn: typeof fetch | undefined;
   private readonly debug: boolean;
   private seq = 0;
+  private activeRequests = 0;
+  private consecutiveFailures = 0;
+  private openTrips = 0;
+  private circuitOpenUntilTs = 0;
+  private halfOpenProbeInFlight = false;
 
   constructor(config?: ServerTrackerConfig) {
     const resolved = resolveEnvConfig(config);
@@ -224,9 +300,63 @@ export class ServerTracker {
     this.endpoint = resolved.endpoint;
     this.release = resolved.release;
     this.timeoutMs = resolved.timeoutMs;
+    this.maxInFlightRequests = resolved.maxInFlightRequests;
+    this.failureThreshold = resolved.failureThreshold;
+    this.baseCooldownMs = resolved.baseCooldownMs;
+    this.maxCooldownMs = resolved.maxCooldownMs;
     this.globalProperties = { ...resolved.globalProperties };
     this.fetchFn = resolved.fetchFn;
     this.debug = resolved.debug;
+  }
+
+  isCircuitOpen(now = Date.now()): boolean {
+    if (this.circuitOpenUntilTs === 0) return false;
+    if (now < this.circuitOpenUntilTs) return true;
+    return this.halfOpenProbeInFlight;
+  }
+
+  private acquireSlot(): ServerRequestSlot | null {
+    const now = Date.now();
+    if (this.isCircuitOpen(now)) return null;
+    if (this.activeRequests >= this.maxInFlightRequests) return null;
+    const isHalfOpenProbe = this.circuitOpenUntilTs > 0;
+    if (isHalfOpenProbe) {
+      this.halfOpenProbeInFlight = true;
+    }
+    this.activeRequests += 1;
+    return { isHalfOpenProbe };
+  }
+
+  private releaseSlot(
+    slot: ServerRequestSlot,
+    outcome: ServerRequestOutcome,
+    retryAfterMs: number | null = null
+  ): void {
+    this.activeRequests = Math.max(0, this.activeRequests - 1);
+    if (slot.isHalfOpenProbe) {
+      this.halfOpenProbeInFlight = false;
+    }
+
+    if (outcome === 'success' || outcome === 'non_retriable') {
+      this.consecutiveFailures = 0;
+      this.openTrips = 0;
+      this.circuitOpenUntilTs = 0;
+      return;
+    }
+
+    this.consecutiveFailures += 1;
+    if (slot.isHalfOpenProbe || this.consecutiveFailures >= this.failureThreshold) {
+      this.openTrips += 1;
+      const expBackoff = Math.min(
+        this.maxCooldownMs,
+        this.baseCooldownMs * 2 ** Math.min(this.openTrips - 1, 10)
+      );
+      const cooldownMs =
+        retryAfterMs !== null
+          ? Math.min(this.maxCooldownMs, Math.max(expBackoff, retryAfterMs))
+          : expBackoff;
+      this.circuitOpenUntilTs = Date.now() + cooldownMs;
+    }
   }
 
   private nextSeq(): number {
@@ -280,16 +410,43 @@ export class ServerTracker {
     if (events.length === 0) {
       return { ok: true, skipped: true };
     }
+    if (typeof this.fetchFn !== 'function') {
+      return { ok: false, skipped: true, error: 'fetch is unavailable' };
+    }
 
-    const envelope = this.buildEnvelope(events, ctx);
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer =
-      controller && this.timeoutMs > 0
-        ? setTimeout(() => controller.abort(), this.timeoutMs)
-        : null;
+    const slot = this.acquireSlot();
+    if (!slot) {
+      return {
+        ok: false,
+        skipped: true,
+        error: this.isCircuitOpen()
+          ? 'ProofTrace ingest circuit open'
+          : 'ProofTrace max in-flight requests reached',
+      };
+    }
 
+    let bodyStr: string;
     try {
-      const res = await this.fetchFn(`${this.endpoint}/v1/e`, {
+      const envelope = this.buildEnvelope(events, ctx);
+      bodyStr = JSON.stringify(envelope);
+    } catch (err) {
+      this.releaseSlot(slot, 'non_retriable');
+      return {
+        ok: false,
+        skipped: true,
+        error: err instanceof Error ? err.message : 'Failed to serialize event batch',
+      };
+    }
+
+    const controller =
+      this.timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+    let outcome: ServerRequestOutcome = 'transient_failure';
+    let retryAfterMs: number | null = null;
+
+    const workPromise = (async (): Promise<ServerSendResult> => {
+      const res = await this.fetchFn!(`${this.endpoint}/v1/e`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -298,20 +455,54 @@ export class ServerTracker {
             ? { 'User-Agent': readHeader(ctx?.headers, 'user-agent') }
             : {}),
         },
-        body: JSON.stringify(envelope),
+        body: bodyStr,
         signal: controller?.signal,
       });
 
       if (res.ok || res.status === 202) {
+        outcome = 'success';
         return { ok: true, status: res.status };
       }
+
       const errText = await res.text().catch(() => '');
+      if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+        outcome = 'non_retriable';
+      } else {
+        outcome = 'transient_failure';
+        retryAfterMs = parseRetryAfterMs(readResponseHeader(res, 'retry-after'));
+      }
       if (this.debug) {
         // eslint-disable-next-line no-console
         console.debug(`[ProofTrace/server] ingest failed (${res.status}): ${errText}`);
       }
       return { ok: false, status: res.status, error: errText || `HTTP ${res.status}` };
+    })();
+
+    try {
+      if (this.timeoutMs > 0) {
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            if (settled) return;
+            try {
+              controller?.abort();
+            } catch {
+              // Ignore abort errors
+            }
+            reject(new Error(`ProofTrace server ingest timed out after ${this.timeoutMs}ms`));
+          }, this.timeoutMs);
+        });
+        const result = await Promise.race([workPromise, timeoutPromise]);
+        settled = true;
+        return result;
+      }
+
+      const result = await workPromise;
+      settled = true;
+      return result;
     } catch (err) {
+      settled = true;
+      outcome = 'transient_failure';
+      void workPromise.catch(() => {});
       const msg = err instanceof Error ? err.message : String(err);
       if (this.debug) {
         // eslint-disable-next-line no-console
@@ -319,7 +510,8 @@ export class ServerTracker {
       }
       return { ok: false, error: msg };
     } finally {
-      if (timer) clearTimeout(timer);
+      if (timer !== null) clearTimeout(timer);
+      this.releaseSlot(slot, outcome, retryAfterMs);
     }
   }
 
@@ -491,18 +683,22 @@ export function createNextRequestErrorHandler(
   const tracker = new ServerTracker(config);
 
   return async (err, request, context) => {
-    await tracker.captureError(err, {
-      path: request.path,
-      url: request.path,
-      headers: request.headers,
-      routerKind: context.routerKind,
-      routePath: context.routePath,
-      routeType: context.routeType,
-      props: {
-        http_method: request.method,
-        ...(context.renderSource ? { render_source: context.renderSource } : {}),
-        ...(context.renderType ? { render_type: context.renderType } : {}),
-      },
-    });
+    try {
+      await tracker.captureError(err, {
+        path: request.path,
+        url: request.path,
+        headers: request.headers,
+        routerKind: context.routerKind,
+        routePath: context.routePath,
+        routeType: context.routeType,
+        props: {
+          http_method: request.method,
+          ...(context.renderSource ? { render_source: context.renderSource } : {}),
+          ...(context.renderType ? { render_type: context.renderType } : {}),
+        },
+      });
+    } catch {
+      // Never allow telemetry errors to propagate out of Next.js instrumentation hooks
+    }
   };
 }

@@ -215,6 +215,90 @@ describe('@prooftrace/sdk-nextjs/server', () => {
     expect(res.skipped).toBe(true);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it('aborts hung server fetches, trips circuit breaker on outage, and recovers after cooldown', async () => {
+    let aborted = false;
+    const hungFetch = vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+      init?.signal?.addEventListener('abort', () => {
+        aborted = true;
+      });
+      // Deliberately ignores signal to verify Promise.race fallback too
+      return new Promise<Response>(() => {});
+    });
+
+    const hungTracker = createServerTracker({
+      apiKey: 'pk_live_server_hang',
+      endpoint: 'https://ingest.hang.test',
+      timeoutMs: 30,
+      fetchFn: hungFetch as unknown as typeof fetch,
+    });
+
+    const start = Date.now();
+    const timedOut = await hungTracker.track('slow_action');
+    expect(timedOut.ok).toBe(false);
+    expect(timedOut.error).toContain('timed out');
+    expect(aborted).toBe(true);
+    expect(Date.now() - start).toBeLessThan(200);
+
+    // Circuit breaker test with fake timers
+    vi.useFakeTimers();
+    try {
+      let status = 503;
+      const outageFetch = vi.fn(async () => {
+        if (status >= 500) {
+          return new Response('<html>503</html>', { status });
+        }
+        return new Response(JSON.stringify({ accepted: 1 }), { status: 202 });
+      });
+
+      const cbTracker = createServerTracker({
+        apiKey: 'pk_live_server_cb',
+        endpoint: 'https://ingest.cb.test',
+        timeoutMs: 500,
+        circuitBreaker: {
+          failureThreshold: 2,
+          baseCooldownMs: 10_000,
+          maxCooldownMs: 40_000,
+        },
+        fetchFn: outageFetch as unknown as typeof fetch,
+      });
+
+      expect((await cbTracker.track('err_1')).ok).toBe(false);
+      expect(cbTracker.isCircuitOpen()).toBe(false);
+
+      expect((await cbTracker.track('err_2')).ok).toBe(false);
+      expect(cbTracker.isCircuitOpen()).toBe(true);
+      expect(outageFetch).toHaveBeenCalledTimes(2);
+
+      // While circuit is open: skipped in 0ms without invoking fetch
+      const skippedRes = await cbTracker.track('err_3_skipped');
+      expect(skippedRes).toMatchObject({ ok: false, skipped: true });
+      expect(outageFetch).toHaveBeenCalledTimes(2);
+
+      // Cooldown expires + API recovers -> half-open probe succeeds and closes circuit
+      status = 202;
+      vi.advanceTimersByTime(10_000);
+      const recovered = await cbTracker.track('recovered_event');
+      expect(recovered).toEqual({ ok: true, status: 202 });
+      expect(cbTracker.isCircuitOpen()).toBe(false);
+      expect(outageFetch).toHaveBeenCalledTimes(3);
+
+      // onRequestError must never throw even on network failure
+      const failingHandler = createNextRequestErrorHandler({
+        apiKey: 'pk_live_server_cb',
+        fetchFn: vi.fn().mockRejectedValue(new Error('ECONNREFUSED')) as unknown as typeof fetch,
+      });
+      await expect(
+        failingHandler(
+          new Error('boom'),
+          { path: '/checkout', method: 'POST', headers: {} },
+          { routerKind: 'App Router', routePath: '/checkout', routeType: 'action' }
+        )
+      ).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('@prooftrace/sdk-nextjs client (ProofTraceNextProvider)', () => {

@@ -275,6 +275,8 @@ export { normalizeNextRoutePath, resolveNextModule, type NextRouteParams };
 export type {
   ApiActionInput,
   BehaviorTracker,
+  CircuitBreakerConfig,
+  FlushOptions,
   ModuleResolution,
   ProofTraceContextValue,
   ProofTraceErrorBoundaryFallbackProps,

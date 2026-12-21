@@ -47,6 +47,10 @@ export class NetworkPlugin implements TrackerPlugin {
     });
   }
 
+  hasPendingInspections(): boolean {
+    return this.pendingInspections.size > 0;
+  }
+
   async onFlush(useBeacon = false): Promise<void> {
     if (this.pendingInspections.size === 0) return;
     await Promise.race([
@@ -107,7 +111,9 @@ export class NetworkPlugin implements TrackerPlugin {
     } catch {
       if (
         ingestBase &&
-        (rawUrl.startsWith(`${ingestBase}/v1/e`) || rawUrl.startsWith(`${ingestBase}/v1/r`))
+        (rawUrl.startsWith(`${ingestBase}/v1/e`) ||
+          rawUrl.startsWith(`${ingestBase}/v1/r`) ||
+          rawUrl.startsWith(`${ingestBase}/v1/config`))
       ) {
         return true;
       }
@@ -121,8 +127,9 @@ export class NetworkPlugin implements TrackerPlugin {
 
   private patchFetch(): void {
     if (typeof window.fetch !== 'function') return;
-    this.origFetch = window.fetch.bind(window);
-    const origFetch = this.origFetch;
+    const rawOrigFetch = window.fetch;
+    this.origFetch = rawOrigFetch;
+    const origFetch = rawOrigFetch.bind(window);
 
     const wrappedFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const rawUrl =
