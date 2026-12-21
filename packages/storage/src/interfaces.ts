@@ -487,6 +487,7 @@ export interface ControlPlaneStore {
   upsertSymbolicatedFramesCache(entries: SymbolicatedFrameCacheEntry[]): Promise<void>;
 
   // Route B2: Project Alert Rules & Delivery Audit Log
+  listProjectIdsWithEnabledAlertRules(): Promise<string[]>;
   listProjectAlertRules(projectId: string): Promise<ProjectAlertRuleRecord[]>;
   getProjectAlertRule(projectId: string, ruleId: string): Promise<ProjectAlertRuleRecord | null>;
   createProjectAlertRule(
@@ -504,6 +505,16 @@ export interface ControlPlaneStore {
     ruleId: string,
     triggeredAtIso: string
   ): Promise<void>;
+  /**
+   * Atomically claims an alert trigger slot if the rule is enabled and outside its cooldown window.
+   * Returns `true` for the single winning replica and `false` if another replica already claimed it.
+   */
+  claimProjectAlertRuleTrigger(
+    projectId: string,
+    ruleId: string,
+    triggeredAtIso: string,
+    cooldownMinutes: number
+  ): Promise<boolean>;
   recordProjectAlertEvent(input: CreateProjectAlertEventInput): Promise<ProjectAlertEventRecord>;
   listProjectAlertEvents(projectId: string, limit?: number): Promise<ProjectAlertEventRecord[]>;
 

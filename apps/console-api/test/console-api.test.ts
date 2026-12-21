@@ -925,6 +925,22 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
     expect(evalJson.triggered_events[0].delivered).toBe(true);
     expect(sentAlertWebhooks.length).toBeGreaterThanOrEqual(2);
 
+    // Admin global sweep endpoint evaluates all projects with enabled rules (respecting cooldown)
+    const globalSweepRes = await app.request('/api/admin/ops/project-alerts/evaluate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ignore_cooldown: false }),
+    });
+    expect(globalSweepRes.status).toBe(200);
+    const globalSweepJson = (await globalSweepRes.json()) as {
+      projects_checked: number;
+      evaluated_rules: number;
+      triggered_events: unknown[];
+    };
+    expect(globalSweepJson.projects_checked).toBeGreaterThanOrEqual(1);
+    expect(globalSweepJson.evaluated_rules).toBeGreaterThanOrEqual(1);
+    expect(globalSweepJson.triggered_events).toHaveLength(0);
+
     // 5. B3 HTTP endpoints & MCP get_web_vitals_report
     const vitalsRes = await app.request('/api/projects/proj_demo/vitals/summary?hours=24&brand=novita');
     expect(vitalsRes.status).toBe(200);

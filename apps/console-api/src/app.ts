@@ -38,6 +38,7 @@ import {
   isMetricsAuthorized,
   mergeErrorIssuesList,
   normalizeSourceMapUrlPath,
+  runProjectAlertsEvaluationCycle,
   runWithRequestContext,
   safeGunzipStreamWithLimit,
   sanitizeDependenciesForProbe,
@@ -92,6 +93,7 @@ const KNOWN_STATIC_API_ROUTES = new Set([
   '/api/admin/users',
   '/api/admin/ops/health',
   '/api/admin/ops/alerts/check',
+  '/api/admin/ops/project-alerts/evaluate',
   '/api/projects',
   '/api/invites/redeem',
   '/api/schema',
@@ -709,6 +711,24 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       webhook_configured: snapshot.webhook_configured,
       timestamp: snapshot.timestamp,
     });
+  });
+
+  app.post('/api/admin/ops/project-alerts/evaluate', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    auth.assertAdmin(principal);
+    const body = (await c.req.json().catch(() => ({}))) as { ignore_cooldown?: boolean } | null;
+    const origin = auth.resolvePublicOrigin(c);
+    const outcome = await runProjectAlertsEvaluationCycle({
+      analytics: storage.analytics,
+      controlPlane: storage.controlPlane,
+      publicConsoleUrl: origin,
+      fetchFn: options.alertFetchFn,
+      ignoreCooldown: Boolean(body?.ignore_cooldown),
+      logger: logger.child('project-alerts'),
+      metrics: storage.metrics,
+    });
+    return c.json(outcome);
   });
 
   // Admin-only user management

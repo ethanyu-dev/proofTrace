@@ -3,6 +3,8 @@ import { serve } from '@hono/node-server';
 import {
   createStorageFromEnv,
   evaluateOperationalAlerts,
+  startProjectAlertScheduler,
+  type ProjectAlertSchedulerHandle,
   type ProjectMetricsSignal,
 } from '@prooftrace/storage';
 import { createIngestGatewayApp } from '@prooftrace/ingest-gateway';
@@ -84,6 +86,26 @@ async function main() {
     alertTimer.unref();
   }
 
+  // Proactive background project stability alert scheduler (enabled by default in long-running server mode)
+  let projectAlertScheduler: ProjectAlertSchedulerHandle | null = null;
+  const projectAlertSchedulerEnabled =
+    process.env.PROJECT_ALERT_SCHEDULER_ENABLED !== '0' &&
+    process.env.DEPLOY_MODE !== 'serverless';
+  if (projectAlertSchedulerEnabled) {
+    const projectIntervalMs = Math.max(
+      15_000,
+      Number(process.env.PROJECT_ALERT_CHECK_INTERVAL_MS ?? 60_000)
+    );
+    projectAlertScheduler = startProjectAlertScheduler({
+      analytics: storage.analytics,
+      controlPlane: storage.controlPlane,
+      intervalMs: projectIntervalMs,
+      publicConsoleUrl: authOptions.publicUrl,
+      logger: logger.child('project-alerts'),
+      metrics: storage.metrics,
+    });
+  }
+
   const hostname = process.env.HOST ?? '::';
   const server = serve({ fetch: rootApp.fetch, port, hostname }, (info) => {
     logger.info('console-api started', {
@@ -93,6 +115,7 @@ async function main() {
       demo_api: enableDemoApi,
       queue_mode: storage.queue.mode,
       alert_monitor: monitorEnabled,
+      project_alert_scheduler: projectAlertSchedulerEnabled,
     });
   });
 
@@ -109,6 +132,10 @@ async function main() {
     if (alertTimer) {
       clearInterval(alertTimer);
       alertTimer = null;
+    }
+    if (projectAlertScheduler) {
+      projectAlertScheduler.stop();
+      projectAlertScheduler = null;
     }
     logger.info('console-api shutting down gracefully', {
       signal,

@@ -1552,8 +1552,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         patch.threshold_count ?? existing.threshold_count,
         patch.threshold_rate_pct ?? existing.threshold_rate_pct,
         patch.threshold_latency_ms ?? existing.threshold_latency_ms,
-        (patch.brand_filter ?? existing.brand_filter).slice(0, 64),
-        (patch.module_filter ?? existing.module_filter).slice(0, 128),
+        (patch.brand_filter ?? existing.brand_filter).slice(0, 128),
+        (patch.module_filter ?? existing.module_filter).slice(0, 256),
         (patch.api_route_filter ?? existing.api_route_filter).slice(0, 256),
       ]
     );
@@ -1568,6 +1568,13 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     return (res.rowCount ?? 0) > 0;
   }
 
+  async listProjectIdsWithEnabledAlertRules(): Promise<string[]> {
+    const res = await this.pool.query(
+      `SELECT DISTINCT project_id FROM project_alert_rules WHERE enabled = true ORDER BY project_id ASC`
+    );
+    return res.rows.map((r) => String(r.project_id));
+  }
+
   async markProjectAlertRuleTriggered(
     projectId: string,
     ruleId: string,
@@ -1578,6 +1585,30 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
        WHERE project_id = $1 AND id = $2`,
       [projectId, ruleId, triggeredAtIso]
     );
+  }
+
+  async claimProjectAlertRuleTrigger(
+    projectId: string,
+    ruleId: string,
+    triggeredAtIso: string,
+    cooldownMinutes: number
+  ): Promise<boolean> {
+    const triggeredMs = Date.parse(triggeredAtIso);
+    const cutoffIso = new Date(
+      (Number.isFinite(triggeredMs) ? triggeredMs : Date.now()) -
+        Math.max(1, cooldownMinutes) * 60_000
+    ).toISOString();
+    const res = await this.pool.query(
+      `UPDATE project_alert_rules
+       SET last_triggered_at = $3::timestamptz, updated_at = now()
+       WHERE project_id = $1
+         AND id = $2
+         AND enabled = true
+         AND (last_triggered_at IS NULL OR last_triggered_at <= $4::timestamptz)
+       RETURNING id`,
+      [projectId, ruleId, triggeredAtIso, cutoffIso]
+    );
+    return (res.rowCount ?? 0) > 0;
   }
 
   async recordProjectAlertEvent(

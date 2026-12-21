@@ -17,7 +17,9 @@ import {
   extractErrorIssueUpsertsFromEvents,
   mergeErrorIssuesList,
   prepareSafeReadonlySql,
+  runProjectAlertsEvaluationCycle,
   sanitizeDependenciesForProbe,
+  startProjectAlertScheduler,
   testProjectAlertRule,
 } from '../src/index.js';
 import { ensureClickHouseUuid } from '../src/adapters/clickhouse.js';
@@ -1500,5 +1502,95 @@ describe('@prooftrace/storage', () => {
       fetchFn: mockFetch,
     });
     expect(eval2.triggered_events).toHaveLength(0);
+
+    // Multi-replica atomic claim & background scheduler cycle
+    const projB = await store.createProject({
+      name: 'Background Alert Cycle Project',
+      environment: 'prod',
+      visibility: 'team',
+    });
+    const projDisabled = await store.createProject({
+      name: 'Disabled Rule Project',
+      environment: 'prod',
+      visibility: 'team',
+    });
+    await store.createProjectAlertRule(projDisabled.id, {
+      name: 'Disabled Rule',
+      rule_type: 'error_spike',
+      enabled: false,
+      webhook_url: 'https://hooks.example.com/disabled',
+      threshold_count: 1,
+    });
+    const ruleB = await store.createProjectAlertRule(projB.id, {
+      name: 'Concurrent Error Spike',
+      rule_type: 'error_spike',
+      channel: 'webhook',
+      webhook_url: 'https://hooks.example.com/concurrent',
+      window_minutes: 30,
+      cooldown_minutes: 60,
+      threshold_count: 1,
+    });
+
+    const enabledProjects = await store.listProjectIdsWithEnabledAlertRules();
+    expect(enabledProjects).toContain(projB.id);
+    expect(enabledProjects).not.toContain(projDisabled.id);
+
+    await store.insertEvents([
+      makeEvent({
+        project_id: projB.id,
+        event_type: '$error',
+        event_name: '$js_error',
+        error_fingerprint: 'err_race_1',
+        error_message: 'Concurrent spike error',
+        event_time_ms: Date.now() - 5_000,
+        client_ts: Date.now() - 5_000,
+      }),
+    ]);
+
+    let raceDeliveries = 0;
+    const raceFetch = (async () => {
+      raceDeliveries++;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    // Two concurrent replicas evaluating the same project MUST trigger only once
+    const [raceA, raceB] = await Promise.all([
+      runProjectAlertsEvaluationCycle({
+        analytics: store,
+        controlPlane: store,
+        publicConsoleUrl: 'https://prooftrace.example.com',
+        fetchFn: raceFetch,
+      }),
+      runProjectAlertsEvaluationCycle({
+        analytics: store,
+        controlPlane: store,
+        publicConsoleUrl: 'https://prooftrace.example.com',
+        fetchFn: raceFetch,
+      }),
+    ]);
+    expect(raceA.triggered_events.length + raceB.triggered_events.length).toBe(1);
+    expect(raceDeliveries).toBe(1);
+
+    // Direct atomic claim check while inside cooldown returns false
+    const secondClaim = await store.claimProjectAlertRuleTrigger(
+      projB.id,
+      ruleB.id,
+      new Date().toISOString(),
+      60
+    );
+    expect(secondClaim).toBe(false);
+
+    // Scheduler starts cleanly, executes runNow(), and stops cleanly
+    const scheduler = startProjectAlertScheduler({
+      analytics: store,
+      controlPlane: store,
+      intervalMs: 60_000,
+      initialDelayMs: 60_000,
+      fetchFn: raceFetch,
+    });
+    const schedRes = await scheduler.runNow();
+    expect(schedRes?.projects_checked).toBeGreaterThanOrEqual(2);
+    expect(schedRes?.triggered_events).toHaveLength(0);
+    scheduler.stop();
   });
 });
