@@ -6,6 +6,7 @@ import { gzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { NormalizedEvent } from '@prooftrace/protocol';
 import {
+  DisabledReplayBlobStore,
   LocalFsReplayBlobStore,
   RedisStreamQueueAdapter,
   S3ReplayBlobStore,
@@ -13,8 +14,10 @@ import {
   SqlGuardError,
   SqliteUnifiedStore,
   buildSourceMapObjectKey,
+  createStorageFromEnv,
   evaluateProjectAlertRules,
   extractErrorIssueUpsertsFromEvents,
+  isNonRetryableInitError,
   mergeErrorIssuesList,
   prepareSafeReadonlySql,
   runProjectAlertsEvaluationCycle,
@@ -1592,5 +1595,85 @@ describe('@prooftrace/storage', () => {
     expect(schedRes?.projects_checked).toBeGreaterThanOrEqual(2);
     expect(schedRes?.triggered_events).toHaveLength(0);
     scheduler.stop();
+  });
+
+  it('supports BLOB_DRIVER=none without touching filesystem and fails fast on non-retryable fs errors', async () => {
+    const blockerFile = path.join(tmpDir, 'not-a-directory');
+    await fs.writeFile(blockerFile, 'blocker');
+
+    // BLOB_DRIVER=none (used by ingest-worker) must succeed even when LOCAL_DATA_DIR is unwritable/invalid
+    const workerStorage = await createStorageFromEnv({
+      SERVICE_NAME: 'ingest-worker-test',
+      STORAGE_DRIVER: 'sqlite',
+      SQLITE_PATH: ':memory:',
+      QUEUE_DRIVER: 'direct',
+      BLOB_DRIVER: 'none',
+      LOCAL_DATA_DIR: path.join(blockerFile, 'unwritable-data'),
+    });
+
+    try {
+      expect(workerStorage.blobs).toBeInstanceOf(DisabledReplayBlobStore);
+      const health = await workerStorage.checkHealth();
+      expect(health.ok).toBe(true);
+      expect(Object.keys(health.dependencies).some((k) => k.startsWith('blobs_'))).toBe(false);
+      await expect(workerStorage.blobs.putChunk('replays/a.gz', new Uint8Array([1]))).rejects.toThrow(
+        /BLOB_DRIVER=none/
+      );
+      await expect(workerStorage.blobs.getChunk('replays/a.gz')).rejects.toThrow(/BLOB_DRIVER=none/);
+      await expect(workerStorage.blobs.deleteChunks(['replays/a.gz'])).rejects.toThrow(/BLOB_DRIVER=none/);
+    } finally {
+      await workerStorage.close();
+    }
+
+    // Invalid BLOB_DRIVER should fail with a clear configuration error
+    await expect(
+      createStorageFromEnv({
+        STORAGE_DRIVER: 'sqlite',
+        SQLITE_PATH: ':memory:',
+        QUEUE_DRIVER: 'direct',
+        BLOB_DRIVER: 'gcs',
+      })
+    ).rejects.toThrow(/Unsupported BLOB_DRIVER/);
+
+    // Non-retryable fs errors (ENOTDIR / EACCES / EROFS / EPERM) must fail immediately without 12-attempt backoff
+    expect(isNonRetryableInitError(Object.assign(new Error('denied'), { code: 'EACCES' }))).toBe(true);
+    expect(isNonRetryableInitError(Object.assign(new Error('ro'), { code: 'EROFS' }))).toBe(true);
+    expect(isNonRetryableInitError(Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }))).toBe(false);
+
+    const startMs = performance.now();
+    await expect(
+      createStorageFromEnv({
+        STORAGE_DRIVER: 'sqlite',
+        SQLITE_PATH: ':memory:',
+        QUEUE_DRIVER: 'direct',
+        BLOB_DRIVER: 'local',
+        LOCAL_DATA_DIR: path.join(blockerFile, 'cannot-mkdir'),
+        STORAGE_INIT_RETRIES: '12',
+      })
+    ).rejects.toMatchObject({ code: 'ENOTDIR' });
+    expect(performance.now() - startMs).toBeLessThan(1000);
+
+    // Also verify EACCES fast-fail on a read-only parent directory when running as non-root
+    if (process.getuid?.() !== 0) {
+      const roDir = path.join(tmpDir, 'readonly-parent');
+      await fs.mkdir(roDir, { recursive: true });
+      await fs.chmod(roDir, 0o555);
+      try {
+        const eaccesStart = performance.now();
+        await expect(
+          createStorageFromEnv({
+            STORAGE_DRIVER: 'sqlite',
+            SQLITE_PATH: ':memory:',
+            QUEUE_DRIVER: 'direct',
+            BLOB_DRIVER: 'local',
+            LOCAL_DATA_DIR: path.join(roDir, '.data'),
+            STORAGE_INIT_RETRIES: '12',
+          })
+        ).rejects.toMatchObject({ code: 'EACCES' });
+        expect(performance.now() - eaccesStart).toBeLessThan(1000);
+      } finally {
+        await fs.chmod(roDir, 0o755);
+      }
+    }
   });
 });

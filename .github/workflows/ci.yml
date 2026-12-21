@@ -168,7 +168,7 @@ jobs:
           node -e "JSON.parse(require('fs').readFileSync('vercel.json', 'utf8'))"
 
   docker-build:
-    name: Docker Build (${{ matrix.target }})
+    name: Docker Build & Smoke (${{ matrix.target }})
     runs-on: ubuntu-latest
     needs: [build-and-test]
     strategy:
@@ -191,11 +191,77 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build Docker image (dry-run verify)
+      - name: Build Docker image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ${{ matrix.dockerfile }}
+          tags: prooftrace-${{ matrix.target }}:ci
+          load: true
           push: false
           cache-from: type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+
+      - name: Runtime container smoke test (non-root & startup check)
+        run: |
+          set -euo pipefail
+          IMAGE="prooftrace-${{ matrix.target }}:ci"
+          UID_VAL="$(docker run --rm --entrypoint id "$IMAGE" -u)"
+          test "$UID_VAL" != "0"
+
+          case "${{ matrix.target }}" in
+            gateway)
+              docker run --rm --entrypoint sh "$IMAGE" -c 'test -w /app && test -w /app/.data'
+              CID="$(docker run -d -p 14001:4001 -e PORT=4001 -e STORAGE_DRIVER=sqlite -e QUEUE_DRIVER=direct -e BLOB_DRIVER=local "$IMAGE")"
+              trap 'docker logs "$CID" || true; docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+              for _ in $(seq 1 20); do
+                if curl -fsS http://127.0.0.1:14001/healthz >/dev/null; then
+                  exit 0
+                fi
+                sleep 1
+              done
+              echo "gateway container failed /healthz smoke test" >&2
+              exit 1
+              ;;
+            worker)
+              docker run --rm --entrypoint sh "$IMAGE" -c 'test -w /app && test -w /app/.data'
+              NET="pt-worker-smoke"
+              docker network create "$NET" >/dev/null
+              REDIS_CID="$(docker run -d --network "$NET" --name pt-smoke-redis redis:8-alpine)"
+              CID=""
+              trap 'if [ -n "$CID" ]; then docker logs "$CID" || true; fi; docker rm -f "$CID" "$REDIS_CID" >/dev/null 2>&1 || true; docker network rm "$NET" >/dev/null 2>&1 || true' EXIT
+              for _ in $(seq 1 15); do
+                if docker exec "$REDIS_CID" redis-cli ping >/dev/null 2>&1; then
+                  break
+                fi
+                sleep 1
+              done
+              CID="$(docker run -d --network "$NET" --read-only -p 14002:4002 \
+                -e WORKER_METRICS_PORT=4002 \
+                -e STORAGE_DRIVER=sqlite \
+                -e SQLITE_PATH=:memory: \
+                -e QUEUE_DRIVER=redis \
+                -e REDIS_URL=redis://pt-smoke-redis:6379 \
+                "$IMAGE")"
+              for _ in $(seq 1 20); do
+                if curl -fsS http://127.0.0.1:14002/readyz >/dev/null; then
+                  exit 0
+                fi
+                sleep 1
+              done
+              echo "worker container failed /readyz smoke test under --read-only rootfs" >&2
+              exit 1
+              ;;
+            console|demo)
+              CID="$(docker run -d --read-only -p 18080:8080 -e PORT=8080 "$IMAGE")"
+              trap 'docker logs "$CID" || true; docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+              for _ in $(seq 1 20); do
+                if curl -fsS http://127.0.0.1:18080/healthz >/dev/null; then
+                  exit 0
+                fi
+                sleep 1
+              done
+              echo "${{ matrix.target }} container failed /healthz smoke test under --read-only rootfs" >&2
+              exit 1
+              ;;
+          esac

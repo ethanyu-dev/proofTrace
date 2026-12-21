@@ -133,6 +133,7 @@ async function main() {
     SERVICE_NAME: 'ingest-worker',
     ...process.env,
     QUEUE_DRIVER: 'redis',
+    BLOB_DRIVER: 'none',
   });
 
   if (!storage.redisQueue) {
@@ -155,7 +156,7 @@ async function main() {
 
   let opsServer: http.Server | null = null;
   if (process.env.WORKER_HTTP_DISABLED !== '1') {
-    const port = Number(process.env.WORKER_METRICS_PORT ?? process.env.PORT ?? 4002);
+    const port = Number(process.env.WORKER_METRICS_PORT || process.env.PORT || 4002);
     const hostname = process.env.HOST ?? '::';
     opsServer = startWorkerOpsServer({
       port,
