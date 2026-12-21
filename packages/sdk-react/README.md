@@ -1,6 +1,6 @@
 # @prooftrace/sdk-react
 
-First-class React Provider, StrictMode-safe singleton lifecycle, strongly-typed custom event hooks, exposure deduplication, declarative click tracking, and ErrorBoundary for [ProofTrace](https://github.com/ethanyu-dev/proofTrace).
+First-class React 18/19 Provider, StrictMode-safe singleton lifecycle, strongly-typed custom event hooks, exposure deduplication, declarative click tracking, ErrorBoundary & React 19 root error handlers for [ProofTrace](https://github.com/ethanyu-dev/proofTrace).
 
 ## Installation
 
@@ -36,10 +36,16 @@ export function App({ user }: { user: { id: string; name: string } | null }) {
       release="my-react-app@1.0.0"
       user={user ? { id: user.id, traits: { display_name: user.name } } : null}
       config={{
+        network: {
+          healthSampleRate: 0.1,
+        },
+        vitals: { enabled: true },
+        frustration: { enabled: true },
         replay: {
           mode: 'on_error',
           maskAllInputs: true,
           triggerEvents: ['payment_failed'],
+          triggerOnFrustration: true,
         },
       }}
     >
@@ -80,6 +86,21 @@ By default `autoTrackDeclarativeEvents` is enabled, so static elements can emit 
   View Pricing
 </a>
 ```
+
+## React 19 Root Error Handlers & Production SourceMaps
+
+Forward React 19 `createRoot` / `hydrateRoot` errors (with component stacks) to ProofTrace:
+
+```tsx
+import { createRoot } from 'react-dom/client';
+import { createReactErrorHandlers } from '@prooftrace/sdk-react';
+
+createRoot(document.getElementById('root')!, {
+  ...createReactErrorHandlers(),
+}).render(<App />);
+```
+
+Use [`@prooftrace/cli`](https://www.npmjs.com/package/@prooftrace/cli) (`@prooftrace/cli/vite` or `npx @prooftrace/cli sourcemaps upload`) with a matching `release` string to symbolicate minified stacks in ProofTrace Stability Issues. Add `data-pt-no-frustration` to controls that intentionally receive rapid clicks to exclude them from `$rage_click` / `$dead_click` detection.
 
 ## License
 

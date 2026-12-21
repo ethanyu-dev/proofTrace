@@ -380,9 +380,18 @@ export const tracker = createTracker({
     heartbeatIntervalMs: 30_000,
     idleTimeoutMs: 60_000,
   },
+  network: {
+    enabled: true,
+    slowThresholdMs: 2_000,
+    // 10% 无偏采样健康请求，点亮「API 健康度」错误率与 P50/P95/P99
+    healthSampleRate: 0.1,
+  },
+  vitals: { enabled: true },
+  frustration: { enabled: true },
   // SDK 默认会自动从项目设置同步最新的 replay_mode 与 sampleRate
   replay: {
     mode: '${project.replay_mode}',${replaySampleLine}
+    triggerOnFrustration: true,
     maskAllInputs: true,
   },
 });`;
@@ -726,7 +735,7 @@ export const tracker = createTracker({
               </div>
               <div className="v-card-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 <div style={{ fontSize: 13, color: 'var(--ds-gray-900)' }}>
-                  在宿主应用入口初始化 Tracker 后，页面浏览、自定义事件、异常与会话回放会自动上报至当前项目{' '}
+                  在宿主应用入口初始化 Tracker 后，页面浏览、自定义事件、异常、API 健康度、Web Vitals、挫败点击与会话回放会自动上报至当前项目{' '}
                   <code className="geist-mono">{project.id}</code>。
                 </div>
                 {isMaskedKey && (
@@ -736,6 +745,43 @@ export const tracker = createTracker({
                 )}
                 <div className="v-code-block">
                   <HighlightedCode code={sdkSnippet} lang="ts" />
+                </div>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                    paddingTop: 12,
+                    borderTop: '1px solid var(--ds-gray-alpha-200)',
+                    fontSize: 12.5,
+                    color: 'var(--ds-gray-900)',
+                  }}
+                >
+                  <span>生产环境建议配合 <code className="geist-mono">@prooftrace/cli</code> 上传隐藏 SourceMap 并配置飞书稳定性告警。</span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <Link
+                      to={`${ROUTES.guide}?section=stability&project=${encodeURIComponent(project.id)}`}
+                      className="g-btn g-btn-sm"
+                    >
+                      <BookOpen size={12} /> SourceMap 与稳定性接入
+                    </Link>
+                    <button
+                      type="button"
+                      className="g-btn g-btn-sm"
+                      onClick={() => setSection('sourcemaps')}
+                    >
+                      <FileCode2 size={12} /> SourceMap 制品
+                    </button>
+                    <button
+                      type="button"
+                      className="g-btn g-btn-sm"
+                      onClick={() => setSection('alerts')}
+                    >
+                      <BellRing size={12} /> 稳定性告警
+                    </button>
+                  </div>
                 </div>
                 {demoSiteUrl && (
                   <div

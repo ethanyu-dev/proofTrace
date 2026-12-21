@@ -15,9 +15,11 @@
 
 - **会话行为轨迹串联**：自动采集 SPA 路由切换 (`$pageview`)、基于 Page Visibility + 60s 空闲检测的**真实活跃停留时长**与最大滚动深度 (`$pageleave`)、任意无 Schema 业务**自定义事件** (`tracker.track`)。
 - **匿名转实名零 UPDATE 打通**：通过 `identity_mappings` + ClickHouse `identity_dict` 内存字典，登录后自动将历史匿名访问与报错归并到同一用户档案；登出 `tracker.reset()` 轮换 `anonymous_id` + `session_id` 防串号。
-- **异常与网络上下文自动挂载**：自动捕获 JS 异常/资源加载失败/Promise Rejection（带指纹限流与最近 10 条面包屑）、拦截 Fetch/XHR 慢请求与 4xx/5xx 故障并提取 W3C `traceparent` / `x-request-id` 打通后端链路。
-- **`rrweb` 视觉级会话回放与时间轴联动**：结构化事件入 ClickHouse、Gzip 压缩录像切片入 S3/R2/MinIO；支持全量/比例录制与省 85%+ 成本的 **`on_error` 60 秒环形缓冲回溯录制**；点击时间轴任意事件自动跳至事故发生前 2 秒回放。
-- **[转化漏斗与用户旅程](./docs/behavior-analysis.md)**　从总览的「分析入门」开始，按三步引导选用 8 个业务模板之一、核对项目事件、追踪流失和用户旅程。SQLite 还提供关联异常线索，ClickHouse 当前仅返回分步统计。
+- **异常聚类、SourceMap 还原与 API 健康度**：自动捕获 JS 异常/资源加载失败/Promise Rejection/React 19 根错误（带指纹限流、Console `warn/error` 与最近 15 条面包屑），支持 `@prooftrace/cli`（含 Vite 插件）上传隐藏 SourceMap 自动还原源码行号；拦截 Fetch/XHR 故障、慢请求、HTTP 200 业务错误（`inspectJsonError`）与健康请求无偏采样（`healthSampleRate`），统计接口错误率及 P50/P95/P99，并支持 `trace_url_template` 一键跳转后端链路追踪。
+- **RUM 性能监控（Web Vitals / LoAF / 软路由）与挫败信号**：内置 `VitalsPlugin` 自动采集 `LCP / INP / CLS / FCP / TTFB`、主线程长任务（LoAF）及 SPA / Wujie 软路由耗时（支持 `markRouteReady()`）；内置 `FrustrationPlugin` 自动识别连点挫败（`$rage_click`）与无响应点击（`$dead_click`），默认触发 `on_error` 录屏回溯现场。
+- **`rrweb` 视觉级会话回放与时间轴联动**：结构化事件入 ClickHouse、Gzip 压缩录像切片入 S3/R2/MinIO；支持全量/比例录制与省 85%+ 成本的 **`on_error` 60 秒环形缓冲回溯录制**；点击时间轴任意事件自动跳至事故发生前 2 秒回放；支持 Wujie / qiankun 微前端 ShadowRoot 零改动宿主录制与可选 Host Bridge。
+- **[转化漏斗与用户旅程](./docs/behavior-analysis.md)**　从总览的「分析入门」开始，按三步引导选用 8 个业务模板之一、核对项目事件、追踪流失（含 ClickHouse / SQLite 关联异常线索）和用户旅程。
+- **项目级稳定性告警（飞书 / Webhook）与 AI Agent MCP**：支持按项目配置 `new_issue`、`error_rate_spike`、`api_error_rate`、`lcp_p75` 告警规则，内置每 60 秒自动巡检调度器（`PROJECT_ALERT_SCHEDULER_ENABLED`，支持多副本原子冷却防抖）推送带深链的飞书卡片；内置 MCP Server 暴露 `triage_error_issues`、`get_api_health_report`、`get_web_vitals_report` 等工具供 Cursor / Claude / 内置 Agent Workbench 排查定位。
 - **企业飞书 SSO、多环境 Project 与团队协作**：支持接入企业飞书 OAuth 登录（租户隔离 + 单次 State 防重放 + HttpOnly Cookie + CSRF 校验）；任何成员均可自助创建 `dev / test / staging / prod` 多环境 Project 与上报 API Key（支持一键轮换并即时失效网关缓存）、通过成员管理或可过期飞书邀请链接协作，以及签发个人 MCP/API Bearer Token（`pt_pat_*`）供 AI Agent 安全调用。
 - **Geist 控制台主题**　默认跟随设备明暗模式。右上角可手动选择浅色或深色，点显示器恢复跟随。[Design Tokens 开发指南](./packages/design-tokens/README.md)列出主题变量、状态色、字体、圆角、焦点和共用控件。
 
@@ -44,7 +46,12 @@ pnpm dev
 
 在演示站走一次「查看定价套餐 → 选择套餐 → 模拟支付」，回到控制台的「漏斗与用户旅程」，选择「下单与支付」运行分析。参见[操作示例、指标口径与交互优化建议](./docs/behavior-analysis.md)。
 
-## Web SDK 快速接入
+## Web SDK 与 SourceMap CLI 快速接入（v0.4.0）
+
+- 静态 HTML / 通用前端：`@prooftrace/sdk-web`
+- React 18/19 SPA：`@prooftrace/sdk-react`（内置 StrictMode/HMR 单例、`ProofTraceErrorBoundary`、React 19 `createReactErrorHandlers`）
+- Next.js App Router / 全栈：`@prooftrace/sdk-nextjs`（内置 `withProofTrace` 同源反代、RSC 声明式埋点、Server Action 与 `instrumentation.ts`）
+- 构建期隐藏 SourceMap 上传：`@prooftrace/cli`（含 `@prooftrace/cli/vite` 插件）
 
 ```ts
 import { createTracker } from '@prooftrace/sdk-web';
@@ -54,10 +61,18 @@ const tracker = createTracker({
   // 可选，默认上报至 https://ingest.prooftrace.dev（本地开发或私有部署可覆盖）
   endpoint: 'https://ingest.prooftrace.dev',
   release: 'my-app@1.0.0',
+  network: {
+    enabled: true,
+    slowThresholdMs: 2_000,
+    healthSampleRate: 0.1, // 10% 无偏采样健康请求，点亮 API 健康度错误率与 P50/P95/P99
+  },
+  vitals: { enabled: true },
+  frustration: { enabled: true },
   replay: {
     mode: 'on_error', // 'always' | 'sample' | 'on_error' | 'off'
     bufferWindowMs: 60_000,
     triggerEvents: ['payment_failed'],
+    triggerOnFrustration: true,
     maskAllInputs: true,
   },
 });
@@ -70,6 +85,18 @@ tracker.identify('user_8848', { tier: 'pro' });
 
 // 3. 用户登出时隔离会话
 await tracker.reset();
+```
+
+在 CI 构建后上传隐藏 SourceMap（自动关联 `release` 与 `debugId` 并删除 `.map`）：
+
+```bash
+npx @prooftrace/cli sourcemaps upload \
+  --dir ./dist \
+  --project proj_xxx \
+  --release my-app@1.0.0 \
+  --api https://prooftrace.example.com \
+  --token pt_pat_xxx \
+  --delete-after-upload
 ```
 
 ## 多平台生产部署
@@ -104,6 +131,9 @@ PROOFTRACE_FEISHU_APP_ID=cli_xxxxxxxxxxxxxxxx
 PROOFTRACE_FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxx
 PROOFTRACE_FEISHU_TENANT_KEY=xxxxxxxxxxxxxxxx   # 强制锁定允许登录的企业租户
 PROOFTRACE_ADMIN_OPEN_IDS=ou_xxx,ou_yyy         # 管理员 open_id / union_id（逗号分隔）
+# 项目级稳定性告警后台巡检（默认开启，每 60s 巡检一次）
+PROJECT_ALERT_SCHEDULER_ENABLED=true
+PROJECT_ALERT_CHECK_INTERVAL_MS=60000
 # 可选：本地开发应急管理员令牌
 # PROOFTRACE_LOCAL_ADMIN_TOKEN=dev-secret-token
 ```
@@ -118,6 +148,6 @@ PROOFTRACE_ADMIN_OPEN_IDS=ou_xxx,ou_yyy         # 管理员 open_id / union_id�
 
 ## CI/CD 流水线
 
-- **[.github/workflows/ci.yml](./.github/workflows/ci.yml)**：PR 与 `main` 分支自动执行 Monorepo 全量构建、TypeScript 7 类型检查、Vitest 5 单元与真实 Redis 8 Streams 集成测试、Helm Chart 校验，以及三大生产 Dockerfile 镜像构建验证。
+- **[.github/workflows/ci.yml](./.github/workflows/ci.yml)**：PR 与 `main` 分支自动执行 Monorepo 全量构建、TypeScript 7 类型检查、Vitest 5 单元与真实 ClickHouse / PostgreSQL / Redis Streams 集成测试、Helm Chart 校验，以及四大生产 Dockerfile 镜像构建验证。
 - **[.github/workflows/release-images.yml](./.github/workflows/release-images.yml)**：推送 `v*.*.*` 标签或手动触发时，自动构建并推送 `linux/amd64` + `linux/arm64` 多架构生产镜像至 GitHub Container Registry (`ghcr.io/ethanyu-dev/prooftrace-*`)。
-- **[.github/workflows/release-npm.yml](./.github/workflows/release-npm.yml)**：手动触发 `Release npm Packages`，按拓扑顺序对 `@prooftrace/protocol` 与 `@prooftrace/sdk-web` 执行 lockstep 版本同步、离线解包与隔离消费者 TypeScript 验收、`dry_run` 演练、npm 发布（需在仓库配置 `NPM_TOKEN` Secret）以及 `dist.integrity` SRI 回读校验与不可变 `sdk-v<version>` GitHub Release。
+- **[.github/workflows/release-npm.yml](./.github/workflows/release-npm.yml)**：手动触发 `Release npm Packages`，按拓扑顺序对 `@prooftrace/protocol`、`@prooftrace/sdk-web`、`@prooftrace/sdk-react`、`@prooftrace/sdk-nextjs` 与 `@prooftrace/cli` 执行 lockstep 版本同步、离线解包与隔离消费者 TypeScript 验收、`dry_run` 演练、npm 发布（需在仓库配置 `NPM_TOKEN` Secret）以及 `dist.integrity` SRI 回读校验与不可变 `sdk-v<version>` GitHub Release。

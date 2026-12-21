@@ -1,8 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import {
+  Activity,
   ArrowRight,
   ArrowUpRight,
+  BellRing,
   BookOpen,
   Check,
   CheckCircle2,
@@ -22,12 +24,24 @@ import {
 import type { ProjectConfig, ReplayMode } from '@prooftrace/protocol';
 import { HighlightedCode, type CodeLanguage } from './codeHighlight';
 import { ENV_META } from './projectMeta';
-import { buildProjectSettingsPath, ROUTES } from './routes';
+import {
+  buildProjectSettingsPath,
+  buildProjectStabilityIssuesPath,
+  ROUTES,
+} from './routes';
 
-type GuideSection = 'quickstart' | 'html' | 'react' | 'nextjs' | 'custom-events' | 'verify';
+type GuideSection =
+  | 'quickstart'
+  | 'html'
+  | 'react'
+  | 'nextjs'
+  | 'custom-events'
+  | 'stability'
+  | 'verify';
 type PkgManager = 'pnpm' | 'npm' | 'yarn';
 type ReactCustomDemoTab = 'checkout' | 'exposure' | 'mutation';
 type NextCustomDemoTab = 'rsc' | 'client' | 'server';
+type SourceMapDemoTab = 'vite' | 'cli';
 
 interface IntegrationGuideViewProps {
   projects: ProjectConfig[];
@@ -44,6 +58,7 @@ const VALID_SECTIONS: readonly GuideSection[] = [
   'react',
   'nextjs',
   'custom-events',
+  'stability',
   'verify',
 ];
 
@@ -58,6 +73,12 @@ const NAV_ITEMS: Array<{
   { key: 'react', label: 'React 项目接入', shortDesc: '@prooftrace/sdk-react 声明式 Provider 与 Hooks', icon: Code2 },
   { key: 'nextjs', label: 'Next.js 项目接入', shortDesc: '@prooftrace/sdk-nextjs 同源代理、RSC 与服务端上报', icon: Layers },
   { key: 'custom-events', label: '自定义事件配置', shortDesc: '类型安全 Hooks、护栏限额、漏斗与语义目录', icon: SlidersHorizontal },
+  {
+    key: 'stability',
+    label: '稳定性与 SourceMap',
+    shortDesc: 'SourceMap 源码还原、API 健康度、Web Vitals 与告警',
+    icon: Activity,
+  },
   { key: 'verify', label: '脱敏与联调验收', shortDesc: '隐私屏蔽、白名单与上线检查清单', icon: ShieldCheck },
 ];
 
@@ -73,6 +94,12 @@ const INSTALL_CMD_NEXTJS: Record<PkgManager, string> = {
   yarn: 'yarn add @prooftrace/sdk-nextjs',
 };
 
+const INSTALL_CMD_CLI: Record<PkgManager, string> = {
+  pnpm: 'pnpm add -D @prooftrace/cli',
+  npm: 'npm install -D @prooftrace/cli',
+  yarn: 'yarn add -D @prooftrace/cli',
+};
+
 const BUILTIN_EVENTS_TABLE = [
   {
     name: '$pageview / $pageleave / $heartbeat',
@@ -82,17 +109,31 @@ const BUILTIN_EVENTS_TABLE = [
   {
     name: '$js_error / $resource_error / $unhandled_rejection',
     trigger: '全局 error 与 unhandledrejection',
-    detail: '自动采集错误堆栈、指纹限流（同指纹默认 5 次/分）与最近 10 条用户操作面包屑。',
+    detail:
+      '自动采集错误堆栈、指纹限流（同指纹默认 5 次/分）、Console warn/error 与最近 15 条操作面包屑；上传 SourceMap 后自动还原源码行号。',
   },
   {
-    name: '$api_error / $api_slow',
+    name: '$api_error / $api_slow / $api_request / $api_biz_error',
     trigger: '自动拦截 fetch 与 XMLHttpRequest',
-    detail: '自动记录 4xx/5xx、断网失败与慢请求（默认 > 2000ms），并提取 traceparent / x-request-id。',
+    detail:
+      '全量记录 4xx/5xx、断网失败、慢请求（默认 > 2000ms）及 HTTP 200 业务错误，并支持无偏采样（healthSampleRate）计算接口错误率与 P50/P95/P99，自动提取 traceparent / x-request-id。',
+  },
+  {
+    name: '$web_vital / $route_perf / $long_task',
+    trigger: '自动采集 Web Vitals、LoAF 与软路由',
+    detail:
+      '自动采集 LCP / INP / CLS / FCP / TTFB、主线程长任务（LoAF）及 SPA / Wujie 软路由切换耗时；业务就绪时可调用 markRouteReady() 精确打点。',
+  },
+  {
+    name: '$rage_click / $dead_click',
+    trigger: '自动检测连点挫败与无响应点击',
+    detail:
+      '1s 内同区域 ≥ 3 次连点，或点击可交互元素 1.5s 无 DOM/路由/网络反馈时自动上报，并默认触发 on_error 回溯录屏（支持 data-pt-no-frustration 豁免）。',
   },
   {
     name: '$identify / $subview / $api_action',
     trigger: '按需调用对应 SDK 方法',
-    detail: '用于匿名转实名归并、同路由页内 Tab 耗时统计，以及 HTTP 200 业务错误与写操作耗时监控。',
+    detail: '用于匿名转实名归并、同路由页内 Tab 耗时统计，以及结构化写操作耗时与业务状态监控。',
   },
 ];
 
@@ -186,6 +227,7 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
   const [pkgManager, setPkgManager] = useState<PkgManager>('pnpm');
   const [reactCustomTab, setReactCustomTab] = useState<ReactCustomDemoTab>('checkout');
   const [nextCustomTab, setNextCustomTab] = useState<NextCustomDemoTab>('rsc');
+  const [sourceMapTab, setSourceMapTab] = useState<SourceMapDemoTab>('vite');
   const [copiedId, setCopiedId] = useState('');
 
   const rawSection = searchParams.get('section') as GuideSection | null;
@@ -274,7 +316,7 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
   // ==================== Code Snippets ====================
   const htmlEsmSnippet = `<!-- 建议放在 <head> 底部或 </body> 前；无需 Vite / Webpack 等构建工具 -->
 <script type="module">
-  // 生产环境可锁定版本，例如：https://esm.sh/@prooftrace/sdk-web@0.3.0
+  // 生产环境可锁定版本，例如：https://esm.sh/@prooftrace/sdk-web@0.4.0
   import { createTracker } from 'https://esm.sh/@prooftrace/sdk-web';
 
   const tracker = createTracker({
@@ -288,11 +330,17 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
     network: {
       enabled: true,
       slowThresholdMs: 2_000,
+      // 按 10% 无偏采样健康请求，用于 API 健康度面板精确计算错误率与 P50/P95/P99
+      healthSampleRate: 0.1,
     },
+    // Core Web Vitals (LCP/INP/CLS/FCP/TTFB) + LoAF 长任务 + 挫败点击（v0.4.0 默认开启）
+    vitals: { enabled: true },
+    frustration: { enabled: true },
     replay: {
       // 默认自动从控制台「项目设置」同步最新的录屏模式与采样比例
       mode: '${snippetReplayMode}', // 'always' | 'sample' | 'on_error' | 'off'${htmlSampleRateLine}
       bufferWindowMs: 60_000,
+      triggerOnFrustration: true,
       maskAllInputs: true,
     },
   });
@@ -453,14 +501,19 @@ export function App() {
         network: {
           enabled: true,
           slowThresholdMs: 2_000,
+          // 10% 无偏采样健康请求，点亮「稳定性与性能 → API 健康度」错误率与 P50/P95/P99
+          healthSampleRate: 0.1,
           ignoreUrls: ['/health'],
         },
+        vitals: { enabled: true, sampleRate: 1 },
+        frustration: { enabled: true },
         replay: {
           // SDK 默认会自动从项目设置同步最新的 replay_mode 与 sampleRate
           mode: replayMode,${reactSampleRateLine}
           bufferWindowMs: 60_000,
           postTriggerMs: 30_000,
           triggerEvents: ['payment_failed', 'submit_order_failed'],
+          triggerOnFrustration: true,
           maskAllInputs: true,
         },
       }}
@@ -562,7 +615,16 @@ getActiveProofTraceTracker()?.trackApiAction({
 // 2. 子应用卸载钩子（window.__WUJIE_UNMOUNT）卸载 React Root 时，ProofTraceProvider 会自动清理
 // 3. 宿主应用可选 1 行桥接以共享单一 rrweb 实例：
 //    import { installHostReplayBridge } from '@prooftrace/sdk-web';
-//    installHostReplayBridge({ maskAllInputs: true });`;
+//    installHostReplayBridge({ maskAllInputs: true });
+
+// D. React 19 createRoot / hydrateRoot 根错误回调（含组件堆栈自动关联）
+import { createRoot } from 'react-dom/client';
+import { createReactErrorHandlers } from '@prooftrace/sdk-react';
+
+const root = createRoot(document.getElementById('root')!, {
+  ...createReactErrorHandlers(),
+});
+root.render(<App />);`;
 
   const nextjsEnvSnippet = `# .env.production
 # 浏览器端公开上报 Key（靠 allowed_origins 与限流保护）
@@ -599,8 +661,12 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         <ProofTraceNextProvider
           globalProperties={{ site: '${slugifyReleaseName(selectedProject?.name ?? 'official-site')}' }}
           config={{
+            network: { healthSampleRate: 0.1 },
+            vitals: { enabled: true },
+            frustration: { enabled: true },
             replay: {
               triggerEvents: ['lead_submit_failed', 'payment_failed'],
+              triggerOnFrustration: true,
             },
           }}
         >
@@ -610,6 +676,112 @@ export default function RootLayout({ children }: { children: ReactNode }) {
     </html>
   );
 }`;
+
+  const viteSourceMapSnippet = `// vite.config.ts — 构建时自动生成 hidden SourceMap、注入 window._debugIds 并在上传后删除 .map
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import { prooftraceSourceMapPlugin } from '@prooftrace/cli/vite';
+
+export default defineConfig({
+  plugins: [
+    react(),
+    prooftraceSourceMapPlugin({
+      projectId: process.env.PROOFTRACE_PROJECT_ID || '${snippetProjectId}',
+      release: process.env.VITE_APP_RELEASE || '${snippetRelease}',
+      apiUrl: process.env.PROOFTRACE_API_URL || '${consoleOrigin}',
+      // 在 CI 中通过 Secret 注入带 write 权限的个人令牌（pt_pat_*），切勿提交到仓库
+      token: process.env.PROOFTRACE_TOKEN,
+      // 上传完成后自动删除 dist/**/*.map，防止源码泄露至公网 CDN
+      deleteAfterUpload: true,
+    }),
+  ],
+});`;
+
+  const cliSourceMapSnippet = `# 在 CI 构建完成后上传隐藏 SourceMap（适用于 Webpack / Next.js / Rspack / Rollup 等任意构建工具）
+# 提示：请先确保构建配置已开启 hidden sourcemap（如 productionBrowserSourceMaps: true 或 devtool: 'hidden-source-map'）
+export PROOFTRACE_API_URL="${consoleOrigin}"
+export PROOFTRACE_TOKEN="pt_pat_YOUR_WRITE_TOKEN"
+
+npx @prooftrace/cli sourcemaps upload \\
+  --dir ./dist \\
+  --project ${snippetProjectId} \\
+  --release ${snippetRelease} \\
+  --delete-after-upload`;
+
+  const stabilityNetworkSnippet = `// 在 createTracker() 或 <ProofTraceProvider config={...}> 中开启 API 健康度与业务错误识别
+{
+  network: {
+    enabled: true,
+    slowThresholdMs: 2_000,
+    // 1) 对成功且快速的健康请求做 10% 无偏采样（失败/慢请求/业务错误始终 100% 采集）
+    //    后端按 sample_weight 自动还原真实请求量、接口错误率与 P50/P95/P99
+    healthSampleRate: 0.1,
+    // 2) 可选：自定义路由归并（例如将 GraphQL 按 operationName 拆分统计）
+    normalizeEndpoint: ({ defaultRoute, url }) => {
+      if (defaultRoute === '/graphql') {
+        const op = new URL(url, location.origin).searchParams.get('op');
+        return op ? \`/graphql:\${op}\` : defaultRoute;
+      }
+      return defaultRoute;
+    },
+    // 3) 可选：识别 HTTP 200 但返回业务错误码的接口，归入 $api_biz_error
+    inspectJsonError: (body) => {
+      if (body && typeof body === 'object' && 'code' in body) {
+        const res = body as { code?: number; message?: string };
+        if (typeof res.code === 'number' && res.code !== 0 && res.code !== 200) {
+          return { isError: true, code: res.code, message: res.message };
+        }
+      }
+      return null;
+    },
+  },
+}
+
+// 后端链路追踪穿透：在「项目设置 → 常规配置与密钥」配置 trace_url_template，例如：
+// https://grafana.internal/explore?query={{trace_id}}
+// 点击 API 健康度样本或错误时间轴中的 trace_id 即可一键跳转后端分布式链路`;
+
+  const stabilityVitalsFrustrationSnippet = `// 1. Web Vitals、LoAF 长任务与软路由切换耗时配置（v0.4.0 默认开启）
+{
+  vitals: {
+    enabled: true,
+    sampleRate: 1,            // 按会话确定性采样（高流量站点可设为 0.2）
+    captureLongTasks: true,   // 优先采集 LoAF（Long Animation Frames），兼容降级 LongTask
+    longTaskThresholdMs: 50,
+    captureRoutePerf: true,   // 自动采集 SPA / Wujie 软路由切换耗时（$route_perf）
+  },
+  frustration: {
+    enabled: true,
+    rageClickCount: 3,        // 1s 内半径 30px 连点 >= 3 次触发 $rage_click
+    deadClickTimeoutMs: 1500, // 点击可交互元素 1.5s 无 DOM/路由/网络反馈触发 $dead_click
+    ignoreSelector: '[data-pt-no-frustration]',
+  },
+  replay: {
+    mode: 'on_error',
+    // 触发 $rage_click / $dead_click 时自动回溯上传前 60s 录屏，直击“点不动/连点报错”现场
+    triggerOnFrustration: true,
+  },
+}
+
+// 2. 业务页首屏数据加载完成后精确打点软路由就绪耗时（可选）
+import { getActiveProofTraceTracker } from '@prooftrace/sdk-react';
+
+useEffect(() => {
+  if (!isLoading) {
+    getActiveProofTraceTracker()?.markRouteReady({ module: 'order-detail' });
+  }
+}, [isLoading]);
+
+// 3. 高频连续点击控件（如计数器 +/-、游戏画布）可标注 data-pt-no-frustration 豁免挫败检测
+// <button type="button" data-pt-no-frustration onClick={increment}>+1</button>`;
+
+  const stabilityMcpSnippet = `# 在 Cursor / Claude Code / 内置 Agent Workbench 中直接调用稳定性 MCP 工具：
+# 1) triage_error_issues   — 聚合近期未解决异常 Issue、影响用户数、首现版本与还原后堆栈摘要
+# 2) get_api_health_report — 排查高错误率或 P95 劣化接口，附带样本 trace_id 与对应会话链接
+# 3) get_web_vitals_report — 输出项目及按路由拆分的 LCP / INP / CLS / FCP / TTFB P75 与挫败热榜
+
+# 示例提问：
+"帮我用 triage_error_issues 和 get_api_health_report 检查项目 ${snippetProjectId} 最近 24 小时最严重的前端报错和慢接口，并对比 ${snippetRelease} 发布后的 LCP/INP 变化。"`;
 
   const nextjsRscSnippet = `// app/pricing/page.tsx — 纯 React Server Component（零客户端 JS 体积，点击事件由 Provider 自动委托上报）
 export default async function PricingPage() {
@@ -1150,6 +1322,7 @@ getActiveProofTraceTracker()?.trackApiAction({
                     <span className="g-badge g-badge-gray geist-mono">@prooftrace/sdk-web</span>
                     <span className="g-badge g-badge-blue geist-mono">@prooftrace/sdk-react</span>
                     <span className="g-badge g-badge-purple geist-mono">@prooftrace/sdk-nextjs</span>
+                    <span className="g-badge g-badge-green geist-mono">@prooftrace/cli</span>
                   </div>
                 </div>
                 <div className="v-card-body v-guide-stack">
@@ -1188,11 +1361,11 @@ getActiveProofTraceTracker()?.trackApiAction({
 
                     <div className="v-guide-step-card">
                       <div className="v-guide-step-num geist-mono">04</div>
-                      <div className="v-guide-step-title">验收数据并配置漏斗</div>
+                      <div className="v-guide-step-title">验收数据、SourceMap 与告警</div>
                       <p className="v-guide-text">
                         在浏览器 Network 面板确认 <code className="geist-mono">POST /v1/e</code>（或同源{' '}
                         <code className="geist-mono">/__pt/v1/e</code>）返回{' '}
-                        <code className="geist-mono">202</code>，回到控制台「会话回放」与「漏斗与旅程」核对事件与画面。
+                        <code className="geist-mono">202</code>，上传构建 SourceMap 并在控制台「稳定性与性能」「会话回放」「漏斗与旅程」完成验收。
                       </p>
                     </div>
                   </div>
@@ -1225,6 +1398,13 @@ getActiveProofTraceTracker()?.trackApiAction({
                       onClick={() => setSection('custom-events')}
                     >
                       <SlidersHorizontal size={13} /> 自定义事件配置 <ArrowRight size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="g-btn"
+                      onClick={() => setSection('stability')}
+                    >
+                      <Activity size={13} /> 稳定性与 SourceMap <ArrowRight size={12} />
                     </button>
                   </div>
                 </div>
@@ -1290,7 +1470,7 @@ getActiveProofTraceTracker()?.trackApiAction({
                         <td><span className="g-badge g-badge-red geist-mono">PROD</span></td>
                         <td className="geist-mono" style={{ fontSize: 12 }}>pk_live_*</td>
                         <td className="geist-mono" style={{ fontSize: 12 }}>on_error</td>
-                        <td style={{ color: 'var(--ds-gray-900)' }}>报错或命中 <code className="geist-mono">triggerEvents</code> 时回溯上传前 60s + 后 30s，节省 85%+ 流量与存储；务必收紧 <code className="geist-mono">allowed_origins</code>。</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>报错、挫败点击（<code className="geist-mono">triggerOnFrustration</code>）或命中 <code className="geist-mono">triggerEvents</code> 时回溯上传前 60s + 后 30s，节省 85%+ 流量与存储；务必收紧 <code className="geist-mono">allowed_origins</code> 并配合 CI 上传 SourceMap。</td>
                       </tr>
                     </tbody>
                   </table>
@@ -1491,7 +1671,7 @@ getActiveProofTraceTracker()?.trackApiAction({
 
               <section className="g-card">
                 <div className="v-card-head">
-                  <span className="v-card-title">Step 4：进阶场景（嵌套 Auth、非组件拦截器与微前端）</span>
+                  <span className="v-card-title">Step 4：进阶场景（嵌套 Auth、React 19 根错误钩子、拦截器与微前端）</span>
                 </div>
                 <div className="v-card-body v-guide-stack">
                   <CodeBlock
@@ -1956,7 +2136,260 @@ getActiveProofTraceTracker()?.trackApiAction({
             </>
           )}
 
-          {/* ==================== 5. Privacy & Verification ==================== */}
+          {/* ==================== 5. Stability, SourceMaps, Web Vitals & Alerts ==================== */}
+          {activeSection === 'stability' && (
+            <>
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">1. 生产环境 SourceMap 源码还原（@prooftrace/cli）</span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span className="g-badge g-badge-green geist-mono">v0.4.0 · Debug ID + Release 匹配</span>
+                    <div className="g-segmented" role="group" aria-label="选择包管理器">
+                      {(['pnpm', 'npm', 'yarn'] as PkgManager[]).map((pm) => (
+                        <button
+                          key={pm}
+                          type="button"
+                          className={pkgManager === pm ? 'active' : ''}
+                          onClick={() => setPkgManager(pm)}
+                        >
+                          <span className="geist-mono">{pm}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    生产打包产物经过压缩混淆，上报堆栈默认只显示打包后的行列号。通过{' '}
+                    <code className="geist-mono">@prooftrace/cli</code> 在 CI 构建阶段生成{' '}
+                    <code className="geist-mono">hidden</code> SourceMap 并上传至 ProofTrace（同时自动删除本地{' '}
+                    <code className="geist-mono">.map</code> 文件避免暴露源码），即可在「稳定性与性能 → 错误 Issues」中按{' '}
+                    <code className="geist-mono">debugId</code> 与 <code className="geist-mono">release</code> 自动还原原始文件、行号与上下文代码。
+                  </p>
+                  <CodeBlock
+                    id="stability-cli-install"
+                    title="Terminal"
+                    lang="bash"
+                    code={INSTALL_CMD_CLI[pkgManager]}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+
+                  <div className="v-guide-subblock">
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <span className="v-guide-subblock-title">选择上传方式</span>
+                      <div className="g-segmented" role="tablist" aria-label="SourceMap 上传方式">
+                        {(
+                          [
+                            ['vite', 'Vite 构建插件（推荐）'],
+                            ['cli', 'CI CLI 命令行（通用）'],
+                          ] as Array<[SourceMapDemoTab, string]>
+                        ).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            role="tab"
+                            aria-selected={sourceMapTab === key}
+                            data-testid={`stability-sourcemap-tab-${key}`}
+                            className={sourceMapTab === key ? 'active' : ''}
+                            onClick={() => setSourceMapTab(key)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {sourceMapTab === 'vite' ? (
+                      <>
+                        <p className="v-guide-text">
+                          Vite 项目推荐使用 <code className="geist-mono">@prooftrace/cli/vite</code>：构建时自动启用{' '}
+                          <code className="geist-mono">build.sourcemap = &apos;hidden&apos;</code>，向 bundle 注入{' '}
+                          <code className="geist-mono">window._debugIds</code>，并在打包结束后自动上传并清理{' '}
+                          <code className="geist-mono">.map</code>。
+                        </p>
+                        <CodeBlock
+                          id="stability-sourcemap-vite"
+                          title="vite.config.ts"
+                          lang="ts"
+                          code={viteSourceMapSnippet}
+                          copiedId={copiedId}
+                          onCopy={copyText}
+                        />
+                      </>
+                    ) : (
+                      <>
+                        <p className="v-guide-text">
+                          Webpack / Next.js / Rspack / Rollup 等任意构建工具可直接在 CI 构建完成后执行 CLI 上传；支持通过{' '}
+                          <code className="geist-mono">PROOFTRACE_API_URL</code>、
+                          <code className="geist-mono">PROOFTRACE_TOKEN</code>、
+                          <code className="geist-mono">PROOFTRACE_PROJECT_ID</code>、
+                          <code className="geist-mono">PROOFTRACE_RELEASE</code> 环境变量读取默认参数。
+                        </p>
+                        <CodeBlock
+                          id="stability-sourcemap-cli"
+                          title="ci-upload-sourcemaps.sh"
+                          lang="bash"
+                          code={cliSourceMapSnippet}
+                          copiedId={copiedId}
+                          onCopy={copyText}
+                        />
+                      </>
+                    )}
+                  </div>
+
+                  <div className="v-callout">
+                    <span>
+                      <strong>核对已上传制品：</strong>请确保前端 SDK 初始化的{' '}
+                      <code className="geist-mono">release</code> 与上传参数完全一致。上传令牌需在{' '}
+                      <Link to={ROUTES.tokens} className="v-inline-link">
+                        个人 MCP 令牌
+                      </Link>{' '}
+                      签发（勾选 <code className="geist-mono">write</code> 权限）；上传后可在
+                      {selectedProject ? (
+                        <>
+                          {' '}
+                          <Link
+                            to={buildProjectSettingsPath(selectedProject.id, 'sourcemaps')}
+                            className="v-inline-link"
+                          >
+                            项目设置 → SourceMap 制品
+                          </Link>
+                        </>
+                      ) : (
+                        '「项目设置 → SourceMap 制品」'
+                      )}
+                      查看版本覆盖与删除旧制品。
+                    </span>
+                  </div>
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">2. API 健康度无偏采样、业务错误与 Trace 穿透</span>
+                  <span className="g-badge g-badge-blue geist-mono">P50 / P95 / P99</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    默认情况下 SDK 会 100% 采集接口异常（4xx/5xx、断网）与慢请求；开启{' '}
+                    <code className="geist-mono">network.healthSampleRate</code>（如 <code className="geist-mono">0.1</code>）后，将对正常快速请求做低开销无偏采样，从而在「稳定性与性能 → API 健康度」中准确计算每个归一化路由的真实请求量、错误率及 P50/P95/P99 延迟。
+                  </p>
+                  <CodeBlock
+                    id="stability-network"
+                    title="network-health-config.ts"
+                    lang="ts"
+                    code={stabilityNetworkSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">3. Core Web Vitals、软路由耗时与用户挫败联动</span>
+                  <span className="g-badge g-badge-purple geist-mono">RUM + Frustration</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    <code className="geist-mono">v0.4.0</code> 默认启用 <code className="geist-mono">VitalsPlugin</code>（采集{' '}
+                    <code className="geist-mono">LCP / INP / CLS / FCP / TTFB</code>、LoAF 主线程长任务与 SPA/Wujie 软路由切换耗时）及{' '}
+                    <code className="geist-mono">FrustrationPlugin</code>（检测连点挫败{' '}
+                    <code className="geist-mono">$rage_click</code> 与无响应点击 <code className="geist-mono">$dead_click</code>），并与{' '}
+                    <code className="geist-mono">on_error</code> 回溯录屏联动。
+                  </p>
+                  <CodeBlock
+                    id="stability-vitals-frustration"
+                    title="vitals-and-frustration.tsx"
+                    lang="tsx"
+                    code={stabilityVitalsFrustrationSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">4. 项目级稳定性告警（飞书 / Webhook）与 AI Agent 排查</span>
+                  <span className="g-badge g-badge-amber">
+                    <BellRing size={11} /> 60s 后台自动巡检
+                  </span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <div className="v-guide-subblock">
+                    <div className="v-guide-subblock-title">A. 配置项目专属飞书 / Webhook 告警规则</div>
+                    <p className="v-guide-text">
+                      进入
+                      {selectedProject ? (
+                        <>
+                          {' '}
+                          <Link
+                            to={buildProjectSettingsPath(selectedProject.id, 'alerts')}
+                            className="v-inline-link"
+                          >
+                            项目设置 → 稳定性告警
+                          </Link>{' '}
+                        </>
+                      ) : (
+                        '「项目设置 → 稳定性告警」'
+                      )}
+                      可为当前项目配置 4 类阈值规则：<strong>新错误 Issue 出现</strong>（<code className="geist-mono">new_issue</code>）、
+                      <strong>JS 错误突增</strong>（<code className="geist-mono">error_rate_spike</code>）、
+                      <strong>API 错误率超标</strong>（<code className="geist-mono">api_error_rate</code>）与{' '}
+                      <strong>LCP P75 劣化</strong>（<code className="geist-mono">lcp_p75</code>）。后台调度器默认每 60 秒自动巡检并带冷却防抖，命中的告警将直接推送飞书卡片并附带控制台直达链接。
+                    </p>
+                    <div className="v-callout">
+                      <span>
+                        <strong>飞书群机器人提示：</strong>若群机器人开启了「自定义关键词」安全设置，请包含{' '}
+                        <code className="geist-mono">ProofTrace</code>（卡片标题自动携带），保存后可点击「测试推送」即时验证连通性。
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="v-guide-subblock">
+                    <div className="v-guide-subblock-title">B. 使用稳定性 MCP 工具联动 Cursor / Agent Workbench 排障</div>
+                    <p className="v-guide-text">
+                      除了在控制台
+                      {selectedProject ? (
+                        <>
+                          {' '}
+                          <Link
+                            to={buildProjectStabilityIssuesPath(selectedProject.id)}
+                            className="v-inline-link"
+                          >
+                            稳定性与性能面板
+                          </Link>{' '}
+                        </>
+                      ) : (
+                        '「稳定性与性能面板」'
+                      )}
+                      人工排查，ProofTrace MCP Server 还内置了 3 个稳定性诊断工具，方便研发直接在 IDE 中结合源码定位问题：
+                    </p>
+                    <CodeBlock
+                      id="stability-mcp"
+                      title="mcp-stability-tools.sh"
+                      lang="bash"
+                      code={stabilityMcpSnippet}
+                      copiedId={copiedId}
+                      onCopy={copyText}
+                    />
+                  </div>
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* ==================== 6. Privacy & Verification ==================== */}
           {activeSection === 'verify' && (
             <>
               <section className="g-card" style={{ overflow: 'hidden' }}>
@@ -1995,6 +2428,11 @@ getActiveProofTraceTracker()?.trackApiAction({
                         <td style={{ color: 'var(--ds-gray-900)' }}>忽略指定表单控件的输入变更事件（常用于调试浮窗或敏感输入）。</td>
                       </tr>
                       <tr>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>[data-pt-no-frustration]</td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>ignoreSelector</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>豁免高频连点控件（如步进器 +/-、画布）的 <code className="geist-mono">$rage_click / $dead_click</code> 挫败检测，避免误触发回溯录屏。</td>
+                      </tr>
+                      <tr>
                         <td className="geist-mono" style={{ fontSize: 12 }}>allowed_origins</td>
                         <td className="geist-mono" style={{ fontSize: 12 }}>项目级配置</td>
                         <td style={{ color: 'var(--ds-gray-900)' }}>生产环境建议填写精确来源（如 <code className="geist-mono">https://app.example.com</code>）或泛域名（<code className="geist-mono">*.example.com</code>），防止 Key 被第三方盗刷。</td>
@@ -2006,7 +2444,7 @@ getActiveProofTraceTracker()?.trackApiAction({
 
               <section className="g-card">
                 <div className="v-card-head">
-                  <span className="v-card-title">上线前 5 步联调验收清单</span>
+                  <span className="v-card-title">上线前 6 步联调验收清单</span>
                 </div>
                 <div className="v-card-body">
                   <ol className="v-guide-checklist">
@@ -2041,6 +2479,12 @@ getActiveProofTraceTracker()?.trackApiAction({
                       <CheckCircle2 size={15} className="v-guide-check-icon" />
                       <div>
                         <strong>验证身份归并：</strong>先匿名操作几步再登录调用 <code className="geist-mono">identify(userId)</code>，在「漏斗与旅程 → 用户旅程」搜索该账号，确认登录前后轨迹已合并。
+                      </div>
+                    </li>
+                    <li>
+                      <CheckCircle2 size={15} className="v-guide-check-icon" />
+                      <div>
+                        <strong>核对 SourceMap 还原与性能面板：</strong>确认 CI 上传的 SourceMap 版本与前端 <code className="geist-mono">release</code> 一致，在「稳定性与性能」核对错误源码行号、API 健康度 P95 与 Web Vitals P75 指标，并在「项目设置 → 稳定性告警」完成测试推送。
                       </div>
                     </li>
                   </ol>
@@ -2079,6 +2523,14 @@ getActiveProofTraceTracker()?.trackApiAction({
                       <tr>
                         <td className="geist-mono" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>出现 $overflow_event</td>
                         <td style={{ color: 'var(--ds-gray-900)' }}>单项目自定义事件名达到 2,000 上限，请排查是否将动态 ID 拼入了事件名，应改为固定名称 + <code className="geist-mono">props</code>。</td>
+                      </tr>
+                      <tr>
+                        <td style={{ fontWeight: 500, whiteSpace: 'nowrap' }}>错误堆栈未还原为源码</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>检查前端初始化的 <code className="geist-mono">release</code> 是否与 <code className="geist-mono">@prooftrace/cli</code> 上传参数完全一致，并在「项目设置 → SourceMap 制品」确认对应版本的 <code className="geist-mono">.map</code> 已成功上传。</td>
+                      </tr>
+                      <tr>
+                        <td style={{ fontWeight: 500, whiteSpace: 'nowrap' }}>Web Vitals 缺少 LCP / FCP</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>在后台标签页打开或首屏渲染前被切走的页面会按标准主动跳过 LCP/FCP 以防 P75 失真；请确认 <code className="geist-mono">vitals.enabled !== false</code> 并在前台标签页刷新验证。</td>
                       </tr>
                     </tbody>
                   </table>

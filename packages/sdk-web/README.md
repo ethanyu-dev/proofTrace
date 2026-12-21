@@ -1,6 +1,6 @@
 # @prooftrace/sdk-web
 
-Lightweight browser telemetry, active dwell / module duration tracking, JS error & Fetch/XHR correlation, and `rrweb` session replay SDK for [ProofTrace](https://github.com/ethanyu-dev/proofTrace).
+Lightweight browser telemetry, active dwell / module duration tracking, JS error & Fetch/XHR API health monitoring, Core Web Vitals & frustration signals, and `rrweb` session replay SDK for [ProofTrace](https://github.com/ethanyu-dev/proofTrace).
 
 ## Installation
 
@@ -24,9 +24,18 @@ export const tracker = createTracker({
     heartbeatIntervalMs: 30_000,
     idleTimeoutMs: 60_000,
   },
+  network: {
+    enabled: true,
+    slowThresholdMs: 2_000,
+    // 10% unbiased sampling of healthy fast requests for API Health error-rate & P50/P95/P99
+    healthSampleRate: 0.1,
+  },
+  vitals: { enabled: true, sampleRate: 1 },
+  frustration: { enabled: true },
   replay: {
     mode: 'on_error', // 'off' | 'sample' | 'on_error' | 'always'
     bufferWindowMs: 60_000,
+    triggerOnFrustration: true,
     maskAllInputs: true,
   },
 });
@@ -46,12 +55,23 @@ tracker.trackApiAction({
   bizSuccess: true,
 });
 
+// Mark soft-route content ready for SPA / Wujie `$route_perf` timing
+tracker.markRouteReady({ module: 'pricing-rules' });
+
 // Stitch pre-login anonymous behavior after sign-in
 tracker.identify('user_8848', { role: 'ops' });
 
 // Reset identity on sign-out to avoid cross-user mixing
 await tracker.reset();
 ```
+
+## Stability, Web Vitals & Frustration Signals (v0.4.0)
+
+- **API Health & Business Errors**: Set `network.healthSampleRate` (e.g. `0.1`) to sample healthy fast requests alongside 100% error/slow capture so ProofTrace can compute unbiased API error rates and P50/P95/P99 latencies. Use `network.inspectJsonError` to classify HTTP-200 business errors (`$api_biz_error`) and `network.normalizeEndpoint` for custom route grouping (such as GraphQL operations).
+- **Console Breadcrumbs & Error Filtering**: Captures `console.warn` / `console.error` into the local 15-item breadcrumb ring buffer (`console.levels`), and supports `error.ignoreErrors`, `error.denyUrls`, and `error.beforeFingerprint`.
+- **Core Web Vitals, LoAF & Soft Routes**: `VitalsPlugin` is enabled by default and reports `LCP`, `INP`, `CLS`, `FCP`, `TTFB`, Long Animation Frames (`$long_task`), and SPA/Wujie `$route_perf` timings (optionally finalized with `tracker.markRouteReady()`).
+- **Frustration Signals & Replay Linkage**: `FrustrationPlugin` automatically reports `$rage_click` and `$dead_click`, and triggers retroactive replay upload in `on_error` mode (`replay.triggerOnFrustration`, default `true`). Add `data-pt-no-frustration` to high-frequency interactive controls (such as steppers or canvas buttons) to opt out.
+- **Hidden SourceMaps**: Pair your build with [`@prooftrace/cli`](https://www.npmjs.com/package/@prooftrace/cli) (`@prooftrace/cli/vite` or `prooftrace sourcemaps upload`) using the same `release` value to symbolicate minified production stacks without serving `.map` files publicly.
 
 ## Micro-Frontend Session Replay (Wujie / qiankun / iframe)
 
