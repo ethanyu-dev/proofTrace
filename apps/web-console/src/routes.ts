@@ -12,7 +12,7 @@ export type ProjectTabKey =
 export type WorkspaceTabKey = 'projects' | 'tokens' | 'guide';
 export type TabKey = ProjectTabKey | WorkspaceTabKey | 'login';
 export type BehaviorMode = 'funnel' | 'user';
-export type StabilityMode = 'issues' | 'api' | 'vitals';
+export type StabilityMode = 'vitals' | 'issues' | 'api';
 
 export const ROUTES = {
   login: '/login',
@@ -206,7 +206,8 @@ export function buildProjectSessionsPath(
   if (filters?.hours && filters.hours !== 168) sp.set('hours', String(filters.hours));
   if (filters?.sortBy && filters.sortBy !== 'recent') sp.set('sort', filters.sortBy);
   if (filters?.hasErrors) sp.set('errors', '1');
-  if (filters?.hasReplay) sp.set('replay', '1');
+  if (filters?.hasReplay === true) sp.set('replay', '1');
+  else if (filters?.hasReplay === false) sp.set('replay', '0');
   const qs = sp.toString();
   const base = `${buildProjectBasePath(projectId)}/sessions`;
   return qs ? `${base}?${qs}` : base;
@@ -269,7 +270,7 @@ export const PROJECT_ROUTE_TABS: readonly ProjectRouteTab[] = [
   {
     key: 'stability',
     label: '稳定性与性能',
-    buildPath: buildProjectStabilityIssuesPath,
+    buildPath: buildProjectStabilityVitalsPath,
     testId: 'tab-stability',
   },
   {
@@ -334,6 +335,11 @@ export const BEHAVIOR_ROUTE_TABS: readonly BehaviorRouteTab[] = [
 
 export const STABILITY_ROUTE_TABS: readonly StabilityRouteTab[] = [
   {
+    mode: 'vitals',
+    label: '性能与体验',
+    buildPath: buildProjectStabilityVitalsPath,
+  },
+  {
     mode: 'issues',
     label: '错误追踪',
     buildPath: buildProjectStabilityIssuesPath,
@@ -342,11 +348,6 @@ export const STABILITY_ROUTE_TABS: readonly StabilityRouteTab[] = [
     mode: 'api',
     label: 'API 健康',
     buildPath: (pid) => buildProjectStabilityApiPath(pid),
-  },
-  {
-    mode: 'vitals',
-    label: '性能与体验',
-    buildPath: buildProjectStabilityVitalsPath,
   },
 ];
 
@@ -420,7 +421,7 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
       };
     }
     if (head === 'stability') {
-      const sub = segments[1] ?? 'issues';
+      const sub = segments[1] ?? 'vitals';
       if (sub === 'api') {
         return {
           scope: 'project',
@@ -432,25 +433,25 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
           sessionId: null,
         };
       }
-      if (sub === 'vitals') {
+      if (sub === 'issues') {
+        const fp = segments[2] ? safeDecodeURIComponent(segments[2]) : null;
         return {
           scope: 'project',
           projectId,
           tab: 'stability',
           behaviorMode: null,
-          stabilityMode: 'vitals',
-          issueFingerprint: null,
+          stabilityMode: 'issues',
+          issueFingerprint: fp,
           sessionId: null,
         };
       }
-      const fp = segments[2] ? safeDecodeURIComponent(segments[2]) : null;
       return {
         scope: 'project',
         projectId,
         tab: 'stability',
         behaviorMode: null,
-        stabilityMode: 'issues',
-        issueFingerprint: fp,
+        stabilityMode: 'vitals',
+        issueFingerprint: null,
         sessionId: null,
       };
     }
@@ -548,8 +549,8 @@ export function buildSwitchProjectPath(currentPathname: string, targetProjectId:
       return buildProjectAnalyticsPath(targetProjectId);
     case 'stability':
       if (parsed.stabilityMode === 'api') return buildProjectStabilityApiPath(targetProjectId);
-      if (parsed.stabilityMode === 'vitals') return buildProjectStabilityVitalsPath(targetProjectId);
-      return buildProjectStabilityIssuesPath(targetProjectId);
+      if (parsed.stabilityMode === 'issues') return buildProjectStabilityIssuesPath(targetProjectId);
+      return buildProjectStabilityVitalsPath(targetProjectId);
     case 'sessions':
       return buildProjectSessionsPath(targetProjectId);
     case 'behavior':

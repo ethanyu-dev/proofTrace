@@ -1,10 +1,23 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Clock, Layers, RefreshCw, Search, Sparkles, UserCheck, X } from 'lucide-react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Layers,
+  RefreshCw,
+  Search,
+  Sparkles,
+  UserCheck,
+  X,
+} from 'lucide-react';
 import type { ModuleUsageReport, UserActivitySummary } from '@prooftrace/protocol';
 import { consoleApi } from './api';
 import { formatDuration } from './format';
 
 export { formatDuration };
+
+const USER_PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
+const DEFAULT_USER_PAGE_SIZE = 10;
 
 interface ModuleAnalyticsViewProps {
   projectId: string;
@@ -29,6 +42,8 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
   const [groupBy, setGroupBy] = useState<'module_key' | 'module_group' | 'sub_module' | 'actor'>(
     'module_key'
   );
+  const [userPage, setUserPage] = useState<number>(1);
+  const [userPageSize, setUserPageSize] = useState<number>(DEFAULT_USER_PAGE_SIZE);
 
   const [users, setUsers] = useState<UserActivitySummary[]>([]);
   const [moduleReport, setModuleReport] = useState<ModuleUsageReport | null>(null);
@@ -107,6 +122,10 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
   }, [loadUsers, loadModules]);
 
   useEffect(() => {
+    setUserPage(1);
+  }, [projectId, hours, brand, runtimeMode, debouncedActorSearch, userPageSize]);
+
+  useEffect(() => {
     void loadUsers();
   }, [loadUsers, refreshVersion]);
 
@@ -115,6 +134,12 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
   }, [loadModules, refreshVersion]);
 
   const usersCapped = users.length >= 200;
+  const totalUserPages = Math.max(1, Math.ceil(users.length / userPageSize));
+  const safeUserPage = Math.min(userPage, totalUserPages);
+  const userStartIndex = (safeUserPage - 1) * userPageSize;
+  const pagedUsers = users.slice(userStartIndex, userStartIndex + userPageSize);
+  const userRangeStart = users.length === 0 ? 0 : userStartIndex + 1;
+  const userRangeEnd = Math.min(users.length, userStartIndex + pagedUsers.length);
   const totalDedupedActiveMs = users.reduce((s, u) => s + u.deduped_active_ms, 0);
   // Prefer unbounded moduleReport totals for write actions / error rates so KPIs remain exact above user list limits
   const totalWrites =
@@ -267,115 +292,7 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
         </div>
       </section>
 
-      {/* Section 1: Target Users Platform Dwell Table */}
-      <section className="g-card" style={{ overflow: 'hidden', marginTop: 18 }}>
-        <div className="v-card-head">
-          <span className="v-card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <Clock size={14} /> 目标用户平台停留排行
-          </span>
-          <span style={{ fontSize: 12, color: 'var(--ds-gray-800)' }}>
-            点击用户行即可按该用户下钻下方模块耗时分布
-          </span>
-        </div>
-        {users.length === 0 ? (
-          <div className="v-empty">当前筛选窗口暂无用户活跃记录。</div>
-        ) : (
-          <table className="v-table" data-testid="user-dwell-table">
-            <thead>
-              <tr>
-                <th>用户 (Actor)</th>
-                <th>去重活跃时长</th>
-                <th>总会话跨度</th>
-                <th>活跃天数 / 会话</th>
-                <th>写操作 (成功/失败)</th>
-                <th>Top 耗时模块</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {users.map((u) => {
-                const isSelected = selectedActorId === u.actor_id;
-                return (
-                  <tr
-                    key={u.actor_id}
-                    onClick={() => setSelectedActorId(isSelected ? '' : u.actor_id)}
-                    style={{
-                      cursor: 'pointer',
-                      background: isSelected ? 'var(--ds-gray-alpha-100)' : undefined,
-                    }}
-                  >
-                    <td>
-                      <div style={{ fontWeight: 500 }}>{u.display_name}</div>
-                      <div className="geist-mono" style={{ fontSize: 11.5, color: 'var(--ds-gray-800)' }}>
-                        {u.actor_id}
-                        {u.brands.length > 0 && ` · ${u.brands.join(',')}`}
-                      </div>
-                    </td>
-                    <td className="tabular-nums">
-                      <strong>{formatDuration(u.deduped_active_ms)}</strong>
-                      {u.raw_active_ms > u.deduped_active_ms && (
-                        <div style={{ fontSize: 11, color: 'var(--ds-gray-700)' }}>
-                          多 Tab 原始 {formatDuration(u.raw_active_ms)}
-                        </div>
-                      )}
-                    </td>
-                    <td className="tabular-nums" style={{ color: 'var(--ds-gray-900)' }}>
-                      {formatDuration(u.wall_span_ms)}
-                    </td>
-                    <td className="tabular-nums">
-                      {u.active_days} 天 / {u.session_count} 会话
-                    </td>
-                    <td className="tabular-nums">
-                      <span className="g-badge g-badge-green">{u.write_success_count} OK</span>{' '}
-                      {u.write_error_count > 0 && (
-                        <span className="g-badge g-badge-amber">{u.write_error_count} ERR</span>
-                      )}
-                      {u.ai_tool_call_count > 0 && (
-                        <span className="g-badge g-badge-blue" style={{ marginLeft: 4 }}>
-                          AI×{u.ai_tool_call_count}
-                        </span>
-                      )}
-                    </td>
-                    <td style={{ fontSize: 12 }}>
-                      {u.top_modules.slice(0, 2).map((m) => (
-                        <span
-                          key={m.module_key}
-                          className="g-badge g-badge-gray geist-mono"
-                          style={{ marginRight: 4, marginBottom: 2 }}
-                        >
-                          {m.module_key} ({formatDuration(m.active_ms)})
-                        </span>
-                      ))}
-                    </td>
-                    <td onClick={(e) => e.stopPropagation()}>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button
-                          type="button"
-                          className="g-btn"
-                          style={{ height: 26, padding: '0 8px', fontSize: 12 }}
-                          onClick={() => onInspectActor(u.actor_id)}
-                        >
-                          <UserCheck size={12} /> 轨迹
-                        </button>
-                        <button
-                          type="button"
-                          className="g-btn"
-                          style={{ height: 26, padding: '0 8px', fontSize: 12 }}
-                          onClick={() => onInspectNarrative(u.actor_id)}
-                        >
-                          <Sparkles size={12} /> Agent 叙事
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        )}
-      </section>
-
-      {/* Section 2: Per-Module Operation Duration Table */}
+      {/* Section 1: Per-Module Operation Duration Table */}
       <section className="g-card" style={{ overflow: 'hidden', marginTop: 18 }}>
         <div className="v-card-head">
           <span className="v-card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -408,103 +325,260 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
         {!moduleReport || moduleReport.rows.length === 0 ? (
           <div className="v-empty">当前条件下暂无模块耗时数据。</div>
         ) : (
-          <table className="v-table" data-testid="module-usage-table">
-            <thead>
-              <tr>
-                <th>模块 / 路径</th>
-                {groupBy === 'actor' && <th>用户</th>}
-                <th>总活跃耗时</th>
-                <th>单次均 / P50 / P90</th>
-                <th>访问 / 人数</th>
-                <th>写操作 / 首次写耗时</th>
-                <th>AI / 异常</th>
-              </tr>
-            </thead>
-            <tbody>
-              {moduleReport.rows.map((r, idx) => {
-                const widthPct = Math.max(4, Math.round((r.total_active_ms / maxModActive) * 100));
-                return (
-                  <tr key={`${r.module_key}-${r.sub_module}-${r.actor_id ?? idx}`}>
-                    <td>
-                      <div style={{ fontWeight: 500 }}>
-                        {r.module_label}
-                        {r.sub_module && (
-                          <span className="g-badge g-badge-blue geist-mono" style={{ marginLeft: 6 }}>
-                            tab:{r.sub_module}
-                          </span>
-                        )}
-                      </div>
-                      <div className="geist-mono" style={{ fontSize: 11.5, color: 'var(--ds-gray-800)' }}>
-                        {r.module_group} · {r.normalized_path}
-                      </div>
-                    </td>
-                    {groupBy === 'actor' && (
-                      <td className="geist-mono" style={{ fontSize: 12 }}>
-                        {r.actor_id}
+          <div className="v-table-scroll">
+            <table className="v-table" data-testid="module-usage-table">
+              <thead>
+                <tr>
+                  <th>模块 / 路径</th>
+                  {groupBy === 'actor' && <th>用户</th>}
+                  <th>总活跃耗时</th>
+                  <th>单次均 / P50 / P90</th>
+                  <th>访问 / 人数</th>
+                  <th>写操作 / 首次写耗时</th>
+                  <th>AI / 异常</th>
+                </tr>
+              </thead>
+              <tbody>
+                {moduleReport.rows.map((r, idx) => {
+                  const widthPct = Math.max(4, Math.round((r.total_active_ms / maxModActive) * 100));
+                  return (
+                    <tr key={`${r.module_key}-${r.sub_module}-${r.actor_id ?? idx}`}>
+                      <td>
+                        <div style={{ fontWeight: 500 }}>
+                          {r.module_label}
+                          {r.sub_module && (
+                            <span className="g-badge g-badge-blue geist-mono" style={{ marginLeft: 6 }}>
+                              tab:{r.sub_module}
+                            </span>
+                          )}
+                        </div>
+                        <div className="geist-mono" style={{ fontSize: 11.5, color: 'var(--ds-gray-800)' }}>
+                          {r.module_group} · {r.normalized_path}
+                        </div>
                       </td>
-                    )}
-                    <td style={{ minWidth: 160 }}>
-                      <div className="tabular-nums" style={{ fontWeight: 600 }}>
-                        {formatDuration(r.total_active_ms)}
-                      </div>
-                      <div
-                        style={{
-                          height: 4,
-                          background: 'var(--ds-gray-alpha-200)',
-                          borderRadius: 99,
-                          marginTop: 4,
-                          overflow: 'hidden',
-                        }}
-                      >
+                      {groupBy === 'actor' && (
+                        <td className="geist-mono" style={{ fontSize: 12 }}>
+                          {r.actor_id}
+                        </td>
+                      )}
+                      <td style={{ minWidth: 160 }}>
+                        <div className="tabular-nums" style={{ fontWeight: 600 }}>
+                          {formatDuration(r.total_active_ms)}
+                        </div>
                         <div
                           style={{
-                            width: `${widthPct}%`,
-                            height: '100%',
-                            background: 'var(--ds-blue-700)',
+                            height: 4,
+                            background: 'var(--ds-gray-alpha-200)',
+                            borderRadius: 99,
+                            marginTop: 4,
+                            overflow: 'hidden',
                           }}
-                        />
-                      </div>
-                    </td>
-                    <td className="tabular-nums" style={{ fontSize: 12.5 }}>
-                      {formatDuration(r.avg_active_ms_per_visit)} /{' '}
-                      <strong>{formatDuration(r.p50_visit_active_ms)}</strong> /{' '}
-                      {formatDuration(r.p90_visit_active_ms)}
-                    </td>
-                    <td className="tabular-nums">
-                      {r.visit_count} 次 · {r.unique_actors} 人
-                    </td>
-                    <td className="tabular-nums" style={{ fontSize: 12.5 }}>
-                      <div>
-                        {r.write_action_count} 次
-                        {r.write_error_count > 0 && (
-                          <span className="g-badge g-badge-amber" style={{ marginLeft: 4 }}>
-                            {r.write_error_count} 败
+                        >
+                          <div
+                            style={{
+                              width: `${widthPct}%`,
+                              height: '100%',
+                              background: 'var(--ds-blue-700)',
+                            }}
+                          />
+                        </div>
+                      </td>
+                      <td className="tabular-nums" style={{ fontSize: 12.5 }}>
+                        {formatDuration(r.avg_active_ms_per_visit)} /{' '}
+                        <strong>{formatDuration(r.p50_visit_active_ms)}</strong> /{' '}
+                        {formatDuration(r.p90_visit_active_ms)}
+                      </td>
+                      <td className="tabular-nums">
+                        {r.visit_count} 次 · {r.unique_actors} 人
+                      </td>
+                      <td className="tabular-nums" style={{ fontSize: 12.5 }}>
+                        <div>
+                          {r.write_action_count} 次
+                          {r.write_error_count > 0 && (
+                            <span className="g-badge g-badge-amber" style={{ marginLeft: 4 }}>
+                              {r.write_error_count} 败
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--ds-gray-800)' }}>
+                          首写均耗: {formatDuration(r.avg_first_write_ms)}
+                        </div>
+                      </td>
+                      <td className="tabular-nums" style={{ fontSize: 12 }}>
+                        {r.ai_tool_call_count > 0 && (
+                          <span className="g-badge g-badge-blue" style={{ marginRight: 4 }}>
+                            AI×{r.ai_tool_call_count} ({formatDuration(r.ai_tool_total_ms)})
                           </span>
                         )}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: 'var(--ds-gray-800)' }}>
-                        首写均耗: {formatDuration(r.avg_first_write_ms)}
-                      </div>
-                    </td>
-                    <td className="tabular-nums" style={{ fontSize: 12 }}>
-                      {r.ai_tool_call_count > 0 && (
-                        <span className="g-badge g-badge-blue" style={{ marginRight: 4 }}>
-                          AI×{r.ai_tool_call_count} ({formatDuration(r.ai_tool_total_ms)})
-                        </span>
-                      )}
-                      {r.js_error_count + r.api_error_count > 0 ? (
-                        <span className="g-badge g-badge-red">
-                          Err {r.js_error_count + r.api_error_count}
-                        </span>
-                      ) : (
-                        <span style={{ color: 'var(--ds-gray-700)' }}>—</span>
-                      )}
-                    </td>
+                        {r.js_error_count + r.api_error_count > 0 ? (
+                          <span className="g-badge g-badge-red">
+                            Err {r.js_error_count + r.api_error_count}
+                          </span>
+                        ) : (
+                          <span style={{ color: 'var(--ds-gray-700)' }}>—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Section 2: Target Users Platform Dwell Table */}
+      <section className="g-card" style={{ overflow: 'hidden', marginTop: 18 }}>
+        <div className="v-card-head">
+          <span className="v-card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Clock size={14} /> 目标用户平台停留排行
+            {users.length > 0 && (
+              <span className="g-badge g-badge-gray geist-mono">
+                {usersCapped ? '200+' : users.length} 人
+              </span>
+            )}
+          </span>
+          <span style={{ fontSize: 12, color: 'var(--ds-gray-800)' }}>
+            点击用户行即可按该用户下钻上方模块耗时分布
+          </span>
+        </div>
+        {users.length === 0 ? (
+          <div className="v-empty">当前筛选窗口暂无用户活跃记录。</div>
+        ) : (
+          <>
+            <div className="v-table-scroll">
+              <table className="v-table" data-testid="user-dwell-table">
+                <thead>
+                  <tr>
+                    <th>用户 (Actor)</th>
+                    <th>去重活跃时长</th>
+                    <th>总会话跨度</th>
+                    <th>活跃天数 / 会话</th>
+                    <th>写操作 (成功/失败)</th>
+                    <th>Top 耗时模块</th>
+                    <th>操作</th>
                   </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                </thead>
+                <tbody>
+                  {pagedUsers.map((u) => {
+                    const isSelected = selectedActorId === u.actor_id;
+                    return (
+                      <tr
+                        key={u.actor_id}
+                        onClick={() => setSelectedActorId(isSelected ? '' : u.actor_id)}
+                        style={{
+                          cursor: 'pointer',
+                          background: isSelected ? 'var(--ds-gray-alpha-100)' : undefined,
+                        }}
+                      >
+                        <td>
+                          <div style={{ fontWeight: 500 }}>{u.display_name}</div>
+                          <div className="geist-mono" style={{ fontSize: 11.5, color: 'var(--ds-gray-800)' }}>
+                            {u.actor_id}
+                            {u.brands.length > 0 && ` · ${u.brands.join(',')}`}
+                          </div>
+                        </td>
+                        <td className="tabular-nums">
+                          <strong>{formatDuration(u.deduped_active_ms)}</strong>
+                          {u.raw_active_ms > u.deduped_active_ms && (
+                            <div style={{ fontSize: 11, color: 'var(--ds-gray-700)' }}>
+                              多 Tab 原始 {formatDuration(u.raw_active_ms)}
+                            </div>
+                          )}
+                        </td>
+                        <td className="tabular-nums" style={{ color: 'var(--ds-gray-900)' }}>
+                          {formatDuration(u.wall_span_ms)}
+                        </td>
+                        <td className="tabular-nums">
+                          {u.active_days} 天 / {u.session_count} 会话
+                        </td>
+                        <td className="tabular-nums">
+                          <span className="g-badge g-badge-green">{u.write_success_count} OK</span>{' '}
+                          {u.write_error_count > 0 && (
+                            <span className="g-badge g-badge-amber">{u.write_error_count} ERR</span>
+                          )}
+                          {u.ai_tool_call_count > 0 && (
+                            <span className="g-badge g-badge-blue" style={{ marginLeft: 4 }}>
+                              AI×{u.ai_tool_call_count}
+                            </span>
+                          )}
+                        </td>
+                        <td style={{ fontSize: 12 }}>
+                          {u.top_modules.slice(0, 2).map((m) => (
+                            <span
+                              key={m.module_key}
+                              className="g-badge g-badge-gray geist-mono"
+                              style={{ marginRight: 4, marginBottom: 2 }}
+                            >
+                              {m.module_key} ({formatDuration(m.active_ms)})
+                            </span>
+                          ))}
+                        </td>
+                        <td onClick={(e) => e.stopPropagation()}>
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <button
+                              type="button"
+                              className="g-btn"
+                              style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                              onClick={() => onInspectActor(u.actor_id)}
+                            >
+                              <UserCheck size={12} /> 轨迹
+                            </button>
+                            <button
+                              type="button"
+                              className="g-btn"
+                              style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                              onClick={() => onInspectNarrative(u.actor_id)}
+                            >
+                              <Sparkles size={12} /> Agent 叙事
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="v-table-pagination" data-testid="user-dwell-pagination">
+              <span className="geist-mono">
+                第 {safeUserPage} / {totalUserPages} 页 · 显示第 {userRangeStart}–{userRangeEnd}{' '}
+                条，共 {users.length}
+                {usersCapped ? '+' : ''} 人
+              </span>
+              <div className="v-table-pagination-controls">
+                <select
+                  className="g-select v-table-page-size"
+                  aria-label="每页显示用户数"
+                  value={userPageSize}
+                  onChange={(e) => setUserPageSize(Number(e.target.value))}
+                >
+                  {USER_PAGE_SIZE_OPTIONS.map((size) => (
+                    <option key={size} value={size}>
+                      {size} 条/页
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="g-btn g-btn-sm"
+                  disabled={safeUserPage <= 1}
+                  onClick={() => setUserPage((p) => Math.max(1, p - 1))}
+                >
+                  <ChevronLeft size={13} /> 上一页
+                </button>
+                <button
+                  type="button"
+                  className="g-btn g-btn-sm"
+                  disabled={safeUserPage >= totalUserPages}
+                  onClick={() => setUserPage((p) => Math.min(totalUserPages, p + 1))}
+                >
+                  下一页 <ChevronRight size={13} />
+                </button>
+              </div>
+            </div>
+          </>
         )}
       </section>
     </>

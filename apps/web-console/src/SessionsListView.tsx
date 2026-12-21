@@ -42,7 +42,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
   const [searchParams, setSearchParams] = useSearchParams();
   const filterEventName = searchParams.get('event') ?? '';
   const filterHasErrors = searchParams.get('errors') === '1';
-  const filterHasReplay = searchParams.get('replay') === '1';
+  const filterHasReplay = searchParams.get('replay') !== '0';
   const urlQuery = searchParams.get('q') ?? '';
   const urlPathParam = searchParams.get('path') ?? '';
   const urlBrandParam = searchParams.get('brand') ?? '';
@@ -210,7 +210,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
   const hasFilters = Boolean(
     filterEventName ||
       filterHasErrors ||
-      filterHasReplay ||
+      !filterHasReplay ||
       filterQuery ||
       filterPath ||
       filterBrand ||
@@ -338,6 +338,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
         <button
           type="button"
           className={`v-toggle-pill ${filterHasErrors ? 'active' : ''}`}
+          aria-pressed={filterHasErrors}
           onClick={() =>
             updateFilter((next) => {
               if (filterHasErrors) next.delete('errors');
@@ -352,10 +353,12 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
         <button
           type="button"
           className={`v-toggle-pill ${filterHasReplay ? 'active' : ''}`}
+          aria-pressed={filterHasReplay}
+          data-testid="filter-has-replay-btn"
           onClick={() =>
             updateFilter((next) => {
-              if (filterHasReplay) next.delete('replay');
-              else next.set('replay', '1');
+              if (filterHasReplay) next.set('replay', '0');
+              else next.delete('replay');
             })
           }
         >
@@ -418,146 +421,161 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
         ) : loading && sessions.length === 0 ? (
           <div className="v-empty" role="status">正在加载会话列表...</div>
         ) : sessions.length === 0 ? (
-          <div className="v-empty">暂无匹配条件的会话记录。</div>
+          <div className="v-empty">
+            <div>
+              {filterHasReplay
+                ? '当前筛选条件下暂无含录像的会话记录。'
+                : '暂无匹配条件的会话记录。'}
+            </div>
+            {filterHasReplay && (
+              <button
+                type="button"
+                className="g-btn g-btn-sm"
+                style={{ marginTop: 10 }}
+                onClick={() => updateFilter((next) => next.set('replay', '0'))}
+              >
+                查看全部会话（含无录像）
+              </button>
+            )}
+          </div>
         ) : (
           <>
-            <table className="v-table" data-testid="sessions-table">
-              <thead>
-                <tr>
-                  <th>用户身份 (Stitched Actor)</th>
-                  <th>路径轨迹</th>
-                  <th>事件量</th>
-                  <th>健康状态</th>
-                  <th style={{ textAlign: 'right' }}>活跃停留</th>
-                  <th>触发的自定义事件</th>
-                  <th style={{ textAlign: 'right' }}>录像</th>
-                </tr>
-              </thead>
-              <tbody>
-                {sessions.map((s) => (
-                  <tr
-                    key={s.session_id}
-                    className="clickable"
-                    onClick={() => onOpenSession(s)}
-                  >
-                    <td>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <span
-                          className={`g-badge ${
-                            s.resolved_actor_id !== s.anonymous_id
-                              ? 'g-badge-purple'
-                              : 'g-badge-gray'
-                          }`}
-                        >
-                          <span
-                            className={`g-dot ${
-                              s.resolved_actor_id !== s.anonymous_id
-                                ? 'g-dot-purple'
-                                : 'g-dot-gray'
-                            }`}
-                          />
-                          {s.resolved_actor_id !== s.anonymous_id ? '已实名打通' : '匿名'}
-                        </span>
-                        <span className="geist-mono" style={{ fontSize: 12.5, fontWeight: 500 }}>
-                          {s.resolved_actor_id.slice(0, 24)}
-                        </span>
-                      </div>
-                      <div
-                        className="geist-mono"
-                        style={{ fontSize: 11, color: 'var(--ds-gray-700)', marginTop: 3 }}
-                      >
-                        {formatDateTime(s.start_time)} · {s.browser_name} · {s.device_type}
-                      </div>
-                    </td>
-                    <td className="geist-mono" style={{ fontSize: 12.5 }}>
-                      {s.entry_path}{' '}
-                      <span style={{ color: 'var(--ds-gray-600)' }}>→</span>{' '}
-                      {s.exit_path}
-                    </td>
-                    <td className="tabular-nums" style={{ color: 'var(--ds-gray-900)' }}>
-                      <span>{s.pv_count} PV</span>
-                      <span style={{ margin: '0 6px', color: 'var(--ds-gray-500)' }}>·</span>
-                      <span style={{ color: 'var(--ds-gray-1000)', fontWeight: 500 }}>
-                        {s.custom_event_count} 自定义
-                      </span>
-                    </td>
-                    <td>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        {s.js_error_count > 0 && (
-                          <span className="g-badge g-badge-red">
-                            <span className="g-dot g-dot-red" />
-                            {s.js_error_count} JS Err
-                          </span>
-                        )}
-                        {s.api_error_count > 0 && (
-                          <span className="g-badge g-badge-amber">
-                            <span className="g-dot g-dot-amber" />
-                            {s.api_error_count} API Err
-                          </span>
-                        )}
-                        {s.js_error_count === 0 && s.api_error_count === 0 && (
-                          <span className="g-badge g-badge-gray">正常</span>
-                        )}
-                      </div>
-                    </td>
-                    <td
-                      className="geist-mono"
-                      style={{ textAlign: 'right', color: 'var(--ds-gray-900)' }}
-                    >
-                      {(s.total_active_ms / 1000).toFixed(1)}s
-                    </td>
-                    <td>
-                      <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', maxWidth: 260 }}>
-                        {s.triggered_events
-                          .filter((n) => !n.startsWith('$'))
-                          .slice(0, 4)
-                          .map((evName) => (
-                            <button
-                              key={evName}
-                              type="button"
-                              className="g-badge g-badge-blue geist-mono"
-                              style={{ border: 0, cursor: 'pointer' }}
-                              title={`按事件 ${evName} 筛选会话`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                updateFilter((next) => next.set('event', evName));
-                              }}
-                            >
-                              {evName}
-                            </button>
-                          ))}
-                      </div>
-                    </td>
-                    <td style={{ textAlign: 'right' }}>
-                      {s.has_replay ? (
-                        <span className="g-badge g-badge-green geist-mono">
-                          <Play size={10} /> {s.replay_chunk_count} 片
-                        </span>
-                      ) : (
-                        <span className="g-badge g-badge-gray">无录像</span>
-                      )}
-                    </td>
+            <div className="v-table-scroll">
+              <table className="v-table v-sessions-table" data-testid="sessions-table">
+                <thead>
+                  <tr>
+                    <th className="v-sessions-actor-col">用户身份 (Stitched Actor)</th>
+                    <th className="v-sessions-path-col">路径轨迹</th>
+                    <th>事件量</th>
+                    <th>健康状态</th>
+                    <th style={{ textAlign: 'right' }}>活跃停留</th>
+                    <th>触发的自定义事件</th>
+                    <th style={{ textAlign: 'right' }}>录像</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {sessions.map((s) => (
+                    <tr
+                      key={s.session_id}
+                      className="clickable"
+                      onClick={() => onOpenSession(s)}
+                    >
+                      <td className="v-sessions-actor-cell">
+                        <div className="v-sessions-actor-main">
+                          <span
+                            className={`g-badge ${
+                              s.resolved_actor_id !== s.anonymous_id
+                                ? 'g-badge-purple'
+                                : 'g-badge-gray'
+                            }`}
+                          >
+                            <span
+                              className={`g-dot ${
+                                s.resolved_actor_id !== s.anonymous_id
+                                  ? 'g-dot-purple'
+                                  : 'g-dot-gray'
+                              }`}
+                            />
+                            {s.resolved_actor_id !== s.anonymous_id ? '已实名打通' : '匿名'}
+                          </span>
+                          <span
+                            className="geist-mono v-sessions-actor-id"
+                            title={s.resolved_actor_id}
+                          >
+                            {s.resolved_actor_id}
+                          </span>
+                        </div>
+                        <div className="geist-mono v-sessions-actor-meta">
+                          {formatDateTime(s.start_time)} · {s.browser_name} · {s.device_type}
+                        </div>
+                      </td>
+                      <td className="geist-mono v-sessions-path-cell">
+                        <div className="v-sessions-path" title={`${s.entry_path} → ${s.exit_path}`}>
+                          <span className="v-sessions-path-seg">{s.entry_path}</span>
+                          <span className="v-sessions-path-arrow" aria-hidden="true">
+                            →
+                          </span>
+                          <span className="v-sessions-path-seg">{s.exit_path}</span>
+                        </div>
+                      </td>
+                      <td
+                        className="tabular-nums"
+                        style={{ color: 'var(--ds-gray-900)', whiteSpace: 'nowrap' }}
+                      >
+                        <span>{s.pv_count} PV</span>
+                        <span style={{ margin: '0 6px', color: 'var(--ds-gray-500)' }}>·</span>
+                        <span style={{ color: 'var(--ds-gray-1000)', fontWeight: 500 }}>
+                          {s.custom_event_count} 自定义
+                        </span>
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {s.js_error_count > 0 && (
+                            <span className="g-badge g-badge-red">
+                              <span className="g-dot g-dot-red" />
+                              {s.js_error_count} JS Err
+                            </span>
+                          )}
+                          {s.api_error_count > 0 && (
+                            <span className="g-badge g-badge-amber">
+                              <span className="g-dot g-dot-amber" />
+                              {s.api_error_count} API Err
+                            </span>
+                          )}
+                          {s.js_error_count === 0 && s.api_error_count === 0 && (
+                            <span className="g-badge g-badge-gray">正常</span>
+                          )}
+                        </div>
+                      </td>
+                      <td
+                        className="geist-mono"
+                        style={{ textAlign: 'right', color: 'var(--ds-gray-900)', whiteSpace: 'nowrap' }}
+                      >
+                        {(s.total_active_ms / 1000).toFixed(1)}s
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', maxWidth: 220 }}>
+                          {s.triggered_events
+                            .filter((n) => !n.startsWith('$'))
+                            .slice(0, 4)
+                            .map((evName) => (
+                              <button
+                                key={evName}
+                                type="button"
+                                className="g-badge g-badge-blue geist-mono"
+                                style={{ border: 0, cursor: 'pointer' }}
+                                title={`按事件 ${evName} 筛选会话`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  updateFilter((next) => next.set('event', evName));
+                                }}
+                              >
+                                {evName}
+                              </button>
+                            ))}
+                        </div>
+                      </td>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        {s.has_replay ? (
+                          <span className="g-badge g-badge-green geist-mono">
+                            <Play size={10} /> {s.replay_chunk_count} 片
+                          </span>
+                        ) : (
+                          <span className="g-badge g-badge-gray">无录像</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
 
             {(page > 1 || hasMore) && (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  padding: '12px 16px',
-                  borderTop: '1px solid var(--ds-gray-alpha-200)',
-                  fontSize: 12,
-                  color: 'var(--ds-gray-900)',
-                }}
-              >
+              <div className="v-table-pagination">
                 <span className="geist-mono">
                   第 {page} 页 · 当前展示 {sessions.length} 条{hasMore ? '（还有更多）' : ''}
                 </span>
-                <div style={{ display: 'inline-flex', gap: 8 }}>
+                <div className="v-table-pagination-controls">
                   <button
                     type="button"
                     className="g-btn g-btn-sm"
