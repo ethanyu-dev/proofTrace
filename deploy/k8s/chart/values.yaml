@@ -57,6 +57,7 @@ consoleApi:
   allowInsecureOpenAuth: false
   feishuAppId: ""
   feishuAllowedTenants: ""
+  trustedReplayStyleOrigins: ""
   alertMonitorEnabled: true
   autoscaling:
     enabled: true
@@ -80,6 +81,8 @@ console:
   imagePullPolicy: IfNotPresent
   replicas: 2
   port: 8080
+  trustedStyleOrigins: ""
+  trustedFontOrigins: ""
   autoscaling:
     enabled: false
     minReplicas: 2

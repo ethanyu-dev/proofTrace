@@ -205,7 +205,10 @@ export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
         routeResolver: nextRouteResolver,
       },
       replay: {
-        maskAllInputs: true,
+        ...(config?.replay?.maskAllInputs === undefined &&
+        config?.replay?.maskInputOptions === undefined
+          ? { maskAllInputs: true }
+          : {}),
         ...(config?.replay ?? {}),
         ...(config?.replay?.enabled !== undefined ? { enabled: config.replay.enabled } : {}),
         mode: effectiveReplayMode,
@@ -286,6 +289,9 @@ export type {
   ProofTraceUser,
   RawTelemetryEvent,
   RemoteSdkConfig,
+  ReplayMaskInputFn,
+  ReplayMaskInputOptions,
+  ReplayMaskTextFn,
   ReplayMode,
   TrackClickProps,
   TrackExposureOptions,

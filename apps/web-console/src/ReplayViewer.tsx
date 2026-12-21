@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router';
 import type rrwebPlayer from 'rrweb-player';
 import type { TimelineEvent } from '@prooftrace/protocol';
 import type { ReplayStreamResponse } from './api';
+import { buildProjectSettingsPath } from './routes';
 import { findActiveTimelineEventId, formatReplayOffset } from './timeline';
 
 export { findActiveTimelineEventId, formatReplayOffset };
@@ -26,6 +28,7 @@ function loadRrwebPlayer(): Promise<RrwebPlayerCtor> {
 }
 
 interface ReplayViewerProps {
+  projectId?: string;
   stream: ReplayStreamResponse | null;
   loading: boolean;
   loadingMore?: boolean;
@@ -129,6 +132,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 export const ReplayViewer: React.FC<ReplayViewerProps> = ({
+  projectId,
   stream,
   loading,
   loadingMore = false,
@@ -468,6 +472,51 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
                 : '诊断提示：检测到录制视口为 0×0，常见于旧版 SDK 在 Wujie 隐藏 JS iframe 内直接录制；请升级 @prooftrace/sdk-web 启用微前端跨 Realm / 宿主桥接录制。'}
             </div>
           )}
+          {stream.css_diagnostics &&
+            (stream.css_diagnostics.blocked_external_stylesheets > 0 ||
+              stream.css_diagnostics.blocked_imports > 0) && (
+              <div
+                data-testid="replay-css-blocked-banner"
+                style={{
+                  padding: '8px 12px',
+                  marginBottom: 8,
+                  borderRadius: 6,
+                  fontSize: 12,
+                  background: 'var(--ds-amber-100, rgba(245, 166, 35, 0.12))',
+                  color: 'var(--ds-amber-900, #b45309)',
+                  border: '1px solid var(--ds-amber-400, rgba(245, 166, 35, 0.35))',
+                }}
+              >
+                样式安全提示：已拦截{' '}
+                <strong>
+                  {stream.css_diagnostics.blocked_external_stylesheets +
+                    stream.css_diagnostics.blocked_imports}
+                </strong>{' '}
+                处未授权外部样式
+                {stream.css_diagnostics.blocked_origins.length > 0 && (
+                  <>
+                    （
+                    <code className="geist-mono">
+                      {stream.css_diagnostics.blocked_origins.slice(0, 3).join(', ')}
+                      {stream.css_diagnostics.blocked_origins.length > 3 ? ' ...' : ''}
+                    </code>
+                    ）
+                  </>
+                )}
+                ；若属于受信任站点的静态 CSS，请将其来源加入当前项目的{' '}
+                {projectId ? (
+                  <Link
+                    to={buildProjectSettingsPath(projectId, 'general')}
+                    className="v-inline-link"
+                  >
+                    项目设置 → allowed_origins
+                  </Link>
+                ) : (
+                  '「项目设置 → allowed_origins」'
+                )}{' '}
+                后刷新即可恢复页面布局。
+              </div>
+            )}
           {stream.truncated && onLoadNextSegment && (
             <div
               className="v-callout"

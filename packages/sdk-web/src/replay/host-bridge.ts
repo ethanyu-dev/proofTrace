@@ -1,4 +1,9 @@
 import { record } from 'rrweb';
+import type {
+  ReplayMaskInputFn,
+  ReplayMaskInputOptions,
+  ReplayMaskTextFn,
+} from '../types.js';
 import {
   PROOFTRACE_REPLAY_BRIDGE_KEY,
   WUJIE_SANDBOX_IFRAME_SELECTOR,
@@ -21,12 +26,22 @@ export interface HostReplayBridgeOptions {
   blockSelector?: string;
   /** Mask all input values on host recorder (default true). */
   maskAllInputs?: boolean;
+  /** Granular input masking options when maskAllInputs is not true. */
+  maskInputOptions?: ReplayMaskInputOptions;
+  /** Custom masked input formatter on host recorder. */
+  maskInputFn?: ReplayMaskInputFn;
   /** Default blockClass (default 'rr-block'). */
   blockClass?: string;
   /** Default maskTextClass (default 'rr-mask'). */
   maskTextClass?: string;
+  /** Additional CSS selector for text nodes to mask on host recorder. */
+  maskTextSelector?: string;
+  /** Custom masked text formatter on host recorder. */
+  maskTextFn?: ReplayMaskTextFn;
   /** Default ignoreClass (default 'rr-ignore'). */
   ignoreClass?: string;
+  /** Additional CSS selector for form inputs to ignore on host recorder. */
+  ignoreSelector?: string;
   /** Default inlineStylesheet (default true). */
   inlineStylesheet?: boolean;
   /** Default collectFonts (default false). */
@@ -152,6 +167,16 @@ export function installHostReplayBridge(options: HostReplayBridgeOptions = {}): 
   };
 
   let activePrivacySignature = '';
+  const fnIdMap = new WeakMap<(...args: never[]) => unknown, number>();
+  let nextFnId = 1;
+  const getFnId = (fn?: ((...args: never[]) => unknown) | undefined): number => {
+    if (!fn) return 0;
+    const existing = fnIdMap.get(fn);
+    if (existing !== undefined) return existing;
+    const id = nextFnId++;
+    fnIdMap.set(fn, id);
+    return id;
+  };
 
   const computeMergedPrivacy = (fallbackSeed: HostBridgeRecordOptions) => {
     const allOpts: HostBridgeRecordOptions[] =
@@ -163,32 +188,101 @@ export function installHostReplayBridge(options: HostReplayBridgeOptions = {}): 
       options.excludeWujieSandboxIframe !== false &&
       allOpts.every((o) => o.excludeWujieSandboxIframe !== false);
 
-    // Privacy-strict merge: if ANY subscriber or host requests maskAllInputs (or leaves undefined -> default true),
-    // enforce maskAllInputs: true across the shared recorder so no earlier sub-app can downgrade later sub-apps!
+    // Privacy-strict merge: if ANY subscriber or host requests maskAllInputs (or omits both maskAllInputs
+    // and maskInputOptions -> default true), enforce maskAllInputs: true across the shared recorder so no
+    // earlier sub-app can downgrade later sub-apps!
     const maskAllInputs =
       options.maskAllInputs === true ||
-      allOpts.some((o) => o.maskAllInputs !== false);
+      allOpts.some((o) =>
+        o.maskAllInputs !== undefined ? o.maskAllInputs : o.maskInputOptions === undefined
+      );
+
+    let mergedMaskInputOptions: ReplayMaskInputOptions | undefined;
+    if (!maskAllInputs) {
+      const acc: ReplayMaskInputOptions = { password: true };
+      const allInputMaps = [options.maskInputOptions, ...allOpts.map((o) => o.maskInputOptions)];
+      let sawMap = false;
+      for (const m of allInputMaps) {
+        if (!m) continue;
+        sawMap = true;
+        for (const [k, v] of Object.entries(m)) {
+          if (v === true) {
+            (acc as Record<string, boolean>)[k] = true;
+          }
+        }
+      }
+      if (sawMap) mergedMaskInputOptions = acc;
+    }
 
     let blockSelector = options.blockSelector;
-    let maskTextSelector: string | undefined;
-    let ignoreSelector: string | undefined;
+    let maskTextSelector = options.maskTextSelector;
+    let ignoreSelector = options.ignoreSelector;
+    const textFns: ReplayMaskTextFn[] = [];
+    const inputFns: ReplayMaskInputFn[] = [];
+    if (options.maskTextFn) textFns.push(options.maskTextFn);
+    if (options.maskInputFn) inputFns.push(options.maskInputFn);
+
     for (const o of allOpts) {
       blockSelector = mergeSelectors(blockSelector, o.blockSelector);
       maskTextSelector = mergeSelectors(maskTextSelector, o.maskTextSelector);
       ignoreSelector = mergeSelectors(ignoreSelector, o.ignoreSelector);
+      if (o.maskTextFn && !textFns.includes(o.maskTextFn)) textFns.push(o.maskTextFn);
+      if (o.maskInputFn && !inputFns.includes(o.maskInputFn)) inputFns.push(o.maskInputFn);
     }
     if (excludeWujie) {
       blockSelector = mergeSelectors(blockSelector, WUJIE_SANDBOX_IFRAME_SELECTOR);
     }
 
+    const maskTextFn: ReplayMaskTextFn | undefined =
+      textFns.length === 0
+        ? undefined
+        : (text, el) => {
+            let out = text;
+            for (const fn of textFns) {
+              try {
+                out = fn(out, el);
+              } catch {
+                return out.replace(/[\S]/g, '*');
+              }
+            }
+            return out;
+          };
+
+    const maskInputFn: ReplayMaskInputFn | undefined =
+      inputFns.length === 0
+        ? undefined
+        : (text, el) => {
+            let out = text;
+            for (const fn of inputFns) {
+              try {
+                out = fn(out, el);
+              } catch {
+                return '*'.repeat(out.length);
+              }
+            }
+            return out;
+          };
+
     const signature = JSON.stringify({
       maskAllInputs,
+      maskInputOptions: mergedMaskInputOptions ?? null,
       blockSelector: blockSelector ?? '',
       maskTextSelector: maskTextSelector ?? '',
       ignoreSelector: ignoreSelector ?? '',
+      textFnIds: textFns.map((f) => getFnId(f as (...args: never[]) => unknown)),
+      inputFnIds: inputFns.map((f) => getFnId(f as (...args: never[]) => unknown)),
     });
 
-    return { maskAllInputs, blockSelector, maskTextSelector, ignoreSelector, signature };
+    return {
+      maskAllInputs,
+      maskInputOptions: mergedMaskInputOptions,
+      maskTextFn,
+      maskInputFn,
+      blockSelector,
+      maskTextSelector,
+      ignoreSelector,
+      signature,
+    };
   };
 
   const startUnderlyingRecorder = (seedOpts: HostBridgeRecordOptions) => {
@@ -223,6 +317,9 @@ export function installHostReplayBridge(options: HostReplayBridgeOptions = {}): 
         }),
     };
 
+    if (merged.maskInputOptions) recordOpts.maskInputOptions = merged.maskInputOptions;
+    if (merged.maskInputFn) recordOpts.maskInputFn = merged.maskInputFn;
+    if (merged.maskTextFn) recordOpts.maskTextFn = merged.maskTextFn;
     if (merged.blockSelector) recordOpts.blockSelector = merged.blockSelector;
     if (merged.maskTextSelector) recordOpts.maskTextSelector = merged.maskTextSelector;
     if (merged.ignoreSelector) recordOpts.ignoreSelector = merged.ignoreSelector;

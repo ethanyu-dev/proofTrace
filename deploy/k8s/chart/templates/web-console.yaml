@@ -45,6 +45,14 @@ spec:
               value: "http://{{ .Release.Name }}-console-api:80"
             - name: INGEST_GATEWAY_URL
               value: "http://{{ .Release.Name }}-gateway:80"
+            {{- if .Values.console.trustedStyleOrigins }}
+            - name: CSP_TRUSTED_STYLE_ORIGINS
+              value: "{{ .Values.console.trustedStyleOrigins }}"
+            {{- end }}
+            {{- if .Values.console.trustedFontOrigins }}
+            - name: CSP_TRUSTED_FONT_ORIGINS
+              value: "{{ .Values.console.trustedFontOrigins }}"
+            {{- end }}
             - name: METRICS_BEARER_TOKEN
               valueFrom:
                 secretKeyRef:

@@ -581,6 +581,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
 
       <div className="v-replay-split">
         <ReplayViewer
+          projectId={projectId}
           stream={replayStream}
           loading={replayLoading}
           loadingMore={loadingNextSegment}

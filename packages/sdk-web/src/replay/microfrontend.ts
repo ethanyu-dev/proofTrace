@@ -1,4 +1,9 @@
-import type { MicroFrontendRuntime } from '../types.js';
+import type {
+  MicroFrontendRuntime,
+  ReplayMaskInputFn,
+  ReplayMaskInputOptions,
+  ReplayMaskTextFn,
+} from '../types.js';
 
 export const PROOFTRACE_REPLAY_BRIDGE_KEY = '__PROOFTRACE_REPLAY_BRIDGE__' as const;
 export const WUJIE_SANDBOX_IFRAME_SELECTOR = 'iframe[data-wujie-flag]';
@@ -36,10 +41,13 @@ export interface HostBridgeRecordOptions {
   emit: (event: RrwebEventLike, isCheckout?: boolean) => void;
   checkoutEveryNms?: number;
   maskAllInputs?: boolean;
+  maskInputOptions?: ReplayMaskInputOptions;
+  maskInputFn?: ReplayMaskInputFn;
   blockClass?: string;
   blockSelector?: string;
   maskTextClass?: string;
   maskTextSelector?: string;
+  maskTextFn?: ReplayMaskTextFn;
   ignoreClass?: string;
   ignoreSelector?: string;
   inlineStylesheet?: boolean;

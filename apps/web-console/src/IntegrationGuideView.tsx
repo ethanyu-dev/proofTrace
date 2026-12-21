@@ -1144,6 +1144,39 @@ getActiveProofTraceTracker()?.trackApiAction({
   traceId: response.headers.get('x-request-id') || undefined,
 });`;
 
+  const layeredPrivacySnippet = `// 公开官网 + 登录态控制台推荐：保留公开文案、导航、按钮与公开图片，
+// 仅对用户信息、密钥、输入框（含 contenteditable）与终端区域严格脱敏
+const SECRET_PATTERNS = [
+  /\\b(?:sk|pk|rk|ptk|ghp|gho|xox[baprs])_[A-Za-z0-9_-]{8,}\\b/g,
+  /\\bBearer\\s+[A-Za-z0-9._-]{12,}\\b/gi,
+  /[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/gi,
+];
+
+<ProofTraceNextProvider
+  config={{
+    replay: {
+      mode: '${snippetReplayMode}',${snippetReplayMode === 'sample' ? `\n      sampleRate: ${snippetReplaySampleRate},` : ''}
+      inlineStylesheet: true,
+      maskAllInputs: true,
+      recordCanvas: false,
+      // 1. 整块占位屏蔽：Web 终端、密钥卡片、用户私有头像/二维码（不采集子树 DOM）
+      blockSelector: '[data-pt-block], [data-terminal], .xterm, [data-secret-panel]',
+      // 2. 精准文本打码：用户信息、密钥文本、富文本编辑区（避免写 '*' 误伤公开文案）
+      maskTextSelector: '[data-pt-mask], [data-user-pii], [data-secret-value], [contenteditable="true"]',
+      // 3. 高敏输入框完全忽略输入事件
+      ignoreSelector: 'input[type="password"], [data-pt-ignore]',
+      // 4. 规则兜底：对命中 maskTextSelector 的文本按密钥/邮箱规则脱敏
+      maskTextFn: (text) => {
+        let out = text;
+        for (const re of SECRET_PATTERNS) out = out.replace(re, '[REDACTED]');
+        return out === text ? text.replace(/\\S/g, '*') : out;
+      },
+    },
+  }}
+>
+  {children}
+</ProofTraceNextProvider>`;
+
   const semanticCatalogSnippet = `curl -X PUT '${consoleOrigin}/api/projects/${snippetProjectId}/catalog' \\
   -H 'Content-Type: application/json' \\${
     authRequired
@@ -2413,20 +2446,20 @@ getActiveProofTraceTracker()?.trackApiAction({
                       <tr>
                         <td className="geist-mono" style={{ fontSize: 12 }}>replay.maskAllInputs</td>
                         <td className="geist-mono" style={{ fontSize: 12 }}>true</td>
-                        <td style={{ color: 'var(--ds-gray-900)' }}>默认对所有输入框（密码、手机号、卡号等）打码为星号。</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>默认对所有输入框（密码、手机号、卡号等）打码为星号；也可通过 <code className="geist-mono">maskInputOptions</code> / <code className="geist-mono">maskInputFn</code> 按控件类型细分。</td>
                       </tr>
                       <tr>
-                        <td className="geist-mono" style={{ fontSize: 12 }}>.rr-block</td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>.rr-block / blockSelector</td>
                         <td className="geist-mono" style={{ fontSize: 12 }}>blockClass</td>
-                        <td style={{ color: 'var(--ds-gray-900)' }}>整个 DOM 区块在录像中以占位色块替代，不采集其内部任何内容。</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>整个 DOM 区块在录像中以占位色块替代，不采集其内部任何内容（推荐用于 Web 终端、密钥卡片、用户私有图片）。</td>
                       </tr>
                       <tr>
-                        <td className="geist-mono" style={{ fontSize: 12 }}>.rr-mask</td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>.rr-mask / maskTextSelector</td>
                         <td className="geist-mono" style={{ fontSize: 12 }}>maskTextClass</td>
-                        <td style={{ color: 'var(--ds-gray-900)' }}>保留元素布局，将其中的敏感文本内容替换为脱敏掩码。</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>保留元素布局，将其中的敏感文本替换为掩码；可配合 <code className="geist-mono">maskTextFn</code> 做自定义正则脱敏。切勿设为 <code className="geist-mono">*</code>，以免遮挡公开文案、导航和按钮文字。</td>
                       </tr>
                       <tr>
-                        <td className="geist-mono" style={{ fontSize: 12 }}>.rr-ignore</td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>.rr-ignore / ignoreSelector</td>
                         <td className="geist-mono" style={{ fontSize: 12 }}>ignoreClass</td>
                         <td style={{ color: 'var(--ds-gray-900)' }}>忽略指定表单控件的输入变更事件（常用于调试浮窗或敏感输入）。</td>
                       </tr>
@@ -2438,10 +2471,23 @@ getActiveProofTraceTracker()?.trackApiAction({
                       <tr>
                         <td className="geist-mono" style={{ fontSize: 12 }}>allowed_origins</td>
                         <td className="geist-mono" style={{ fontSize: 12 }}>项目级配置</td>
-                        <td style={{ color: 'var(--ds-gray-900)' }}>生产环境建议填写精确来源（如 <code className="geist-mono">https://app.example.com</code>）或泛域名（<code className="geist-mono">*.example.com</code>），防止 Key 被第三方盗刷。</td>
+                        <td style={{ color: 'var(--ds-gray-900)' }}>生产环境建议填写精确来源（如 <code className="geist-mono">https://app.example.com</code>）或泛域名（<code className="geist-mono">*.example.com</code>），同时用于防止 Key 盗刷与<strong>放行会话回放中的受信任静态 CSS</strong>。</td>
                       </tr>
                     </tbody>
                   </table>
+                </div>
+                <div className="v-card-body v-guide-stack" style={{ borderTop: '1px solid var(--ds-gray-alpha-200)' }}>
+                  <p className="v-guide-text">
+                    <strong>官网 / 混合站点分层脱敏模板：</strong>保留公开文案、导航、按钮文字与公开图片，仅对用户信息、密钥、输入框与终端区域严格脱敏：
+                  </p>
+                  <CodeBlock
+                    id="verify-layered-privacy"
+                    title="layered-privacy-replay.tsx"
+                    lang="tsx"
+                    code={layeredPrivacySnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
                 </div>
               </section>
 

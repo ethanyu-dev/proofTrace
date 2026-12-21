@@ -19,6 +19,8 @@ import {
   ProjectSemanticCatalogInputSchema,
   ProjectVisibilitySchema,
   UserRoleSchema,
+  parseOriginListEnv,
+  sanitizeReplayEventsCss,
   type ApiHealthSortBy,
   type ErrorIssueDetail,
   type ErrorIssueSortBy,
@@ -79,6 +81,8 @@ export interface ConsoleApiOptions {
   slowQueryMs?: number;
   /** Optional fetch implementation for outbound project alert webhook delivery (useful for tests) */
   alertFetchFn?: typeof fetch;
+  /** Optional extra operator-configured trusted origins allowed for external replay CSS */
+  trustedReplayStyleOrigins?: string[];
 }
 
 const KNOWN_STATIC_API_ROUTES = new Set([
@@ -331,6 +335,11 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
   const symbolicator = new SourceMapSymbolicator(storage.controlPlane, storage.blobs);
   const logger = storage.logger.child('console-api');
   const slowQueryMs = options.slowQueryMs ?? Number(process.env.SLOW_QUERY_MS ?? 1000);
+  const extraTrustedReplayStyleOrigins =
+    options.trustedReplayStyleOrigins ??
+    parseOriginListEnv(
+      process.env.TRUSTED_REPLAY_STYLE_ORIGINS || process.env.CSP_TRUSTED_STYLE_ORIGINS
+    );
   const app = new Hono();
 
   const httpRequests = storage.metrics.counter(
@@ -1208,7 +1217,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
   app.get('/api/replays/:sessionId/stream', async (c) => {
     const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
-    await auth.assertProjectAccess(principal, projectId, 'read');
+    const { project } = await auth.assertProjectAccess(principal, projectId, 'read');
     const sessionId = c.req.param('sessionId');
     const requestedTab = c.req.query('tabId') || undefined;
     const fromTs = c.req.query('fromTs') ? Number(c.req.query('fromTs')) : undefined;
@@ -1304,6 +1313,14 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
 
     mergedEvents.sort((a, b) => Number(a.timestamp ?? 0) - Number(b.timestamp ?? 0));
 
+    const { events: sanitizedEvents, diagnostics: cssDiagnostics } = sanitizeReplayEventsCss(
+      mergedEvents,
+      {
+        allowedOrigins: project.allowed_origins,
+        extraTrustedOrigins: extraTrustedReplayStyleOrigins,
+      }
+    );
+
     return c.json({
       session_id: sessionId,
       tab_id: activeTab,
@@ -1312,12 +1329,13 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       loaded_chunks: loadedChunks,
       truncated: streamTruncated,
       keyframe_chunk_index: selectedChunks[0]?.chunk_index ?? 0,
-      start_client_ts: mergedEvents[0]?.timestamp ?? tabChunks[0]?.start_client_ts ?? 0,
+      start_client_ts: sanitizedEvents[0]?.timestamp ?? tabChunks[0]?.start_client_ts ?? 0,
       end_client_ts:
-        mergedEvents[mergedEvents.length - 1]?.timestamp ??
+        sanitizedEvents[sanitizedEvents.length - 1]?.timestamp ??
         tabChunks[tabChunks.length - 1]?.end_client_ts ??
         0,
-      events: mergedEvents,
+      events: sanitizedEvents,
+      css_diagnostics: cssDiagnostics,
     });
   });
 

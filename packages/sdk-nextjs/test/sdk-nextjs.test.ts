@@ -524,4 +524,38 @@ describe('@prooftrace/sdk-nextjs client (ProofTraceNextProvider)', () => {
     expect(tracker.getState().replay.sampleRate).toBe(1);
     expect(tracker.getState().replay.triggered).toBe(true);
   });
+
+  it('preserves explicit maskInputOptions and maskTextFn without clobbering them with maskAllInputs: true', async () => {
+    process.env.NEXT_PUBLIC_PROOFTRACE_API_KEY = 'pk_live_next_mask_003';
+    process.env.NEXT_PUBLIC_PROOFTRACE_REPLAY_MODE = 'off';
+
+    const maskTextFn = (text: string) => text.replace(/sk_\w+/g, '[REDACTED]');
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ProofTraceNextProvider,
+          {
+            config: {
+              remoteConfig: false,
+              lifecycle: { heartbeatIntervalMs: 0 },
+              replay: {
+                maskInputOptions: { email: true, tel: true },
+                maskTextSelector: '[data-pt-mask]',
+                maskTextFn,
+                blockSelector: '[data-terminal], .xterm',
+              },
+            },
+          },
+          React.createElement('div', null, 'next-privacy')
+        )
+      );
+    });
+
+    const tracker = getActiveProofTraceTracker()!;
+    expect(tracker.config.replay?.maskAllInputs).toBeUndefined();
+    expect(tracker.config.replay?.maskInputOptions).toEqual({ email: true, tel: true });
+    expect(tracker.config.replay?.maskTextFn).toBe(maskTextFn);
+    expect(tracker.config.replay?.blockSelector).toBe('[data-terminal], .xterm');
+  });
 });
