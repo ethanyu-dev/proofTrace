@@ -348,4 +348,87 @@ describe('@prooftrace/sdk-react', () => {
       brand: 'novita',
     });
   });
+
+  it('never blocks React UI handlers on trackAndFlush() or reset() when ingest API hangs', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (_input: RequestInfo | URL, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () =>
+              reject(new DOMException('Aborted', 'AbortError'))
+            );
+          })
+      )
+    );
+
+    let checkoutFinished = false;
+    let logoutFinished = false;
+
+    function CheckoutDemo() {
+      const { trackAndFlush, reset } = useTrack();
+      return React.createElement(
+        'div',
+        null,
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            'data-testid': 'checkout-btn',
+            onClick: async () => {
+              await trackAndFlush('payment_succeeded', { amount: 99 });
+              checkoutFinished = true;
+            },
+          },
+          'Pay'
+        ),
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            'data-testid': 'logout-btn',
+            onClick: async () => {
+              await reset();
+              logoutFinished = true;
+            },
+          },
+          'Logout'
+        )
+      );
+    }
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ProofTraceProvider,
+          {
+            apiKey: 'pk_test_react_hang',
+            endpoint: 'https://ingest.hang.test',
+            config: {
+              requestTimeoutMs: 120,
+              flushTimeoutMs: 30,
+              remoteConfig: false,
+              replay: { enabled: false, mode: 'off' },
+              lifecycle: { heartbeatIntervalMs: 0 },
+            },
+          },
+          React.createElement(CheckoutDemo)
+        )
+      );
+    });
+
+    const t0 = Date.now();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="checkout-btn"]')!.click();
+      await vi.waitFor(() => expect(checkoutFinished).toBe(true), { timeout: 500 });
+    });
+    expect(Date.now() - t0).toBeLessThan(200);
+
+    const t1 = Date.now();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="logout-btn"]')!.click();
+      await vi.waitFor(() => expect(logoutFinished).toBe(true), { timeout: 500 });
+    });
+    expect(Date.now() - t1).toBeLessThan(200);
+  });
 });

@@ -21,6 +21,7 @@ import { getViewportWindow } from './replay/microfrontend.js';
 import type {
   ApiActionInput,
   Breadcrumb,
+  FlushOptions,
   InternalEventListener,
   ReplayRuntimeStatus,
   ResolvedTrackerConfig,
@@ -36,7 +37,26 @@ export const SDK_NAME = '@prooftrace/sdk-web';
 export const SDK_VERSION: string =
   typeof __PROOFTRACE_SDK_VERSION__ === 'string' ? __PROOFTRACE_SDK_VERSION__ : '0.3.0';
 export const DEFAULT_INGEST_ENDPOINT = 'https://ingest.prooftrace.dev';
+const DEFAULT_FLUSH_TIMEOUT_MS = 1_500;
 const MAX_BREADCRUMBS = 50;
+
+async function raceWithTimeout(work: Promise<void>, timeoutMs: number): Promise<void> {
+  if (!(timeoutMs > 0)) {
+    await work;
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, timeoutMs);
+  });
+  try {
+    await Promise.race([work.catch(() => {}), timeoutPromise]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
 
 export class BehaviorTracker implements TrackerKernel {
   readonly config: Readonly<ResolvedTrackerConfig>;
@@ -73,6 +93,10 @@ export class BehaviorTracker implements TrackerKernel {
       apiKey: config.apiKey,
       batchSize: config.batchSize ?? 15,
       flushIntervalMs: config.flushIntervalMs ?? 3_000,
+      requestTimeoutMs: config.requestTimeoutMs,
+      maxInFlightRequests: config.maxInFlightRequests,
+      maxQueueSize: config.maxQueueSize,
+      circuitBreaker: config.circuitBreaker,
       debug: config.debug,
       getEnvelopeBase: () => ({
         api_key: this.config.apiKey,
@@ -309,27 +333,64 @@ export class BehaviorTracker implements TrackerKernel {
   }
 
   /**
-   * Resets user identity on logout: flushes remaining events under old identity,
-   * then rotates anonymous_id + session_id to prevent cross-account contamination.
+   * Resets user identity on logout: synchronously snapshots pending events & replay under the old
+   * identity, immediately rotates anonymous_id + session_id so a subsequent login can never race
+   * with a slow flush, and awaits bounded flush completion.
    */
   async reset(): Promise<void> {
-    await this.flush(false);
+    // Synchronously trigger replay plugin flush(es) BEFORE ids.reset() / onReset() so in-progress
+    // rrweb frames are sealed with the OLD session_id/tab_id rather than wiped by onReset().
+    const replayPromises: Array<Promise<unknown>> = [];
+    for (const p of this.plugins) {
+      if ((p === this.replayPlugin || p.name === 'replay') && p.onFlush) {
+        try {
+          const res = p.onFlush(false);
+          if (res && typeof (res as Promise<void>).then === 'function') {
+            replayPromises.push((res as Promise<void>).catch(() => {}));
+          }
+        } catch {
+          // Isolate plugin flush errors
+        }
+      }
+    }
+    const transportPromise = this.transport.flush(false).catch(() => {});
+
     this.ids.reset();
     this.breadcrumbs.length = 0;
     for (const p of this.plugins) {
-      p.onReset?.();
+      try {
+        p.onReset?.();
+      } catch {
+        // Isolate plugin reset errors
+      }
     }
+
+    const work = Promise.all([...replayPromises, transportPromise]).then(() => undefined);
+    await raceWithTimeout(work, this.resolveFlushTimeoutMs());
   }
 
   /**
-   * Cleanly records the final `$pageleave`, flushes pending batches via beacon/keepalive,
-   * and destroys timers/listeners. Designed for micro-frontend unmount lifecycles (e.g. Wujie).
+   * Cleanly records the final `$pageleave` and pending Web Vitals, kicks off beacon/keepalive flush,
+   * immediately tears down timers/listeners/patches, and awaits bounded flush completion.
+   * Designed for micro-frontend unmount lifecycles (e.g. Wujie) and SPA teardowns.
    */
   async unmount(reason = 'unmount'): Promise<void> {
     if (this.destroyed) return;
-    this.lifecyclePlugin?.flushPageLeave(reason);
-    await this.flush(true);
+    try {
+      this.lifecyclePlugin?.flushPageLeave(reason);
+    } catch {
+      // Ignore lifecycle flush errors
+    }
+
+    // If local cloned-body inspections are in flight, let them finish briefly (<=50ms, no ingest call)
+    // before tearing down & dispatching the final beacon batch.
+    if (this.networkPlugin?.hasPendingInspections()) {
+      await this.networkPlugin.onFlush(true).catch(() => {});
+    }
+
+    const flushPromise = this.flush(true);
     this.destroy();
+    await flushPromise;
   }
 
   /**
@@ -504,43 +565,103 @@ export class BehaviorTracker implements TrackerKernel {
     return () => this.eventListeners.delete(listener);
   }
 
+  private resolveFlushTimeoutMs(override?: number): number {
+    if (override !== undefined) return Math.max(0, override);
+    if (this.config.flushTimeoutMs !== undefined) return Math.max(0, this.config.flushTimeoutMs);
+    return DEFAULT_FLUSH_TIMEOUT_MS;
+  }
+
+  canSendTelemetry(): boolean {
+    return this.transport.canAttemptRequest();
+  }
+
   async sendReplayChunk(
     headers: {
+      sessionId?: string;
+      tabId?: string;
       chunkIndex: number;
       startClientTs: number;
       endClientTs: number;
       hasFullSnapshot: boolean;
       eventsCount: number;
+      useBeacon?: boolean;
     },
     gzipPayload: Uint8Array
   ): Promise<boolean> {
     return this.transport.sendReplayChunk(
       {
-        sessionId: this.ids.getSessionId(),
-        tabId: this.ids.getTabId(),
-        ...headers,
+        sessionId: headers.sessionId ?? this.ids.getSessionId(),
+        tabId: headers.tabId ?? this.ids.getTabId(),
+        chunkIndex: headers.chunkIndex,
+        startClientTs: headers.startClientTs,
+        endClientTs: headers.endClientTs,
+        hasFullSnapshot: headers.hasFullSnapshot,
+        eventsCount: headers.eventsCount,
+        useBeacon: headers.useBeacon,
       },
       gzipPayload
     );
   }
 
-  async flush(useBeacon = false): Promise<void> {
-    if (useBeacon) {
-      // On pagehide/unload: fire event sendBeacon FIRST synchronously before awaiting
-      // async replay gzip + upload so the browser cannot abort already-queued event telemetry!
-      const transportPromise = this.transport.flush(true);
-      await Promise.all([
-        transportPromise,
-        ...this.plugins.map((p) => p.onFlush?.(true)),
-      ]);
-      // If any plugin enqueued final events during onFlush (e.g. settled body inspections on unmount), flush them too
-      if (this.transport.getQueuedCount() > 0) {
-        await this.transport.flush(true);
+  async flush(useBeacon = false, options?: FlushOptions): Promise<void> {
+    const timeoutMs = this.resolveFlushTimeoutMs(options?.timeoutMs);
+
+    const invokePluginFlush = (p: TrackerPlugin, beacon: boolean): Promise<unknown> => {
+      if (!p.onFlush) return Promise.resolve();
+      try {
+        const res = p.onFlush(beacon);
+        return res && typeof (res as Promise<void>).then === 'function'
+          ? (res as Promise<void>).catch(() => {})
+          : Promise.resolve();
+      } catch {
+        return Promise.resolve();
       }
+    };
+
+    if (useBeacon) {
+      // On pagehide/unload: run synchronous event-emitting plugins (e.g. VitalsPlugin) and start
+      // replay sealing before firing sendBeacon synchronously so the browser cannot abort events.
+      const pluginPromises: Array<Promise<unknown>> = [];
+      for (const p of this.plugins) {
+        if (p !== this.replayPlugin) {
+          pluginPromises.push(invokePluginFlush(p, true));
+        }
+      }
+      const transportPromise = this.transport.flush(true).catch(() => {});
+      if (this.replayPlugin) {
+        pluginPromises.push(invokePluginFlush(this.replayPlugin, true));
+      }
+
+      const work = (async () => {
+        await Promise.all([transportPromise, ...pluginPromises]);
+        // If any async plugin enqueued final events during onFlush (e.g. settled body inspections), flush them too
+        if (this.transport.getQueuedCount() > 0) {
+          await this.transport.flush(true).catch(() => {});
+        }
+      })();
+      await raceWithTimeout(work, timeoutMs);
       return;
     }
-    await Promise.all(this.plugins.map((p) => p.onFlush?.(false)));
-    await this.transport.flush(false);
+
+    // Normal flush: start replay chunk upload in parallel while fast local plugin flushes settle
+    // (e.g. NetworkPlugin cloned-body inspection <=250ms), then flush the event batch.
+    const replayPromise = this.replayPlugin
+      ? invokePluginFlush(this.replayPlugin, false)
+      : Promise.resolve();
+    const otherPluginPromises: Array<Promise<unknown>> = [];
+    for (const p of this.plugins) {
+      if (p !== this.replayPlugin) {
+        otherPluginPromises.push(invokePluginFlush(p, false));
+      }
+    }
+
+    const work = (async () => {
+      if (otherPluginPromises.length > 0) {
+        await Promise.all(otherPluginPromises);
+      }
+      await Promise.all([this.transport.flush(false).catch(() => {}), replayPromise]);
+    })();
+    await raceWithTimeout(work, timeoutMs);
   }
 
   setReplayStatus(status: ReplayRuntimeStatus): void {

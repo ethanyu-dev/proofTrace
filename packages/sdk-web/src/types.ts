@@ -219,6 +219,20 @@ export interface ReplayPluginConfig {
   exposeHostBridge?: boolean;
 }
 
+export interface CircuitBreakerConfig {
+  /** Consecutive transient failures before opening the circuit (default 3). */
+  failureThreshold?: number;
+  /** Initial cooldown duration in milliseconds after circuit opens (default 15000). */
+  baseCooldownMs?: number;
+  /** Maximum exponential backoff cooldown in milliseconds (default 120000). */
+  maxCooldownMs?: number;
+}
+
+export interface FlushOptions {
+  /** Maximum milliseconds to wait for flush completion before resolving (defaults to tracker `flushTimeoutMs`). */
+  timeoutMs?: number;
+}
+
 export interface TrackerConfig {
   apiKey: string;
   /** Base ingest URL. Defaults to `DEFAULT_INGEST_ENDPOINT` (`https://ingest.prooftrace.dev`). */
@@ -226,6 +240,16 @@ export interface TrackerConfig {
   release?: string;
   batchSize?: number; // default 15
   flushIntervalMs?: number; // default 3000
+  /** Per-request HTTP timeout in milliseconds for `/v1/e`, `/v1/r`, and `/v1/config` (default 5000). */
+  requestTimeoutMs?: number;
+  /** Maximum milliseconds `flush()` / `reset()` / `unmount()` waits before resolving (default 1500). */
+  flushTimeoutMs?: number;
+  /** Maximum concurrent in-flight HTTP requests to ingest gateway (default 3). */
+  maxInFlightRequests?: number;
+  /** Maximum in-memory queued events before evicting oldest (default 500). */
+  maxQueueSize?: number;
+  /** Circuit breaker configuration to shed load cleanly during ingest outages. */
+  circuitBreaker?: CircuitBreakerConfig;
   sessionTimeoutMs?: number; // default 30 * 60 * 1000
   cookieDomain?: string;
   debug?: boolean;
@@ -292,15 +316,19 @@ export interface TrackerKernel {
   onEvent(listener: InternalEventListener): () => void;
   sendReplayChunk(
     headers: {
+      sessionId?: string;
+      tabId?: string;
       chunkIndex: number;
       startClientTs: number;
       endClientTs: number;
       hasFullSnapshot: boolean;
       eventsCount: number;
+      useBeacon?: boolean;
     },
     gzipPayload: Uint8Array
   ): Promise<boolean>;
-  flush(useBeacon?: boolean): Promise<void>;
+  canSendTelemetry?(): boolean;
+  flush(useBeacon?: boolean, options?: FlushOptions): Promise<void>;
   setReplayStatus(status: ReplayRuntimeStatus): void;
   emitDebug(msg: string, detail?: unknown): void;
 }

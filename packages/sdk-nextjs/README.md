@@ -91,17 +91,23 @@ export function PricingCard() {
 
 ### Server Actions / Route Handlers / Webhooks (Zero `rrweb` or DOM deps)
 
+`trackServerEvent` is fail-open (never throws, 2s default timeout, and built-in circuit breaker). In Next.js 15+, wrap it in `after()` for zero added response latency:
+
 ```ts
 import { headers } from 'next/headers';
+import { after } from 'next/server';
 import { trackServerEvent } from '@prooftrace/sdk-nextjs/server';
 
 export async function submitLeadAction(formData: FormData) {
   'use server';
-  await trackServerEvent('lead_form_submitted', {
-    path: '/contact',
-    headers: await headers(),
-    props: { company_size: String(formData.get('size') ?? '') },
-  });
+  const reqHeaders = await headers();
+  after(() =>
+    trackServerEvent('lead_form_submitted', {
+      path: '/contact',
+      headers: reqHeaders,
+      props: { company_size: String(formData.get('size') ?? '') },
+    })
+  );
 }
 ```
 

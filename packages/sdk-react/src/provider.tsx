@@ -82,12 +82,20 @@ export const ProofTraceProvider: React.FC<ProofTraceProviderProps> = ({
       return;
     }
 
-    const { tracker: instance, release: releaseSingleton } = acquireSingletonTracker({
-      ...(configRef.current ?? {}),
-      apiKey: trimmedKey,
-      ...(endpoint !== undefined ? { endpoint } : {}),
-      ...(release !== undefined ? { release } : {}),
-    });
+    let acquired: { tracker: BehaviorTracker; release: () => void };
+    try {
+      acquired = acquireSingletonTracker({
+        ...(configRef.current ?? {}),
+        apiKey: trimmedKey,
+        ...(endpoint !== undefined ? { endpoint } : {}),
+        ...(release !== undefined ? { release } : {}),
+      });
+    } catch {
+      setTracker(null);
+      return;
+    }
+
+    const { tracker: instance, release: releaseSingleton } = acquired;
 
     if (globalPropsRef.current) {
       instance.setGlobalProperties(globalPropsRef.current);

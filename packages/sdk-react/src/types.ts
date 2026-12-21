@@ -2,6 +2,7 @@ import type React from 'react';
 import type {
   ApiActionInput,
   BehaviorTracker,
+  FlushOptions,
   RawTelemetryEvent,
   TrackerConfig,
 } from '@prooftrace/sdk-web';
@@ -99,5 +100,5 @@ export interface UseTrackReturn<TEventMap extends ProofTraceEventMap = ProofTrac
   reset: () => Promise<void>;
   setSubModule: (subModule: string, meta?: Record<string, unknown>) => void;
   captureException: (err: unknown, extraProps?: Record<string, unknown>) => void;
-  flush: (useBeacon?: boolean) => Promise<void>;
+  flush: (useBeacon?: boolean, options?: FlushOptions) => Promise<void>;
 }

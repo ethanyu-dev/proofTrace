@@ -846,22 +846,25 @@ export function DemoForm() {
 'use server';
 
 import { headers } from 'next/headers';
+import { after } from 'next/server'; // Next.js 15+ 推荐放进 after() 异步上报，零首响延迟
 import { trackServerEvent } from '@prooftrace/sdk-nextjs/server';
 
 export async function submitEnterpriseLead(input: { email: string; company: string; seats: number }) {
   const reqHeaders = await headers();
   // ... 校验并写入 CRM / 数据库
 
-  // 自动提取 traceparent / x-request-id，并读取 PROOFTRACE_INGEST_ENDPOINT + API Key
-  await trackServerEvent('lead_created_server', {
-    path: '/contact',
-    headers: reqHeaders,
-    props: {
-      company: input.company,
-      seats: input.seats,
-      channel: 'nextjs_server_action',
-    },
-  });
+  // SDK 内置 2s 超时 + 熔断保护；使用 after() 可做到对业务响应完全零阻塞
+  after(() =>
+    trackServerEvent('lead_created_server', {
+      path: '/contact',
+      headers: reqHeaders,
+      props: {
+        company: input.company,
+        seats: input.seats,
+        channel: 'nextjs_server_action',
+      },
+    })
+  );
 
   return { ok: true };
 }`;

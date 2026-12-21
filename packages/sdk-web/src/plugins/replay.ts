@@ -27,6 +27,8 @@ export interface RrwebEvent {
 }
 
 interface SealedChunk {
+  sessionId: string;
+  tabId: string;
   chunkIndex: number;
   startClientTs: number;
   endClientTs: number;
@@ -130,6 +132,7 @@ export class ReplayPlugin implements TrackerPlugin {
   private triggerActiveUntilTs = 0;
   private triggered = false;
   private lastMetaEvent: RrwebEvent | null = null;
+  private sessionGeneration = 0;
 
   constructor(config: ReplayPluginConfig = {}, recorderFn?: RrwebRecordFn) {
     this.mode = config.mode ?? 'on_error';
@@ -678,30 +681,37 @@ export class ReplayPlugin implements TrackerPlugin {
     this.isUploadingActive = true;
     this.publishStatus();
 
+    const generation = this.sessionGeneration;
     const run = async () => {
       // Flush historical ring buffer first in chronological order
       const historical = this.ringBuffer.splice(0, this.ringBuffer.length);
       for (const chunk of historical) {
-        await this.uploadChunk(chunk);
+        if (generation !== this.sessionGeneration) break;
+        if (this.kernel.canSendTelemetry && !this.kernel.canSendTelemetry()) break;
+        await this.uploadChunk(chunk, generation, false);
       }
 
+      if (generation !== this.sessionGeneration) return;
       // Also flush current in-progress buffer immediately so the triggering moment is captured
-      await this.sealAndProcessCurrentChunk();
+      await this.sealAndProcessCurrentChunk(false);
     };
 
     this.retroactiveFlushChain = this.retroactiveFlushChain.then(run, run);
     return this.retroactiveFlushChain;
   }
 
-  private async sealAndProcessCurrentChunk(): Promise<void> {
+  private async sealAndProcessCurrentChunk(useBeacon = false): Promise<void> {
     if (this.currentEvents.length === 0) return;
 
     const events = this.currentEvents;
     const hasFullSnapshot = this.currentHasFullSnapshot;
+    const generation = this.sessionGeneration;
     this.currentEvents = [];
     this.currentHasFullSnapshot = false;
 
     const chunk: SealedChunk = {
+      sessionId: this.kernel.getSessionId(),
+      tabId: this.kernel.getTabId(),
       chunkIndex: this.chunkIndex++,
       startClientTs: events[0].timestamp,
       endClientTs: events[events.length - 1].timestamp,
@@ -717,12 +727,14 @@ export class ReplayPlugin implements TrackerPlugin {
     }
 
     if (this.isUploadingActive) {
-      await this.uploadChunk(chunk);
+      await this.uploadChunk(chunk, generation, useBeacon);
     } else if (this.mode === 'on_error') {
       this.ringBuffer.push(chunk);
       this.pruneRingBuffer(Date.now());
     }
-    this.publishStatus();
+    if (generation === this.sessionGeneration) {
+      this.publishStatus();
+    }
   }
 
   private pruneRingBuffer(now: number): void {
@@ -760,28 +772,44 @@ export class ReplayPlugin implements TrackerPlugin {
     }
   }
 
-  private async uploadChunk(chunk: SealedChunk): Promise<void> {
-    const json = JSON.stringify(chunk.events);
-    const gzipBytes = await compressGzipAsync(json);
-    const ok = await this.kernel.sendReplayChunk(
-      {
-        chunkIndex: chunk.chunkIndex,
-        startClientTs: chunk.startClientTs,
-        endClientTs: chunk.endClientTs,
-        hasFullSnapshot: chunk.hasFullSnapshot,
-        eventsCount: chunk.eventsCount,
-      },
-      gzipBytes
-    );
-    if (ok) {
-      this.uploadedChunks++;
-      this.publishStatus();
+  private async uploadChunk(
+    chunk: SealedChunk,
+    generation: number,
+    useBeacon: boolean
+  ): Promise<void> {
+    // Skip expensive JSON serialization & gzip compression when transport circuit is open/saturated
+    if (this.kernel.canSendTelemetry && !this.kernel.canSendTelemetry()) {
+      return;
+    }
+
+    try {
+      const json = JSON.stringify(chunk.events);
+      const gzipBytes = await compressGzipAsync(json);
+      const ok = await this.kernel.sendReplayChunk(
+        {
+          sessionId: chunk.sessionId,
+          tabId: chunk.tabId,
+          chunkIndex: chunk.chunkIndex,
+          startClientTs: chunk.startClientTs,
+          endClientTs: chunk.endClientTs,
+          hasFullSnapshot: chunk.hasFullSnapshot,
+          eventsCount: chunk.eventsCount,
+          useBeacon,
+        },
+        gzipBytes
+      );
+      if (ok && generation === this.sessionGeneration) {
+        this.uploadedChunks++;
+        this.publishStatus();
+      }
+    } catch (err) {
+      this.kernel?.emitDebug('Replay chunk upload failed', err);
     }
   }
 
-  async onFlush(): Promise<void> {
+  async onFlush(useBeacon = false): Promise<void> {
     if (this.isUploadingActive) {
-      await this.sealAndProcessCurrentChunk();
+      await this.sealAndProcessCurrentChunk(useBeacon);
     }
   }
 
@@ -820,6 +848,7 @@ export class ReplayPlugin implements TrackerPlugin {
   }
 
   teardown(): void {
+    this.sessionGeneration += 1;
     if (this.flushTimer) {
       clearInterval(this.flushTimer);
       this.flushTimer = null;

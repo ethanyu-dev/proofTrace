@@ -43,6 +43,8 @@ export type {
 export type {
   ApiActionInput,
   BehaviorTracker,
+  CircuitBreakerConfig,
+  FlushOptions,
   ModuleResolution,
   RawTelemetryEvent,
   RemoteSdkConfig,

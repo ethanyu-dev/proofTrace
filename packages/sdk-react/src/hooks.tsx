@@ -1,5 +1,5 @@
 import React, { useCallback, useContext, useEffect, useMemo, useRef } from 'react';
-import type { ApiActionInput } from '@prooftrace/sdk-web';
+import type { ApiActionInput, FlushOptions } from '@prooftrace/sdk-web';
 import { ProofTraceContext } from './provider.js';
 import type {
   ProofTraceContextValue,
@@ -53,7 +53,11 @@ export function useTrack<
     ) => {
       if (!tracker) return null;
       const ev = tracker.track(eventName, args[0] as Record<string, unknown> | undefined);
-      await tracker.flush();
+      try {
+        await tracker.flush();
+      } catch {
+        // Telemetry flush failures must never interrupt host app flows
+      }
       return ev;
     },
     [tracker]
@@ -77,7 +81,11 @@ export function useTrack<
 
   const reset = useCallback(async () => {
     if (!tracker) return;
-    await tracker.reset();
+    try {
+      await tracker.reset();
+    } catch {
+      // Telemetry reset failures must never block host logout flows
+    }
   }, [tracker]);
 
   const setSubModule = useCallback(
@@ -95,9 +103,13 @@ export function useTrack<
   );
 
   const flush = useCallback(
-    async (useBeacon = false) => {
+    async (useBeacon = false, options?: FlushOptions) => {
       if (!tracker) return;
-      await tracker.flush(useBeacon);
+      try {
+        await tracker.flush(useBeacon, options);
+      } catch {
+        // Telemetry flush failures must never propagate to callers
+      }
     },
     [tracker]
   );
