@@ -418,6 +418,38 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
     };
   }
 
+  /**
+   * Removes stale Redis Stream consumers left behind by past container restarts.
+   * Only deletes consumers with zero pending PEL entries that have been idle >= `minIdleMs`.
+   */
+  async pruneIdleConsumers(activeConsumerName: string, minIdleMs = 3_600_000): Promise<number> {
+    let pruned = 0;
+    try {
+      const consumers = (await this.redis.xinfo(
+        'CONSUMERS',
+        this.streamKey,
+        this.consumerGroup
+      )) as Array<Array<string | number | null>>;
+      for (const entry of consumers ?? []) {
+        const kv = new Map<string, string | number | null>();
+        for (let i = 0; i < entry.length; i += 2) {
+          kv.set(String(entry[i]), entry[i + 1]);
+        }
+        const name = String(kv.get('name') ?? '');
+        const pending = Number(kv.get('pending') ?? 0);
+        const idle = Number(kv.get('idle') ?? 0);
+        if (!name || name === activeConsumerName) continue;
+        if (pending === 0 && idle >= minIdleMs) {
+          await this.redis.xgroup('DELCONSUMER', this.streamKey, this.consumerGroup, name);
+          pruned++;
+        }
+      }
+    } catch {
+      // Non-fatal: stream/group may not exist yet or Redis version may not support XINFO CONSUMERS
+    }
+    return pruned;
+  }
+
   async ping(): Promise<DependencyHealth> {
     const start = performance.now();
     try {

@@ -69,3 +69,59 @@ export async function safeGunzipStreamWithLimit(
     gunzip.end(Buffer.from(compressed.buffer, compressed.byteOffset, compressed.byteLength));
   });
 }
+
+/**
+ * Zero-buffering streaming gzip validator with strict incremental byte-limit enforcement.
+ * Validates gzip integrity and decompressed size without retaining decompressed chunks
+ * or allocating a contiguous output buffer — ideal for `/v1/r` replay chunk ingestion.
+ */
+export async function validateGzipStreamWithLimit(
+  compressed: Uint8Array,
+  maxOutputBytes: number
+): Promise<number> {
+  if (compressed.byteLength < 2 || compressed[0] !== 0x1f || compressed[1] !== 0x8b) {
+    throw new GzipValidationError('INVALID_GZIP', 'Invalid gzip header');
+  }
+
+  return new Promise<number>((resolve, reject) => {
+    const gunzip = createGunzip({ chunkSize: 64 * 1024 });
+    let totalBytes = 0;
+    let settled = false;
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      gunzip.destroy();
+      reject(err);
+    };
+
+    gunzip.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxOutputBytes) {
+        fail(
+          new GzipValidationError(
+            'DECOMPRESSED_LIMIT_EXCEEDED',
+            `Decompressed payload exceeds ${maxOutputBytes} byte safety limit`
+          )
+        );
+      }
+    });
+
+    gunzip.on('error', (err) => {
+      if (err instanceof GzipValidationError) {
+        fail(err);
+      } else {
+        fail(new GzipValidationError('INVALID_GZIP', `Invalid gzip stream: ${err.message}`));
+      }
+    });
+
+    gunzip.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(totalBytes);
+    });
+
+    gunzip.end(Buffer.from(compressed.buffer, compressed.byteOffset, compressed.byteLength));
+  });
+}

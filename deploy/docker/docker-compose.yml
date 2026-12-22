@@ -14,6 +14,7 @@ services:
       timeout: 5s
       retries: 5
     volumes:
+      - ./clickhouse/config.d/system-logs.xml:/etc/clickhouse-server/config.d/99-system-logs.xml:ro
       - ../../packages/storage/src/migrations/clickhouse.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
       - ch_data:/var/lib/clickhouse
 
@@ -125,7 +126,7 @@ services:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/prooftrace
       REDIS_URL: redis://redis:6379
       BATCH_FLUSH_SIZE: "2000"
-      BATCH_FLUSH_MS: "1500"
+      BATCH_FLUSH_MS: "5000"
       WORKER_METRICS_PORT: "4002"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4002/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]

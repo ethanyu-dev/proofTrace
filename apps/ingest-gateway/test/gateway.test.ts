@@ -314,4 +314,84 @@ describe('@prooftrace/ingest-gateway', () => {
       },
     });
   });
+
+  it('deduplicates unchanged identity mappings across /v1/e batches and downgrades client ECONNRESET to 499', async () => {
+    const enqueuedIdentities: Array<Array<{ anonymous_id: string; canonical_user_id: string }>> = [];
+    const origEnqueue = storage.queue.enqueue.bind(storage.queue);
+    storage.queue.enqueue = async (batch) => {
+      enqueuedIdentities.push(
+        batch.identities.map((i) => ({
+          anonymous_id: i.anonymous_id,
+          canonical_user_id: i.canonical_user_id,
+        }))
+      );
+      return origEnqueue(batch);
+    };
+
+    try {
+      const gw = createIngestGatewayApp({
+        storage,
+        disableRateLimit: true,
+        identityDedupeTtlMs: 60_000,
+      });
+
+      const sendBatch = (seq: number, userId: string) =>
+        gw.app.request('/v1/e', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            api_key: DEFAULT_DEMO_API_KEY,
+            sent_at: Date.now(),
+            context: {
+              anonymous_id: 'anon_dedupe_gw',
+              user_id: userId,
+              session_id: 'sess_dedupe_gw',
+              tab_id: 't1',
+            },
+            events: [
+              {
+                event_id: `0193ce92-0100-7000-b001-00000000000${seq}`,
+                seq_id: seq,
+                event_type: '$pageview',
+                event_name: '$pageview',
+                client_ts: Date.now(),
+                url: 'https://demo.local/',
+              },
+            ],
+          }),
+        });
+
+      expect((await sendBatch(1, 'user_1')).status).toBe(202);
+      expect((await sendBatch(2, 'user_1')).status).toBe(202);
+      expect((await sendBatch(3, 'user_2')).status).toBe(202);
+      expect((await sendBatch(4, 'user_1')).status).toBe(202);
+
+      expect(enqueuedIdentities).toEqual([
+        [{ anonymous_id: 'anon_dedupe_gw', canonical_user_id: 'user_1' }],
+        [],
+        [{ anonymous_id: 'anon_dedupe_gw', canonical_user_id: 'user_2' }],
+        [{ anonymous_id: 'anon_dedupe_gw', canonical_user_id: 'user_1' }],
+      ]);
+
+      // Simulate client abort (ECONNRESET) while reading request body -> 499, NOT 500 async error
+      const failingStream = new ReadableStream({
+        pull() {
+          const err = Object.assign(new Error('aborted'), { code: 'ECONNRESET' });
+          throw err;
+        },
+      });
+      const abortedReq = new Request('http://localhost/v1/e', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: failingStream,
+        duplex: 'half',
+      } as RequestInit);
+      const abortedRes = await gw.app.request(abortedReq);
+      expect(abortedRes.status).toBe(499);
+      const prom = gw.metrics.renderPrometheus();
+      expect(prom).not.toContain('prooftrace_ingest_async_errors_total{route="/v1/e"} 1');
+    } finally {
+      storage.queue.enqueue = origEnqueue;
+    }
+  });
 });

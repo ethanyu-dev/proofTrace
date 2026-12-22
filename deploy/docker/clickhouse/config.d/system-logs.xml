@@ -1,0 +1,40 @@
+<clickhouse>
+    <!--
+      Prevent system.* log tables from exhausting CPU and disk on containerized hosts
+      (e.g. Railway ZFS hosts exposing 1,000+ /dev/zd* block devices to asynchronous_metric_log).
+    -->
+    <asynchronous_metric_log remove="1"/>
+    <text_log remove="1"/>
+    <trace_log remove="1"/>
+
+    <query_log>
+        <flush_interval_milliseconds>15000</flush_interval_milliseconds>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </query_log>
+
+    <query_views_log>
+        <flush_interval_milliseconds>15000</flush_interval_milliseconds>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </query_views_log>
+
+    <part_log>
+        <flush_interval_milliseconds>15000</flush_interval_milliseconds>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </part_log>
+
+    <metric_log>
+        <collect_interval_milliseconds>5000</collect_interval_milliseconds>
+        <flush_interval_milliseconds>15000</flush_interval_milliseconds>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </metric_log>
+
+    <processors_profile_log>
+        <flush_interval_milliseconds>15000</flush_interval_milliseconds>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </processors_profile_log>
+
+    <asynchronous_insert_log>
+        <flush_interval_milliseconds>15000</flush_interval_milliseconds>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </asynchronous_insert_log>
+</clickhouse>

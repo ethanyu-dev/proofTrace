@@ -6,6 +6,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import { createGzip } from 'node:zlib';
 
 const PORT = Number(process.env.PORT ?? 8080);
 const HOST = process.env.HOST ?? '::';
@@ -15,6 +16,11 @@ const INGEST_GATEWAY_URL = (process.env.INGEST_GATEWAY_URL ?? CONSOLE_API_URL).r
 const UPSTREAM_TIMEOUT_MS = Number(process.env.PROXY_TIMEOUT_MS ?? 30_000);
 const SLOW_PROXY_MS = Number(process.env.SLOW_PROXY_MS ?? 1_500);
 const MAX_PROXY_BODY_BYTES = Number(process.env.MAX_PROXY_BODY_BYTES ?? 5 * 1024 * 1024);
+const ENABLE_PROXY_GZIP = process.env.ENABLE_PROXY_GZIP !== '0';
+const RAW_PROXY_GZIP_MIN_BYTES = Number(process.env.PROXY_GZIP_MIN_BYTES ?? 4096);
+const PROXY_GZIP_MIN_BYTES = Number.isFinite(RAW_PROXY_GZIP_MIN_BYTES)
+  ? Math.max(0, RAW_PROXY_GZIP_MIN_BYTES)
+  : 4096;
 const ALLOW_PUBLIC_METRICS = process.env.ALLOW_PUBLIC_METRICS === '1';
 const METRICS_BEARER_TOKEN = (process.env.METRICS_BEARER_TOKEN ?? '').trim();
 const DRAIN_DELAY_MS = Number(
@@ -248,6 +254,44 @@ function readBody(req, maxBytes = MAX_PROXY_BODY_BYTES) {
   });
 }
 
+const COMPRESSIBLE_CONTENT_TYPE_RE =
+  /^(?:application\/json|application\/javascript|application\/xml|image\/svg\+xml|text\/)/i;
+
+export function shouldCompressProxyResponse({
+  acceptEncoding = '',
+  contentType = '',
+  contentLength = null,
+  status = 200,
+  method = 'GET',
+  enabled = ENABLE_PROXY_GZIP,
+  minBytes = PROXY_GZIP_MIN_BYTES,
+}) {
+  if (!enabled) return false;
+  if (method === 'HEAD' || status < 200 || status === 204 || status === 304) return false;
+  const ae = String(acceptEncoding || '');
+  if (!/\bgzip\b/i.test(ae) || /\bgzip\s*;\s*q\s*=\s*0(?:\.0*)?(?:\s*,|\s*$)/i.test(ae)) {
+    return false;
+  }
+  const ct = String(contentType || '').split(';')[0].trim().toLowerCase();
+  if (!ct || ct === 'text/event-stream' || !COMPRESSIBLE_CONTENT_TYPE_RE.test(ct)) return false;
+  if (contentLength !== null && Number.isFinite(contentLength) && contentLength < minBytes) {
+    return false;
+  }
+  return true;
+}
+
+function appendVaryHeader(existing, token) {
+  if (!existing) return token;
+  const parts = String(existing)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.some((p) => p.toLowerCase() === token.toLowerCase())) {
+    return parts.join(', ');
+  }
+  return [...parts, token].join(', ');
+}
+
 async function proxyRequest(req, res, targetBase) {
   if (!targetBase) {
     res.writeHead(502, { 'Content-Type': 'application/json' });
@@ -334,6 +378,32 @@ async function proxyRequest(req, res, targetBase) {
     }
     outHeaders['x-request-id'] = outHeaders['x-request-id'] || requestId;
 
+    const rawContentLen = upstream.headers.get('content-length');
+    const parsedContentLen =
+      rawContentLen !== null && rawContentLen.trim() !== '' && Number.isFinite(Number(rawContentLen))
+        ? Number(rawContentLen)
+        : null;
+    const useGzip =
+      Boolean(upstream.body) &&
+      shouldCompressProxyResponse({
+        acceptEncoding: String(req.headers['accept-encoding'] || ''),
+        contentType: upstream.headers.get('content-type') || '',
+        contentLength: parsedContentLen,
+        status: upstream.status,
+        method: req.method,
+      });
+
+    if (useGzip) {
+      outHeaders['content-encoding'] = 'gzip';
+      outHeaders['vary'] = appendVaryHeader(outHeaders['vary'] ?? outHeaders['Vary'], 'Accept-Encoding');
+      delete outHeaders['Vary'];
+      // RFC 9110: transforming a representation with Content-Encoding invalidates a strong ETag
+      const etagKey = Object.keys(outHeaders).find((k) => k.toLowerCase() === 'etag');
+      if (etagKey && typeof outHeaders[etagKey] === 'string' && !outHeaders[etagKey].startsWith('W/')) {
+        outHeaders[etagKey] = `W/${outHeaders[etagKey]}`;
+      }
+    }
+
     res.writeHead(upstream.status, outHeaders);
     if (
       upstream.body &&
@@ -341,8 +411,12 @@ async function proxyRequest(req, res, targetBase) {
       upstream.status !== 204 &&
       upstream.status !== 304
     ) {
-      // Stream upstream responses directly (supports SSE/MCP streaming and avoids buffering large replay blobs)
-      await pipeline(Readable.fromWeb(upstream.body), res);
+      // Stream upstream responses directly (supports SSE/MCP streaming and compresses large replay/analytics JSON)
+      if (useGzip) {
+        await pipeline(Readable.fromWeb(upstream.body), createGzip({ level: 5 }), res);
+      } else {
+        await pipeline(Readable.fromWeb(upstream.body), res);
+      }
     } else {
       res.end();
     }

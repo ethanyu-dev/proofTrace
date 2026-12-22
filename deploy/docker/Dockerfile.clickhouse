@@ -1,0 +1,4 @@
+ARG CLICKHOUSE_IMAGE=clickhouse/clickhouse-server:24.8-alpine
+FROM ${CLICKHOUSE_IMAGE}
+
+COPY deploy/docker/clickhouse/config.d/system-logs.xml /etc/clickhouse-server/config.d/99-system-logs.xml

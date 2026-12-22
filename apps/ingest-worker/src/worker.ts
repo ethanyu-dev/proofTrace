@@ -31,14 +31,16 @@ export interface IngestWorkerOptions {
   alerts?: AlertDispatcher;
   consumerName?: string;
   batchFlushSize?: number; // default 2000 events
-  batchFlushMs?: number; // default 1500 ms
+  batchFlushMs?: number; // default 5000 ms
   readCount?: number; // default 100 stream messages per XREADGROUP
   blockMs?: number; // default 1000 ms
   reclaimIdleMs?: number; // default 30_000 ms
   reclaimIntervalMs?: number; // default 15_000 ms
   healthPollIntervalMs?: number; // default 10_000 ms
+  consumerPruneIntervalMs?: number; // default 3_600_000 ms
   maxDeliveries?: number; // default 5 retries before DLQ
   schemaDedupeTtlMs?: number; // default 10 min
+  identityDedupeTtlMs?: number; // default 30 min
 }
 
 export interface WorkerStatusSnapshot {
@@ -56,6 +58,7 @@ export interface WorkerStatusSnapshot {
 }
 
 const MAX_SCHEMA_DEDUPE_ENTRIES = 50_000;
+const MAX_IDENTITY_DEDUPE_ENTRIES = 50_000;
 
 /**
  * Container / Kubernetes Redis Streams batch consumer.
@@ -72,8 +75,10 @@ export class RedisIngestWorker {
   private readonly reclaimIdleMs: number;
   private readonly reclaimIntervalMs: number;
   private readonly healthPollIntervalMs: number;
+  private readonly consumerPruneIntervalMs: number;
   private readonly maxDeliveries: number;
   private readonly schemaDedupeTtlMs: number;
+  private readonly identityDedupeTtlMs: number;
 
   public readonly metrics: MetricsRegistry;
   private readonly logger: StructuredLogger;
@@ -90,6 +95,7 @@ export class RedisIngestWorker {
   private pendingIdentities = new Map<string, IdentityMapping>();
   private pendingSchemas = new Map<string, EventSchemaEntry>();
   private seenSchemaAt = new Map<string, number>();
+  private seenIdentityByAnon = new Map<string, { canonicalUserId: string; ts: number }>();
   private seenIssueAt = new Map<string, number>();
   private readonly issueDedupeTtlMs = 60_000;
 
@@ -97,6 +103,7 @@ export class RedisIngestWorker {
   private lastTickTs = Date.now();
   private lastReclaimTs = 0;
   private lastHealthPollTs = 0;
+  private lastConsumerPruneTs = 0;
   private lastQueueHealth: QueueHealthStats | null = null;
 
   public processedEventsTotal = 0;
@@ -127,14 +134,16 @@ export class RedisIngestWorker {
   constructor(private readonly opts: IngestWorkerOptions) {
     this.consumerName = opts.consumerName ?? `worker-${os.hostname()}-${process.pid}`;
     this.batchFlushSize = opts.batchFlushSize ?? 2000;
-    this.batchFlushMs = opts.batchFlushMs ?? 1500;
+    this.batchFlushMs = opts.batchFlushMs ?? 5000;
     this.readCount = opts.readCount ?? 100;
     this.blockMs = opts.blockMs ?? 1000;
     this.reclaimIdleMs = opts.reclaimIdleMs ?? 30_000;
     this.reclaimIntervalMs = opts.reclaimIntervalMs ?? 15_000;
     this.healthPollIntervalMs = opts.healthPollIntervalMs ?? 10_000;
+    this.consumerPruneIntervalMs = opts.consumerPruneIntervalMs ?? 3_600_000;
     this.maxDeliveries = opts.maxDeliveries ?? 5;
     this.schemaDedupeTtlMs = opts.schemaDedupeTtlMs ?? 10 * 60_000;
+    this.identityDedupeTtlMs = opts.identityDedupeTtlMs ?? 30 * 60_000;
 
     this.metrics = opts.metrics ?? new MetricsRegistry();
     this.logger = opts.logger ?? new StructuredLogger({ service: 'ingest-worker' });
@@ -222,7 +231,55 @@ export class RedisIngestWorker {
 
   async init(): Promise<void> {
     await this.opts.redisQueue.ensureConsumerGroup();
+    await this.pruneStaleConsumers(true);
     await this.refreshQueueHealth(true);
+  }
+
+  private async pruneStaleConsumers(force = false): Promise<void> {
+    const now = Date.now();
+    if (!force && now - this.lastConsumerPruneTs < this.consumerPruneIntervalMs) return;
+    this.lastConsumerPruneTs = now;
+    if (typeof this.opts.redisQueue.pruneIdleConsumers !== 'function') return;
+    const pruned = await this.opts.redisQueue
+      .pruneIdleConsumers(this.consumerName, this.consumerPruneIntervalMs)
+      .catch(() => 0);
+    if (pruned > 0) {
+      this.logger.info('Pruned idle Redis stream consumers from past restarts', {
+        consumer: this.consumerName,
+        pruned_count: pruned,
+      });
+    }
+  }
+
+  private isIdentityFresh(anonKey: string, canonicalUserId: string, now: number): boolean {
+    if (this.identityDedupeTtlMs <= 0) return false;
+    const prev = this.seenIdentityByAnon.get(anonKey);
+    return (
+      prev !== undefined &&
+      prev.canonicalUserId === canonicalUserId &&
+      now - prev.ts < this.identityDedupeTtlMs
+    );
+  }
+
+  private markIdentitiesPersisted(identities: IdentityMapping[], now: number): void {
+    if (this.identityDedupeTtlMs <= 0 || identities.length === 0) return;
+    if (this.seenIdentityByAnon.size + identities.length >= MAX_IDENTITY_DEDUPE_ENTRIES) {
+      for (const [k, entry] of this.seenIdentityByAnon.entries()) {
+        if (
+          now - entry.ts >= this.identityDedupeTtlMs ||
+          this.seenIdentityByAnon.size > MAX_IDENTITY_DEDUPE_ENTRIES * 0.8
+        ) {
+          this.seenIdentityByAnon.delete(k);
+        }
+        if (this.seenIdentityByAnon.size < MAX_IDENTITY_DEDUPE_ENTRIES * 0.7) break;
+      }
+    }
+    for (const idm of identities) {
+      this.seenIdentityByAnon.set(`${idm.project_id}:${idm.anonymous_id}`, {
+        canonicalUserId: idm.canonical_user_id,
+        ts: now,
+      });
+    }
   }
 
   private isSchemaFresh(key: string, now: number): boolean {
@@ -252,7 +309,10 @@ export class RedisIngestWorker {
       this.pendingEvents.push(ev);
     }
     for (const idm of msg.batch.identities) {
-      this.pendingIdentities.set(`${idm.project_id}:${idm.anonymous_id}`, idm);
+      const ik = `${idm.project_id}:${idm.anonymous_id}`;
+      if (this.pendingIdentities.has(ik) || !this.isIdentityFresh(ik, idm.canonical_user_id, now)) {
+        this.pendingIdentities.set(ik, idm);
+      }
     }
     for (const sc of msg.batch.schemas) {
       const sk = `${sc.project_id}:${sc.event_name}:${sc.prop_key}`;
@@ -315,6 +375,7 @@ export class RedisIngestWorker {
     }
     this.lastHealthPollTs = now;
     try {
+      await this.pruneStaleConsumers(false);
       const q = await this.opts.redisQueue.getQueueHealth();
       this.lastQueueHealth = q;
       const labels = {
@@ -450,6 +511,7 @@ export class RedisIngestWorker {
         this.hFlushDuration.observe((performance.now() - s) / 1000, {
           stage: 'clickhouse_identities',
         });
+        this.markIdentitiesPersisted(identities, Date.now());
       }
 
       if (schemas.length > 0) {
@@ -535,7 +597,18 @@ export class RedisIngestWorker {
               await this.opts.analytics.insertEvents(msg.batch.events, { asyncInsert: false });
             }
             if (msg.batch.identities.length > 0) {
-              await this.opts.analytics.upsertIdentityMappings(msg.batch.identities);
+              const now = Date.now();
+              const latestByAnon = new Map<string, IdentityMapping>();
+              for (const idm of msg.batch.identities) {
+                latestByAnon.set(`${idm.project_id}:${idm.anonymous_id}`, idm);
+              }
+              const dueIdentities = Array.from(latestByAnon.entries())
+                .filter(([ik, idm]) => !this.isIdentityFresh(ik, idm.canonical_user_id, now))
+                .map(([, idm]) => idm);
+              if (dueIdentities.length > 0) {
+                await this.opts.analytics.upsertIdentityMappings(dueIdentities);
+                this.markIdentitiesPersisted(dueIdentities, now);
+              }
             }
             if (msg.batch.schemas.length > 0) {
               await this.opts.controlPlane.upsertEventSchemas(msg.batch.schemas).catch((se) => {

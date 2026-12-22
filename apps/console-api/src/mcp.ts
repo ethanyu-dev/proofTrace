@@ -162,7 +162,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'run_readonly_sql',
     description:
-      'Execute a guarded read-only SELECT / WITH SQL query against project-scoped telemetry tables (events, identity_mappings, replay_chunks_meta) for flexible ad-hoc analysis. Automatically enforces project_id isolation and row limits.',
+      'Execute a guarded read-only SELECT / WITH SQL query against project-scoped telemetry tables (events, identity_mappings, replay_chunks_meta) for flexible ad-hoc analysis. Automatically enforces project_id isolation and row limits. Key `events` columns: event_time (DateTime64 UTC), client_ts (Int64 ms), ingested_at, event_id, seq_id, event_type, event_name, session_id, tab_id, anonymous_id, user_id, url, url_path, release_version, active_duration_ms, http_status, net_duration_ms, trace_id, error_fingerprint, error_message, props_str (Map), props_num (Map). Note: there is NO `timestamp_ms` column — use `event_time` or `client_ts`.',
     inputSchema: {
       type: 'object',
       required: ['sql'],
@@ -171,7 +171,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
         sql: {
           type: 'string',
           description:
-            'Read-only SELECT or WITH query. Do not query internal control-plane tables like projects.',
+            'Read-only SELECT or WITH query against `events`, `identity_mappings`, or `replay_chunks_meta`. Use `event_time` (DateTime64) or `client_ts` (epoch ms) for time filtering — NOT `timestamp_ms`. Do not query internal control-plane tables like projects.',
         },
         limit: { type: 'number', description: 'Maximum rows to return (default: 100, max: 500)' },
       },
