@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import os from 'node:os';
 import type {
   EventSchemaEntry,
@@ -141,7 +142,11 @@ export class RedisIngestWorker {
   private readonly gConsumers: GaugeMetric;
 
   constructor(private readonly opts: IngestWorkerOptions) {
-    this.consumerName = opts.consumerName ?? `worker-${os.hostname()}-${process.pid}`;
+    const replicaToken =
+      process.env.RAILWAY_REPLICA_ID?.trim().slice(0, 8) || os.hostname() || 'host';
+    const uniqueSuffix = crypto.randomBytes(3).toString('hex');
+    this.consumerName =
+      opts.consumerName ?? `worker-${replicaToken}-${process.pid}-${uniqueSuffix}`;
     this.batchFlushSize = opts.batchFlushSize ?? 2000;
     this.batchFlushMs = opts.batchFlushMs ?? 5000;
     this.readCount = opts.readCount ?? 100;

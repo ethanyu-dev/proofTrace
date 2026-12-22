@@ -1002,32 +1002,45 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       const safeTab = meta.tab_id.replace(/[^a-zA-Z0-9_-]/g, '') || 'default';
       const objectKey = `replays/${project.id}/${dateStr}/${safeSession}/${safeTab}_${meta.chunk_index}_${Math.floor(meta.start_client_ts)}.json.gz`;
 
+      let s3Done = false;
+      let metaDone = false;
       const persistOnce = async () => {
-        const s3Start = performance.now();
-        const putTask = storage.blobs.putChunk(objectKey, gzipBytes).then(() => {
-          metrics.observeStage('s3_put', performance.now() - s3Start);
-        });
+        const tasks: Array<Promise<void>> = [];
+        if (!s3Done) {
+          const s3Start = performance.now();
+          tasks.push(
+            storage.blobs.putChunk(objectKey, gzipBytes).then(() => {
+              s3Done = true;
+              metrics.observeStage('s3_put', performance.now() - s3Start);
+            })
+          );
+        }
 
-        const metaStart = performance.now();
-        const metaTask = storage.analytics
-          .insertReplayChunkMeta({
-            project_id: project.id,
-            session_id: meta.session_id,
-            tab_id: meta.tab_id,
-            chunk_index: meta.chunk_index,
-            start_client_ts: Math.floor(meta.start_client_ts),
-            end_client_ts: Math.floor(meta.end_client_ts),
-            has_full_snapshot: meta.has_full_snapshot,
-            events_count: meta.events_count,
-            byte_size: gzipBytes.byteLength,
-            object_key: objectKey,
-            created_at: nowIso,
-          })
-          .then(() => {
-            metrics.observeStage('ch_replay_meta', performance.now() - metaStart);
-          });
+        if (!metaDone) {
+          const metaStart = performance.now();
+          tasks.push(
+            storage.analytics
+              .insertReplayChunkMeta({
+                project_id: project.id,
+                session_id: meta.session_id,
+                tab_id: meta.tab_id,
+                chunk_index: meta.chunk_index,
+                start_client_ts: Math.floor(meta.start_client_ts),
+                end_client_ts: Math.floor(meta.end_client_ts),
+                has_full_snapshot: meta.has_full_snapshot,
+                events_count: meta.events_count,
+                byte_size: gzipBytes.byteLength,
+                object_key: objectKey,
+                created_at: nowIso,
+              })
+              .then(() => {
+                metaDone = true;
+                metrics.observeStage('ch_replay_meta', performance.now() - metaStart);
+              })
+          );
+        }
 
-        await Promise.all([putTask, metaTask]);
+        await Promise.all(tasks);
       };
 
       const persistWithRetry = async () => {

@@ -124,7 +124,7 @@ export async function createStorageFromEnv(
       analyticsCacheTtlMs:
         env.CH_ANALYTICS_CACHE_TTL_MS !== undefined && env.CH_ANALYTICS_CACHE_TTL_MS.trim() !== ''
           ? Number(env.CH_ANALYTICS_CACHE_TTL_MS)
-          : 15_000,
+          : 30_000,
       slowQueryMs: Number(env.SLOW_QUERY_MS ?? 1000),
       metrics,
       logger: logger.child('clickhouse'),
@@ -173,6 +173,7 @@ export async function createStorageFromEnv(
       secretAccessKey: env.S3_SECRET_ACCESS_KEY,
       forcePathStyle: env.S3_FORCE_PATH_STYLE !== '0',
       timeoutMs: Number(env.S3_TIMEOUT_MS ?? 15_000),
+      maxRetries: parseOptionalInt(env.S3_MAX_RETRIES, 2, 0),
       deleteConcurrency: Number(env.S3_DELETE_CONCURRENCY ?? 8),
       metrics,
       logger: logger.child('s3'),
@@ -207,6 +208,7 @@ export async function createStorageFromEnv(
       metrics,
       logger: logger.child('redis'),
     });
+    alerts.setDistributedLock(redisQueue);
   }
 
   if (queueDriver === 'redis') {

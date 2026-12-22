@@ -9,12 +9,14 @@ import {
   MetricsRegistry,
   PostgresControlPlaneStore,
   RedisStreamQueueAdapter,
+  S3ReplayBlobStore,
   SlidingWindowCounter,
   SqliteUnifiedStore,
   StructuredLogger,
   buildFeishuAlertCard,
   computeModuleUsageReport,
   evaluateOperationalAlerts,
+  isClusterWideAlertFingerprint,
   isMetricsAuthorized,
   runWithRequestContext,
   safeGunzipStreamWithLimit,
@@ -228,6 +230,8 @@ describe('@prooftrace/storage observability & resilience', () => {
     ]);
 
     expect(queryCalls.length).toBe(1);
+    expect(queryCalls[0].query).toContain('PREWHERE project_id = {projectId:String}');
+    expect(queryCalls[0].query).toContain('toStartOfHour(event_time) >=');
     expect(queryCalls[0].query).toContain("event_type IN ('$pageview', '$pageleave', '$heartbeat', '$subview', 'custom', '$error', '$identify', '$network')");
     expect(users.length).toBe(1);
     expect(users[0].actor_id).toBe('u1');
@@ -1248,5 +1252,212 @@ describe('@prooftrace/storage observability & resilience', () => {
 
     worker.stop();
     await store.close();
+  });
+
+  it('ignores benign cold-boot NOT_LOADED identity_dict status, alerts on real exceptions, and auto-warms lazily', async () => {
+    const baseRuntime = {
+      rssBytes: 100 * 1024 * 1024,
+      heapUsedBytes: 50 * 1024 * 1024,
+      heapTotalBytes: 80 * 1024 * 1024,
+      externalBytes: 1024,
+      uptimeSeconds: 120,
+      eventLoopLagP99Ms: 5,
+      eventLoopLagMaxMs: 10,
+    };
+
+    // Cold-boot NOT_LOADED without last_exception should NOT fire a false critical alert
+    const coldAlerts = evaluateOperationalAlerts({
+      service: 'console-api',
+      runtime: baseRuntime,
+      dependencies: { clickhouse: { ok: true, latency_ms: 5 } },
+      engine: {
+        engine: 'clickhouse',
+        top_projects_24h: [],
+        clickhouse: {
+          max_parts_per_partition: 10,
+          total_active_parts: 20,
+          unfinished_mutations: 0,
+          failed_mutations: 0,
+          identity_dict_status: 'NOT_LOADED',
+          slow_queries_1h: [],
+        },
+      },
+    });
+    expect(coldAlerts.some((a) => a.code === 'CLICKHOUSE_DICT_ERROR')).toBe(false);
+
+    // NOT_LOADED with last_exception MUST fire critical CLICKHOUSE_DICT_ERROR with exception summary
+    const excAlerts = evaluateOperationalAlerts({
+      service: 'console-api',
+      runtime: baseRuntime,
+      dependencies: { clickhouse: { ok: true, latency_ms: 5 } },
+      engine: {
+        engine: 'clickhouse',
+        top_projects_24h: [],
+        clickhouse: {
+          max_parts_per_partition: 10,
+          total_active_parts: 20,
+          unfinished_mutations: 0,
+          failed_mutations: 0,
+          identity_dict_status: 'NOT_LOADED',
+          identity_dict_last_exception: 'Code: 516. Authentication failed for dictionary source',
+          slow_queries_1h: [],
+        },
+      },
+    });
+    const dictErr = excAlerts.find((a) => a.code === 'CLICKHOUSE_DICT_ERROR');
+    expect(dictErr).toBeDefined();
+    expect(dictErr?.message).toContain('Authentication failed');
+
+    // getEngineDiagnostics triggers a fire-and-forget dictHas warmup when NOT_LOADED without exception
+    const executedQueries: string[] = [];
+    const mockClient = {
+      async query(args: { query: string }) {
+        executedQueries.push(args.query);
+        return {
+          async json() {
+            if (args.query.includes('system.dictionaries')) {
+              return [{ status: 'NOT_LOADED', bytes_allocated: 0, element_count: 0, last_exception: '' }];
+            }
+            return [];
+          },
+        };
+      },
+      async close() {},
+    };
+    const chStore = new ClickHouseAnalyticsStore({
+      url: 'http://127.0.0.1:8123',
+      client: mockClient as never,
+      diagnosticsCacheTtlMs: 0,
+    });
+    const diag = await chStore.getEngineDiagnostics();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(diag.clickhouse?.identity_dict_status).toBe('NOT_LOADED');
+    expect(diag.clickhouse?.identity_dict_last_exception).toBeUndefined();
+    expect(executedQueries.some((q) => q.includes("dictHas('identity_dict'"))).toBe(true);
+    await chStore.close();
+  });
+
+  it('deduplicates cluster-wide alerts across replicas via distributed lock while preserving replica-local alerts', async () => {
+    expect(isClusterWideAlertFingerprint('REDIS_QUEUE_LAG_HIGH:global')).toBe(true);
+    expect(isClusterWideAlertFingerprint('CLICKHOUSE_DICT_ERROR:identity_dict')).toBe(true);
+    expect(isClusterWideAlertFingerprint('DEPENDENCY_UNHEALTHY:clickhouse')).toBe(true);
+    expect(isClusterWideAlertFingerprint('EVENT_LOOP_LAG_HIGH:console-api')).toBe(false);
+
+    const claimedKeys = new Set<string>();
+    const sharedLock = {
+      async claimAlertCooldown(key: string) {
+        if (claimedKeys.has(key)) return false;
+        claimedKeys.add(key);
+        return true;
+      },
+    };
+
+    const webhookCalls: Array<Record<string, unknown>> = [];
+    const makeDispatcher = () =>
+      new AlertDispatcher({
+        logger: new StructuredLogger({ service: 'replica-alerts', level: 'silent' }),
+        feishuWebhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/cluster-test',
+        cooldownMs: 300_000,
+        minConsecutiveByCode: {},
+        distributedLock: sharedLock,
+        fetcher: async (_input, init) => {
+          webhookCalls.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+          return new Response(JSON.stringify({ code: 0 }), { status: 200 });
+        },
+      });
+
+    const replicaA = makeDispatcher();
+    const replicaB = makeDispatcher();
+    const sharedGlobalAlert = {
+      code: 'REDIS_QUEUE_LAG_HIGH',
+      fingerprint: 'REDIS_QUEUE_LAG_HIGH:global',
+      severity: 'warning' as const,
+      service: 'ingest-worker',
+      title: 'Redis 采集队列出现积压',
+      message: 'lag=12000',
+      metric_value: 12000,
+      threshold: 10000,
+      hint: 'scale worker',
+      detected_at: new Date().toISOString(),
+    };
+    const localAlert = {
+      code: 'MEMORY_PRESSURE_HIGH',
+      fingerprint: 'MEMORY_PRESSURE_HIGH:console-api',
+      severity: 'warning' as const,
+      service: 'console-api',
+      title: '进程内存占用偏高',
+      message: 'RSS 450MB',
+      metric_value: 450,
+      threshold: 420,
+      hint: 'check memory',
+      detected_at: new Date().toISOString(),
+    };
+
+    // Both replicas observe the same cluster-wide alert -> only replicaA dispatches
+    const rA = await replicaA.notify([sharedGlobalAlert]);
+    const rB = await replicaB.notify([sharedGlobalAlert]);
+    expect(rA.sent).toBe(1);
+    expect(rB.sent).toBe(0);
+    expect(webhookCalls).toHaveLength(1);
+
+    // Both replicas resolve -> only one sends ALERT_RESOLVED
+    const resA = await replicaA.notify([]);
+    const resB = await replicaB.notify([]);
+    expect(resA.resolved + resB.resolved).toBe(1);
+    expect(webhookCalls).toHaveLength(2);
+
+    // Replica-local alerts are NOT suppressed by the distributed lock
+    const locA = await replicaA.notify([localAlert]);
+    const locB = await replicaB.notify([localAlert]);
+    expect(locA.sent).toBe(1);
+    expect(locB.sent).toBe(1);
+    expect(webhookCalls).toHaveLength(4);
+  });
+
+  it('retries transient S3 502/503 responses on putChunk and getChunk without retrying 403/404', async () => {
+    let putAttempts = 0;
+    let getAttempts = 0;
+    let forbiddenAttempts = 0;
+
+    const blob = new S3ReplayBlobStore({
+      endpoint: 'https://t3.storageapi.dev',
+      bucket: 'prooftrace-replays',
+      region: 'auto',
+      accessKeyId: 'test_ak',
+      secretAccessKey: 'test_sk',
+      maxRetries: 2,
+      retryBaseDelayMs: 5,
+      fetcher: async (input) => {
+        const req = input as Request;
+        if (req.method === 'PUT' && req.url.includes('retry-put')) {
+          putAttempts++;
+          if (putAttempts < 3) return new Response('Bad Gateway', { status: 502 });
+          return new Response('', { status: 200 });
+        }
+        if (req.method === 'GET' && req.url.includes('retry-get')) {
+          getAttempts++;
+          if (getAttempts === 1) return new Response('Service Unavailable', { status: 503 });
+          return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+        }
+        if (req.method === 'PUT' && req.url.includes('forbidden')) {
+          forbiddenAttempts++;
+          return new Response('AccessDenied', { status: 403 });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    });
+
+    await blob.putChunk('replays/retry-put.json.gz', new Uint8Array([9, 8, 7]));
+    expect(putAttempts).toBe(3);
+
+    const bytes = await blob.getChunk('replays/retry-get.json.gz');
+    expect(getAttempts).toBe(2);
+    expect(Array.from(bytes ?? [])).toEqual([1, 2, 3]);
+
+    expect(await blob.getChunk('replays/missing.json.gz')).toBeNull();
+    await expect(
+      blob.putChunk('replays/forbidden.json.gz', new Uint8Array([1]))
+    ).rejects.toThrow('S3 putChunk failed (403)');
+    expect(forbiddenAttempts).toBe(1);
   });
 });
