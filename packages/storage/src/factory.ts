@@ -123,10 +123,15 @@ export async function createStorageFromEnv(
     });
 
     if (env.DATABASE_URL) {
+      const parsedPgSlowQuery = Number(env.SLOW_QUERY_MS);
       controlPlane = new PostgresControlPlaneStore(env.DATABASE_URL, {
         seedDemoProject: env.SEED_DEMO_PROJECT !== '0',
         maxConnections: Number(env.PG_POOL_MAX ?? (deployMode === 'serverless' ? 3 : 20)),
         statementTimeoutMs: Number(env.PG_STATEMENT_TIMEOUT_MS ?? 10_000),
+        slowQueryMs:
+          env.SLOW_QUERY_MS && env.SLOW_QUERY_MS.trim() !== '' && Number.isFinite(parsedPgSlowQuery)
+            ? parsedPgSlowQuery
+            : 500,
         metrics,
         logger: logger.child('postgres'),
       });
@@ -177,17 +182,27 @@ export async function createStorageFromEnv(
   let queue: IngestQueueAdapter;
   let redisQueue: RedisStreamQueueAdapter | undefined;
 
-  if (queueDriver === 'redis') {
-    if (!env.REDIS_URL) throw new Error('REDIS_URL is required when QUEUE_DRIVER=redis');
+  if (env.REDIS_URL) {
+    const parsedMaxDlqBytes = Number(env.REDIS_MAX_DLQ_PAYLOAD_BYTES);
     redisQueue = new RedisStreamQueueAdapter({
       redisUrl: env.REDIS_URL,
       streamKey: env.REDIS_STREAM_KEY ?? 'prooftrace:ingest:events',
       dlqStreamKey: env.REDIS_DLQ_STREAM_KEY,
       consumerGroup: env.REDIS_CONSUMER_GROUP ?? 'prooftrace-workers',
       maxStreamLen: Number(env.REDIS_MAX_STREAM_LEN ?? 1_000_000),
+      maxDlqPayloadBytes:
+        env.REDIS_MAX_DLQ_PAYLOAD_BYTES &&
+        env.REDIS_MAX_DLQ_PAYLOAD_BYTES.trim() !== '' &&
+        Number.isFinite(parsedMaxDlqBytes)
+          ? parsedMaxDlqBytes
+          : undefined,
       metrics,
       logger: logger.child('redis'),
     });
+  }
+
+  if (queueDriver === 'redis') {
+    if (!redisQueue) throw new Error('REDIS_URL is required when QUEUE_DRIVER=redis');
     queue = redisQueue;
   } else {
     queue = new DirectAsyncQueueAdapter(
@@ -236,7 +251,9 @@ export async function createStorageFromEnv(
     if (isSeparateControlPlane && controlPlane.ping) {
       probes.push(controlPlane.ping().then((h) => ['control_plane', h]));
     }
-    if (queue.mode === 'redis_stream' && queue.ping) {
+    if (redisQueue) {
+      probes.push(redisQueue.ping().then((h) => ['redis', h]));
+    } else if (queue.mode === 'redis_stream' && queue.ping) {
       probes.push(queue.ping().then((h) => ['redis', h]));
     }
     if (blobs.ping) {
@@ -266,6 +283,9 @@ export async function createStorageFromEnv(
     async close() {
       metrics.close();
       await queue.close();
+      if (redisQueue && redisQueue !== queue) {
+        await redisQueue.close();
+      }
       await analytics.close();
       if (isSeparateControlPlane) {
         await controlPlane.close();

@@ -465,6 +465,27 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         }
       }
 
+      // Pre-parse IP rate limit guards gunzip / JSON.parse / Zod CPU from unauthenticated floods
+      if (!options.disableRateLimit) {
+        const rawIp =
+          c.req.header('cf-connecting-ip') ||
+          c.req.header('x-forwarded-for') ||
+          c.req.header('x-real-ip') ||
+          '127.0.0.1';
+        const maskedIp = maskIpAddress(rawIp);
+        const ipAllowed = await limiter.consume(`ip:${maskedIp}`, 1, 50, 150);
+        if (!ipAllowed) {
+          statusCode = 429;
+          metrics.recordRateLimited(preAuthedProject?.id ?? 'unknown', 'ip', 1);
+          logger.warn('Rate limited ingest request by IP before body parse', {
+            project_id: preAuthedProject?.id ?? 'unknown',
+            dimension: 'ip',
+          });
+          c.header('Retry-After', '2');
+          return c.json({ error: 'Rate limit exceeded', dimension: 'ip' }, 429);
+        }
+      }
+
       const rawBuf = await readRequestBodyWithLimit(c.req.raw, MAX_EVENT_BATCH_BYTES);
       if (!rawBuf || rawBuf.byteLength === 0) {
         statusCode = 413;
@@ -534,16 +555,9 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         return c.json({ error: 'Origin not allowed for project' }, 403);
       }
 
-      // Multi-dimensional Rate Limiting (Project QPS + Masked IP + Session burst)
+      // Per-project & per-session Rate Limiting (IP dimension already enforced pre-parse)
       if (!options.disableRateLimit) {
-        const rawIp =
-          c.req.header('cf-connecting-ip') ||
-          c.req.header('x-forwarded-for') ||
-          c.req.header('x-real-ip') ||
-          '127.0.0.1';
-        const maskedIp = maskIpAddress(rawIp);
-
-        const [projectAllowed, sessionAllowed, ipAllowed] = await Promise.all([
+        const [projectAllowed, sessionAllowed] = await Promise.all([
           limiter.consume(
             `proj:${project.id}`,
             envelope.events.length,
@@ -556,12 +570,11 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
             25,
             100
           ),
-          limiter.consume(`ip:${maskedIp}`, 1, 50, 150),
         ]);
 
-        if (!projectAllowed || !sessionAllowed || !ipAllowed) {
+        if (!projectAllowed || !sessionAllowed) {
           statusCode = 429;
-          const dim = !projectAllowed ? 'project' : !sessionAllowed ? 'session' : 'ip';
+          const dim = !projectAllowed ? 'project' : 'session';
           metrics.recordRateLimited(project.id, dim, envelope.events.length);
           logger.warn('Rate limited ingest event batch', {
             project_id: project.id,

@@ -55,19 +55,41 @@ async function main() {
   const monitorEnabled =
     process.env.ALERT_MONITOR_ENABLED === '1' || storage.alerts.isWebhookConfigured();
   if (monitorEnabled) {
-    const intervalMs = Math.max(15_000, Number(process.env.ALERT_CHECK_INTERVAL_MS ?? 60_000));
+    const parsedAlertInterval = Number(process.env.ALERT_CHECK_INTERVAL_MS ?? 60_000);
+    const intervalMs = Number.isFinite(parsedAlertInterval)
+      ? Math.max(15_000, parsedAlertInterval)
+      : 60_000;
     alertTimer = setInterval(() => {
       void (async () => {
         try {
+          const queueHealthPromise = storage.redisQueue
+            ? storage.redisQueue.getQueueHealth().catch(() => null)
+            : storage.queue.getQueueHealth
+              ? storage.queue.getQueueHealth().catch(() => null)
+              : Promise.resolve(null);
           const [depHealth, queueHealth, engineDiag] = await Promise.all([
             storage.checkHealth(),
-            storage.queue.getQueueHealth
-              ? storage.queue.getQueueHealth().catch(() => null)
-              : Promise.resolve(null),
+            queueHealthPromise,
             storage.analytics.getEngineDiagnostics
               ? storage.analytics.getEngineDiagnostics().catch(() => null)
               : Promise.resolve(null),
           ]);
+          const sigMap = new Map<string, ProjectMetricsSignal>();
+          for (const s of getGatewayAlertSignals?.() ?? []) {
+            sigMap.set(s.project_id, { ...s });
+          }
+          const truncWindow = storage.metrics.windowedCounter('analytics_truncated', 15 * 60_000, 60_000);
+          for (const [pid, count] of truncWindow.entries()) {
+            if (!pid || count <= 0) continue;
+            const prev = sigMap.get(pid) ?? {
+              project_id: pid,
+              rate_limited_total: 0,
+              overflow_total: 0,
+            };
+            prev.truncated_queries_total = (prev.truncated_queries_total ?? 0) + count;
+            prev.truncated_window_minutes = 15;
+            sigMap.set(pid, prev);
+          }
           const alerts = evaluateOperationalAlerts({
             service: unifiedMode ? 'prooftrace-unified' : 'console-api',
             runtime: storage.metrics.getNodeRuntimeSnapshot(),
@@ -75,7 +97,7 @@ async function main() {
             pgPool: storage.controlPlane.getPoolStats ? storage.controlPlane.getPoolStats() : null,
             queue: queueHealth,
             engine: engineDiag,
-            projectSignals: getGatewayAlertSignals?.() ?? [],
+            projectSignals: Array.from(sigMap.values()),
           });
           await storage.alerts.notify(alerts);
         } catch (err) {

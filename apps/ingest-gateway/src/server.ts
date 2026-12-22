@@ -1,5 +1,5 @@
 import { serve } from '@hono/node-server';
-import { createStorageFromEnv } from '@prooftrace/storage';
+import { createStorageFromEnv, evaluateOperationalAlerts } from '@prooftrace/storage';
 import { createIngestGatewayApp } from './app.js';
 
 async function main() {
@@ -11,12 +11,48 @@ async function main() {
   const logger = storage.logger.child('ingest-gateway');
   const gateway = createIngestGatewayApp({ storage });
 
+  // Optional proactive background alert monitor for standalone ingest-gateway deployments
+  let alertTimer: ReturnType<typeof setInterval> | null = null;
+  const monitorEnabled =
+    process.env.ALERT_MONITOR_ENABLED === '1' || storage.alerts.isWebhookConfigured();
+  if (monitorEnabled) {
+    const parsedInterval = Number(process.env.ALERT_CHECK_INTERVAL_MS ?? 60_000);
+    const intervalMs = Number.isFinite(parsedInterval) ? Math.max(15_000, parsedInterval) : 60_000;
+    alertTimer = setInterval(() => {
+      void (async () => {
+        try {
+          const [depHealth, queueHealth] = await Promise.all([
+            storage.checkHealth(),
+            storage.redisQueue
+              ? storage.redisQueue.getQueueHealth().catch(() => null)
+              : storage.queue.getQueueHealth
+                ? storage.queue.getQueueHealth().catch(() => null)
+                : Promise.resolve(null),
+          ]);
+          const alerts = evaluateOperationalAlerts({
+            service: 'ingest-gateway',
+            runtime: storage.metrics.getNodeRuntimeSnapshot(),
+            dependencies: depHealth.dependencies,
+            pgPool: storage.controlPlane.getPoolStats ? storage.controlPlane.getPoolStats() : null,
+            queue: queueHealth,
+            projectSignals: gateway.getProjectAlertSignals(),
+          });
+          await storage.alerts.notify(alerts);
+        } catch (err) {
+          logger.warn('Standalone gateway alert evaluation cycle failed', { err });
+        }
+      })();
+    }, intervalMs);
+    alertTimer.unref();
+  }
+
   const hostname = process.env.HOST ?? '::';
   const server = serve({ fetch: gateway.app.fetch, port, hostname }, (info) => {
     logger.info('ingest-gateway started', {
       hostname,
       port: info.port,
       queue_mode: storage.queue.mode,
+      alert_monitor: monitorEnabled,
     });
   });
 
@@ -29,6 +65,10 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     gateway.setDraining(true);
+    if (alertTimer) {
+      clearInterval(alertTimer);
+      alertTimer = null;
+    }
     logger.info('ingest-gateway shutting down gracefully', {
       signal,
       drain_delay_ms: drainDelayMs,

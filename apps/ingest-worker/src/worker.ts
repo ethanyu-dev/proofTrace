@@ -16,6 +16,7 @@ import {
   type AnalyticsStore,
   type ControlPlaneStore,
   type CounterMetric,
+  type DependencyHealth,
   type GaugeMetric,
   type HistogramMetric,
   type QueueHealthStats,
@@ -26,6 +27,7 @@ export interface IngestWorkerOptions {
   redisQueue: RedisStreamQueueAdapter;
   analytics: AnalyticsStore;
   controlPlane: ControlPlaneStore;
+  checkHealth?: () => Promise<{ ok: boolean; dependencies: Record<string, DependencyHealth> }>;
   metrics?: MetricsRegistry;
   logger?: StructuredLogger;
   alerts?: AlertDispatcher;
@@ -111,6 +113,9 @@ export class RedisIngestWorker {
   public reclaimedMessagesTotal = 0;
   public dlqMessagesTotal = 0;
   public consecutiveErrors = 0;
+  private consecutiveFlushErrors = 0;
+  private consecutiveReadErrors = 0;
+  private unsubTickAgeMetric?: () => void;
 
   // Prometheus metric handles
   private readonly cEventsProcessed: CounterMetric;
@@ -124,6 +129,7 @@ export class RedisIngestWorker {
   private readonly hE2eLag: HistogramMetric;
   private readonly gConsecutiveErrors: GaugeMetric;
   private readonly gLastFlushTs: GaugeMetric;
+  private readonly gLastTickAgeSec: GaugeMetric;
   private readonly gBufferedEvents: GaugeMetric;
   private readonly gStreamLength: GaugeMetric;
   private readonly gConsumerLag: GaugeMetric;
@@ -196,6 +202,10 @@ export class RedisIngestWorker {
       'prooftrace_worker_last_flush_timestamp_seconds',
       'Unix timestamp (seconds) of the last successful worker flush'
     );
+    this.gLastTickAgeSec = this.metrics.gauge(
+      'prooftrace_worker_last_tick_age_seconds',
+      'Seconds elapsed since the last worker consumer poll tick'
+    );
     this.gBufferedEvents = this.metrics.gauge(
       'prooftrace_worker_buffered_events',
       'Current number of events accumulated in worker memory awaiting flush'
@@ -227,6 +237,15 @@ export class RedisIngestWorker {
     this.cDlq.inc(undefined, 0);
     this.gConsecutiveErrors.set(0);
     this.gBufferedEvents.set(0);
+    this.gLastTickAgeSec.set(0);
+    this.unsubTickAgeMetric = this.metrics.onBeforeScrape(() => {
+      this.gLastTickAgeSec.set(Number(((Date.now() - this.lastTickTs) / 1000).toFixed(3)));
+    });
+  }
+
+  private syncConsecutiveErrors(): void {
+    this.consecutiveErrors = this.consecutiveFlushErrors + this.consecutiveReadErrors;
+    this.gConsecutiveErrors.set(this.consecutiveErrors);
   }
 
   async init(): Promise<void> {
@@ -391,10 +410,22 @@ export class RedisIngestWorker {
       this.gConsumers.set(q.consumers ?? 0, labels);
 
       if (this.alerts) {
+        const depHealth = this.opts.checkHealth
+          ? await this.opts.checkHealth().catch((err) => ({
+              ok: false,
+              dependencies: {
+                health_probe: {
+                  ok: false,
+                  latency_ms: 0,
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              },
+            }))
+          : { ok: true, dependencies: {} };
         const evalAlerts = evaluateOperationalAlerts({
           service: 'ingest-worker',
           runtime: this.metrics.getNodeRuntimeSnapshot(),
-          dependencies: {},
+          dependencies: depHealth.dependencies,
           queue: q,
           workerConsecutiveErrors: this.consecutiveErrors,
           workerLastTickAgeMs: Date.now() - this.lastTickTs,
@@ -419,11 +450,23 @@ export class RedisIngestWorker {
       this.logger.warn('PEL reclaim cycle failed', { err });
     });
 
-    const messages = await this.opts.redisQueue.readBatch(
-      this.consumerName,
-      this.readCount,
-      this.blockMs
-    );
+    let messages;
+    try {
+      messages = await this.opts.redisQueue.readBatch(
+        this.consumerName,
+        this.readCount,
+        this.blockMs
+      );
+      if (this.consecutiveReadErrors > 0) {
+        this.consecutiveReadErrors = 0;
+        this.syncConsecutiveErrors();
+      }
+    } catch (err) {
+      this.consecutiveReadErrors += 1;
+      this.syncConsecutiveErrors();
+      this.cFlushErrors.inc({ stage: 'redis_read' });
+      throw err;
+    }
 
     for (const msg of messages) {
       this.enqueueMessageToBuffer(msg);
@@ -469,11 +512,11 @@ export class RedisIngestWorker {
 
       this.processedEventsTotal += persistedEvents.length;
       this.flushedBatchesTotal += 1;
-      this.consecutiveErrors = 0;
+      this.consecutiveFlushErrors = 0;
+      this.syncConsecutiveErrors();
 
       this.cEventsProcessed.inc(undefined, persistedEvents.length);
       this.cBatchesFlushed.inc({ reason });
-      this.gConsecutiveErrors.set(0);
       this.gLastFlushTs.set(Math.floor(Date.now() / 1000));
 
       const nowMs = Date.now();
@@ -637,14 +680,14 @@ export class RedisIngestWorker {
         if (isolatedFailures === 0) {
           return persistedEvents.length;
         }
-        this.consecutiveErrors += 1;
-        this.gConsecutiveErrors.set(this.consecutiveErrors);
+        this.consecutiveFlushErrors += 1;
+        this.syncConsecutiveErrors();
         this.cFlushErrors.inc({ stage: activeStage });
         throw lastIsolatedErr;
       }
 
-      this.consecutiveErrors += 1;
-      this.gConsecutiveErrors.set(this.consecutiveErrors);
+      this.consecutiveFlushErrors += 1;
+      this.syncConsecutiveErrors();
       this.cFlushErrors.inc({ stage: activeStage });
       this.logger.error('Worker batch flush failed (messages remain in Redis PEL for XAUTOCLAIM retry)', {
         consumer: this.consumerName,
@@ -704,5 +747,7 @@ export class RedisIngestWorker {
   stop(): void {
     this.draining = true;
     this.running = false;
+    this.unsubTickAgeMetric?.();
+    this.unsubTickAgeMetric = undefined;
   }
 }

@@ -394,4 +394,37 @@ describe('@prooftrace/ingest-gateway', () => {
       storage.queue.enqueue = origEnqueue;
     }
   });
+
+  it('enforces IP rate limit on /v1/e before body parsing and attaches window_minutes to project alert signals', async () => {
+    const gw = createIngestGatewayApp({
+      storage: {
+        ...storage,
+        redisQueue: {
+          async consumeRateLimit(key: string) {
+            return !key.startsWith('ip:');
+          },
+        } as never,
+      },
+      disableRateLimit: false,
+    });
+
+    // Even malformed JSON + no auth header must be rejected with 429 (ip) before parsing body
+    const res = await gw.app.request('/v1/e', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '203.0.113.42',
+      },
+      body: '{not-valid-json',
+    });
+    expect(res.status).toBe(429);
+    expect(await res.json()).toEqual({ error: 'Rate limit exceeded', dimension: 'ip' });
+
+    // Record a project signal and verify rolling window metadata is attached
+    gw.metrics.recordRateLimited('proj_demo', 'project', 1);
+    const sig = gw.getProjectAlertSignals().find((s) => s.project_id === 'proj_demo');
+    expect(sig).toBeDefined();
+    expect(sig?.window_minutes).toBe(5);
+    expect(sig?.rate_limited_total).toBeGreaterThanOrEqual(1);
+  });
 });

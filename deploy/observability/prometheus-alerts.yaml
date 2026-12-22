@@ -14,6 +14,16 @@ groups:
           summary: "ProofTrace /v1/e P99 ingest latency > 500ms"
           description: "Ingest gateway /v1/e P99 latency is {{ $value | humanizeDuration }}. Check gunzip/auth/enqueue stage durations."
 
+      - alert: ProofTraceReplayIngestHighP99Latency
+        expr: |
+          histogram_quantile(0.99, sum by (le, route) (rate(prooftrace_ingest_request_duration_seconds_bucket{route="/v1/r"}[5m]))) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ProofTrace /v1/r replay P99 ingest latency > 2s"
+          description: "Ingest gateway /v1/r P99 latency is {{ $value | humanizeDuration }}. Check S3 PUT and ClickHouse replay meta stage durations."
+
       - alert: ProofTraceIngestAsyncPersistenceErrors
         expr: |
           sum by (route) (increase(prooftrace_ingest_async_errors_total[5m])) > 0
@@ -36,7 +46,7 @@ groups:
 
       - alert: ProofTraceProjectSchemaCardinalityHigh
         expr: |
-          prooftrace_ingest_project_schema_names_count > 1600
+          max by (project_id) (prooftrace_ingest_project_schema_names_count) > 1600
         for: 5m
         labels:
           severity: warning
@@ -56,7 +66,7 @@ groups:
 
       - alert: ProofTraceAuthRejectionSpike
         expr: |
-          rate(prooftrace_ingest_auth_rejected_total[5m]) > 5
+          sum(rate(prooftrace_ingest_auth_rejected_total[5m])) > 5
         for: 5m
         labels:
           severity: warning
@@ -69,7 +79,7 @@ groups:
     rules:
       - alert: ProofTraceRedisQueueLagHigh
         expr: |
-          prooftrace_queue_consumer_lag > 10000
+          max by (stream, group) (prooftrace_queue_consumer_lag) > 10000
         for: 3m
         labels:
           severity: warning
@@ -79,7 +89,7 @@ groups:
 
       - alert: ProofTraceRedisQueueLagCritical
         expr: |
-          prooftrace_queue_consumer_lag > 50000
+          max by (stream, group) (prooftrace_queue_consumer_lag) > 50000
         for: 2m
         labels:
           severity: critical
@@ -89,7 +99,7 @@ groups:
 
       - alert: ProofTraceRedisPelStuck
         expr: |
-          prooftrace_queue_pending_count > 500
+          max by (stream, group) (prooftrace_queue_pending_count) > 500
         for: 5m
         labels:
           severity: warning
@@ -99,7 +109,7 @@ groups:
 
       - alert: ProofTraceDeadLetterQueueNonEmpty
         expr: |
-          increase(prooftrace_worker_dlq_messages_total[15m]) > 0 or prooftrace_queue_dlq_length > 0
+          sum(increase(prooftrace_worker_dlq_messages_total[15m])) > 0 or max by (stream, group) (prooftrace_queue_dlq_length) > 0
         for: 1m
         labels:
           severity: warning
@@ -115,7 +125,17 @@ groups:
           severity: critical
         annotations:
           summary: "Ingest worker failing consecutively ({{ $value }} errors)"
-          description: "Inspect ClickHouse/PostgreSQL health and prooftrace_worker_flush_errors_total by stage."
+          description: "Inspect ClickHouse/PostgreSQL/Redis health and prooftrace_worker_flush_errors_total by stage."
+
+      - alert: ProofTraceWorkerLoopStalled
+        expr: |
+          prooftrace_worker_last_tick_age_seconds > 30
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Ingest worker consumer loop stalled (> 30s since last tick)"
+          description: "Worker {{ $labels.instance }} has not completed a poll tick for {{ $value | humanizeDuration }}."
 
       - alert: ProofTraceEndToEndIngestLagHigh
         expr: |
@@ -130,6 +150,16 @@ groups:
   - name: prooftrace.console.storage.runtime
     interval: 30s
     rules:
+      - alert: ProofTraceServiceTargetDown
+        expr: |
+          up{job=~"prooftrace.*"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ProofTrace scrape target down: {{ $labels.job }} ({{ $labels.instance }})"
+          description: "Prometheus cannot scrape {{ $labels.instance }} for job {{ $labels.job }}."
+
       - alert: ProofTraceConsoleApi5xxRate
         expr: |
           sum(rate(prooftrace_http_requests_total{service="console-api",status=~"5.."}[5m]))
@@ -150,6 +180,68 @@ groups:
         annotations:
           summary: "Console API P95 latency > 2.5s on {{ $labels.route }}"
           description: "Route {{ $labels.route }} P95 latency is {{ $value | humanizeDuration }}."
+
+      - alert: ProofTraceStorageErrorRateHigh
+        expr: |
+          sum by (store, operation) (rate(prooftrace_storage_query_duration_seconds_count{status="error"}[5m]))
+            / clamp_min(sum by (store, operation) (rate(prooftrace_storage_query_duration_seconds_count[5m])), 0.001) > 0.05
+            and sum by (store, operation) (increase(prooftrace_storage_query_duration_seconds_count{status="error"}[5m])) >= 3
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Storage backend {{ $labels.store }} error rate > 5% on {{ $labels.operation }}"
+          description: "{{ $labels.store }} operation {{ $labels.operation }} is failing at {{ $value | humanizePercentage }}."
+
+      - alert: ProofTraceStorageHighP95Latency
+        expr: |
+          histogram_quantile(0.95, sum by (le, store, operation) (rate(prooftrace_storage_query_duration_seconds_bucket[5m]))) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Storage backend {{ $labels.store }} P95 latency > 2s on {{ $labels.operation }}"
+          description: "{{ $labels.store }} operation {{ $labels.operation }} P95 latency is {{ $value | humanizeDuration }}."
+
+      - alert: ProofTraceClickHousePartsHigh
+        expr: |
+          max(prooftrace_clickhouse_max_parts_per_partition) >= 180
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ClickHouse max active parts per partition >= 180"
+          description: "Active parts per partition reached {{ $value }} (ClickHouse rejects inserts at 300). Verify async_insert and batch sizing."
+
+      - alert: ProofTraceClickHousePartsCritical
+        expr: |
+          max(prooftrace_clickhouse_max_parts_per_partition) >= 240
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "CRITICAL: ClickHouse max active parts per partition >= 240"
+          description: "Active parts per partition is {{ $value }}, approaching Too many parts (300) write refusal."
+
+      - alert: ProofTraceClickHouseMutationsFailed
+        expr: |
+          max(prooftrace_clickhouse_failed_mutations) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ClickHouse has {{ $value }} failed mutations"
+          description: "Inspect system.mutations.latest_fail_reason immediately."
+
+      - alert: ProofTraceClickHouseIdentityDictUnhealthy
+        expr: |
+          min(prooftrace_clickhouse_identity_dict_healthy) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ClickHouse identity_dict is not LOADED"
+          description: "Anonymous-to-identified user stitching is degraded. Check system.dictionaries.last_exception."
 
       - alert: ProofTraceAnalyticsQueryTruncated
         expr: |
@@ -179,10 +271,21 @@ groups:
           severity: warning
         annotations:
           summary: "Node.js Event Loop P99 lag > 150ms"
-          description: "Event loop delay P99 is {{ $value | humanizeDuration }}. Check CPU saturation or large payload decoding."
+          description: "Sliding-window Event Loop delay P99 is {{ $value | humanizeDuration }}. Check CPU saturation or large payload decoding."
+
+      - alert: ProofTraceV8HeapNearLimit
+        expr: |
+          prooftrace_nodejs_heap_used_bytes / clamp_min(prooftrace_nodejs_heap_size_limit_bytes, 1) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node.js V8 heap usage > 85% of heap limit"
+          description: "V8 heap utilization is {{ $value | humanizePercentage }} on {{ $labels.instance }}."
 
       - alert: ProofTraceMemoryNearLimit
         expr: |
+          # Tune 440Mi threshold if container memory limit differs from default 512Mi
           prooftrace_process_resident_memory_bytes > 440 * 1024 * 1024
         for: 5m
         labels:

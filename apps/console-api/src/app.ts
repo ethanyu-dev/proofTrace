@@ -466,9 +466,15 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     engine: Awaited<ReturnType<NonNullable<typeof storage.analytics.getEngineDiagnostics>>> | null;
     timestamp: string;
   }> {
+    const queueHealthPromise = storage.redisQueue
+      ? storage.redisQueue.getQueueHealth().catch(() => null)
+      : storage.queue.getQueueHealth
+        ? storage.queue.getQueueHealth().catch(() => null)
+        : Promise.resolve(null);
+
     const [depHealth, queueHealth, engineDiag] = await Promise.all([
       storage.checkHealth(),
-      storage.queue.getQueueHealth ? storage.queue.getQueueHealth().catch(() => null) : Promise.resolve(null),
+      queueHealthPromise,
       storage.analytics.getEngineDiagnostics
         ? storage.analytics.getEngineDiagnostics().catch(() => null)
         : Promise.resolve(null),
@@ -476,24 +482,21 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const pgPool = storage.controlPlane.getPoolStats ? storage.controlPlane.getPoolStats() : null;
     const runtime = storage.metrics.getNodeRuntimeSnapshot();
 
-    // Merge gateway signals with analytics truncation counters from shared registry
+    // Merge gateway sliding-window signals with sliding-window analytics truncation counts
     const sigMap = new Map<string, ProjectMetricsSignal>();
     for (const s of getGatewayAlertSignals?.() ?? []) {
       sigMap.set(s.project_id, { ...s });
     }
-    const truncMetric = storage.metrics.counter(
-      'prooftrace_analytics_truncated_total',
-      'Total analytics queries truncated by max row safety limit'
-    );
-    for (const entry of truncMetric.values()) {
-      const pid = entry.labels.project_id;
-      if (!pid || entry.value <= 0) continue;
+    const truncWindow = storage.metrics.windowedCounter('analytics_truncated', 15 * 60_000, 60_000);
+    for (const [pid, count] of truncWindow.entries()) {
+      if (!pid || count <= 0) continue;
       const prev = sigMap.get(pid) ?? {
         project_id: pid,
         rate_limited_total: 0,
         overflow_total: 0,
       };
-      prev.truncated_queries_total = (prev.truncated_queries_total ?? 0) + entry.value;
+      prev.truncated_queries_total = (prev.truncated_queries_total ?? 0) + count;
+      prev.truncated_window_minutes = 15;
       sigMap.set(pid, prev);
     }
 
