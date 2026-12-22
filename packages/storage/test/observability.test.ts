@@ -489,6 +489,7 @@ describe('@prooftrace/storage observability & resilience', () => {
       feishuWebhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-hook',
       feishuWebhookSecret: 'secret_sign_key',
       cooldownMs: 60_000,
+      minConsecutiveByCode: {},
       fetcher: async (input, init) => {
         webhookCalls.push({
           url: String(input),
@@ -573,6 +574,7 @@ describe('@prooftrace/storage observability & resilience', () => {
       feishuWebhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/bad-sign',
       feishuWebhookSecret: 'wrong_secret',
       cooldownMs: 60_000,
+      minConsecutiveByCode: {},
       fetcher: async () =>
         new Response(JSON.stringify({ code: 19021, msg: 'sign match fail' }), { status: 200 }),
     });
@@ -983,6 +985,268 @@ describe('@prooftrace/storage observability & resilience', () => {
     expect(prom).toContain('prooftrace_worker_flush_errors_total{stage="redis_read"} 1');
     expect(prom).toContain('prooftrace_worker_last_tick_age_seconds');
     await worker.stop();
+    await store.close();
+  });
+
+  it('subtracts ELD resolution baseline and avoids post-reset small-sample P99 spikes', async () => {
+    // 1. Verify resolution baseline is subtracted (50ms resolution -> raw ELD >= 50ms, net delay << 40ms)
+    const resolutionReg = new MetricsRegistry();
+    resolutionReg.enableNodeRuntimeMetrics({
+      eventLoopWindowMs: 30_000,
+      eventLoopResolutionMs: 50,
+      minEventLoopSamples: 100,
+      minEventLoopWindowAgeMs: 2_000,
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 170));
+      resolutionReg.rotateEventLoopWindow();
+      expect(resolutionReg.getNodeRuntimeSnapshot().eventLoopLagP99Ms).toBeLessThan(40);
+    } finally {
+      resolutionReg.close();
+    }
+
+    // 2. Verify small-sample post-reset spikes do not collapse P99 into max
+    const reg = new MetricsRegistry();
+    reg.enableNodeRuntimeMetrics({
+      eventLoopWindowMs: 30_000,
+      eventLoopResolutionMs: 20,
+      minEventLoopSamples: 100,
+      minEventLoopWindowAgeMs: 2_000,
+    });
+
+    try {
+      // Right after enable (before min samples / min age), P99 stays 0 instead of cold-start noise
+      expect(reg.getNodeRuntimeSnapshot().eventLoopLagP99Ms).toBe(0);
+
+      // Let monitor accumulate clean idle samples, then rotate into lastElP99Ms
+      await new Promise((r) => setTimeout(r, 120));
+      reg.rotateEventLoopWindow();
+      const baseline = reg.getNodeRuntimeSnapshot();
+
+      // Yield one tick after reset() so ELD arms its next timer, then inject a single 90ms stall
+      // while the fresh window still has count << 100 and age << 2s:
+      // P99 must reuse the completed window instead of collapsing to max, while max captures the spike.
+      await new Promise((r) => setTimeout(r, 25));
+      const stallEnd = performance.now() + 90;
+      while (performance.now() < stallEnd) {
+        // busy wait
+      }
+      await new Promise((r) => setTimeout(r, 30));
+
+      const afterSingleSpike = reg.getNodeRuntimeSnapshot();
+      expect(afterSingleSpike.eventLoopLagP99Ms).toBe(baseline.eventLoopLagP99Ms);
+      expect(afterSingleSpike.eventLoopLagMaxMs).toBeGreaterThanOrEqual(50);
+    } finally {
+      reg.close();
+    }
+
+    // 3. Verify a genuinely stalled loop still surfaces live P99 once minEventLoopWindowAgeMs elapses,
+    // even when slow ticks keep sample count below minEventLoopSamples.
+    const stalledReg = new MetricsRegistry();
+    stalledReg.enableNodeRuntimeMetrics({
+      eventLoopWindowMs: 30_000,
+      eventLoopResolutionMs: 20,
+      minEventLoopSamples: 500,
+      minEventLoopWindowAgeMs: 80,
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 25));
+      const stallEnd = performance.now() + 90;
+      while (performance.now() < stallEnd) {
+        // busy wait past minEventLoopWindowAgeMs
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      const snap = stalledReg.getNodeRuntimeSnapshot();
+      expect(snap.eventLoopLagP99Ms).toBeGreaterThanOrEqual(50);
+    } finally {
+      stalledReg.close();
+    }
+  });
+
+  it('applies event-loop warmup, default 150ms threshold, consecutive confirmation, and flap cooldown', async () => {
+    const baseRuntime = {
+      rssBytes: 100 * 1024 * 1024,
+      heapUsedBytes: 40 * 1024 * 1024,
+      heapTotalBytes: 60 * 1024 * 1024,
+      externalBytes: 0,
+      eventLoopLagMaxMs: 260,
+    };
+
+    // 1. Cold-start warmup (< 30s uptime) suppresses EVENT_LOOP_LAG_HIGH while keeping hard dependency alerts
+    const coldAlerts = evaluateOperationalAlerts({
+      service: 'ingest-worker',
+      runtime: { ...baseRuntime, uptimeSeconds: 5, eventLoopLagP99Ms: 220 },
+      dependencies: { redis: { ok: false, latency_ms: 10, error: 'down' } },
+      env: {},
+    });
+    expect(coldAlerts.some((a) => a.code === 'EVENT_LOOP_LAG_HIGH')).toBe(false);
+    expect(coldAlerts.some((a) => a.code === 'DEPENDENCY_UNHEALTHY')).toBe(true);
+
+    // 2. After warmup, default warn threshold is 150ms (120ms is clean; 165ms warns; 320ms is critical)
+    expect(
+      evaluateOperationalAlerts({
+        service: 'ingest-worker',
+        runtime: { ...baseRuntime, uptimeSeconds: 60, eventLoopLagP99Ms: 120 },
+        dependencies: {},
+        env: {},
+      })
+    ).toEqual([]);
+
+    const warnAlert = evaluateOperationalAlerts({
+      service: 'ingest-worker',
+      runtime: { ...baseRuntime, uptimeSeconds: 60, eventLoopLagP99Ms: 165 },
+      dependencies: {},
+      env: {},
+    });
+    expect(warnAlert).toHaveLength(1);
+    expect(warnAlert[0].severity).toBe('warning');
+
+    const critAlert = evaluateOperationalAlerts({
+      service: 'ingest-worker',
+      runtime: { ...baseRuntime, uptimeSeconds: 60, eventLoopLagP99Ms: 320 },
+      dependencies: {},
+      env: {},
+    });
+    expect(critAlert).toHaveLength(1);
+    expect(critAlert[0].severity).toBe('critical');
+
+    // 3. AlertDispatcher requires 2 consecutive hits for EVENT_LOOP_LAG_HIGH and enforces cooldown across flapping
+    let nowMs = 1_700_000_000_000;
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    const dispatcher = new AlertDispatcher({
+      logger: new StructuredLogger({ service: 'test-flap', level: 'silent' }),
+      feishuWebhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-flap',
+      cooldownMs: 300_000,
+      now: () => nowMs,
+      fetcher: async (_url, init) => {
+        sentPayloads.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ code: 0 }), { status: 200 });
+      },
+    });
+
+    // Single transient blip -> pending then cleared -> 0 alerts, 0 resolved cards
+    expect(await dispatcher.notify(warnAlert)).toEqual({ sent: 0, resolved: 0 });
+    nowMs += 60_000;
+    expect(await dispatcher.notify([])).toEqual({ sent: 0, resolved: 0 });
+    expect(sentPayloads).toHaveLength(0);
+
+    // Sustained 2 consecutive hits -> fires on 2nd hit
+    nowMs += 60_000;
+    expect(await dispatcher.notify(warnAlert)).toEqual({ sent: 0, resolved: 0 });
+    nowMs += 60_000;
+    expect(await dispatcher.notify(warnAlert)).toEqual({ sent: 1, resolved: 0 });
+    expect(sentPayloads).toHaveLength(1);
+
+    // Resolves -> emits green RESOLVED card
+    nowMs += 60_000;
+    expect(await dispatcher.notify([])).toEqual({ sent: 0, resolved: 1 });
+    expect(sentPayloads).toHaveLength(2);
+
+    // Flaps back ON for 2 hits within 5m cooldown -> suppressed, and subsequent clear emits NO orphan RESOLVED card
+    nowMs += 60_000; // +120s since last sent (< 300s cooldown)
+    expect(await dispatcher.notify(warnAlert)).toEqual({ sent: 0, resolved: 0 });
+    nowMs += 60_000; // +180s since last sent (< 300s cooldown)
+    expect(await dispatcher.notify(warnAlert)).toEqual({ sent: 0, resolved: 0 });
+    expect(dispatcher.getActiveAlerts()).toHaveLength(1);
+    nowMs += 30_000; // clears while never notified
+    expect(await dispatcher.notify([])).toEqual({ sent: 0, resolved: 0 });
+    expect(sentPayloads).toHaveLength(2);
+
+    // Severity escalation (warning -> critical) within cooldown bypasses cooldown once confirmed
+    nowMs += 10_000; // +220s since last sent (< 300s)
+    expect(await dispatcher.notify(critAlert)).toEqual({ sent: 0, resolved: 0 });
+    nowMs += 10_000; // +230s since last sent (< 300s), 2nd consecutive hit -> escalates!
+    expect(await dispatcher.notify(critAlert)).toEqual({ sent: 1, resolved: 0 });
+    expect(sentPayloads).toHaveLength(3);
+
+    // Resolves critical -> emits RESOLVED card; after cooldown expires, warning can fire again
+    nowMs += 60_000;
+    expect(await dispatcher.notify([])).toEqual({ sent: 0, resolved: 1 });
+    expect(sentPayloads).toHaveLength(4);
+
+    nowMs += 300_000;
+    expect(await dispatcher.notify(warnAlert)).toEqual({ sent: 0, resolved: 0 });
+    nowMs += 60_000;
+    expect(await dispatcher.notify(warnAlert)).toEqual({ sent: 1, resolved: 0 });
+    expect(sentPayloads).toHaveLength(5);
+  });
+
+  it('decouples RedisIngestWorker alert cadence from 10s queue polling and skips boot-time alerts in init()', async () => {
+    const reg = new MetricsRegistry();
+    const store = new SqliteUnifiedStore({ dbPath: ':memory:', seedDemoProject: true });
+    await store.init();
+
+    let queueHealthCalls = 0;
+    let checkHealthCalls = 0;
+    let alertNotifyCalls = 0;
+
+    const mockRedisQueue = {
+      mode: 'redis_stream' as const,
+      streamKey: 'test:cadence',
+      consumerGroup: 'test-grp',
+      async ensureConsumerGroup() {},
+      async pruneIdleConsumers() {
+        return 0;
+      },
+      async getQueueHealth() {
+        queueHealthCalls++;
+        return {
+          mode: 'redis_stream' as const,
+          stream_length: 1,
+          consumer_group_lag: 0,
+          pending_count: 0,
+          dlq_length: 0,
+          consumers: 1,
+        };
+      },
+      async close() {},
+    };
+
+    const worker = new RedisIngestWorker({
+      redisQueue: mockRedisQueue as never,
+      analytics: store,
+      controlPlane: store,
+      metrics: reg,
+      healthPollIntervalMs: 10,
+      alertCheckIntervalMs: 120,
+      alerts: {
+        async notify() {
+          alertNotifyCalls++;
+          return { sent: 0, resolved: 0 };
+        },
+      } as never,
+      checkHealth: async () => {
+        checkHealthCalls++;
+        return { ok: true, dependencies: {} };
+      },
+    });
+
+    // init() populates queue metrics immediately without triggering cold-start alert evaluation
+    await worker.init();
+    expect(queueHealthCalls).toBe(1);
+    expect(checkHealthCalls).toBe(0);
+    expect(alertNotifyCalls).toBe(0);
+
+    // Queue poll after healthPollIntervalMs (before alertCheckIntervalMs) updates queue gauges only
+    await new Promise((r) => setTimeout(r, 25));
+    await worker.refreshQueueHealth(false);
+    expect(queueHealthCalls).toBe(2);
+    expect(checkHealthCalls).toBe(0);
+    expect(alertNotifyCalls).toBe(0);
+
+    // /metrics scrape explicitly disables alert evaluation even after alertCheckIntervalMs
+    await new Promise((r) => setTimeout(r, 110));
+    await worker.refreshQueueHealth(false, { evaluateAlerts: false });
+    expect(queueHealthCalls).toBe(3);
+    expect(checkHealthCalls).toBe(0);
+    expect(alertNotifyCalls).toBe(0);
+
+    // Normal worker loop refresh evaluates alerts once alertCheckIntervalMs has elapsed
+    await worker.refreshQueueHealth(false);
+    expect(checkHealthCalls).toBe(1);
+    expect(alertNotifyCalls).toBe(1);
+
+    worker.stop();
     await store.close();
   });
 });

@@ -381,6 +381,11 @@ export class MetricsRegistry {
   private readonly customRenderers = new Set<() => string>();
   private elMonitor: ReturnType<typeof monitorEventLoopDelay> | null = null;
   private elResetTimer: ReturnType<typeof setInterval> | null = null;
+  private elResolutionMs = 20;
+  private elMinSamples = 200;
+  private elMinWindowAgeMs = 5_000;
+  private elWindowStartedAtMs = 0;
+  private hasCompletedElWindow = false;
   private lastElP99Ms = 0;
   private lastElMaxMs = 0;
   private lastCpuUsage: NodeJS.CpuUsage | null = null;
@@ -441,15 +446,20 @@ export class MetricsRegistry {
     return () => this.customRenderers.delete(fn);
   }
 
-  private readLiveEventLoopLagMs(): { p99Ms: number; maxMs: number } {
+  private readLiveEventLoopLagMs(): { count: number; p99Ms: number; maxMs: number } {
     if (!this.elMonitor || this.elMonitor.count <= 0) {
-      return { p99Ms: 0, maxMs: 0 };
+      return { count: 0, p99Ms: 0, maxMs: 0 };
     }
     const p99Ns = Number(this.elMonitor.percentile(99));
     const maxNs = Number(this.elMonitor.max);
+    // Node.js monitorEventLoopDelay records elapsed timer interval including `resolution`;
+    // subtract resolutionMs to measure actual excess event loop delay (matching prom-client).
+    const rawP99Ms = Number.isFinite(p99Ns) && p99Ns > 0 ? p99Ns / 1e6 : 0;
+    const rawMaxMs = Number.isFinite(maxNs) && maxNs > 0 ? maxNs / 1e6 : 0;
     return {
-      p99Ms: Number.isFinite(p99Ns) && p99Ns > 0 ? p99Ns / 1e6 : 0,
-      maxMs: Number.isFinite(maxNs) && maxNs > 0 ? maxNs / 1e6 : 0,
+      count: this.elMonitor.count,
+      p99Ms: Math.max(0, rawP99Ms - this.elResolutionMs),
+      maxMs: Math.max(0, rawMaxMs - this.elResolutionMs),
     };
   }
 
@@ -460,20 +470,37 @@ export class MetricsRegistry {
    */
   rotateEventLoopWindow(): void {
     if (!this.elMonitor) return;
-    const { p99Ms, maxMs } = this.readLiveEventLoopLagMs();
-    this.lastElP99Ms = p99Ms;
-    this.lastElMaxMs = maxMs;
+    const { count, p99Ms, maxMs } = this.readLiveEventLoopLagMs();
+    if (count > 0) {
+      this.lastElP99Ms = p99Ms;
+      this.lastElMaxMs = maxMs;
+      this.hasCompletedElWindow = true;
+    }
     this.elMonitor.reset();
+    this.elWindowStartedAtMs = Date.now();
   }
 
-  enableNodeRuntimeMetrics(options?: { eventLoopWindowMs?: number }): void {
+  enableNodeRuntimeMetrics(options?: {
+    eventLoopWindowMs?: number;
+    eventLoopResolutionMs?: number;
+    minEventLoopSamples?: number;
+    minEventLoopWindowAgeMs?: number;
+  }): void {
     if (this.runtimeMetricsBound) return;
     this.runtimeMetricsBound = true;
 
-    const elWindowMs = Math.max(1_000, options?.eventLoopWindowMs ?? 10_000);
+    const elWindowMs = Math.max(1_000, options?.eventLoopWindowMs ?? 30_000);
+    this.elResolutionMs = Math.max(1, Math.round(options?.eventLoopResolutionMs ?? 20));
+    this.elMinSamples = Math.max(1, Math.round(options?.minEventLoopSamples ?? 200));
+    this.elMinWindowAgeMs = Math.max(
+      0,
+      Math.round(options?.minEventLoopWindowAgeMs ?? Math.min(5_000, Math.floor(elWindowMs / 2)))
+    );
     try {
-      this.elMonitor = monitorEventLoopDelay({ resolution: 20 });
+      this.elMonitor = monitorEventLoopDelay({ resolution: this.elResolutionMs });
       this.elMonitor.enable();
+      this.elWindowStartedAtMs = Date.now();
+      this.hasCompletedElWindow = false;
       this.elResetTimer = setInterval(() => {
         this.rotateEventLoopWindow();
       }, elWindowMs);
@@ -564,8 +591,21 @@ export class MetricsRegistry {
     }
 
     const live = this.readLiveEventLoopLagMs();
-    const p99Ms = Math.max(this.lastElP99Ms, live.p99Ms);
-    const maxMs = Math.max(this.lastElMaxMs, live.maxMs);
+    const windowAgeMs =
+      this.elWindowStartedAtMs > 0 ? Math.max(0, Date.now() - this.elWindowStartedAtMs) : 0;
+    // Wait until the active window has accumulated enough samples (or elapsed age in case
+    // the event loop is genuinely blocked and ticks slowly) before reporting its live P99;
+    // otherwise reuse the previous completed window so a single jitter blip right after
+    // reset() never collapses P99 into max.
+    const liveWindowMature =
+      live.count > 0 &&
+      (live.count >= this.elMinSamples || windowAgeMs >= this.elMinWindowAgeMs);
+    const p99Ms = liveWindowMature
+      ? live.p99Ms
+      : this.hasCompletedElWindow
+        ? this.lastElP99Ms
+        : 0;
+    const maxMs = liveWindowMature ? live.maxMs : Math.max(this.lastElMaxMs, live.maxMs);
 
     return {
       rssBytes: mem.rss,
@@ -582,6 +622,8 @@ export class MetricsRegistry {
   resetEventLoopMonitor(): void {
     this.lastElP99Ms = 0;
     this.lastElMaxMs = 0;
+    this.hasCompletedElWindow = false;
+    this.elWindowStartedAtMs = Date.now();
     this.elMonitor?.reset();
   }
 
@@ -634,6 +676,8 @@ export class MetricsRegistry {
     }
     this.lastElP99Ms = 0;
     this.lastElMaxMs = 0;
+    this.hasCompletedElWindow = false;
+    this.elWindowStartedAtMs = 0;
   }
 }
 

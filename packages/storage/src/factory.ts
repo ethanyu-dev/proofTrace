@@ -82,11 +82,19 @@ export async function createStorageFromEnv(
   });
   const metrics = new MetricsRegistry();
   metrics.enableNodeRuntimeMetrics();
+  const parseOptionalInt = (raw: string | undefined, fallback: number, min = 0): number => {
+    if (raw === undefined || raw.trim() === '') return fallback;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? Math.max(min, Math.floor(parsed)) : fallback;
+  };
   const alerts = new AlertDispatcher({
     logger: logger.child('alerts'),
     feishuWebhookUrl: env.PROOFTRACE_ALERT_FEISHU_WEBHOOK,
     feishuWebhookSecret: env.PROOFTRACE_ALERT_FEISHU_SECRET,
-    cooldownMs: Number(env.ALERT_COOLDOWN_MS ?? 5 * 60_000),
+    cooldownMs: parseOptionalInt(env.ALERT_COOLDOWN_MS, 5 * 60_000, 0),
+    minConsecutiveByCode: {
+      EVENT_LOOP_LAG_HIGH: parseOptionalInt(env.ALERT_EVENTLOOP_CONSECUTIVE, 2, 1),
+    },
   });
 
   let analytics: AnalyticsStore;
