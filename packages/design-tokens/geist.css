@@ -2,7 +2,12 @@
  * Vercel Geist Design System Tokens
  * Achromatic high-contrast foundation with 10-step neutral/semantic color scales,
  * alpha shadow-as-border system, double-ring focus pattern, and Geist Sans/Mono typography.
+ *
+ * Self-hosted variable Geist fonts eliminate third-party Google Fonts requests
+ * (which time out or stall page rendering in China / restricted networks).
  */
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
 
 :root,
 [data-theme="dark"] {
@@ -101,8 +106,8 @@
   --ds-focus-ring: 0 0 0 2px var(--ds-background-100), 0 0 0 4px var(--ds-focus-color);
 
   /* ==================== Typography & Radii ==================== */
-  --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif;
-  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-sans: "Geist Variable", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   --ds-radius-xs: 4px;
   --ds-radius-sm: 6px;

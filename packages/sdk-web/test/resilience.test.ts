@@ -327,7 +327,7 @@ describe('@prooftrace/sdk-web API outage resilience', () => {
 
     const cfg = await extraTracker.syncRemoteConfig();
     expect(cfg).toBeNull();
-    expect(fetchedUrls.some((u) => u.endsWith('/__pt/v1/config'))).toBe(true);
+    expect(fetchedUrls.some((u) => u.includes('/__pt/v1/config?api_key='))).toBe(true);
 
     // First tracker's NetworkPlugin must NOT record the failed /__pt/v1/config as a client $api_error!
     expect(firstTrackerEvents.some((e) => e.event_type === '$network')).toBe(false);
@@ -376,5 +376,72 @@ describe('@prooftrace/sdk-web API outage resilience', () => {
     await tracker.reset();
     expect(tracker.getSessionId()).not.toBe(oldSessionId);
     expect(replaySessionIds).toEqual([oldSessionId]);
+  });
+
+  it('retries transient 5xx replay chunk uploads (3 attempts for keyframes) and splits >60KB beacon flushes', async () => {
+    let replayAttempts = 0;
+    window.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/r')) {
+        replayAttempts++;
+        if (replayAttempts < 3) {
+          return new Response(JSON.stringify({ error: 'temporary upstream error' }), { status: 503 });
+        }
+        return new Response(JSON.stringify({ accepted: true }), { status: 202 });
+      }
+      return new Response(JSON.stringify({ accepted: 1 }), { status: 202 });
+    }) as unknown as typeof window.fetch;
+
+    const beaconSizes: number[] = [];
+    const origSendBeacon = navigator.sendBeacon;
+    Object.defineProperty(navigator, 'sendBeacon', {
+      configurable: true,
+      writable: true,
+      value: vi.fn((_url: string, data: BodyInit) => {
+        const size = data instanceof Blob ? data.size : String(data).length;
+        beaconSizes.push(size);
+        return true;
+      }),
+    });
+
+    try {
+      tracker = createTracker({
+        apiKey: 'pk_retry_and_beacon',
+        endpoint: 'http://ingest.retry.test',
+        batchSize: 500,
+        flushIntervalMs: 60_000,
+        remoteConfig: false,
+        replay: { enabled: false },
+        circuitBreaker: { failureThreshold: 5 },
+      });
+
+      const ok = await tracker.sendReplayChunk(
+        {
+          chunkIndex: 0,
+          startClientTs: Date.now(),
+          endClientTs: Date.now() + 1000,
+          hasFullSnapshot: true,
+          eventsCount: 2,
+        },
+        new Uint8Array([0x1f, 0x8b, 0x08, 0x00])
+      );
+      expect(ok).toBe(true);
+      expect(replayAttempts).toBe(3);
+
+      // Enqueue ~80KB of events and flush with useBeacon=true -> must split into multiple <=60KB beacons
+      const bigVal = 'x'.repeat(1_800);
+      for (let i = 0; i < 45; i++) {
+        tracker.track('large_unload_event', { idx: i, blob: bigVal });
+      }
+      await tracker.flush(true);
+      expect(beaconSizes.length).toBeGreaterThanOrEqual(2);
+      expect(beaconSizes.every((s) => s <= 60 * 1024)).toBe(true);
+    } finally {
+      Object.defineProperty(navigator, 'sendBeacon', {
+        configurable: true,
+        writable: true,
+        value: origSendBeacon,
+      });
+    }
   });
 });

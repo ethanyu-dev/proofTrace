@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { Hono } from 'hono';
+import { compress } from 'hono/compress';
 import { z } from 'zod';
 import {
   ApiTokenScopeSchema,
@@ -171,6 +172,7 @@ function normalizeConsoleRoute(pathname: string): string {
   }
   if (/^\/api\/sessions\/[^/]+\/timeline$/.test(pathname)) return '/api/sessions/:sessionId/timeline';
   if (/^\/api\/users\/[^/]+\/timeline$/.test(pathname)) return '/api/users/:actorId/timeline';
+  if (/^\/api\/replays\/[^/]+\/chunks\/\d+$/.test(pathname)) return '/api/replays/:sessionId/chunks/:chunkIndex';
   if (/^\/api\/replays\/[^/]+\/chunks$/.test(pathname)) return '/api/replays/:sessionId/chunks';
   if (/^\/api\/replays\/[^/]+\/stream$/.test(pathname)) return '/api/replays/:sessionId/stream';
   if (/^\/api\/privacy\/actor\/[^/]+$/.test(pathname)) return '/api/privacy/actor/:actorId';
@@ -387,6 +389,9 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       500
     );
   });
+
+  app.use('/api/*', compress({ threshold: 1024 }));
+  app.use('/mcp', compress({ threshold: 1024 }));
 
   app.use('*', async (c, next) => {
     const origin = c.req.header('origin');
@@ -1221,6 +1226,42 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     return c.json({ session_id: sessionId, chunks });
   });
 
+  // Direct immutable gzipped replay chunk passthrough (zero server-side gunzip/re-stringify)
+  app.get('/api/replays/:sessionId/chunks/:chunkIndex', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.query('projectId') || 'proj_demo';
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const sessionId = c.req.param('sessionId');
+    const chunkIndex = Number(c.req.param('chunkIndex'));
+    const tabId = c.req.query('tabId') || undefined;
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0) {
+      return c.json({ error: 'Invalid chunkIndex' }, 400);
+    }
+
+    const chunks = await storage.analytics.listReplayChunks(projectId, sessionId, tabId);
+    const match = chunks.find((ch) => ch.chunk_index === chunkIndex);
+    if (!match) {
+      return c.json({ error: 'Replay chunk not found' }, 404);
+    }
+    const gz = await storage.blobs.getChunk(match.object_key);
+    if (!gz) {
+      return c.json({ error: 'Replay chunk object missing' }, 404);
+    }
+
+    const payload = new Uint8Array(gz.byteLength);
+    payload.set(gz);
+    return new Response(payload, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Encoding': 'gzip',
+        'Cache-Control': 'private, max-age=3600, immutable',
+        'X-Replay-Chunk-Index': String(match.chunk_index),
+        'X-Replay-Tab-Id': match.tab_id,
+      },
+    });
+  });
+
   app.get('/api/replays/:sessionId/stream', async (c) => {
     const principal = await auth.authenticateRequest(c);
     const projectId = c.req.query('projectId') || 'proj_demo';
@@ -1228,6 +1269,11 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const sessionId = c.req.param('sessionId');
     const requestedTab = c.req.query('tabId') || undefined;
     const fromTs = c.req.query('fromTs') ? Number(c.req.query('fromTs')) : undefined;
+    const rawMaxChunks = c.req.query('maxChunks') ? Number(c.req.query('maxChunks')) : undefined;
+    const maxChunks =
+      rawMaxChunks && Number.isFinite(rawMaxChunks) && rawMaxChunks > 0
+        ? Math.min(MAX_REPLAY_STREAM_CHUNKS, Math.floor(rawMaxChunks))
+        : MAX_REPLAY_STREAM_CHUNKS;
 
     const allChunks = await storage.analytics.listReplayChunks(projectId, sessionId);
     if (allChunks.length === 0) {
@@ -1262,7 +1308,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     }
 
     const allRemainingChunks = tabChunks.slice(startIdx);
-    const selectedChunks = allRemainingChunks.slice(0, MAX_REPLAY_STREAM_CHUNKS);
+    const selectedChunks = allRemainingChunks.slice(0, maxChunks);
     let streamTruncated = allRemainingChunks.length > selectedChunks.length;
     replayStreamChunks.observe(selectedChunks.length);
     const mergedEvents: Array<Record<string, unknown>> = [];
@@ -1328,6 +1374,14 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       }
     );
 
+    const endClientTs = Number(
+      sanitizedEvents[sanitizedEvents.length - 1]?.timestamp ??
+        tabChunks[tabChunks.length - 1]?.end_client_ts ??
+        0
+    );
+    const isSettledSession = endClientTs > 0 && Date.now() - endClientTs > 5 * 60_000;
+    c.header('Cache-Control', isSettledSession ? 'private, max-age=300' : 'private, no-cache');
+
     return c.json({
       session_id: sessionId,
       tab_id: activeTab,
@@ -1337,10 +1391,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       truncated: streamTruncated,
       keyframe_chunk_index: selectedChunks[0]?.chunk_index ?? 0,
       start_client_ts: sanitizedEvents[0]?.timestamp ?? tabChunks[0]?.start_client_ts ?? 0,
-      end_client_ts:
-        sanitizedEvents[sanitizedEvents.length - 1]?.timestamp ??
-        tabChunks[tabChunks.length - 1]?.end_client_ts ??
-        0,
+      end_client_ts: endClientTs,
       events: sanitizedEvents,
       css_diagnostics: cssDiagnostics,
     });

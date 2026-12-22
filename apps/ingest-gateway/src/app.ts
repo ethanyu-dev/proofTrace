@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { Hono } from 'hono';
 import {
   BatchEnvelopeSchema,
@@ -47,6 +49,16 @@ export interface IngestGatewayOptions {
   projectCacheTtlMs?: number;
   /** Slow ingest log threshold in ms (default 300ms) */
   slowIngestMs?: number;
+  /**
+   * When true (recommended for long-lived container gateways), `/v1/r` returns HTTP 202
+   * immediately after validation & gzip-integrity checks while persisting S3 blob + metadata
+   * in the background with bounded concurrency, retries, and graceful shutdown draining.
+   */
+  asyncReplayPersist?: boolean;
+  /** Backpressure ceiling for in-flight async `/v1/r` persistence tasks (default 64) */
+  maxAsyncReplayInFlight?: number;
+  /** Optional directory containing self-hosted browser SDK CDN assets (`v<ver>/prooftrace-sdk.mjs`, `latest/prooftrace-sdk.mjs`, `manifest.json`) */
+  sdkCdnDir?: string;
 }
 
 const DEFAULT_PROJECT_CACHE_TTL_MS = 300_000;
@@ -158,6 +170,15 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
   );
   const rawSlowIngestMs =
     options.slowIngestMs ?? parsePositiveIntEnv(process.env.SLOW_INGEST_MS, 300);
+  const asyncReplayPersist =
+    options.asyncReplayPersist ?? process.env.REPLAY_ASYNC_PERSIST === '1';
+  const maxAsyncReplayInFlight = Math.max(
+    1,
+    options.maxAsyncReplayInFlight ??
+      parsePositiveIntEnv(process.env.REPLAY_ASYNC_MAX_INFLIGHT, 64)
+  );
+  const sdkCdnDir = options.sdkCdnDir ?? process.env.SDK_CDN_DIR?.trim() ?? '';
+  const pendingAsyncPersists = new Set<Promise<void>>();
   const slowIngestMs = Number.isFinite(rawSlowIngestMs) ? rawSlowIngestMs : 300;
 
   const metrics = new IngestMetrics(storage.metrics);
@@ -376,6 +397,63 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
     });
   });
 
+  // ==================== Self-Hosted Browser SDK CDN Origin Fallback ====================
+  app.get('/sdk/*', async (c) => {
+    if (!sdkCdnDir) {
+      return c.json({ error: 'SDK CDN directory not configured on origin' }, 404);
+    }
+    const pathname = c.req.path;
+    let relFile = '';
+    let contentType = 'application/javascript; charset=utf-8';
+    let cacheControl = 'public, max-age=300, s-maxage=3600, stale-while-revalidate=86400';
+
+    if (pathname === '/sdk/manifest.json') {
+      relFile = 'manifest.json';
+      contentType = 'application/json; charset=utf-8';
+    } else if (
+      pathname === '/sdk/latest' ||
+      pathname === '/sdk/latest/prooftrace-sdk.js' ||
+      pathname === '/sdk/latest/prooftrace-sdk.mjs' ||
+      pathname === '/sdk/prooftrace-sdk.js'
+    ) {
+      relFile = 'latest/prooftrace-sdk.mjs';
+    } else {
+      const m = pathname.match(
+        /^\/sdk\/v([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?)(?:\/(?:prooftrace-sdk\.m?js)?)?$/
+      );
+      if (m) {
+        relFile = `v${m[1]}/prooftrace-sdk.mjs`;
+        cacheControl = 'public, max-age=31536000, immutable';
+      }
+    }
+
+    if (!relFile) {
+      return c.json({ error: 'Unknown SDK asset path' }, 404);
+    }
+
+    const baseDir = path.resolve(sdkCdnDir);
+    const targetPath = path.resolve(baseDir, relFile);
+    if (!targetPath.startsWith(baseDir + path.sep)) {
+      return c.json({ error: 'Invalid SDK asset path' }, 400);
+    }
+
+    try {
+      const data = await fs.readFile(targetPath);
+      return new Response(new Uint8Array(data), {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Cache-Control': cacheControl,
+          'Access-Control-Allow-Origin': '*',
+          'Cross-Origin-Resource-Policy': 'cross-origin',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    } catch {
+      return c.json({ error: 'SDK bundle not found' }, 404);
+    }
+  });
+
   // ==================== Remote SDK Config Endpoint ====================
   app.get('/v1/config', async (c) => {
     const reqStart = performance.now();
@@ -420,7 +498,9 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         }
       }
 
-      c.header('Cache-Control', 'no-store');
+      // Allow CDN/Edge PoPs to cache per-(api_key, origin) for 30s while keeping browser fresh
+      c.header('Cache-Control', 'public, max-age=0, s-maxage=30, stale-while-revalidate=60');
+      c.header('Vary', 'Origin, X-Api-Key');
       return c.json(
         {
           project_id: project.id,
@@ -922,37 +1002,54 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       const safeTab = meta.tab_id.replace(/[^a-zA-Z0-9_-]/g, '') || 'default';
       const objectKey = `replays/${project.id}/${dateStr}/${safeSession}/${safeTab}_${meta.chunk_index}_${Math.floor(meta.start_client_ts)}.json.gz`;
 
-      const s3Start = performance.now();
-      const putTask = storage.blobs.putChunk(objectKey, gzipBytes).then(() => {
-        metrics.observeStage('s3_put', performance.now() - s3Start);
-      });
-
-      const metaStart = performance.now();
-      const metaTask = storage.analytics
-        .insertReplayChunkMeta({
-          project_id: project.id,
-          session_id: meta.session_id,
-          tab_id: meta.tab_id,
-          chunk_index: meta.chunk_index,
-          start_client_ts: Math.floor(meta.start_client_ts),
-          end_client_ts: Math.floor(meta.end_client_ts),
-          has_full_snapshot: meta.has_full_snapshot,
-          events_count: meta.events_count,
-          byte_size: gzipBytes.byteLength,
-          object_key: objectKey,
-          created_at: nowIso,
-        })
-        .then(() => {
-          metrics.observeStage('ch_replay_meta', performance.now() - metaStart);
+      const persistOnce = async () => {
+        const s3Start = performance.now();
+        const putTask = storage.blobs.putChunk(objectKey, gzipBytes).then(() => {
+          metrics.observeStage('s3_put', performance.now() - s3Start);
         });
 
-      const persistPromise = Promise.all([putTask, metaTask]);
+        const metaStart = performance.now();
+        const metaTask = storage.analytics
+          .insertReplayChunkMeta({
+            project_id: project.id,
+            session_id: meta.session_id,
+            tab_id: meta.tab_id,
+            chunk_index: meta.chunk_index,
+            start_client_ts: Math.floor(meta.start_client_ts),
+            end_client_ts: Math.floor(meta.end_client_ts),
+            has_full_snapshot: meta.has_full_snapshot,
+            events_count: meta.events_count,
+            byte_size: gzipBytes.byteLength,
+            object_key: objectKey,
+            created_at: nowIso,
+          })
+          .then(() => {
+            metrics.observeStage('ch_replay_meta', performance.now() - metaStart);
+          });
 
-      let usedWaitUntil = false;
+        await Promise.all([putTask, metaTask]);
+      };
+
+      const persistWithRetry = async () => {
+        const maxAttempts = 3;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          try {
+            await persistOnce();
+            return;
+          } catch (err) {
+            if (attempt === maxAttempts) {
+              throw err;
+            }
+            await new Promise((r) => setTimeout(r, attempt * 350));
+          }
+        }
+      };
+
+      let usedAsync = false;
       try {
         if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
           c.executionCtx.waitUntil(
-            persistPromise.catch((err) => {
+            persistWithRetry().catch((err) => {
               metrics.recordAsyncError('/v1/r');
               logger.error('Background waitUntil replay persist failed', {
                 project_id: project.id,
@@ -962,13 +1059,32 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
               });
             })
           );
-          usedWaitUntil = true;
+          usedAsync = true;
         }
       } catch {
         // Standalone Node
       }
-      if (!usedWaitUntil) {
-        await persistPromise;
+
+      if (!usedAsync && asyncReplayPersist && pendingAsyncPersists.size < maxAsyncReplayInFlight) {
+        const task = persistWithRetry()
+          .catch((err) => {
+            metrics.recordAsyncError('/v1/r');
+            logger.error('Background container replay persist failed after retries', {
+              project_id: project.id,
+              session_id: meta.session_id,
+              object_key: objectKey,
+              err,
+            });
+          })
+          .finally(() => {
+            pendingAsyncPersists.delete(task);
+          });
+        pendingAsyncPersists.add(task);
+        usedAsync = true;
+      }
+
+      if (!usedAsync) {
+        await persistOnce();
       }
 
       metrics.recordReplayAccepted(project.id, gzipBytes.byteLength);
@@ -1029,5 +1145,17 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
     return metrics.getProjectAlertSignals(maxDistinctNames);
   }
 
-  return { app, metrics, invalidateProjectCache, setDraining, getProjectAlertSignals };
+  async function flushPendingWork(): Promise<void> {
+    if (pendingAsyncPersists.size === 0) return;
+    await Promise.allSettled(Array.from(pendingAsyncPersists));
+  }
+
+  return {
+    app,
+    metrics,
+    invalidateProjectCache,
+    setDraining,
+    getProjectAlertSignals,
+    flushPendingWork,
+  };
 }

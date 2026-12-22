@@ -28,15 +28,20 @@ async function main() {
   let invalidateProjectCache: ((apiKey?: string) => void) | undefined;
   let setGatewayDraining: ((val: boolean) => void) | undefined;
   let getGatewayAlertSignals: (() => ProjectMetricsSignal[]) | undefined;
+  let flushGatewayWork: (() => Promise<void>) | undefined;
 
   if (unifiedMode) {
+    const asyncReplayPersist =
+      process.env.REPLAY_ASYNC_PERSIST !== '0' && process.env.DEPLOY_MODE !== 'serverless';
     const gateway = createIngestGatewayApp({
       storage,
       disableHealthRoutes: true,
+      asyncReplayPersist,
     });
     invalidateProjectCache = gateway.invalidateProjectCache;
     setGatewayDraining = gateway.setDraining;
     getGatewayAlertSignals = gateway.getProjectAlertSignals;
+    flushGatewayWork = gateway.flushPendingWork;
     rootApp.route('/', gateway.app);
   }
   const consoleApp = createConsoleApiApp({
@@ -177,6 +182,7 @@ async function main() {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
+    await flushGatewayWork?.();
     await storage.close();
     clearTimeout(forceTimer);
     logger.info('console-api stopped cleanly');

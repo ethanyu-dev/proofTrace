@@ -9,5 +9,9 @@
   "scripts": {
     "build": "echo 'CSS tokens ready'",
     "typecheck": "echo 'CSS tokens ok'"
+  },
+  "dependencies": {
+    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/geist-mono": "^5.3.1"
   }
 }

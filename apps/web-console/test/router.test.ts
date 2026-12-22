@@ -719,7 +719,7 @@ describe('console frontend router integration', () => {
     const htmlNav = host.querySelector<HTMLButtonElement>('[data-testid="guide-nav-html"]')!;
     await act(async () => htmlNav.click());
     expect(currentPath).toBe('/guide?section=html');
-    expect(host.textContent).toContain('https://esm.sh/@prooftrace/sdk-web');
+    expect(host.textContent).toContain('/sdk/latest/prooftrace-sdk.js');
     expect(host.textContent).toContain('pk_live_alpha_1234567890');
 
     // Switch to React 项目接入 section

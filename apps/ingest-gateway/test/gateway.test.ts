@@ -257,7 +257,10 @@ describe('@prooftrace/ingest-gateway', () => {
       headers: { 'X-Api-Key': created.public_api_key, Origin: 'https://app.example.com' },
     });
     expect(cfgRes.status).toBe(200);
-    expect(cfgRes.headers.get('cache-control')).toBe('no-store');
+    expect(cfgRes.headers.get('cache-control')).toBe(
+      'public, max-age=0, s-maxage=30, stale-while-revalidate=60'
+    );
+    expect(cfgRes.headers.get('vary')).toContain('X-Api-Key');
     expect(await cfgRes.json()).toEqual({
       project_id: created.id,
       config: {
@@ -426,5 +429,77 @@ describe('@prooftrace/ingest-gateway', () => {
     expect(sig).toBeDefined();
     expect(sig?.window_minutes).toBe(5);
     expect(sig?.rate_limited_total).toBeGreaterThanOrEqual(1);
+  });
+
+  it('supports asyncReplayPersist with graceful flushPendingWork and serves /sdk/* origin fallback', async () => {
+    const fs = await import('node:fs/promises');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { gzipSync } = await import('node:zlib');
+
+    const tmpSdkDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pt-sdk-cdn-'));
+    await fs.mkdir(path.join(tmpSdkDir, 'latest'), { recursive: true });
+    await fs.mkdir(path.join(tmpSdkDir, 'v0.4.2'), { recursive: true });
+    await fs.writeFile(path.join(tmpSdkDir, 'latest/prooftrace-sdk.mjs'), 'export const v="0.4.2";');
+    await fs.writeFile(path.join(tmpSdkDir, 'v0.4.2/prooftrace-sdk.mjs'), 'export const v="0.4.2";');
+    await fs.writeFile(path.join(tmpSdkDir, 'manifest.json'), JSON.stringify({ version: '0.4.2' }));
+
+    let putCalls = 0;
+    const delayedBlobs = {
+      ...storage.blobs,
+      async putChunk(key: string, data: Uint8Array) {
+        putCalls++;
+        await new Promise((r) => setTimeout(r, 40));
+        await storage.blobs.putChunk(key, data);
+      },
+    };
+
+    const gw = createIngestGatewayApp({
+      storage: { ...storage, blobs: delayedBlobs },
+      disableRateLimit: true,
+      asyncReplayPersist: true,
+      sdkCdnDir: tmpSdkDir,
+    });
+
+    const project = await storage.controlPlane.createProject({
+      name: 'Async Replay Project',
+      allowed_origins: ['*'],
+      replay_mode: 'always',
+      replay_sample_rate: 1,
+    });
+
+    const gzPayload = gzipSync(Buffer.from(JSON.stringify([{ type: 4, timestamp: Date.now() }])));
+    const start = Date.now();
+    const res = await gw.app.request('/v1/r', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/gzip',
+        'X-Api-Key': project.public_api_key,
+        'X-Session-Id': 'sess_async_replay',
+        'X-Tab-Id': 'tab_async',
+        'X-Chunk-Index': '0',
+        'X-Start-Client-Ts': String(start),
+        'X-End-Client-Ts': String(start + 1000),
+        'X-Has-Full-Snapshot': '1',
+        'X-Events-Count': '1',
+      },
+      body: gzPayload,
+    });
+    expect(res.status).toBe(202);
+    await gw.flushPendingWork();
+    expect(putCalls).toBe(1);
+    const chunks = await storage.analytics.listReplayChunks(project.id, 'sess_async_replay');
+    expect(chunks.length).toBe(1);
+
+    const latestRes = await gw.app.request('/sdk/latest/prooftrace-sdk.js');
+    expect(latestRes.status).toBe(200);
+    expect(latestRes.headers.get('access-control-allow-origin')).toBe('*');
+    expect(await latestRes.text()).toContain('0.4.2');
+
+    const pinnedRes = await gw.app.request('/sdk/v0.4.2/prooftrace-sdk.js');
+    expect(pinnedRes.status).toBe(200);
+    expect(pinnedRes.headers.get('cache-control')).toContain('immutable');
+
+    await fs.rm(tmpSdkDir, { recursive: true, force: true });
   });
 });
