@@ -2416,3 +2416,130 @@
     min-width: 0;
   }
 }
+
+/* ==================== Table Column Help Tooltip ==================== */
+.v-th-help {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  vertical-align: middle;
+}
+
+.v-help-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ds-gray-600);
+  cursor: help;
+  flex-shrink: 0;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.v-help-trigger:hover,
+.v-help-trigger:focus-visible {
+  color: var(--ds-gray-1000);
+  background: var(--ds-gray-alpha-100);
+}
+
+.v-help-tooltip {
+  position: fixed;
+  z-index: 120;
+  width: max-content;
+  max-width: min(308px, calc(100vw - 24px));
+  padding: 10px 12px;
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-gray-100);
+  color: var(--ds-gray-1000);
+  border: 1px solid var(--ds-gray-400);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  text-align: left;
+  white-space: normal;
+  pointer-events: none;
+  animation: v-help-tooltip-in 110ms ease-out;
+}
+
+[data-theme="light"] .v-help-tooltip {
+  background: var(--ds-background-100);
+  border-color: var(--ds-gray-300);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.06);
+}
+
+@keyframes v-help-tooltip-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.v-help-tooltip-title {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--ds-gray-1000);
+  margin-bottom: 4px;
+}
+
+.v-help-tooltip-desc {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.55;
+  color: var(--ds-gray-900);
+}
+
+.v-help-tooltip-thresholds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--ds-gray-alpha-200);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ds-gray-900);
+}
+
+.v-help-tooltip-threshold {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.v-help-tooltip-arrow {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  background: inherit;
+  transform: translateX(-50%) rotate(45deg);
+}
+
+.v-help-tooltip[data-placement="top"] .v-help-tooltip-arrow {
+  bottom: -5px;
+  border-right: 1px solid var(--ds-gray-400);
+  border-bottom: 1px solid var(--ds-gray-400);
+}
+
+.v-help-tooltip[data-placement="bottom"] .v-help-tooltip-arrow {
+  top: -5px;
+  border-left: 1px solid var(--ds-gray-400);
+  border-top: 1px solid var(--ds-gray-400);
+}
+
+[data-theme="light"] .v-help-tooltip[data-placement="top"] .v-help-tooltip-arrow {
+  border-right-color: var(--ds-gray-300);
+  border-bottom-color: var(--ds-gray-300);
+}
+
+[data-theme="light"] .v-help-tooltip[data-placement="bottom"] .v-help-tooltip-arrow {
+  border-left-color: var(--ds-gray-300);
+  border-top-color: var(--ds-gray-300);
+}
