@@ -20,6 +20,7 @@ import type {
 } from '@prooftrace/protocol';
 import { ApiError, consoleApi } from './api';
 import { formatDateTime } from './format';
+import { HelpTooltip, type HelpTooltipThreshold } from './HelpTooltip';
 import { buildProjectSessionDetailPath } from './routes';
 
 interface VitalsFrustrationViewProps {
@@ -34,6 +35,103 @@ const VITAL_DESCRIPTIONS: Record<WebVitalMetricName, { label: string; unit: stri
   FCP: { label: '首次内容绘制', unit: 'ms', target: '≤ 1800ms' },
   TTFB: { label: '首字节耗时', unit: 'ms', target: '≤ 800ms' },
 };
+
+interface BreakdownColumnMeta {
+  key: 'lcp_p75' | 'inp_p75' | 'cls_p75' | 'fcp_p75' | 'ttfb_p75' | 'poor_pct';
+  label: string;
+  tooltip: {
+    title: string;
+    description: string;
+    thresholds: readonly HelpTooltipThreshold[];
+  };
+}
+
+const BREAKDOWN_METRIC_COLUMNS: readonly BreakdownColumnMeta[] = [
+  {
+    key: 'lcp_p75',
+    label: 'LCP P75',
+    tooltip: {
+      title: '最大内容绘制（LCP · P75）',
+      description:
+        '页面视口内最大可见内容（如主图、大段标题）完成渲染的耗时，反映首屏主内容加载速度；P75 表示 75% 用户的体验优于该值。',
+      thresholds: [
+        { label: '良好 ≤ 2.5s', tone: 'good' },
+        { label: '待优化 2.5s–4.0s', tone: 'warn' },
+        { label: '较差 > 4.0s', tone: 'poor' },
+      ],
+    },
+  },
+  {
+    key: 'inp_p75',
+    label: 'INP P75',
+    tooltip: {
+      title: '交互响应延迟（INP · P75）',
+      description:
+        '用户点击、输入等交互操作到浏览器完成下一帧视觉响应的延迟，反映页面交互流畅度；P75 表示 75% 用户的体验优于该值。',
+      thresholds: [
+        { label: '良好 ≤ 200ms', tone: 'good' },
+        { label: '待优化 200ms–500ms', tone: 'warn' },
+        { label: '较差 > 500ms', tone: 'poor' },
+      ],
+    },
+  },
+  {
+    key: 'cls_p75',
+    label: 'CLS P75',
+    tooltip: {
+      title: '累积布局偏移（CLS · P75）',
+      description:
+        '页面使用过程中可见元素发生意外位移的累积得分（无单位、越低越好），反映视觉稳定性；P75 表示 75% 用户的体验优于该值。',
+      thresholds: [
+        { label: '良好 ≤ 0.1', tone: 'good' },
+        { label: '待优化 0.1–0.25', tone: 'warn' },
+        { label: '较差 > 0.25', tone: 'poor' },
+      ],
+    },
+  },
+  {
+    key: 'fcp_p75',
+    label: 'FCP P75',
+    tooltip: {
+      title: '首次内容绘制（FCP · P75）',
+      description:
+        '页面开始加载到首次渲染出任意文本、图片或非空白画布的耗时，反映白屏结束速度；P75 表示 75% 用户的体验优于该值。',
+      thresholds: [
+        { label: '良好 ≤ 1.8s', tone: 'good' },
+        { label: '待优化 1.8s–3.0s', tone: 'warn' },
+        { label: '较差 > 3.0s', tone: 'poor' },
+      ],
+    },
+  },
+  {
+    key: 'ttfb_p75',
+    label: 'TTFB P75',
+    tooltip: {
+      title: '首字节耗时（TTFB · P75）',
+      description:
+        '浏览器发起请求到收到服务器返回第一个响应字节的耗时，反映网络与服务端响应速度；P75 表示 75% 用户的体验优于该值。',
+      thresholds: [
+        { label: '良好 ≤ 800ms', tone: 'good' },
+        { label: '待优化 800ms–1.8s', tone: 'warn' },
+        { label: '较差 > 1.8s', tone: 'poor' },
+      ],
+    },
+  },
+  {
+    key: 'poor_pct',
+    label: '劣化占比',
+    tooltip: {
+      title: '劣化样本占比（Poor 比例）',
+      description:
+        '该维度下全部 Web Vitals 采样中，评级为 Poor（较差）的样本所占百分比，数值越低越好。',
+      thresholds: [
+        { label: '正常 < 10%', tone: 'good' },
+        { label: '偏高 10%–20%', tone: 'warn' },
+        { label: '告警 ≥ 20%', tone: 'poor' },
+      ],
+    },
+  },
+];
 
 function formatVitalValue(metric: WebVitalMetricName, value: number, sampleCount = 1): string {
   if (sampleCount === 0) return '—';
@@ -297,17 +395,25 @@ export const VitalsFrustrationView: React.FC<VitalsFrustrationViewProps> = ({
               {loading ? '正在加载 Web Vitals 样本...' : '当前时间窗口暂无 Web Vitals 采样数据。'}
             </div>
           ) : (
-            <table className="v-table">
+            <table className="v-table" data-testid="vitals-breakdown-table">
               <thead>
                 <tr>
                   <th>维度</th>
                   <th style={{ textAlign: 'right' }}>样本量</th>
-                  <th style={{ textAlign: 'right' }}>LCP P75</th>
-                  <th style={{ textAlign: 'right' }}>INP P75</th>
-                  <th style={{ textAlign: 'right' }}>CLS P75</th>
-                  <th style={{ textAlign: 'right' }}>FCP P75</th>
-                  <th style={{ textAlign: 'right' }}>TTFB P75</th>
-                  <th style={{ textAlign: 'right' }}>劣化占比</th>
+                  {BREAKDOWN_METRIC_COLUMNS.map((col) => (
+                    <th key={col.key} style={{ textAlign: 'right' }}>
+                      <span className="v-th-help">
+                        <span>{col.label}</span>
+                        <HelpTooltip
+                          label={col.label}
+                          title={col.tooltip.title}
+                          description={col.tooltip.description}
+                          thresholds={col.tooltip.thresholds}
+                          testId={`vitals-col-${col.key}`}
+                        />
+                      </span>
+                    </th>
+                  ))}
                 </tr>
               </thead>
               <tbody>
