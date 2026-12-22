@@ -82,14 +82,21 @@ export interface ClickHouseConfig {
   defaultAsyncInsert?: boolean;
   asyncInsertBusyTimeoutMs?: number;
   replayMetaAsyncInsert?: boolean;
+  replayMetaAsyncTimeoutMs?: number;
   queryTimeoutSec?: number;
   maxRowsToRead?: string;
   maxMemoryUsage?: string;
   analyticsMaxRows?: number;
+  analyticsCacheTtlMs?: number;
   slowQueryMs?: number;
   metrics?: MetricsRegistry;
   logger?: StructuredLogger;
 }
+
+const ANALYTICS_CACHE_MAX_ENTRIES = 8;
+const ANALYTICS_CACHE_MAX_ROWS = 50_000;
+const ANALYTICS_WINDOW_BUCKET_MS = 15_000;
+const ANALYTICS_SLIDING_WINDOW_MIN_SPAN_MS = 5 * 60_000;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -127,25 +134,43 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
   private readonly defaultAsyncInsert: boolean;
   private readonly asyncInsertBusyTimeoutMs: number;
   private readonly replayMetaAsyncInsert: boolean;
+  private readonly replayMetaAsyncTimeoutMs: number;
   private readonly queryTimeoutSec: number;
   private readonly maxRowsToRead: string;
   private readonly maxMemoryUsage: string;
   private readonly analyticsMaxRows: number;
+  private readonly analyticsCacheTtlMs: number;
   private readonly slowQueryMs: number;
   private readonly username: string;
   private readonly password: string;
   private readonly database: string;
   private readonly metrics?: MetricsRegistry;
   private readonly logger?: StructuredLogger;
+  private readonly inFlightAnalyticsQueries = new Map<string, Promise<AnalyticsEventRow[]>>();
+  private readonly analyticsRowsCache = new Map<
+    string,
+    { rows: AnalyticsEventRow[]; expiresAt: number; projectId: string }
+  >();
+  private analyticsCacheEpoch = 0;
 
   constructor(config: ClickHouseConfig) {
     this.defaultAsyncInsert = config.defaultAsyncInsert ?? false;
     this.asyncInsertBusyTimeoutMs = config.asyncInsertBusyTimeoutMs ?? 2000;
     this.replayMetaAsyncInsert = config.replayMetaAsyncInsert ?? true;
+    this.replayMetaAsyncTimeoutMs = Math.max(
+      200,
+      Number.isFinite(config.replayMetaAsyncTimeoutMs)
+        ? Number(config.replayMetaAsyncTimeoutMs)
+        : 10_000
+    );
     this.queryTimeoutSec = Math.max(2, config.queryTimeoutSec ?? 15);
     this.maxRowsToRead = config.maxRowsToRead ?? '20000000';
     this.maxMemoryUsage = config.maxMemoryUsage ?? '2000000000';
     this.analyticsMaxRows = Math.max(1000, config.analyticsMaxRows ?? 200_000);
+    this.analyticsCacheTtlMs = Math.max(
+      0,
+      Number.isFinite(config.analyticsCacheTtlMs) ? Number(config.analyticsCacheTtlMs) : 15_000
+    );
     this.slowQueryMs = Math.max(100, config.slowQueryMs ?? 1000);
     this.username = config.username ?? 'default';
     this.password = config.password ?? '';
@@ -282,13 +307,16 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         INDEX idx_session_id session_id TYPE bloom_filter(0.01) GRANULARITY 4,
         INDEX idx_anon_id    anonymous_id TYPE bloom_filter(0.01) GRANULARITY 4,
         INDEX idx_user_id    user_id TYPE bloom_filter(0.01) GRANULARITY 4,
-        INDEX idx_trace_id   trace_id TYPE bloom_filter(0.01) GRANULARITY 4
+        INDEX idx_trace_id   trace_id TYPE bloom_filter(0.01) GRANULARITY 4,
+        INDEX idx_event_time event_time TYPE minmax GRANULARITY 1
       )
       ENGINE = MergeTree
       PARTITION BY toYYYYMM(event_time)
       ORDER BY (project_id, event_type, event_name, toStartOfHour(event_time), session_id, client_ts, seq_id)
       TTL toDateTime(event_time) + INTERVAL 180 DAY
       SETTINGS index_granularity = 8192`,
+
+      `ALTER TABLE events ADD INDEX IF NOT EXISTS idx_event_time event_time TYPE minmax GRANULARITY 1`,
 
       `CREATE TABLE IF NOT EXISTS identity_mappings (
         project_id        LowCardinality(String),
@@ -314,7 +342,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             : ''
         }
       ))
-      LIFETIME(MIN 2 MAX 10)
+      LIFETIME(MIN 30 MAX 60)
       LAYOUT(COMPLEX_KEY_HASHED())`,
 
       `CREATE TABLE IF NOT EXISTS sessions_agg (
@@ -614,9 +642,12 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
               wait_for_async_insert: 0,
               async_insert_busy_timeout_ms: this.asyncInsertBusyTimeoutMs,
             }
-          : undefined,
+          : { async_insert: 0 },
       });
       this.observeOp('insert_events', start, 'ok');
+      const touchedProjects = new Set<string>();
+      for (const ev of events) touchedProjects.add(ev.project_id);
+      for (const pid of touchedProjects) this.invalidateAnalyticsCache(pid);
     } catch (err) {
       this.observeOp('insert_events', start, 'error');
       throw err;
@@ -637,10 +668,17 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         })),
         format: 'JSONEachRow',
         clickhouse_settings: this.defaultAsyncInsert
-          ? { async_insert: 1, wait_for_async_insert: 0 }
-          : undefined,
+          ? {
+              async_insert: 1,
+              wait_for_async_insert: 0,
+              async_insert_busy_timeout_ms: this.asyncInsertBusyTimeoutMs,
+            }
+          : { async_insert: 0 },
       });
       this.observeOp('upsert_identities', start, 'ok');
+      const touchedProjects = new Set<string>();
+      for (const m of mappings) touchedProjects.add(m.project_id);
+      for (const pid of touchedProjects) this.invalidateAnalyticsCache(pid);
     } catch (err) {
       this.observeOp('upsert_identities', start, 'error');
       throw err;
@@ -673,9 +711,10 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           ? {
               async_insert: 1,
               wait_for_async_insert: 0,
-              async_insert_busy_timeout_ms: this.asyncInsertBusyTimeoutMs,
+              async_insert_busy_timeout_ms: this.replayMetaAsyncTimeoutMs,
+              async_insert_max_data_size: '10485760',
             }
-          : undefined,
+          : { async_insert: 0 },
       });
       this.observeOp('insert_replay_meta', start, 'ok');
     } catch (err) {
@@ -926,8 +965,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             ifNull(any(r.chunk_count), 0) AS replay_chunk_count
           FROM sessions_agg AS s
           LEFT JOIN (
-            SELECT session_id, count() AS chunk_count
-            FROM replay_chunks_meta FINAL
+            SELECT session_id, uniqExact(tuple(tab_id, chunk_index)) AS chunk_count
+            FROM replay_chunks_meta
             WHERE project_id = {projectId:String}
               AND created_at >= toDateTime({fromDate:String}) - INTERVAL 1 DAY
             GROUP BY session_id
@@ -1367,8 +1406,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             ifNull(any(r.chunk_count), 0) AS replay_chunk_count
           FROM sessions_agg AS s
           LEFT JOIN (
-            SELECT session_id, count() AS chunk_count
-            FROM replay_chunks_meta FINAL
+            SELECT session_id, uniqExact(tuple(tab_id, chunk_index)) AS chunk_count
+            FROM replay_chunks_meta
             WHERE project_id = {projectId:String}
               AND has({sessionIds:Array(String)}, session_id)
             GROUP BY session_id
@@ -1459,7 +1498,115 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     };
   }
 
+  private invalidateAnalyticsCache(projectId?: string): void {
+    this.analyticsCacheEpoch++;
+    if (!projectId) {
+      this.analyticsRowsCache.clear();
+      return;
+    }
+    for (const [key, entry] of this.analyticsRowsCache.entries()) {
+      if (entry.projectId === projectId) {
+        this.analyticsRowsCache.delete(key);
+      }
+    }
+  }
+
   private async queryAnalyticsRows(params: {
+    projectId: string;
+    fromTsMs: number;
+    toTsMs: number;
+    operation: string;
+    actorId?: string;
+    brand?: string;
+    runtimeMode?: string;
+    moduleGroup?: string;
+    moduleKey?: string;
+  }): Promise<AnalyticsEventRow[]> {
+    const { projectId, fromTsMs, toTsMs, operation, actorId, brand, runtimeMode, moduleGroup, moduleKey } =
+      params;
+    const now = Date.now();
+    // Bucket sliding "now" windows (>= 5m span) to 15s so concurrent /analytics/users + /analytics/modules
+    // requests share a single ClickHouse query and JSON decode via singleflight + short TTL cache.
+    const isSlidingWindow =
+      toTsMs - fromTsMs >= ANALYTICS_SLIDING_WINDOW_MIN_SPAN_MS &&
+      toTsMs >= now - 5_000 &&
+      toTsMs <= now + 120_000;
+    const effectiveFromTsMs = isSlidingWindow
+      ? Math.floor(fromTsMs / ANALYTICS_WINDOW_BUCKET_MS) * ANALYTICS_WINDOW_BUCKET_MS
+      : fromTsMs;
+    const effectiveToTsMs = isSlidingWindow
+      ? Math.ceil(toTsMs / ANALYTICS_WINDOW_BUCKET_MS) * ANALYTICS_WINDOW_BUCKET_MS
+      : toTsMs;
+
+    const cacheKey = JSON.stringify([
+      projectId,
+      effectiveFromTsMs,
+      effectiveToTsMs,
+      actorId ?? '',
+      (brand ?? '').toLowerCase(),
+      (runtimeMode ?? '').toLowerCase(),
+      moduleGroup ?? '',
+      moduleKey ?? '',
+    ]);
+
+    if (this.analyticsCacheTtlMs > 0) {
+      const cached = this.analyticsRowsCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        this.analyticsRowsCache.delete(cacheKey);
+        this.analyticsRowsCache.set(cacheKey, cached);
+        return cached.rows;
+      }
+      if (cached) {
+        this.analyticsRowsCache.delete(cacheKey);
+      }
+    }
+
+    const inFlight = this.inFlightAnalyticsQueries.get(cacheKey);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const startEpoch = this.analyticsCacheEpoch;
+    const fetchPromise = this.fetchAnalyticsRowsFromClickHouse({
+      projectId,
+      fromTsMs: effectiveFromTsMs,
+      toTsMs: effectiveToTsMs,
+      operation,
+      actorId,
+      brand,
+      runtimeMode,
+      moduleGroup,
+      moduleKey,
+    })
+      .then((mapped) => {
+        if (
+          this.analyticsCacheTtlMs > 0 &&
+          startEpoch === this.analyticsCacheEpoch &&
+          mapped.length <= ANALYTICS_CACHE_MAX_ROWS
+        ) {
+          if (this.analyticsRowsCache.size >= ANALYTICS_CACHE_MAX_ENTRIES) {
+            const oldestKey = this.analyticsRowsCache.keys().next().value;
+            if (oldestKey !== undefined) {
+              this.analyticsRowsCache.delete(oldestKey);
+            }
+          }
+          this.analyticsRowsCache.set(cacheKey, {
+            rows: mapped,
+            expiresAt: Date.now() + this.analyticsCacheTtlMs,
+            projectId,
+          });
+        }
+        return mapped;
+      })
+      .finally(() => {
+        this.inFlightAnalyticsQueries.delete(cacheKey);
+      });
+
+    this.inFlightAnalyticsQueries.set(cacheKey, fetchPromise);
+    return fetchPromise;
+  }
+
+  private async fetchAnalyticsRowsFromClickHouse(params: {
     projectId: string;
     fromTsMs: number;
     toTsMs: number;
@@ -1510,7 +1657,9 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       queryParams.moduleKey = moduleKey;
     }
 
-    // Project ONLY required columns and targeted map keys to cut network & Node.js heap by 5-10x
+    // Filter to analytics-relevant event_types to hit the (project_id, event_type, ...) primary key
+    // and skip high-volume $vital / $frustration / 2xx $network telemetry that does not affect dwell or module metrics.
+    // Project ONLY required columns and targeted map keys to cut network & Node.js heap by 5-10x.
     const rawRows = await this.queryJsonRows<Record<string, unknown>>(operation, projectId, {
       query: `
         SELECT
@@ -1561,6 +1710,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           props_num['biz_success'] AS n_biz_success
         FROM events
         WHERE project_id = {projectId:String}
+          AND event_type IN ('$pageview', '$pageleave', '$heartbeat', '$subview', 'custom', '$error', '$identify', '$network')
+          AND (event_type != '$network' OR http_status >= 400 OR http_status = 0)
           AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
           AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
           ${extraFilters.join('\n          ')}
@@ -2854,6 +3005,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       .command({ query: `SYSTEM RELOAD DICTIONARY IF EXISTS identity_dict` })
       .catch(() => {});
 
+    this.invalidateAnalyticsCache(projectId);
     return { deletedObjectKeys };
   }
 
@@ -2901,6 +3053,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       query_params: { projectId },
     });
 
+    this.invalidateAnalyticsCache(projectId);
     return { deletedObjectKeys };
   }
 

@@ -141,6 +141,12 @@ async function main() {
   }
 
   const logger = storage.logger.child('ingest-worker');
+  const parseFiniteEnv = (raw: string | undefined, fallback: number): number => {
+    if (raw === undefined || raw.trim() === '') return fallback;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
+
   const worker = new RedisIngestWorker({
     redisQueue: storage.redisQueue,
     analytics: storage.analytics,
@@ -148,10 +154,11 @@ async function main() {
     metrics: storage.metrics,
     logger,
     alerts: storage.alerts,
-    batchFlushSize: Number(process.env.BATCH_FLUSH_SIZE ?? 2000),
-    batchFlushMs: Number(process.env.BATCH_FLUSH_MS ?? 1500),
-    reclaimIdleMs: Number(process.env.WORKER_RECLAIM_IDLE_MS ?? 30_000),
-    maxDeliveries: Number(process.env.WORKER_MAX_DELIVERIES ?? 5),
+    batchFlushSize: parseFiniteEnv(process.env.BATCH_FLUSH_SIZE, 2000),
+    batchFlushMs: parseFiniteEnv(process.env.BATCH_FLUSH_MS, 5000),
+    identityDedupeTtlMs: parseFiniteEnv(process.env.WORKER_IDENTITY_DEDUPE_TTL_MS, 30 * 60_000),
+    reclaimIdleMs: parseFiniteEnv(process.env.WORKER_RECLAIM_IDLE_MS, 30_000),
+    maxDeliveries: parseFiniteEnv(process.env.WORKER_MAX_DELIVERIES, 5),
   });
 
   let opsServer: http.Server | null = null;

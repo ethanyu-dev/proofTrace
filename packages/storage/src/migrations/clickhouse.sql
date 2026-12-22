@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS events (
     INDEX idx_session_id session_id TYPE bloom_filter(0.01) GRANULARITY 4,
     INDEX idx_anon_id    anonymous_id TYPE bloom_filter(0.01) GRANULARITY 4,
     INDEX idx_user_id    user_id TYPE bloom_filter(0.01) GRANULARITY 4,
-    INDEX idx_trace_id   trace_id TYPE bloom_filter(0.01) GRANULARITY 4
+    INDEX idx_trace_id   trace_id TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_event_time event_time TYPE minmax GRANULARITY 1
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(event_time)
@@ -69,7 +70,7 @@ CREATE DICTIONARY IF NOT EXISTS identity_dict (
 )
 PRIMARY KEY project_id, anonymous_id
 SOURCE(CLICKHOUSE(TABLE 'identity_mappings'))
-LIFETIME(MIN 5 MAX 30)
+LIFETIME(MIN 30 MAX 60)
 LAYOUT(COMPLEX_KEY_HASHED());
 
 CREATE TABLE IF NOT EXISTS sessions_agg (

@@ -27,7 +27,7 @@ worker:
   replicas: 2
   metricsPort: 4002
   batchFlushSize: 2000
-  batchFlushMs: 1500
+  batchFlushMs: 5000
   maxDeliveries: 5
   reclaimIdleMs: 30000
   autoscaling:

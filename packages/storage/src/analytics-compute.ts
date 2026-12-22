@@ -68,19 +68,42 @@ export interface ModuleUsageQueryFilter {
   groupBy?: 'module_key' | 'module_group' | 'sub_module' | 'actor';
 }
 
-function resolveRowModule(r: AnalyticsEventRow): {
+interface ResolvedRowModule {
   module_group: string;
   module_key: string;
   module_label: string;
   sub_module: string;
   normalized_path: string;
-} {
+}
+
+type DerivedPathInfo = ReturnType<typeof deriveDefaultModuleFromPath>;
+
+function resolveRowModule(
+  r: AnalyticsEventRow,
+  pathCache?: Map<string, DerivedPathInfo>
+): ResolvedRowModule {
   const normalized_path = r.props_str.normalized_path || r.url_path || '/';
-  const fallback = deriveDefaultModuleFromPath(normalized_path);
+  const explicitGroup = r.props_str.module_group;
+  const explicitKey = r.props_str.module_key;
+  const explicitLabel = r.props_str.module_label;
+  if (explicitGroup && explicitKey && explicitLabel) {
+    return {
+      module_group: explicitGroup,
+      module_key: explicitKey,
+      module_label: explicitLabel,
+      sub_module: r.props_str.sub_module || '',
+      normalized_path,
+    };
+  }
+  let fallback = pathCache?.get(normalized_path);
+  if (!fallback) {
+    fallback = deriveDefaultModuleFromPath(normalized_path);
+    pathCache?.set(normalized_path, fallback);
+  }
   return {
-    module_group: r.props_str.module_group || fallback.module_group,
-    module_key: r.props_str.module_key || fallback.module_key,
-    module_label: r.props_str.module_label || fallback.module_label || normalized_path,
+    module_group: explicitGroup || fallback.module_group,
+    module_key: explicitKey || fallback.module_key,
+    module_label: explicitLabel || fallback.module_label || normalized_path,
     sub_module: r.props_str.sub_module || '',
     normalized_path,
   };
@@ -200,6 +223,7 @@ export function computeUserActivitySummaries(
   }
 
   const byActor = new Map<string, ActorAcc>();
+  const pathCache = new Map<string, DerivedPathInfo>();
 
   for (const r of rows) {
     const actor = r.resolved_actor_id;
@@ -285,7 +309,7 @@ export function computeUserActivitySummaries(
       if (r.event_time_ms > daySess.endMs) daySess.endMs = r.event_time_ms;
     }
 
-    const mod = resolveRowModule(r);
+    const mod = resolveRowModule(r, pathCache);
     let modAcc = acc.modules.get(mod.module_key);
     if (!modAcc) {
       modAcc = {
@@ -437,15 +461,31 @@ function computeModuleUsageReportInternal(
   allFirstWriteSamples: number[];
 } {
   const groupBy = filter.groupBy ?? 'module_key';
-  const rows = rawRows
-    .filter((r) => matchesCommonFilters(r, filter))
-    .filter((r) => {
-      const mod = resolveRowModule(r);
-      if (filter.moduleGroup && mod.module_group !== filter.moduleGroup) return false;
-      if (filter.moduleKey && mod.module_key !== filter.moduleKey) return false;
-      return true;
-    })
-    .sort((a, b) => a.client_ts - b.client_ts || a.seq_id - b.seq_id);
+  const pathCache = new Map<string, DerivedPathInfo>();
+  const prepared: Array<{ row: AnalyticsEventRow; mod: ResolvedRowModule }> = [];
+  let isSorted = true;
+  let prevTs = -Infinity;
+  let prevSeq = -Infinity;
+
+  for (let i = 0; i < rawRows.length; i++) {
+    const r = rawRows[i];
+    if (!matchesCommonFilters(r, filter)) continue;
+    const mod = resolveRowModule(r, pathCache);
+    if (filter.moduleGroup && mod.module_group !== filter.moduleGroup) continue;
+    if (filter.moduleKey && mod.module_key !== filter.moduleKey) continue;
+    if (isSorted) {
+      if (r.client_ts < prevTs || (r.client_ts === prevTs && r.seq_id < prevSeq)) {
+        isSorted = false;
+      } else {
+        prevTs = r.client_ts;
+        prevSeq = r.seq_id;
+      }
+    }
+    prepared.push({ row: r, mod });
+  }
+  if (!isSorted) {
+    prepared.sort((a, b) => a.row.client_ts - b.row.client_ts || a.row.seq_id - b.row.seq_id);
+  }
 
   interface VisitState {
     groupKey: string;
@@ -490,64 +530,53 @@ function computeModuleUsageReportInternal(
   const buckets = new Map<string, BucketAcc>();
   const activeVisitByTab = new Map<string, VisitState>();
 
-  const makeGroupKey = (
-    mod: ReturnType<typeof resolveRowModule>,
-    actorId: string
-  ): { key: string; rowMeta: Omit<BucketAcc, 'actors' | 'sessions' | 'visitActiveSamples' | 'firstWriteSamples' | 'visit_count' | 'total_active_ms' | 'total_wall_ms' | 'write_action_count' | 'write_success_count' | 'write_error_count' | 'ai_tool_call_count' | 'ai_tool_total_ms' | 'js_error_count' | 'api_error_count'> } => {
-    if (groupBy === 'module_group') {
-      return {
-        key: mod.module_group,
-        rowMeta: {
-          module_group: mod.module_group,
-          module_key: mod.module_group,
-          module_label: mod.module_group,
-          sub_module: '',
-          normalized_path: `/${mod.module_group}`,
-        },
-      };
-    }
-    if (groupBy === 'sub_module') {
-      const sub = mod.sub_module || '(default)';
-      return {
-        key: `${mod.module_key}::${sub}`,
-        rowMeta: {
-          module_group: mod.module_group,
-          module_key: mod.module_key,
-          module_label: mod.module_label,
-          sub_module: sub,
-          normalized_path: mod.normalized_path,
-        },
-      };
-    }
-    if (groupBy === 'actor') {
-      return {
-        key: `${actorId}::${mod.module_key}`,
-        rowMeta: {
-          module_group: mod.module_group,
-          module_key: mod.module_key,
-          module_label: mod.module_label,
-          sub_module: '',
-          normalized_path: mod.normalized_path,
-          actor_id: actorId,
-        },
-      };
-    }
-    return {
-      key: mod.module_key,
-      rowMeta: {
-        module_group: mod.module_group,
-        module_key: mod.module_key,
-        module_label: mod.module_label,
-        sub_module: '',
-        normalized_path: mod.normalized_path,
-      },
-    };
+  const computeGroupKey = (mod: ResolvedRowModule, actorId: string): string => {
+    if (groupBy === 'module_group') return mod.module_group;
+    if (groupBy === 'sub_module') return `${mod.module_key}::${mod.sub_module || '(default)'}`;
+    if (groupBy === 'actor') return `${actorId}::${mod.module_key}`;
+    return mod.module_key;
   };
 
-  const getOrCreateBucket = (mod: ReturnType<typeof resolveRowModule>, actorId: string): BucketAcc => {
-    const { key, rowMeta } = makeGroupKey(mod, actorId);
-    let b = buckets.get(key);
+  const getOrCreateBucket = (
+    groupKey: string,
+    mod: ResolvedRowModule,
+    actorId: string
+  ): BucketAcc => {
+    let b = buckets.get(groupKey);
     if (!b) {
+      const rowMeta =
+        groupBy === 'module_group'
+          ? {
+              module_group: mod.module_group,
+              module_key: mod.module_group,
+              module_label: mod.module_group,
+              sub_module: '',
+              normalized_path: `/${mod.module_group}`,
+            }
+          : groupBy === 'sub_module'
+            ? {
+                module_group: mod.module_group,
+                module_key: mod.module_key,
+                module_label: mod.module_label,
+                sub_module: mod.sub_module || '(default)',
+                normalized_path: mod.normalized_path,
+              }
+            : groupBy === 'actor'
+              ? {
+                  module_group: mod.module_group,
+                  module_key: mod.module_key,
+                  module_label: mod.module_label,
+                  sub_module: '',
+                  normalized_path: mod.normalized_path,
+                  actor_id: actorId,
+                }
+              : {
+                  module_group: mod.module_group,
+                  module_key: mod.module_key,
+                  module_label: mod.module_label,
+                  sub_module: '',
+                  normalized_path: mod.normalized_path,
+                };
       b = {
         ...rowMeta,
         actors: new Set<string>(),
@@ -565,7 +594,7 @@ function computeModuleUsageReportInternal(
         js_error_count: 0,
         api_error_count: 0,
       };
-      buckets.set(key, b);
+      buckets.set(groupKey, b);
     }
     return b;
   };
@@ -583,10 +612,10 @@ function computeModuleUsageReportInternal(
     activeVisitByTab.delete(tabKey);
   };
 
-  for (const r of rows) {
-    const mod = resolveRowModule(r);
-    const b = getOrCreateBucket(mod, r.resolved_actor_id);
-    const { key: groupKey } = makeGroupKey(mod, r.resolved_actor_id);
+  for (let i = 0; i < prepared.length; i++) {
+    const { row: r, mod } = prepared[i];
+    const groupKey = computeGroupKey(mod, r.resolved_actor_id);
+    const b = getOrCreateBucket(groupKey, mod, r.resolved_actor_id);
     const tabKey = `${r.session_id}::${r.tab_id}`;
 
     b.actors.add(r.resolved_actor_id);

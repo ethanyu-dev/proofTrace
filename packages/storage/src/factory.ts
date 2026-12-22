@@ -105,10 +105,18 @@ export async function createStorageFromEnv(
       defaultAsyncInsert: deployMode === 'serverless' || env.CLICKHOUSE_ASYNC_INSERT === '1',
       asyncInsertBusyTimeoutMs: Number(env.CLICKHOUSE_ASYNC_TIMEOUT_MS ?? 2000),
       replayMetaAsyncInsert: env.CLICKHOUSE_REPLAY_META_SYNC !== '1',
+      replayMetaAsyncTimeoutMs:
+        env.CLICKHOUSE_REPLAY_ASYNC_TIMEOUT_MS && env.CLICKHOUSE_REPLAY_ASYNC_TIMEOUT_MS.trim() !== ''
+          ? Number(env.CLICKHOUSE_REPLAY_ASYNC_TIMEOUT_MS)
+          : 10_000,
       queryTimeoutSec: Number(env.CH_QUERY_TIMEOUT_SEC ?? 15),
       maxRowsToRead: env.CH_MAX_ROWS_TO_READ ?? '20000000',
       maxMemoryUsage: env.CH_MAX_MEMORY_USAGE ?? '2000000000',
       analyticsMaxRows: Number(env.CH_ANALYTICS_MAX_ROWS ?? 200_000),
+      analyticsCacheTtlMs:
+        env.CH_ANALYTICS_CACHE_TTL_MS !== undefined && env.CH_ANALYTICS_CACHE_TTL_MS.trim() !== ''
+          ? Number(env.CH_ANALYTICS_CACHE_TTL_MS)
+          : 15_000,
       slowQueryMs: Number(env.SLOW_QUERY_MS ?? 1000),
       metrics,
       logger: logger.child('clickhouse'),

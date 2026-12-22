@@ -4,6 +4,7 @@ import {
   buildContentSecurityPolicy,
   buildSecurityHeaders,
   parseCspOriginSources,
+  shouldCompressProxyResponse,
 } from '../../../deploy/docker/static-server.mjs';
 
 describe('web-console static-server CSP policy', () => {
@@ -54,5 +55,89 @@ describe('web-console static-server CSP policy', () => {
     );
     expect(parsed.origins).toEqual(['http://localhost:5174', 'https://app.example.com']);
     expect(parsed.rejected).toEqual(['https://*.com']);
+  });
+
+  it('compresses large or chunked JSON/text proxy responses while skipping SSE, small payloads, and binary bodies', () => {
+    expect(
+      shouldCompressProxyResponse({
+        acceptEncoding: 'gzip, deflate, br',
+        contentType: 'application/json; charset=UTF-8',
+        contentLength: 11_307_453,
+        status: 200,
+        method: 'GET',
+      })
+    ).toBe(true);
+
+    // Chunked streaming JSON (unknown contentLength) -> compress
+    expect(
+      shouldCompressProxyResponse({
+        acceptEncoding: 'gzip',
+        contentType: 'application/json',
+        contentLength: null,
+        status: 200,
+        method: 'GET',
+      })
+    ).toBe(true);
+
+    // Small payload below threshold -> skip
+    expect(
+      shouldCompressProxyResponse({
+        acceptEncoding: 'gzip',
+        contentType: 'application/json',
+        contentLength: 512,
+        status: 200,
+        method: 'GET',
+      })
+    ).toBe(false);
+
+    // SSE stream -> never compress
+    expect(
+      shouldCompressProxyResponse({
+        acceptEncoding: 'gzip',
+        contentType: 'text/event-stream',
+        contentLength: null,
+        status: 200,
+        method: 'GET',
+      })
+    ).toBe(false);
+
+    // Binary or disabled or non-gzip client -> skip
+    expect(
+      shouldCompressProxyResponse({
+        acceptEncoding: 'gzip',
+        contentType: 'application/octet-stream',
+        contentLength: 50_000,
+        status: 200,
+        method: 'GET',
+      })
+    ).toBe(false);
+    expect(
+      shouldCompressProxyResponse({
+        acceptEncoding: 'identity',
+        contentType: 'application/json',
+        contentLength: 50_000,
+        status: 200,
+        method: 'GET',
+      })
+    ).toBe(false);
+    expect(
+      shouldCompressProxyResponse({
+        acceptEncoding: 'gzip;q=0, br',
+        contentType: 'application/json',
+        contentLength: 50_000,
+        status: 200,
+        method: 'GET',
+      })
+    ).toBe(false);
+    expect(
+      shouldCompressProxyResponse({
+        acceptEncoding: 'gzip',
+        contentType: 'application/json',
+        contentLength: 50_000,
+        status: 200,
+        method: 'GET',
+        enabled: false,
+      })
+    ).toBe(false);
   });
 });

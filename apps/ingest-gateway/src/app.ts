@@ -25,6 +25,7 @@ import {
   safeGunzipStreamWithLimit,
   sanitizeDependenciesForProbe,
   updateRequestContext,
+  validateGzipStreamWithLimit,
   type ProjectMetricsSignal,
   type StorageRuntime,
 } from '@prooftrace/storage';
@@ -40,14 +41,41 @@ export interface IngestGatewayOptions {
   disableHealthRoutes?: boolean;
   /** TTL for skipping duplicate PostgreSQL event_schema_registry upserts (default 10 min) */
   schemaDedupeTtlMs?: number;
+  /** TTL for skipping duplicate identity_mappings upserts for unchanged (project, anon -> user) pairs (default 30 min) */
+  identityDedupeTtlMs?: number;
+  /** Positive project API key lookup cache TTL in ms (default 5 min) */
+  projectCacheTtlMs?: number;
   /** Slow ingest log threshold in ms (default 300ms) */
   slowIngestMs?: number;
 }
 
-const PROJECT_CACHE_TTL_MS = 30_000;
+const DEFAULT_PROJECT_CACHE_TTL_MS = 300_000;
 const NEGATIVE_KEY_CACHE_TTL_MS = 10_000;
 const MAX_NEGATIVE_CACHE_ENTRIES = 5_000;
 const MAX_SCHEMA_DEDUPE_ENTRIES = 50_000;
+const MAX_IDENTITY_DEDUPE_ENTRIES = 50_000;
+
+function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function isClientDisconnectError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const anyErr = err as { code?: unknown; name?: unknown; message?: unknown };
+  const code = typeof anyErr.code === 'string' ? anyErr.code : '';
+  const name = typeof anyErr.name === 'string' ? anyErr.name : '';
+  const msg = typeof anyErr.message === 'string' ? anyErr.message.toLowerCase() : '';
+  return (
+    code === 'ECONNRESET' ||
+    code === 'EPIPE' ||
+    code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+    name === 'AbortError' ||
+    msg === 'aborted' ||
+    msg.includes('client disconnected')
+  );
+}
 
 function isOriginAllowed(origin: string | undefined, allowedOrigins: string[]): boolean {
   if (!origin) return true; // Non-browser / server-side / same-origin no-Origin calls
@@ -120,7 +148,17 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
   const { storage } = options;
   const maxDistinctNames = options.maxDistinctEventNamesPerProject ?? 2000;
   const schemaDedupeTtlMs = options.schemaDedupeTtlMs ?? 10 * 60_000;
-  const slowIngestMs = options.slowIngestMs ?? Number(process.env.SLOW_INGEST_MS ?? 300);
+  const identityDedupeTtlMs = options.identityDedupeTtlMs ?? 30 * 60_000;
+  const rawProjectCacheTtl =
+    options.projectCacheTtlMs ??
+    parsePositiveIntEnv(process.env.PROJECT_CACHE_TTL_MS, DEFAULT_PROJECT_CACHE_TTL_MS);
+  const projectCacheTtlMs = Math.max(
+    1_000,
+    Number.isFinite(rawProjectCacheTtl) ? rawProjectCacheTtl : DEFAULT_PROJECT_CACHE_TTL_MS
+  );
+  const rawSlowIngestMs =
+    options.slowIngestMs ?? parsePositiveIntEnv(process.env.SLOW_INGEST_MS, 300);
+  const slowIngestMs = Number.isFinite(rawSlowIngestMs) ? rawSlowIngestMs : 300;
 
   const metrics = new IngestMetrics(storage.metrics);
   const logger = storage.logger.child('ingest-gateway');
@@ -138,6 +176,39 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
   const knownEventNamesByProject = new Map<string, Set<string>>();
   // Deduplicates repetitive (project_id, event_name, prop_key) upserts against PostgreSQL
   const seenSchemaAt = new Map<string, number>();
+  // Deduplicates repetitive unchanged (project_id, anonymous_id -> canonical_user_id) upserts against ClickHouse
+  const seenIdentityByAnon = new Map<string, { canonicalUserId: string; ts: number }>();
+
+  function isIdentityFresh(anonKey: string, canonicalUserId: string, now: number): boolean {
+    if (identityDedupeTtlMs <= 0) return false;
+    const prev = seenIdentityByAnon.get(anonKey);
+    return (
+      prev !== undefined &&
+      prev.canonicalUserId === canonicalUserId &&
+      now - prev.ts < identityDedupeTtlMs
+    );
+  }
+
+  function markIdentitiesPersisted(items: IdentityMapping[], now: number): void {
+    if (identityDedupeTtlMs <= 0 || items.length === 0) return;
+    if (seenIdentityByAnon.size + items.length >= MAX_IDENTITY_DEDUPE_ENTRIES) {
+      for (const [k, entry] of seenIdentityByAnon.entries()) {
+        if (
+          now - entry.ts >= identityDedupeTtlMs ||
+          seenIdentityByAnon.size > MAX_IDENTITY_DEDUPE_ENTRIES * 0.8
+        ) {
+          seenIdentityByAnon.delete(k);
+        }
+        if (seenIdentityByAnon.size < MAX_IDENTITY_DEDUPE_ENTRIES * 0.7) break;
+      }
+    }
+    for (const item of items) {
+      seenIdentityByAnon.set(`${item.project_id}:${item.anonymous_id}`, {
+        canonicalUserId: item.canonical_user_id,
+        ts: now,
+      });
+    }
+  }
 
   function isSchemaFresh(key: string, now: number): boolean {
     const prev = seenSchemaAt.get(key);
@@ -178,7 +249,7 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
     const project = await storage.controlPlane.getProjectByApiKey(apiKey);
     metrics.observeStage('auth_db_lookup', performance.now() - authStart);
     if (project) {
-      projectCache.set(apiKey, { project, expiresAt: now + PROJECT_CACHE_TTL_MS });
+      projectCache.set(apiKey, { project, expiresAt: now + projectCacheTtlMs });
     } else {
       // Negative cache prevents invalid api_key floods from hammering PostgreSQL
       if (negativeKeyCache.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
@@ -509,19 +580,26 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       const knownNames = await ensureEventNameSet(project.id);
 
       const normalizedEvents: NormalizedEvent[] = [];
-      const identities: IdentityMapping[] = [];
+      const pendingIdentityMap = new Map<string, IdentityMapping>();
       const schemaEntries: EventSchemaEntry[] = [];
       const seenBatchSchemaKeys = new Set<string>();
       let batchOverflowCount = 0;
 
+      const recordIdentityIfNeeded = (anonymousId: string, canonicalUserId: string) => {
+        const anonKey = `${project.id}:${anonymousId}`;
+        if (pendingIdentityMap.has(anonKey) || !isIdentityFresh(anonKey, canonicalUserId, serverRecvTs)) {
+          pendingIdentityMap.set(anonKey, {
+            project_id: project.id,
+            anonymous_id: anonymousId,
+            canonical_user_id: canonicalUserId,
+            updated_at: ingestedAtIso,
+          });
+        }
+      };
+
       const ctxUserId = (envelope.context.user_id || '').trim();
       if (ctxUserId) {
-        identities.push({
-          project_id: project.id,
-          anonymous_id: envelope.context.anonymous_id,
-          canonical_user_id: ctxUserId,
-          updated_at: ingestedAtIso,
-        });
+        recordIdentityIfNeeded(envelope.context.anonymous_id, ctxUserId);
       }
 
       for (const rawEv of envelope.events) {
@@ -589,12 +667,7 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
           ctxUserId ||
           (rawEv.event_type === '$identify' ? props_str.identified_user_id || '' : '');
         if (identifiedUser && identifiedUser !== ctxUserId) {
-          identities.push({
-            project_id: project.id,
-            anonymous_id: envelope.context.anonymous_id,
-            canonical_user_id: identifiedUser,
-            updated_at: ingestedAtIso,
-          });
+          recordIdentityIfNeeded(envelope.context.anonymous_id, identifiedUser);
         }
 
         normalizedEvents.push({
@@ -650,6 +723,7 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         });
       }
 
+      const identities = Array.from(pendingIdentityMap.values());
       const enqueueStart = performance.now();
       const pendingSchemaKeys = Array.from(seenBatchSchemaKeys);
       const enqueuePromise = storage.queue
@@ -662,6 +736,9 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
           metrics.observeStage('enqueue', performance.now() - enqueueStart);
           if (pendingSchemaKeys.length > 0) {
             markSchemasPersisted(pendingSchemaKeys, serverRecvTs);
+          }
+          if (identities.length > 0) {
+            markIdentitiesPersisted(identities, serverRecvTs);
           }
         });
 
@@ -700,6 +777,14 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         202
       );
     } catch (err) {
+      if (isClientDisconnectError(err)) {
+        statusCode = 499;
+        logger.warn('Client disconnected before /v1/e batch completed', {
+          project_id: resolvedProjectId,
+          err,
+        });
+        return new Response(null, { status: 499 });
+      }
       statusCode = 500;
       metrics.recordAsyncError('/v1/e');
       logger.error('Failed to process /v1/e batch', {
@@ -803,10 +888,10 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         return c.json({ error: 'Replay chunk empty or exceeds 2MB limit' }, 413);
       }
 
-      // Off-main-thread streaming zip-bomb & Gzip validity guard
+      // Off-main-thread zero-buffering streaming zip-bomb & Gzip validity guard
       const gzStart = performance.now();
       try {
-        await safeGunzipStreamWithLimit(gzipBytes, MAX_REPLAY_DECOMPRESSED_BYTES);
+        await validateGzipStreamWithLimit(gzipBytes, MAX_REPLAY_DECOMPRESSED_BYTES);
         metrics.observeStage('gunzip_replay', performance.now() - gzStart);
       } catch (err) {
         statusCode = 400;
@@ -885,6 +970,14 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         202
       );
     } catch (err) {
+      if (isClientDisconnectError(err)) {
+        statusCode = 499;
+        logger.warn('Client disconnected before /v1/r replay chunk completed', {
+          project_id: resolvedProjectId,
+          err,
+        });
+        return new Response(null, { status: 499 });
+      }
       statusCode = 500;
       metrics.recordAsyncError('/v1/r');
       logger.error('Failed to process /v1/r replay chunk', {
