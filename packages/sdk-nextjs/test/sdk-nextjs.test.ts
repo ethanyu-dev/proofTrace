@@ -558,4 +558,40 @@ describe('@prooftrace/sdk-nextjs client (ProofTraceNextProvider)', () => {
     expect(tracker.config.replay?.maskTextFn).toBe(maskTextFn);
     expect(tracker.config.replay?.blockSelector).toBe('[data-terminal], .xterm');
   });
+
+  it('supports region="cn" in withProofTrace rewrites and ProofTraceNextProvider with global fallback', async () => {
+    const wrapped = withProofTrace({}, { region: 'cn' });
+    const rewrites = await wrapped.rewrites!();
+    const rules = Array.isArray(rewrites) ? rewrites : rewrites.beforeFiles ?? [];
+    expect(rules).toContainEqual({
+      source: '/__pt/v1/:path*',
+      destination: 'https://ingest-cn.prooftrace.dev/v1/:path*',
+    });
+
+    process.env.NEXT_PUBLIC_PROOFTRACE_API_KEY = 'pk_live_next_cn_004';
+    delete process.env.NEXT_PUBLIC_PROOFTRACE_ENDPOINT;
+    delete process.env.NEXT_PUBLIC_PROOFTRACE_PROXY_PATH;
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ProofTraceNextProvider,
+          {
+            region: 'cn',
+            useProxy: false,
+            config: {
+              remoteConfig: false,
+              lifecycle: { heartbeatIntervalMs: 0 },
+              replay: { enabled: false },
+            },
+          },
+          React.createElement('div', null, 'next-cn')
+        )
+      );
+    });
+
+    const tracker = getActiveProofTraceTracker()!;
+    expect(tracker.config.endpoint).toBe('https://ingest-cn.prooftrace.dev');
+    expect(tracker.config.fallbackEndpoints).toEqual(['https://ingest.prooftrace.dev']);
+  });
 });

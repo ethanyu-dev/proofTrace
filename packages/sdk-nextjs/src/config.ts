@@ -1,4 +1,5 @@
 const DEFAULT_INGEST_ENDPOINT = 'https://ingest.prooftrace.dev';
+const CN_INGEST_ENDPOINT = 'https://ingest-cn.prooftrace.dev';
 const DEFAULT_PROXY_PATH = '/__pt';
 
 export interface NextRewriteRule {
@@ -36,10 +37,17 @@ export interface WithProofTraceOptions {
    */
   proxyPath?: string | false;
   /**
-   * ProofTrace ingest gateway URL. Defaults to
-   * `process.env.PROOFTRACE_INGEST_ENDPOINT || process.env.NEXT_PUBLIC_PROOFTRACE_ENDPOINT || 'https://ingest.prooftrace.dev'`.
+   * ProofTrace ingest gateway URL. Always takes precedence over `region`. Defaults to
+   * `process.env.PROOFTRACE_INGEST_ENDPOINT || process.env.NEXT_PUBLIC_PROOFTRACE_ENDPOINT`
+   * or the region preset (`https://ingest-cn.prooftrace.dev` for `'cn'`, `https://ingest.prooftrace.dev` for `'global'`).
    */
   ingestEndpoint?: string;
+  /**
+   * Preset ingest routing region for Next.js proxy rewrites when `ingestEndpoint` is omitted
+   * (`'global'` default, or `'cn'` for `https://ingest-cn.prooftrace.dev`).
+   * Also reads `process.env.PROOFTRACE_REGION || process.env.NEXT_PUBLIC_PROOFTRACE_REGION`.
+   */
+  region?: 'global' | 'cn';
   /**
    * Explicit release string injected as `NEXT_PUBLIC_PROOFTRACE_RELEASE`.
    * When omitted, auto-derives a short commit release from `VERCEL_GIT_COMMIT_SHA`,
@@ -83,11 +91,20 @@ function applyProofTraceToConfig<T extends NextConfigLike>(
   options: WithProofTraceOptions
 ): T {
   const env = typeof process !== 'undefined' ? process.env : undefined;
+  const rawRegion = (
+    options.region ??
+    env?.PROOFTRACE_REGION ??
+    env?.NEXT_PUBLIC_PROOFTRACE_REGION ??
+    'global'
+  )
+    .trim()
+    .toLowerCase();
+  const regionDefaultEndpoint = rawRegion === 'cn' ? CN_INGEST_ENDPOINT : DEFAULT_INGEST_ENDPOINT;
   const ingestEndpoint = (
     options.ingestEndpoint ??
     env?.PROOFTRACE_INGEST_ENDPOINT ??
     env?.NEXT_PUBLIC_PROOFTRACE_ENDPOINT ??
-    DEFAULT_INGEST_ENDPOINT
+    regionDefaultEndpoint
   )
     .trim()
     .replace(/\/+$/, '');

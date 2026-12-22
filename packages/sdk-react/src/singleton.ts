@@ -1,6 +1,6 @@
 import {
   createTracker,
-  DEFAULT_INGEST_ENDPOINT,
+  resolveIngestEndpoints,
   type BehaviorTracker,
   type TrackerConfig,
 } from '@prooftrace/sdk-web';
@@ -15,9 +15,13 @@ interface SingletonEntry {
 const REGISTRY = new Map<string, SingletonEntry>();
 let activeTracker: BehaviorTracker | null = null;
 
-function buildRegistryKey(apiKey: string, endpoint?: string): string {
-  const normalizedEndpoint = (endpoint?.trim() || DEFAULT_INGEST_ENDPOINT).replace(/\/+$/, '');
-  return `${apiKey.trim()}::${normalizedEndpoint}`;
+function buildRegistryKey(config: TrackerConfig): string {
+  const { endpoint } = resolveIngestEndpoints({
+    endpoint: config.endpoint,
+    region: config.region,
+    fallbackEndpoints: config.fallbackEndpoints,
+  });
+  return `${config.apiKey.trim()}::${endpoint}`;
 }
 
 /**
@@ -41,7 +45,7 @@ export function acquireSingletonTracker(config: TrackerConfig): {
   tracker: BehaviorTracker;
   release: () => void;
 } {
-  const key = buildRegistryKey(config.apiKey, config.endpoint);
+  const key = buildRegistryKey(config);
   let entry = REGISTRY.get(key);
 
   if (entry) {

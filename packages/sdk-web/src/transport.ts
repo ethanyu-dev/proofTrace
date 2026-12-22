@@ -96,6 +96,7 @@ const DEFAULT_MAX_COOLDOWN_MS = 120_000;
 
 export interface TransportConfig {
   endpoint: string;
+  fallbackEndpoints?: string[];
   apiKey: string;
   batchSize: number;
   flushIntervalMs: number;
@@ -275,7 +276,11 @@ export class EventTransport {
   private stopped = false;
   private inFlightFlushes = new Set<Promise<void>>();
 
-  // Resilience controls: per-request timeout, bounded concurrency/queue, circuit breaker
+  // Resilience controls: per-request timeout, bounded concurrency/queue, endpoint failover, circuit breaker
+  private readonly endpoints: string[];
+  private activeEndpointIndex = 0;
+  private endpointFailures = 0;
+  private failedEndpointsInRound = 0;
   private readonly requestTimeoutMs: number;
   private readonly maxInFlightRequests: number;
   private readonly maxQueueSize: number;
@@ -289,6 +294,17 @@ export class EventTransport {
   private halfOpenProbeInFlight = false;
 
   constructor(private readonly config: TransportConfig) {
+    const primary = config.endpoint.trim().replace(/\/+$/, '');
+    const seen = new Set<string>([primary]);
+    const list = [primary];
+    for (const candidate of config.fallbackEndpoints ?? []) {
+      const normalized = typeof candidate === 'string' ? candidate.trim().replace(/\/+$/, '') : '';
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      list.push(normalized);
+    }
+    this.endpoints = list;
+
     // Capture unpatched native fetch BEFORE NetworkPlugin monkey-patches window.fetch!
     this.nativeFetch =
       typeof window !== 'undefined' && typeof window.fetch === 'function'
@@ -362,6 +378,10 @@ export class EventTransport {
     return this.activeRequests;
   }
 
+  getActiveEndpoint(): string {
+    return this.endpoints[this.activeEndpointIndex] ?? this.endpoints[0];
+  }
+
   /**
    * Returns true while the circuit breaker is shedding load (within cooldown or while a single
    * half-open recovery probe is already in flight).
@@ -410,6 +430,8 @@ export class EventTransport {
         this.openTrips > 0 || this.consecutiveFailures > 0 || this.circuitOpenUntilTs > 0;
       this.retryAttempts = 0;
       this.consecutiveFailures = 0;
+      this.endpointFailures = 0;
+      this.failedEndpointsInRound = 0;
       this.openTrips = 0;
       this.circuitOpenUntilTs = 0;
       if (wasDegraded && !this.stopped) {
@@ -419,9 +441,11 @@ export class EventTransport {
     }
 
     if (outcome === 'non_retriable') {
-      // Server responded quickly (4xx validation/auth error); endpoint is reachable
+      // Server responded quickly (4xx validation/auth error); endpoint is reachable — never fail over
       this.retryAttempts = 0;
       this.consecutiveFailures = 0;
+      this.endpointFailures = 0;
+      this.failedEndpointsInRound = 0;
       this.openTrips = 0;
       this.circuitOpenUntilTs = 0;
       return;
@@ -429,6 +453,28 @@ export class EventTransport {
 
     // Transient failure (network error, timeout/abort, 5xx, 429)
     this.retryAttempts += 1;
+
+    // Passive multi-endpoint failover before opening the circuit when backup endpoints are configured
+    if (this.endpoints.length > 1) {
+      if (slot.isHalfOpenProbe) {
+        this.activeEndpointIndex = (this.activeEndpointIndex + 1) % this.endpoints.length;
+        this.endpointFailures = 0;
+      } else {
+        this.endpointFailures += 1;
+        const failoverThreshold = Math.min(2, this.failureThreshold);
+        if (
+          this.endpointFailures >= failoverThreshold &&
+          this.failedEndpointsInRound < this.endpoints.length - 1
+        ) {
+          this.activeEndpointIndex = (this.activeEndpointIndex + 1) % this.endpoints.length;
+          this.endpointFailures = 0;
+          this.failedEndpointsInRound += 1;
+          this.consecutiveFailures = 0;
+          return;
+        }
+      }
+    }
+
     this.consecutiveFailures += 1;
     if (slot.isHalfOpenProbe || this.consecutiveFailures >= this.failureThreshold) {
       this.openTrips += 1;
@@ -649,7 +695,7 @@ export class EventTransport {
       return { ok: false };
     }
 
-    const url = `${this.config.endpoint.replace(/\/+$/, '')}/v1/e`;
+    const url = `${this.getActiveEndpoint()}/v1/e`;
     let jsonStr: string;
     try {
       jsonStr = JSON.stringify(envelope);
@@ -756,7 +802,6 @@ export class EventTransport {
     },
     gzipPayload: Uint8Array
   ): Promise<boolean> {
-    const url = `${this.config.endpoint.replace(/\/+$/, '')}/v1/r`;
     const maxAttempts = meta.useBeacon ? 1 : meta.hasFullSnapshot ? 3 : 2;
     const headers: Record<string, string> = {
       'Content-Type': 'application/gzip',
@@ -780,6 +825,8 @@ export class EventTransport {
       if (!slot) {
         return false;
       }
+
+      const url = `${this.getActiveEndpoint()}/v1/r`;
 
       let outcome: RequestOutcome = 'transient_failure';
       let retryAfterMs: number | null = null;
@@ -837,7 +884,7 @@ export class EventTransport {
 
     // Pass api_key via query string with NO custom headers so browsers treat GET /v1/config
     // as a CORS simple request (0 OPTIONS preflight RTTs on every page load).
-    const url = `${this.config.endpoint.replace(/\/+$/, '')}/v1/config?api_key=${encodeURIComponent(this.config.apiKey)}`;
+    const url = `${this.getActiveEndpoint()}/v1/config?api_key=${encodeURIComponent(this.config.apiKey)}`;
     let outcome: RequestOutcome = 'transient_failure';
     let retryAfterMs: number | null = null;
 

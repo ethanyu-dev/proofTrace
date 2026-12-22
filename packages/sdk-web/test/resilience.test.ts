@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  CN_INGEST_ENDPOINT,
+  DEFAULT_INGEST_ENDPOINT,
   createTracker,
+  resolveIngestEndpoints,
   ReplayPlugin,
   type BehaviorTracker,
   type RrwebEvent,
@@ -443,5 +446,100 @@ describe('@prooftrace/sdk-web API outage resilience', () => {
         value: origSendBeacon,
       });
     }
+  });
+
+  it('resolves region presets (global default, cn, auto) and keeps explicit endpoint precedence', () => {
+    expect(resolveIngestEndpoints({})).toEqual({
+      endpoint: DEFAULT_INGEST_ENDPOINT,
+      region: 'global',
+      fallbackEndpoints: [],
+    });
+
+    expect(resolveIngestEndpoints({ region: 'cn' })).toEqual({
+      endpoint: CN_INGEST_ENDPOINT,
+      region: 'cn',
+      fallbackEndpoints: [DEFAULT_INGEST_ENDPOINT],
+    });
+
+    expect(
+      resolveIngestEndpoints({
+        endpoint: 'https://ingest-cn.prooftrace.dev/',
+        region: 'global',
+      })
+    ).toEqual({
+      endpoint: CN_INGEST_ENDPOINT,
+      region: 'global',
+      fallbackEndpoints: [],
+    });
+
+    expect(
+      resolveIngestEndpoints({
+        endpoint: 'https://custom-cn.example.com/',
+        fallbackEndpoints: ['https://custom-cn.example.com', 'https://backup.example.com/'],
+      })
+    ).toEqual({
+      endpoint: 'https://custom-cn.example.com',
+      region: 'global',
+      fallbackEndpoints: ['https://backup.example.com'],
+    });
+
+    const autoRes = resolveIngestEndpoints({ region: 'auto' });
+    expect([DEFAULT_INGEST_ENDPOINT, CN_INGEST_ENDPOINT]).toContain(autoRes.endpoint);
+    expect(autoRes.fallbackEndpoints).toEqual([
+      autoRes.endpoint === CN_INGEST_ENDPOINT ? DEFAULT_INGEST_ENDPOINT : CN_INGEST_ENDPOINT,
+    ]);
+  });
+
+  it('fails over to fallbackEndpoints on consecutive transient failures, never on 401, and ignores fallback URLs in NetworkPlugin', async () => {
+    const calledUrls: string[] = [];
+    let primaryStatus = 503;
+
+    window.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      calledUrls.push(url);
+      if (url.startsWith('http://primary.ingest.test')) {
+        return new Response(JSON.stringify({ error: 'primary unavailable' }), { status: primaryStatus });
+      }
+      return new Response(JSON.stringify({ accepted: 1 }), { status: 202 });
+    }) as unknown as typeof window.fetch;
+
+    const capturedEvents: Array<{ event_type: string; event_name: string }> = [];
+    tracker = createTracker({
+      apiKey: 'pk_failover_test',
+      endpoint: 'http://primary.ingest.test',
+      fallbackEndpoints: ['http://backup.ingest.test'],
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      remoteConfig: false,
+      replay: { enabled: false },
+      circuitBreaker: { failureThreshold: 3, baseCooldownMs: 30_000 },
+    });
+    tracker.onEvent((ev) => capturedEvents.push(ev));
+
+    // 401 auth rejection on primary must NOT trigger failover
+    primaryStatus = 401;
+    tracker.track('auth_reject_event');
+    await tracker.flush();
+    expect(tracker.getActiveEndpoint()).toBe('http://primary.ingest.test');
+
+    // 2 consecutive 503 transient failures on primary trigger failover to backup BEFORE circuit opens
+    primaryStatus = 503;
+    tracker.track('fail_1');
+    await tracker.flush();
+    expect(tracker.getActiveEndpoint()).toBe('http://primary.ingest.test');
+
+    tracker.track('fail_2');
+    await tracker.flush();
+    expect(tracker.getActiveEndpoint()).toBe('http://backup.ingest.test');
+
+    // Next flush immediately succeeds via backup endpoint
+    tracker.track('recovered_on_backup');
+    await tracker.flush();
+    expect(calledUrls.some((u) => u === 'http://backup.ingest.test/v1/e')).toBe(true);
+    expect(tracker.getActiveEndpoint()).toBe('http://backup.ingest.test');
+
+    // Direct fetch through patched window.fetch to backup ingest URL must be ignored by NetworkPlugin
+    await window.fetch('http://backup.ingest.test/v1/e', { method: 'POST', body: '{}' });
+    expect(capturedEvents.some((e) => e.event_type === '$network')).toBe(false);
   });
 });

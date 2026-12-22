@@ -228,6 +228,7 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
   const [reactCustomTab, setReactCustomTab] = useState<ReactCustomDemoTab>('checkout');
   const [nextCustomTab, setNextCustomTab] = useState<NextCustomDemoTab>('rsc');
   const [sourceMapTab, setSourceMapTab] = useState<SourceMapDemoTab>('vite');
+  const [ingestRoute, setIngestRoute] = useState<'global' | 'cn' | 'auto'>('global');
   const [copiedId, setCopiedId] = useState('');
 
   const rawSection = searchParams.get('section') as GuideSection | null;
@@ -288,8 +289,25 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
     }
   ).__PROOFTRACE_CONFIG__;
 
-  const ingestEndpoint = runtimeCfg?.ingestEndpoint || 'https://ingest.prooftrace.dev';
+  const defaultGlobalIngest = (runtimeCfg?.ingestEndpoint || 'https://ingest.prooftrace.dev').replace(
+    /\/+$/,
+    ''
+  );
+  const cnIngestEndpoint = 'https://ingest-cn.prooftrace.dev';
+  const ingestEndpoint = ingestRoute === 'cn' ? cnIngestEndpoint : defaultGlobalIngest;
   const cleanIngestEndpoint = ingestEndpoint.replace(/\/+$/, '');
+  const htmlRegionOrEndpointLines =
+    ingestRoute === 'cn'
+      ? `    endpoint: '${cnIngestEndpoint}',\n    fallbackEndpoints: ['${defaultGlobalIngest}'],`
+      : ingestRoute === 'auto'
+        ? `    // 中国大陆时区自动走 ${cnIngestEndpoint}，海外走 ${defaultGlobalIngest}，两端点互为灾备\n    region: 'auto',`
+        : `    endpoint: '${defaultGlobalIngest}',`;
+  const reactEndpointPropLine =
+    ingestRoute === 'cn'
+      ? `      endpoint={import.meta.env.VITE_PROOFTRACE_ENDPOINT || '${cnIngestEndpoint}'}\n      fallbackEndpoints={['${defaultGlobalIngest}']}`
+      : ingestRoute === 'auto'
+        ? `      region="auto"`
+        : `      endpoint={import.meta.env.VITE_PROOFTRACE_ENDPOINT || '${defaultGlobalIngest}'}`;
   const consoleOrigin = (runtimeCfg?.consoleUrl || window.location.origin).replace(/\/+$/, '');
 
   const isMaskedKey = Boolean(selectedProject?.public_api_key.includes('••••'));
@@ -317,13 +335,13 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
   // ==================== Code Snippets ====================
   const htmlEsmSnippet = `<!-- 建议放在 <head> 底部或 </body> 前；无需 Vite / Webpack 等构建工具 -->
 <script type="module">
-  // 推荐直接走 ProofTrace 自托管全球边缘 CDN（免第三方 esm.sh / jsdelivr 跨境抖动）
-  // 生产环境可锁定版本：${cleanIngestEndpoint}/sdk/v0.4.3/prooftrace-sdk.js
+  // 推荐直接走 ProofTrace 自托管边缘 CDN（免第三方 esm.sh / jsdelivr 跨境抖动）
+  // 生产环境可锁定版本：${cleanIngestEndpoint}/sdk/v0.4.4/prooftrace-sdk.js
   import { createTracker } from '${cleanIngestEndpoint}/sdk/latest/prooftrace-sdk.js';
 
   const tracker = createTracker({
     apiKey: '${snippetApiKey}',
-    endpoint: '${ingestEndpoint}',
+${htmlRegionOrEndpointLines}
     release: '${snippetRelease}',
     lifecycle: {
       heartbeatIntervalMs: 30_000,
@@ -474,7 +492,7 @@ export function App() {
   return (
     <ProofTraceProvider
       apiKey={import.meta.env.VITE_PROOFTRACE_API_KEY}
-      endpoint={import.meta.env.VITE_PROOFTRACE_ENDPOINT || '${ingestEndpoint}'}
+${reactEndpointPropLine}
       release="${snippetRelease}"
       // 传入 user 自动 identify()；退出登录变为 null 时自动 reset()，防止共用浏览器串号
       user={
@@ -1271,6 +1289,36 @@ const SECRET_PATTERNS = [
           </div>
 
           <div className="v-guide-context-chips">
+            <div className="v-guide-kv">
+              <span className="v-guide-kv-label">采集线路</span>
+              <div className="g-segmented" role="group" aria-label="采集线路选择">
+                <button
+                  type="button"
+                  data-testid="guide-route-global"
+                  className={ingestRoute === 'global' ? 'active' : ''}
+                  onClick={() => setIngestRoute('global')}
+                >
+                  全球默认
+                </button>
+                <button
+                  type="button"
+                  data-testid="guide-route-cn"
+                  className={ingestRoute === 'cn' ? 'active' : ''}
+                  onClick={() => setIngestRoute('cn')}
+                >
+                  中国大陆加速
+                </button>
+                <button
+                  type="button"
+                  data-testid="guide-route-auto"
+                  className={ingestRoute === 'auto' ? 'active' : ''}
+                  onClick={() => setIngestRoute('auto')}
+                >
+                  智能双线
+                </button>
+              </div>
+            </div>
+
             <div className="v-guide-kv">
               <span className="v-guide-kv-label">Endpoint</span>
               <button

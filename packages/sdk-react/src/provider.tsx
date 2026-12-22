@@ -29,6 +29,8 @@ export const ProofTraceContext = createContext<ProofTraceContextValue>({
 export const ProofTraceProvider: React.FC<ProofTraceProviderProps> = ({
   apiKey,
   endpoint,
+  region,
+  fallbackEndpoints,
   release,
   enabled = true,
   config,
@@ -88,6 +90,8 @@ export const ProofTraceProvider: React.FC<ProofTraceProviderProps> = ({
         ...(configRef.current ?? {}),
         apiKey: trimmedKey,
         ...(endpoint !== undefined ? { endpoint } : {}),
+        ...(region !== undefined ? { region } : {}),
+        ...(fallbackEndpoints !== undefined ? { fallbackEndpoints } : {}),
         ...(release !== undefined ? { release } : {}),
       });
     } catch {
@@ -110,7 +114,7 @@ export const ProofTraceProvider: React.FC<ProofTraceProviderProps> = ({
     return () => {
       releaseSingleton();
     };
-  }, [apiKey, endpoint, release, enabled, externalTracker]);
+  }, [apiKey, endpoint, region, release, enabled, externalTracker]);
 
   // 2. Sync global properties whenever they change
   const globalPropsSignature = safeSignature(globalProperties);

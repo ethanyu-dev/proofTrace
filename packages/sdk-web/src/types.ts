@@ -262,10 +262,29 @@ export interface FlushOptions {
   timeoutMs?: number;
 }
 
+export type IngestRegion = 'global' | 'cn' | 'auto';
+
 export interface TrackerConfig {
   apiKey: string;
-  /** Base ingest URL. Defaults to `DEFAULT_INGEST_ENDPOINT` (`https://ingest.prooftrace.dev`). */
+  /**
+   * Explicit base ingest URL (e.g. `https://ingest-cn.prooftrace.dev` or `/__pt`).
+   * Always takes highest precedence over `region`.
+   * Defaults to `DEFAULT_INGEST_ENDPOINT` (`https://ingest.prooftrace.dev`) when both `endpoint` and `region` are omitted.
+   */
   endpoint?: string;
+  /**
+   * Preset ingest routing region used when `endpoint` is omitted.
+   * - `'global'` (default): `https://ingest.prooftrace.dev`
+   * - `'cn'`: `https://ingest-cn.prooftrace.dev` (with automatic fallback to `https://ingest.prooftrace.dev`)
+   * - `'auto'`: picks `https://ingest-cn.prooftrace.dev` for China mainland timezones and `https://ingest.prooftrace.dev` elsewhere, with mutual failover.
+   */
+  region?: IngestRegion;
+  /**
+   * Ordered backup ingest base URLs tried automatically if the active endpoint suffers consecutive
+   * transient network/timeout/5xx failures. Populated automatically when using `region: 'cn' | 'auto'`
+   * without an explicit `endpoint`.
+   */
+  fallbackEndpoints?: string[];
   release?: string;
   batchSize?: number; // default 15
   flushIntervalMs?: number; // default 3000
@@ -300,6 +319,8 @@ export interface TrackerConfig {
 
 export interface ResolvedTrackerConfig extends TrackerConfig {
   endpoint: string;
+  region: IngestRegion;
+  fallbackEndpoints: string[];
 }
 
 export interface ReplayRuntimeStatus {
