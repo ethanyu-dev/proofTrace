@@ -40,11 +40,17 @@ export type {
   TrackClickProps,
   UseTrackReturn,
 } from './types.js';
+export {
+  CN_INGEST_ENDPOINT,
+  DEFAULT_INGEST_ENDPOINT,
+  resolveIngestEndpoints,
+} from '@prooftrace/sdk-web';
 export type {
   ApiActionInput,
   BehaviorTracker,
   CircuitBreakerConfig,
   FlushOptions,
+  IngestRegion,
   ModuleResolution,
   RawTelemetryEvent,
   RemoteSdkConfig,

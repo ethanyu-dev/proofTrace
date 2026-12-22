@@ -22,6 +22,7 @@ import type {
   ApiActionInput,
   Breadcrumb,
   FlushOptions,
+  IngestRegion,
   InternalEventListener,
   ReplayRuntimeStatus,
   ResolvedTrackerConfig,
@@ -37,8 +38,89 @@ export const SDK_NAME = '@prooftrace/sdk-web';
 export const SDK_VERSION: string =
   typeof __PROOFTRACE_SDK_VERSION__ === 'string' ? __PROOFTRACE_SDK_VERSION__ : '0.3.0';
 export const DEFAULT_INGEST_ENDPOINT = 'https://ingest.prooftrace.dev';
+export const CN_INGEST_ENDPOINT = 'https://ingest-cn.prooftrace.dev';
 const DEFAULT_FLUSH_TIMEOUT_MS = 1_500;
 const MAX_BREADCRUMBS = 50;
+
+const CHINA_TIMEZONES = new Set([
+  'Asia/Shanghai',
+  'Asia/Chongqing',
+  'Asia/Harbin',
+  'Asia/Urumqi',
+  'Asia/Beijing',
+  'PRC',
+]);
+
+function normalizeIngestBaseUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
+/**
+ * Pure local heuristic (0 network requests) detecting whether the browser runs in a China mainland timezone.
+ */
+export function detectIsChinaMainlandClient(): boolean {
+  try {
+    if (typeof Intl !== 'undefined') {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (tz && CHINA_TIMEZONES.has(tz)) {
+        return true;
+      }
+    }
+  } catch {
+    // Ignore Intl errors in restricted runtimes
+  }
+  return false;
+}
+
+/**
+ * Resolves primary ingest endpoint and ordered failover backups from `(endpoint, region, fallbackEndpoints)`.
+ * Explicit `endpoint` always wins and never injects public fallbacks unless `fallbackEndpoints` is provided.
+ */
+export function resolveIngestEndpoints(options: {
+  endpoint?: string;
+  region?: IngestRegion;
+  fallbackEndpoints?: string[];
+}): { endpoint: string; region: IngestRegion; fallbackEndpoints: string[] } {
+  const region: IngestRegion =
+    options.region === 'cn' || options.region === 'auto' || options.region === 'global'
+      ? options.region
+      : 'global';
+  const explicitEndpoint = options.endpoint?.trim()
+    ? normalizeIngestBaseUrl(options.endpoint)
+    : '';
+
+  let endpoint: string;
+  let defaultFallbacks: string[];
+
+  if (explicitEndpoint) {
+    endpoint = explicitEndpoint;
+    defaultFallbacks = [];
+  } else if (region === 'cn') {
+    endpoint = CN_INGEST_ENDPOINT;
+    defaultFallbacks = [DEFAULT_INGEST_ENDPOINT];
+  } else if (region === 'auto') {
+    const isCn = detectIsChinaMainlandClient();
+    endpoint = isCn ? CN_INGEST_ENDPOINT : DEFAULT_INGEST_ENDPOINT;
+    defaultFallbacks = [isCn ? DEFAULT_INGEST_ENDPOINT : CN_INGEST_ENDPOINT];
+  } else {
+    endpoint = DEFAULT_INGEST_ENDPOINT;
+    defaultFallbacks = [];
+  }
+
+  const rawFallbacks =
+    options.fallbackEndpoints !== undefined ? options.fallbackEndpoints : defaultFallbacks;
+  const seen = new Set<string>([endpoint]);
+  const fallbackEndpoints: string[] = [];
+  for (const candidate of rawFallbacks) {
+    if (typeof candidate !== 'string') continue;
+    const normalized = normalizeIngestBaseUrl(candidate);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    fallbackEndpoints.push(normalized);
+  }
+
+  return { endpoint, region, fallbackEndpoints };
+}
 
 async function raceWithTimeout(work: Promise<void>, timeoutMs: number): Promise<void> {
   if (!(timeoutMs > 0)) {
@@ -84,12 +166,22 @@ export class BehaviorTracker implements TrackerKernel {
   private destroyed = false;
 
   constructor(config: TrackerConfig) {
-    const endpoint = config.endpoint?.trim() || DEFAULT_INGEST_ENDPOINT;
-    this.config = Object.freeze({ ...config, endpoint });
+    const { endpoint, region, fallbackEndpoints } = resolveIngestEndpoints({
+      endpoint: config.endpoint,
+      region: config.region,
+      fallbackEndpoints: config.fallbackEndpoints,
+    });
+    this.config = Object.freeze({
+      ...config,
+      endpoint,
+      region,
+      fallbackEndpoints: Object.freeze([...fallbackEndpoints]) as string[],
+    });
     this.remoteConfigEnabled = config.remoteConfig !== false;
     this.ids = new IdentitySessionManager(config.sessionTimeoutMs, config.cookieDomain);
     this.transport = new EventTransport({
       endpoint,
+      fallbackEndpoints,
       apiKey: config.apiKey,
       batchSize: config.batchSize ?? 15,
       flushIntervalMs: config.flushIntervalMs ?? 3_000,
@@ -197,6 +289,11 @@ export class BehaviorTracker implements TrackerKernel {
 
   getTabId(): string {
     return this.ids.getTabId();
+  }
+
+  /** Returns the currently active ingest endpoint (may rotate to a configured fallback on transient outages). */
+  getActiveEndpoint(): string {
+    return this.transport.getActiveEndpoint();
   }
 
   getAnonymousId(): string {

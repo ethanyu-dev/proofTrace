@@ -3,6 +3,7 @@ import type {
   ApiActionInput,
   BehaviorTracker,
   FlushOptions,
+  IngestRegion,
   RawTelemetryEvent,
   TrackerConfig,
 } from '@prooftrace/sdk-web';
@@ -22,8 +23,12 @@ export interface ProofTraceContextValue {
 export interface ProofTraceProviderProps {
   /** Public project ingest API key (pk_test_* or pk_live_*). When omitted/empty, tracking is a safe no-op. */
   apiKey?: string;
-  /** Ingest gateway base URL (defaults to https://ingest.prooftrace.dev or proxy path). */
+  /** Ingest gateway base URL (defaults to https://ingest.prooftrace.dev or proxy path). Always takes precedence over `region`. */
   endpoint?: string;
+  /** Preset ingest routing region when `endpoint` is omitted (`'global'` | `'cn'` | `'auto'`, default `'global'`). */
+  region?: IngestRegion;
+  /** Ordered backup ingest base URLs used for automatic failover on consecutive transient errors. */
+  fallbackEndpoints?: string[];
   /** Release version string (e.g. 'marketing-web@1.2.0'). */
   release?: string;
   /** Toggle tracking on/off without unmounting children (default true). */

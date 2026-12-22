@@ -94,28 +94,35 @@ export class NetworkPlugin implements TrackerPlugin {
 
   private shouldIgnore(rawUrl: string): boolean {
     if (!rawUrl) return true;
-    const ingestBase = this.kernel.config.endpoint.replace(/\/+$/, '');
-    try {
-      const resolved = new URL(rawUrl, window.location.origin);
-      const ingestUrl = new URL(ingestBase, window.location.origin);
-      if (resolved.origin === ingestUrl.origin) {
-        const ingestPrefix = ingestUrl.pathname.replace(/\/+$/, '');
-        const isTelemetryPath =
-          resolved.pathname === `${ingestPrefix}/v1/e` ||
-          resolved.pathname === `${ingestPrefix}/v1/r` ||
-          resolved.pathname === `${ingestPrefix}/v1/config`;
-        if (isTelemetryPath) return true;
-        // If ingest is hosted on a dedicated separate origin, ignore all requests to it
-        if (ingestUrl.origin !== window.location.origin) return true;
-      }
-    } catch {
-      if (
-        ingestBase &&
-        (rawUrl.startsWith(`${ingestBase}/v1/e`) ||
+    const ingestBases = [
+      this.kernel.config.endpoint,
+      ...(this.kernel.config.fallbackEndpoints ?? []),
+    ]
+      .map((ep) => ep?.trim().replace(/\/+$/, ''))
+      .filter((ep): ep is string => Boolean(ep));
+
+    for (const ingestBase of ingestBases) {
+      try {
+        const resolved = new URL(rawUrl, window.location.origin);
+        const ingestUrl = new URL(ingestBase, window.location.origin);
+        if (resolved.origin === ingestUrl.origin) {
+          const ingestPrefix = ingestUrl.pathname.replace(/\/+$/, '');
+          const isTelemetryPath =
+            resolved.pathname === `${ingestPrefix}/v1/e` ||
+            resolved.pathname === `${ingestPrefix}/v1/r` ||
+            resolved.pathname === `${ingestPrefix}/v1/config`;
+          if (isTelemetryPath) return true;
+          // If ingest is hosted on a dedicated separate origin, ignore all requests to it
+          if (ingestUrl.origin !== window.location.origin) return true;
+        }
+      } catch {
+        if (
+          rawUrl.startsWith(`${ingestBase}/v1/e`) ||
           rawUrl.startsWith(`${ingestBase}/v1/r`) ||
-          rawUrl.startsWith(`${ingestBase}/v1/config`))
-      ) {
-        return true;
+          rawUrl.startsWith(`${ingestBase}/v1/config`)
+        ) {
+          return true;
+        }
       }
     }
     for (const pattern of this.ignoreUrls) {

@@ -722,6 +722,14 @@ describe('console frontend router integration', () => {
     expect(host.textContent).toContain('/sdk/latest/prooftrace-sdk.js');
     expect(host.textContent).toContain('pk_live_alpha_1234567890');
 
+    // Switch ingest route to China acceleration and verify snippets switch to ingest-cn.prooftrace.dev
+    const cnRouteBtn = host.querySelector<HTMLButtonElement>('[data-testid="guide-route-cn"]')!;
+    await act(async () => cnRouteBtn.click());
+    expect(host.textContent).toContain('https://ingest-cn.prooftrace.dev/sdk/latest/prooftrace-sdk.js');
+    expect(host.textContent).toContain("endpoint: 'https://ingest-cn.prooftrace.dev'");
+    const globalRouteBtn = host.querySelector<HTMLButtonElement>('[data-testid="guide-route-global"]')!;
+    await act(async () => globalRouteBtn.click());
+
     // Switch to React 项目接入 section
     const reactNav = host.querySelector<HTMLButtonElement>('[data-testid="guide-nav-react"]')!;
     await act(async () => reactNav.click());

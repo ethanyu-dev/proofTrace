@@ -14,6 +14,7 @@ export const NEXTJS_SERVER_SDK_VERSION: string =
     : '0.3.0';
 
 const DEFAULT_INGEST_ENDPOINT = 'https://ingest.prooftrace.dev';
+const CN_INGEST_ENDPOINT = 'https://ingest-cn.prooftrace.dev';
 const DEFAULT_SERVER_TIMEOUT_MS = 2_000;
 const DEFAULT_SERVER_MAX_IN_FLIGHT = 20;
 const DEFAULT_SERVER_FAILURE_THRESHOLD = 3;
@@ -37,8 +38,10 @@ export type HeadersLike =
 export interface ServerTrackerConfig {
   /** Defaults to `process.env.PROOFTRACE_API_KEY || process.env.NEXT_PUBLIC_PROOFTRACE_API_KEY`. */
   apiKey?: string;
-  /** Defaults to `process.env.PROOFTRACE_INGEST_ENDPOINT || process.env.NEXT_PUBLIC_PROOFTRACE_ENDPOINT || 'https://ingest.prooftrace.dev'`. */
+  /** Defaults to `process.env.PROOFTRACE_INGEST_ENDPOINT || process.env.NEXT_PUBLIC_PROOFTRACE_ENDPOINT` or the `region` preset. */
   endpoint?: string;
+  /** Preset ingest routing region when `endpoint` is omitted (`'global'` default, or `'cn'` for `https://ingest-cn.prooftrace.dev`). */
+  region?: 'global' | 'cn';
   /** Defaults to `process.env.PROOFTRACE_RELEASE || process.env.NEXT_PUBLIC_PROOFTRACE_RELEASE`. */
   release?: string;
   /** HTTP request timeout in milliseconds (default 2000). */
@@ -223,11 +226,20 @@ function resolveEnvConfig(config?: ServerTrackerConfig) {
     env?.NEXT_PUBLIC_PROOFTRACE_API_KEY ??
     ''
   ).trim();
+  const rawRegion = (
+    config?.region ??
+    env?.PROOFTRACE_REGION ??
+    env?.NEXT_PUBLIC_PROOFTRACE_REGION ??
+    'global'
+  )
+    .trim()
+    .toLowerCase();
+  const regionDefaultEndpoint = rawRegion === 'cn' ? CN_INGEST_ENDPOINT : DEFAULT_INGEST_ENDPOINT;
   const endpoint = (
     config?.endpoint ??
     env?.PROOFTRACE_INGEST_ENDPOINT ??
     env?.NEXT_PUBLIC_PROOFTRACE_ENDPOINT ??
-    DEFAULT_INGEST_ENDPOINT
+    regionDefaultEndpoint
   )
     .trim()
     .replace(/\/+$/, '');

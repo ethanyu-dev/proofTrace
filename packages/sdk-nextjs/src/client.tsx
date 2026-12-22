@@ -8,7 +8,10 @@ import {
   type ProofTraceProviderProps,
 } from '@prooftrace/sdk-react';
 import {
+  CN_INGEST_ENDPOINT,
   DEFAULT_INGEST_ENDPOINT,
+  resolveIngestEndpoints,
+  type IngestRegion,
   type ReplayMode,
   type RouteResolverContext,
   type TrackerConfig,
@@ -28,6 +31,13 @@ export const NEXTJS_SDK_VERSION: string =
     : '0.3.0';
 
 const VALID_REPLAY_MODES = new Set<ReplayMode>(['off', 'sample', 'on_error', 'always']);
+const VALID_REGIONS = new Set<IngestRegion>(['global', 'cn', 'auto']);
+
+function parseIngestRegion(raw: string | undefined): IngestRegion | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim().toLowerCase() as IngestRegion;
+  return VALID_REGIONS.has(trimmed) ? trimmed : undefined;
+}
 
 function parseReplayMode(raw: string | undefined): ReplayMode | undefined {
   if (!raw) return undefined;
@@ -111,6 +121,8 @@ const NextAppRouterRouteSync: React.FC<{
 export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
   apiKey,
   endpoint,
+  region,
+  fallbackEndpoints,
   proxyPath,
   useProxy = true,
   release,
@@ -129,6 +141,8 @@ export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
     typeof process !== 'undefined' ? process.env.NEXT_PUBLIC_PROOFTRACE_API_KEY : undefined;
   const envEndpoint =
     typeof process !== 'undefined' ? process.env.NEXT_PUBLIC_PROOFTRACE_ENDPOINT : undefined;
+  const envRegion =
+    typeof process !== 'undefined' ? process.env.NEXT_PUBLIC_PROOFTRACE_REGION : undefined;
   const envProxyPath =
     typeof process !== 'undefined' ? process.env.NEXT_PUBLIC_PROOFTRACE_PROXY_PATH : undefined;
   const envRelease =
@@ -154,13 +168,26 @@ export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
   const resolvedRelease = (release ?? envRelease ?? '').trim() || undefined;
   const resolvedProxy = normalizeProxyPath(proxyPath ?? envProxyPath);
 
+  const resolvedRegion = region ?? config?.region ?? parseIngestRegion(envRegion);
+
   const resolvedEndpoint = useMemo(() => {
     if (endpoint?.trim()) return endpoint.trim();
     if (useProxy && resolvedProxy && typeof window !== 'undefined' && window.location?.origin) {
       return `${window.location.origin}${resolvedProxy}`;
     }
-    return envEndpoint?.trim() || DEFAULT_INGEST_ENDPOINT;
-  }, [endpoint, useProxy, resolvedProxy, envEndpoint]);
+    if (envEndpoint?.trim()) return envEndpoint.trim();
+    return resolveIngestEndpoints({ region: resolvedRegion }).endpoint;
+  }, [endpoint, useProxy, resolvedProxy, envEndpoint, resolvedRegion]);
+
+  const resolvedFallbacks = useMemo(() => {
+    if (fallbackEndpoints !== undefined) return fallbackEndpoints;
+    if (config?.fallbackEndpoints !== undefined) return config.fallbackEndpoints;
+    if (endpoint?.trim() || envEndpoint?.trim() || (useProxy && resolvedProxy)) {
+      return undefined;
+    }
+    const preset = resolveIngestEndpoints({ region: resolvedRegion });
+    return preset.fallbackEndpoints.length > 0 ? preset.fallbackEndpoints : undefined;
+  }, [fallbackEndpoints, config?.fallbackEndpoints, endpoint, envEndpoint, useProxy, resolvedProxy, resolvedRegion]);
 
   const userRouteResolverRef = useRef(config?.lifecycle?.routeResolver);
   userRouteResolverRef.current = config?.lifecycle?.routeResolver;
@@ -247,6 +274,8 @@ export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
       {...rest}
       apiKey={resolvedApiKey}
       endpoint={resolvedEndpoint}
+      region={resolvedRegion}
+      fallbackEndpoints={resolvedFallbacks}
       release={resolvedRelease}
       config={mergedConfig}
       globalProperties={mergedGlobalProps}
@@ -261,6 +290,9 @@ export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
 };
 
 export {
+  CN_INGEST_ENDPOINT,
+  DEFAULT_INGEST_ENDPOINT,
+  resolveIngestEndpoints,
   ProofTraceContext,
   ProofTraceProvider,
   ProofTraceErrorBoundary,
@@ -280,6 +312,7 @@ export type {
   BehaviorTracker,
   CircuitBreakerConfig,
   FlushOptions,
+  IngestRegion,
   ModuleResolution,
   ProofTraceContextValue,
   ProofTraceErrorBoundaryFallbackProps,

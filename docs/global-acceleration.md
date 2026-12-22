@@ -46,8 +46,15 @@ pnpm run build:sdk-cdn
 #   sdk/manifest.json
 ```
 
-## 4. P2 进阶路线（面向中国大陆无代理大规模 C 端 / 办公网）
+## 4. P2 已落地与进阶路线（面向中国大陆无代理终端）
 
-由于 Cloudflare Free 在中国大陆仍可能将部分联通/移动流量路由至欧美 PoP：
-1. **免备案路线**：增加中国区专属采集域名（如 `ingest-cn.prooftrace.dev`），前置阿里云全球加速（GA）/ 腾讯云 GAAP / 香港 CN2 GIA 反向代理直连新加坡 Railway 源站，避免 Cloudflare Free 绕欧。
-2. **有备案路线**：国内业务方通过自有备案域名的同源反代（如 Next.js `withProofTrace({ proxyPath: '/__pt' })`、Nginx、阿里云 CDN / 腾讯云 EdgeOne 国内节点）转发 `/__pt/v1/*`，将国内首包延迟压至 50ms 以内。
+### 4.1 已上线：腾讯云 EdgeOne 亚太直连采集与双线灾备（`ingest-cn.prooftrace.dev`）
+- **边缘入口**：`ingest-cn.prooftrace.dev` 通过腾讯云 EdgeOne（全球可用区不含中国大陆、CNAME 灰云直连，开启 HTTP/2、Brotli 智能压缩），实测国内节点直连 Railway 新加坡源站（`x-railway-edge: sin1`），彻底规避 Cloudflare Free 绕行欧美的问题。
+- **规则隔离**：通过规则引擎 `ingest-cn-nocache-v1` 对 `/v1/*` 与健康检查关闭节点缓存（确保多 Origin CORS 严格隔离），同时对 `/sdk/*` 保持 EdgeOne 边缘强缓存 + Brotli（整包 ~81.6 KB）。
+- **SDK 选路与双活故障切换（`@prooftrace/sdk-web` / `sdk-react` / `sdk-nextjs`）**：
+  - 保持默认 `region: 'global'`（`https://ingest.prooftrace.dev`）零破坏性兼容；
+  - 国内业务站可直接指定 `endpoint: 'https://ingest-cn.prooftrace.dev'`（可选配 `fallbackEndpoints: ['https://ingest.prooftrace.dev']`），或使用 `region: 'cn'` / `region: 'auto'`；
+  - 主端点连续出现 2 次瞬时网络错误 / 超时 / 5xx 时，在全量熔断前自动无缝切换至备用端点（遇 401/403 业务鉴权错误绝不切换）；`NetworkPlugin` 自动放行主端点与全部 `fallbackEndpoints`。
+
+### 4.2 后续可选（有国内备案域名时）
+- 国内业务方通过自有备案域名的同源反代（如 Next.js `withProofTrace({ proxyPath: '/__pt', region: 'cn' })`、Nginx、腾讯云 EdgeOne 国内节点）转发 `/__pt/v1/*`，免 CORS 预检并进一步压缩首包延迟至 50ms 以内。

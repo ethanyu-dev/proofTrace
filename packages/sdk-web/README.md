@@ -17,8 +17,12 @@ import { createTracker } from '@prooftrace/sdk-web';
 
 export const tracker = createTracker({
   apiKey: 'pk_test_xxxxxxxxxxxxxxxxxxxxxxxx',
-  // Optional: defaults to 'https://ingest.prooftrace.dev' (override for self-hosted deployments)
+  // Optional: defaults to 'https://ingest.prooftrace.dev' (region: 'global').
+  // For China mainland / APAC acceleration, pass endpoint: 'https://ingest-cn.prooftrace.dev'
+  // (or region: 'cn' / 'auto' for automatic cross-region failover).
   endpoint: 'https://ingest.prooftrace.dev',
+  // Optional ordered backup endpoints tried automatically on consecutive transient failures
+  // fallbackEndpoints: ['https://ingest-cn.prooftrace.dev'],
   release: 'my-app@1.0.0',
   lifecycle: {
     heartbeatIntervalMs: 30_000,
