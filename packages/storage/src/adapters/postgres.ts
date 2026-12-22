@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { Pool } from 'pg';
+import { Pool, type QueryResult, type QueryResultRow } from 'pg';
 import type {
   ApiTokenScope,
   ConsoleUser,
@@ -58,13 +58,17 @@ export interface PostgresControlPlaneOptions {
   seedDemoProject?: boolean;
   maxConnections?: number;
   statementTimeoutMs?: number;
+  slowQueryMs?: number;
   metrics?: MetricsRegistry;
   logger?: StructuredLogger;
+  /** Optional injected Pool instance for testing */
+  pool?: Pool;
 }
 
 export class PostgresControlPlaneStore implements ControlPlaneStore {
   private readonly pool: Pool;
   private readonly maxConnections: number;
+  private readonly slowQueryMs: number;
   private readonly seedDemoProject: boolean;
   private readonly metrics?: MetricsRegistry;
   private readonly logger?: StructuredLogger;
@@ -72,21 +76,29 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
   constructor(connectionString: string, options?: PostgresControlPlaneOptions) {
     this.maxConnections = Math.max(2, Math.min(100, options?.maxConnections ?? 20));
+    this.slowQueryMs = Math.max(
+      50,
+      Number.isFinite(options?.slowQueryMs) ? Number(options?.slowQueryMs) : 500
+    );
     const statementTimeout = Math.max(1000, options?.statementTimeoutMs ?? 10_000);
-    this.pool = new Pool({
-      connectionString,
-      max: this.maxConnections,
-      idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 5_000,
-      statement_timeout: statementTimeout,
-    });
+    this.pool =
+      options?.pool ??
+      new Pool({
+        connectionString,
+        max: this.maxConnections,
+        idleTimeoutMillis: 30_000,
+        connectionTimeoutMillis: 5_000,
+        statement_timeout: statementTimeout,
+      });
     this.seedDemoProject = options?.seedDemoProject ?? true;
     this.metrics = options?.metrics;
     this.logger = options?.logger;
 
-    this.pool.on('error', (err) => {
-      this.logger?.error('PostgreSQL pool idle client error', { err });
-    });
+    if (typeof this.pool.on === 'function') {
+      this.pool.on('error', (err) => {
+        this.logger?.error('PostgreSQL pool idle client error', { err });
+      });
+    }
 
     if (this.metrics) {
       const poolGauge = this.metrics.gauge(
@@ -126,15 +138,44 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     }
   }
 
-  private observeOp(op: string, startMs: number, status: 'ok' | 'error'): void {
-    const durSec = (performance.now() - startMs) / 1000;
+  private observeOp(op: string, startMs: number, status: 'ok' | 'error'): number {
+    const durMs = performance.now() - startMs;
     this.metrics
       ?.histogram(
         'prooftrace_storage_query_duration_seconds',
         'Storage backend operation duration in seconds',
         DEFAULT_QUERY_BUCKETS_SEC
       )
-      .observe(durSec, { store: 'postgres', operation: op, status });
+      .observe(durMs / 1000, { store: 'postgres', operation: op, status });
+    return durMs;
+  }
+
+  private async queryObserved<R extends QueryResultRow = Record<string, unknown>>(
+    op: string,
+    text: string,
+    values?: unknown[]
+  ): Promise<QueryResult<R>> {
+    const start = performance.now();
+    try {
+      const res = await this.pool.query<R>(text, values);
+      const durMs = this.observeOp(op, start, 'ok');
+      if (durMs >= this.slowQueryMs) {
+        this.logger?.warn('Slow PostgreSQL query detected', {
+          operation: op,
+          duration_ms: Number(durMs.toFixed(2)),
+          row_count: res.rowCount ?? res.rows.length,
+        });
+      }
+      return res;
+    } catch (err) {
+      const durMs = this.observeOp(op, start, 'error');
+      this.logger?.error('PostgreSQL query failed', {
+        operation: op,
+        duration_ms: Number(durMs.toFixed(2)),
+        err,
+      });
+      throw err;
+    }
   }
 
   async init(): Promise<void> {
@@ -439,7 +480,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   // ==================== Projects ====================
 
   async getProjectByApiKey(apiKey: string): Promise<ProjectConfig | null> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'get_project_by_api_key',
       'SELECT * FROM projects WHERE public_api_key = $1 LIMIT 1',
       [apiKey]
     );
@@ -447,12 +489,19 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async getProjectById(projectId: string): Promise<ProjectConfig | null> {
-    const res = await this.pool.query('SELECT * FROM projects WHERE id = $1 LIMIT 1', [projectId]);
+    const res = await this.queryObserved(
+      'get_project_by_id',
+      'SELECT * FROM projects WHERE id = $1 LIMIT 1',
+      [projectId]
+    );
     return res.rows[0] ? this.mapProject(res.rows[0]) : null;
   }
 
   async listProjects(): Promise<ProjectConfig[]> {
-    const res = await this.pool.query('SELECT * FROM projects ORDER BY created_at DESC');
+    const res = await this.queryObserved(
+      'list_projects',
+      'SELECT * FROM projects ORDER BY created_at DESC'
+    );
     return res.rows.map((r) => this.mapProject(r));
   }
 
@@ -465,7 +514,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     const replayMode = input.replay_mode ?? 'sample';
     const replaySampleRate =
       input.replay_sample_rate ?? (replayMode === 'always' ? 1 : replayMode === 'off' ? 0 : 0.2);
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'create_project',
       `INSERT INTO projects (
         id, name, environment, visibility, owner_user_id, owner_name,
         public_api_key, allowed_origins, replay_mode,
@@ -497,7 +547,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   ): Promise<ProjectConfig | null> {
     const existing = await this.getProjectById(projectId);
     if (!existing) return null;
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'update_project',
       `UPDATE projects
        SET name = $2, environment = $3, visibility = $4, allowed_origins = $5,
            replay_mode = $6, replay_sample_rate = $7, rate_limit_qps = $8, retention_days = $9,
@@ -530,7 +581,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     if (!existing) return null;
     const prefix = existing.environment === 'prod' ? 'pk_live_' : 'pk_test_';
     const nextKey = `${prefix}${crypto.randomBytes(12).toString('hex')}`;
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'rotate_project_api_key',
       'UPDATE projects SET public_api_key = $2 WHERE id = $1 RETURNING *',
       [projectId, nextKey]
     );
@@ -542,7 +594,11 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async deleteProject(projectId: string): Promise<boolean> {
-    const res = await this.pool.query('DELETE FROM projects WHERE id = $1', [projectId]);
+    const res = await this.queryObserved(
+      'delete_project',
+      'DELETE FROM projects WHERE id = $1',
+      [projectId]
+    );
     return (res.rowCount ?? 0) > 0;
   }
 
@@ -550,7 +606,6 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
   async upsertEventSchemas(entries: EventSchemaEntry[]): Promise<void> {
     if (entries.length === 0) return;
-    const start = performance.now();
     // Deduplicate by PK within the batch so PostgreSQL ON CONFLICT DO UPDATE never hits duplicate rows
     const dedup = new Map<string, EventSchemaEntry>();
     for (const e of entries) {
@@ -570,23 +625,19 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       lastSeenAts.push(e.last_seen_at);
     }
 
-    try {
-      await this.pool.query(
-        `INSERT INTO event_schema_registry (project_id, event_name, prop_key, value_type, last_seen_at)
-         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::timestamptz[])
-         ON CONFLICT (project_id, event_name, prop_key)
-         DO UPDATE SET value_type = EXCLUDED.value_type, last_seen_at = EXCLUDED.last_seen_at`,
-        [projectIds, eventNames, propKeys, valueTypes, lastSeenAts]
-      );
-      this.observeOp('upsert_event_schemas', start, 'ok');
-    } catch (err) {
-      this.observeOp('upsert_event_schemas', start, 'error');
-      throw err;
-    }
+    await this.queryObserved(
+      'upsert_event_schemas',
+      `INSERT INTO event_schema_registry (project_id, event_name, prop_key, value_type, last_seen_at)
+       SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::timestamptz[])
+       ON CONFLICT (project_id, event_name, prop_key)
+       DO UPDATE SET value_type = EXCLUDED.value_type, last_seen_at = EXCLUDED.last_seen_at`,
+      [projectIds, eventNames, propKeys, valueTypes, lastSeenAts]
+    );
   }
 
   async listEventSchemas(projectId: string): Promise<EventSchemaEntry[]> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'list_event_schemas',
       `SELECT project_id, event_name, prop_key, value_type, last_seen_at
        FROM event_schema_registry
        WHERE project_id = $1
@@ -598,12 +649,13 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       event_name: String(r.event_name),
       prop_key: String(r.prop_key),
       value_type: r.value_type as EventSchemaEntry['value_type'],
-      last_seen_at: new Date(r.last_seen_at).toISOString(),
+      last_seen_at: new Date(String(r.last_seen_at)).toISOString(),
     }));
   }
 
   async countDistinctEventNames(projectId: string): Promise<number> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'count_distinct_event_names',
       'SELECT COUNT(DISTINCT event_name) AS cnt FROM event_schema_registry WHERE project_id = $1',
       [projectId]
     );
@@ -611,7 +663,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async getProjectSemanticCatalog(projectId: string): Promise<ProjectSemanticCatalog | null> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'get_project_semantic_catalog',
       'SELECT catalog_json FROM project_semantic_catalogs WHERE project_id = $1 LIMIT 1',
       [projectId]
     );
@@ -629,7 +682,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       project_id: projectId,
       updated_at: catalog.updated_at || new Date().toISOString(),
     };
-    await this.pool.query(
+    await this.queryObserved(
+      'upsert_project_semantic_catalog',
       `INSERT INTO project_semantic_catalogs (project_id, catalog_json, updated_at)
        VALUES ($1, $2::jsonb, $3)
        ON CONFLICT (project_id)
@@ -644,7 +698,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   async upsertUser(input: UpsertUserInput): Promise<ConsoleUser> {
     const id = `usr_${crypto.randomBytes(8).toString('hex')}`;
     const role: UserRole = input.promote_to_admin ? 'admin' : input.initial_role;
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'upsert_user',
       `INSERT INTO users (
         id, provider, subject, tenant_key, name, avatar_url, role, enabled, last_login_at
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, true, now())
@@ -671,19 +726,25 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async getUserById(userId: string): Promise<ConsoleUser | null> {
-    const res = await this.pool.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [userId]);
+    const res = await this.queryObserved(
+      'get_user_by_id',
+      'SELECT * FROM users WHERE id = $1 LIMIT 1',
+      [userId]
+    );
     return res.rows[0] ? this.mapUser(res.rows[0]) : null;
   }
 
   async listUsers(): Promise<ConsoleUser[]> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'list_users',
       'SELECT * FROM users ORDER BY created_at ASC, id ASC LIMIT 500'
     );
     return res.rows.map((r) => this.mapUser(r));
   }
 
   async updateUserRole(userId: string, role: UserRole): Promise<ConsoleUser | null> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'update_user_role',
       'UPDATE users SET role = $2, updated_at = now() WHERE id = $1 RETURNING *',
       [userId, role]
     );
@@ -691,7 +752,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async updateUserEnabled(userId: string, enabled: boolean): Promise<ConsoleUser | null> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'update_user_enabled',
       'UPDATE users SET enabled = $2, updated_at = now() WHERE id = $1 RETURNING *',
       [userId, enabled]
     );
@@ -703,7 +765,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async createSession(input: CreateSessionInput): Promise<void> {
-    await this.pool.query(
+    await this.queryObserved(
+      'create_session',
       `INSERT INTO user_sessions (digest, user_id, csrf_token, expires_at)
        VALUES ($1, $2, $3, $4)`,
       [input.digest, input.user_id, input.csrf_token, input.expires_at]
@@ -711,7 +774,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async getSessionByDigest(digest: string): Promise<SessionWithUser | null> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'get_session_by_digest',
       `SELECT s.digest, s.csrf_token, s.expires_at,
               u.id AS u_id, u.provider AS u_provider, u.subject AS u_subject,
               u.tenant_key AS u_tenant_key, u.name AS u_name, u.avatar_url AS u_avatar_url,
@@ -747,15 +811,24 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async deleteSessionByDigest(digest: string): Promise<void> {
-    await this.pool.query('DELETE FROM user_sessions WHERE digest = $1', [digest]);
+    await this.queryObserved(
+      'delete_session_by_digest',
+      'DELETE FROM user_sessions WHERE digest = $1',
+      [digest]
+    );
   }
 
   async deleteSessionsByUserId(userId: string): Promise<void> {
-    await this.pool.query('DELETE FROM user_sessions WHERE user_id = $1', [userId]);
+    await this.queryObserved(
+      'delete_sessions_by_user_id',
+      'DELETE FROM user_sessions WHERE user_id = $1',
+      [userId]
+    );
   }
 
   async createLoginState(input: CreateLoginStateInput): Promise<void> {
-    await this.pool.query(
+    await this.queryObserved(
+      'create_login_state',
       `INSERT INTO login_states (digest, browser_digest, return_to, expires_at)
        VALUES ($1, $2, $3, $4)`,
       [input.digest, input.browser_digest, input.return_to, input.expires_at]
@@ -766,7 +839,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     digest: string,
     browserDigest: string
   ): Promise<{ return_to: string | null } | null> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'consume_login_state',
       `DELETE FROM login_states
        WHERE digest = $1 AND browser_digest = $2 AND expires_at > now()
        RETURNING return_to`,
@@ -777,12 +851,19 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async purgeExpiredAuthRecords(): Promise<void> {
-    await this.pool.query('DELETE FROM user_sessions WHERE expires_at <= now()');
-    await this.pool.query('DELETE FROM login_states WHERE expires_at <= now()');
+    await this.queryObserved(
+      'purge_expired_sessions',
+      'DELETE FROM user_sessions WHERE expires_at <= now()'
+    );
+    await this.queryObserved(
+      'purge_expired_login_states',
+      'DELETE FROM login_states WHERE expires_at <= now()'
+    );
   }
 
   async createUserApiToken(input: CreateUserApiTokenInput): Promise<UserApiTokenRecord> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'create_user_api_token',
       `INSERT INTO user_api_tokens (
         id, user_id, name, prefix, token_digest, scopes, expires_at
       ) VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -801,7 +882,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async listUserApiTokens(userId: string): Promise<UserApiTokenRecord[]> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'list_user_api_tokens',
       'SELECT * FROM user_api_tokens WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100',
       [userId]
     );
@@ -809,7 +891,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async getUserApiTokenByDigest(digest: string): Promise<UserApiTokenWithUser | null> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'get_user_api_token_by_digest',
       `SELECT t.*,
               u.id AS u_id, u.provider AS u_provider, u.subject AS u_subject,
               u.tenant_key AS u_tenant_key, u.name AS u_name, u.avatar_url AS u_avatar_url,
@@ -846,18 +929,22 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async touchUserApiToken(tokenId: string): Promise<void> {
-    await this.pool.query('UPDATE user_api_tokens SET last_used_at = now() WHERE id = $1', [
-      tokenId,
-    ]);
+    await this.queryObserved(
+      'touch_user_api_token',
+      'UPDATE user_api_tokens SET last_used_at = now() WHERE id = $1',
+      [tokenId]
+    );
   }
 
   async revokeUserApiToken(tokenId: string, userId?: string): Promise<boolean> {
     const res = userId
-      ? await this.pool.query(
+      ? await this.queryObserved(
+          'revoke_user_api_token',
           'UPDATE user_api_tokens SET revoked_at = now() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL',
           [tokenId, userId]
         )
-      : await this.pool.query(
+      : await this.queryObserved(
+          'revoke_user_api_token',
           'UPDATE user_api_tokens SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL',
           [tokenId]
         );
@@ -865,7 +952,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async listProjectMembers(projectId: string): Promise<ProjectMemberRecord[]> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'list_project_members',
       `SELECT pm.*, u.name AS user_name, u.avatar_url AS user_avatar_url
        FROM project_members pm
        JOIN users u ON u.id = pm.user_id
@@ -887,7 +975,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   async listMembershipsForUser(
     userId: string
   ): Promise<Array<{ project_id: string; role: ProjectMemberRole }>> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'list_memberships_for_user',
       'SELECT project_id, role FROM project_members WHERE user_id = $1',
       [userId]
     );
@@ -903,7 +992,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     role: ProjectMemberRole;
     added_by: string;
   }): Promise<ProjectMemberRecord> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'upsert_project_member',
       `INSERT INTO project_members (project_id, user_id, role, added_by)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (project_id, user_id)
@@ -924,7 +1014,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async removeProjectMember(projectId: string, userId: string): Promise<boolean> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'remove_project_member',
       'DELETE FROM project_members WHERE project_id = $1 AND user_id = $2',
       [projectId, userId]
     );
@@ -932,7 +1023,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async createProjectInvite(input: CreateProjectInviteInput): Promise<ProjectInviteRecord> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'create_project_invite',
       `INSERT INTO project_invites (
         id, project_id, token_digest, role, created_by, created_by_name,
         max_uses, use_count, expires_at
@@ -953,7 +1045,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async listProjectInvites(projectId: string): Promise<ProjectInviteRecord[]> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'list_project_invites',
       'SELECT * FROM project_invites WHERE project_id = $1 ORDER BY created_at DESC LIMIT 50',
       [projectId]
     );
@@ -961,7 +1054,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async revokeProjectInvite(projectId: string, inviteId: string): Promise<boolean> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'revoke_project_invite',
       'UPDATE project_invites SET revoked_at = now() WHERE id = $1 AND project_id = $2 AND revoked_at IS NULL',
       [inviteId, projectId]
     );
@@ -972,6 +1066,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     tokenDigest: string,
     userId: string
   ): Promise<RedeemInviteResult | null> {
+    const start = performance.now();
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -987,6 +1082,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       const invite = invRes.rows[0];
       if (!invite) {
         await client.query('ROLLBACK');
+        this.observeOp('redeem_project_invite', start, 'ok');
         return null;
       }
 
@@ -1000,6 +1096,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       ]);
       if (projRes.rows[0]?.owner_user_id && String(projRes.rows[0].owner_user_id) === userId) {
         await client.query('COMMIT');
+        this.observeOp('redeem_project_invite', start, 'ok');
         return { project_id: projectId, role: 'editor', invite_id: inviteId };
       }
 
@@ -1012,6 +1109,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
       if (memRes.rows[0]?.role === effectiveRole) {
         await client.query('COMMIT');
+        this.observeOp('redeem_project_invite', start, 'ok');
         return { project_id: projectId, role: effectiveRole, invite_id: inviteId };
       }
 
@@ -1028,9 +1126,12 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       ]);
 
       await client.query('COMMIT');
+      this.observeOp('redeem_project_invite', start, 'ok');
       return { project_id: projectId, role: effectiveRole, invite_id: inviteId };
     } catch (err) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
+      this.observeOp('redeem_project_invite', start, 'error');
+      this.logger?.error('PostgreSQL redeemProjectInvite transaction failed', { err });
       throw err;
     } finally {
       client.release();
@@ -1171,7 +1272,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async getErrorIssueMeta(projectId: string, fingerprint: string): Promise<ErrorIssueRecord | null> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'get_error_issue_meta',
       `SELECT ei.*, COALESCE(u.name, '') AS assignee_name
        FROM error_issues ei
        LEFT JOIN users u ON u.id = ei.assignee_user_id AND ei.assignee_user_id != ''
@@ -1224,7 +1326,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     const nextNote = patch.note !== undefined ? patch.note : (existing?.note ?? '');
 
     if (!existing) {
-      await this.pool.query(
+      await this.queryObserved(
+        'update_error_issue',
         `INSERT INTO error_issues (
            project_id, fingerprint, title, culprit, event_name, status, level, assignee_user_id,
            first_seen_at, last_seen_at, first_seen_release, last_seen_release,
@@ -1269,7 +1372,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       return this.getErrorIssueMeta(projectId, fingerprint);
     }
 
-    await this.pool.query(
+    await this.queryObserved(
+      'update_error_issue',
       `UPDATE error_issues
        SET status = $3,
            level = $4,
@@ -1313,7 +1417,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
   async upsertReleaseSourceMap(input: UpsertSourceMapInput): Promise<ReleaseSourceMapRecord> {
     const id = input.id ?? `sm_${crypto.randomBytes(8).toString('hex')}`;
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'upsert_release_sourcemap',
       `INSERT INTO release_sourcemaps (
          id, project_id, release_version, file_name, url_path, debug_id,
          object_key, byte_size, sha256, uploaded_by, created_at
@@ -1341,7 +1446,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       ]
     );
     // Invalidate cached frames for this release since a map was uploaded/replaced
-    await this.pool.query(
+    await this.queryObserved(
+      'invalidate_symbolicated_frames_cache',
       `DELETE FROM symbolicated_frames_cache WHERE project_id = $1 AND release_version = $2`,
       [input.project_id, input.release_version.slice(0, 128)]
     );
@@ -1353,11 +1459,13 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     releaseVersion?: string
   ): Promise<ReleaseSourceMapRecord[]> {
     const res = releaseVersion
-      ? await this.pool.query(
+      ? await this.queryObserved(
+          'list_release_sourcemaps',
           `SELECT * FROM release_sourcemaps WHERE project_id = $1 AND release_version = $2 ORDER BY created_at DESC`,
           [projectId, releaseVersion]
         )
-      : await this.pool.query(
+      : await this.queryObserved(
+          'list_release_sourcemaps',
           `SELECT * FROM release_sourcemaps WHERE project_id = $1 ORDER BY created_at DESC LIMIT 1000`,
           [projectId]
         );
@@ -1371,7 +1479,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     debugId?: string
   ): Promise<ReleaseSourceMapRecord | null> {
     if (debugId && debugId.trim()) {
-      const byDebug = await this.pool.query(
+      const byDebug = await this.queryObserved(
+        'find_sourcemap_by_debug_id',
         `SELECT * FROM release_sourcemaps WHERE project_id = $1 AND debug_id = $2 ORDER BY created_at DESC LIMIT 1`,
         [projectId, debugId.trim()]
       );
@@ -1388,11 +1497,13 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   ): Promise<{ deletedCount: number; deletedObjectKeys: string[] }> {
     const existing = await this.listReleaseSourceMaps(projectId, releaseVersion);
     if (existing.length === 0) return { deletedCount: 0, deletedObjectKeys: [] };
-    await this.pool.query(
+    await this.queryObserved(
+      'delete_release_sourcemaps',
       `DELETE FROM release_sourcemaps WHERE project_id = $1 AND release_version = $2`,
       [projectId, releaseVersion]
     );
-    await this.pool.query(
+    await this.queryObserved(
+      'invalidate_symbolicated_frames_cache',
       `DELETE FROM symbolicated_frames_cache WHERE project_id = $1 AND release_version = $2`,
       [projectId, releaseVersion]
     );
@@ -1409,7 +1520,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   ): Promise<Map<string, SymbolicatedFrameCacheEntry>> {
     const map = new Map<string, SymbolicatedFrameCacheEntry>();
     if (frameHashes.length === 0) return map;
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'get_symbolicated_frames_cache',
       `SELECT * FROM symbolicated_frames_cache
        WHERE project_id = $1 AND release_version = $2 AND frame_hash = ANY($3::text[])`,
       [projectId, releaseVersion, frameHashes]
@@ -1440,39 +1552,47 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
   async upsertSymbolicatedFramesCache(entries: SymbolicatedFrameCacheEntry[]): Promise<void> {
     if (entries.length === 0) return;
-    for (const e of entries) {
-      await this.pool.query(
-        `INSERT INTO symbolicated_frames_cache (
-           project_id, release_version, frame_hash, orig_file, orig_fn,
-           orig_line, orig_col, context_json, sourcemap_id, created_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
-         ON CONFLICT (project_id, release_version, frame_hash) DO UPDATE SET
-           orig_file = EXCLUDED.orig_file,
-           orig_fn = EXCLUDED.orig_fn,
-           orig_line = EXCLUDED.orig_line,
-           orig_col = EXCLUDED.orig_col,
-           context_json = EXCLUDED.context_json,
-           sourcemap_id = EXCLUDED.sourcemap_id,
-           created_at = now()`,
-        [
-          e.project_id,
-          e.release_version,
-          e.frame_hash,
-          e.orig_file.slice(0, 512),
-          e.orig_fn.slice(0, 256),
-          e.orig_line,
-          e.orig_col,
-          e.source_context ? JSON.stringify(e.source_context) : '',
-          e.sourcemap_id.slice(0, 64),
-        ]
-      );
+    const start = performance.now();
+    try {
+      for (const e of entries) {
+        await this.pool.query(
+          `INSERT INTO symbolicated_frames_cache (
+             project_id, release_version, frame_hash, orig_file, orig_fn,
+             orig_line, orig_col, context_json, sourcemap_id, created_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+           ON CONFLICT (project_id, release_version, frame_hash) DO UPDATE SET
+             orig_file = EXCLUDED.orig_file,
+             orig_fn = EXCLUDED.orig_fn,
+             orig_line = EXCLUDED.orig_line,
+             orig_col = EXCLUDED.orig_col,
+             context_json = EXCLUDED.context_json,
+             sourcemap_id = EXCLUDED.sourcemap_id,
+             created_at = now()`,
+          [
+            e.project_id,
+            e.release_version,
+            e.frame_hash,
+            e.orig_file.slice(0, 512),
+            e.orig_fn.slice(0, 256),
+            e.orig_line,
+            e.orig_col,
+            e.source_context ? JSON.stringify(e.source_context) : '',
+            e.sourcemap_id.slice(0, 64),
+          ]
+        );
+      }
+      this.observeOp('upsert_symbolicated_frames_cache', start, 'ok');
+    } catch (err) {
+      this.observeOp('upsert_symbolicated_frames_cache', start, 'error');
+      throw err;
     }
   }
 
   // ==================== Route B2: Project Alert Rules & Delivery Audit ====================
 
   async listProjectAlertRules(projectId: string): Promise<ProjectAlertRuleRecord[]> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'list_project_alert_rules',
       `SELECT * FROM project_alert_rules WHERE project_id = $1 ORDER BY created_at DESC`,
       [projectId]
     );
@@ -1483,7 +1603,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     projectId: string,
     ruleId: string
   ): Promise<ProjectAlertRuleRecord | null> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'get_project_alert_rule',
       `SELECT * FROM project_alert_rules WHERE project_id = $1 AND id = $2 LIMIT 1`,
       [projectId, ruleId]
     );
@@ -1495,7 +1616,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     input: ProjectAlertRuleInput
   ): Promise<ProjectAlertRuleRecord> {
     const id = `alr_${crypto.randomBytes(8).toString('hex')}`;
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'create_project_alert_rule',
       `INSERT INTO project_alert_rules (
          id, project_id, name, rule_type, enabled, channel, webhook_url,
          window_minutes, cooldown_minutes, threshold_count, threshold_rate_pct, threshold_latency_ms,
@@ -1530,7 +1652,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   ): Promise<ProjectAlertRuleRecord | null> {
     const existing = await this.getProjectAlertRule(projectId, ruleId);
     if (!existing) return null;
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'update_project_alert_rule',
       `UPDATE project_alert_rules
        SET name = $3, rule_type = $4, enabled = $5, channel = $6, webhook_url = $7,
            window_minutes = $8, cooldown_minutes = $9, threshold_count = $10,
@@ -1561,7 +1684,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async deleteProjectAlertRule(projectId: string, ruleId: string): Promise<boolean> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'delete_project_alert_rule',
       `DELETE FROM project_alert_rules WHERE project_id = $1 AND id = $2`,
       [projectId, ruleId]
     );
@@ -1569,7 +1693,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async listProjectIdsWithEnabledAlertRules(): Promise<string[]> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'list_project_ids_with_enabled_alert_rules',
       `SELECT DISTINCT project_id FROM project_alert_rules WHERE enabled = true ORDER BY project_id ASC`
     );
     return res.rows.map((r) => String(r.project_id));
@@ -1580,7 +1705,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     ruleId: string,
     triggeredAtIso: string
   ): Promise<void> {
-    await this.pool.query(
+    await this.queryObserved(
+      'mark_project_alert_rule_triggered',
       `UPDATE project_alert_rules SET last_triggered_at = $3::timestamptz, updated_at = now()
        WHERE project_id = $1 AND id = $2`,
       [projectId, ruleId, triggeredAtIso]
@@ -1598,7 +1724,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       (Number.isFinite(triggeredMs) ? triggeredMs : Date.now()) -
         Math.max(1, cooldownMinutes) * 60_000
     ).toISOString();
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'claim_project_alert_rule_trigger',
       `UPDATE project_alert_rules
        SET last_triggered_at = $3::timestamptz, updated_at = now()
        WHERE project_id = $1
@@ -1615,7 +1742,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     input: CreateProjectAlertEventInput
   ): Promise<ProjectAlertEventRecord> {
     const id = input.id ?? `ale_${crypto.randomBytes(8).toString('hex')}`;
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'record_project_alert_event',
       `INSERT INTO project_alert_events (
          id, rule_id, project_id, rule_type, severity, title, message,
          fingerprint, metric_value, threshold_value, delivered, delivery_error, triggered_at
@@ -1644,7 +1772,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     projectId: string,
     limit = 30
   ): Promise<ProjectAlertEventRecord[]> {
-    const res = await this.pool.query(
+    const res = await this.queryObserved(
+      'list_project_alert_events',
       `SELECT * FROM project_alert_events WHERE project_id = $1 ORDER BY triggered_at DESC LIMIT $2`,
       [projectId, Math.max(1, Math.min(200, limit))]
     );

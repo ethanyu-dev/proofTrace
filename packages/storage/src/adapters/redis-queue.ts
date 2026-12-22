@@ -15,6 +15,8 @@ export interface RedisStreamConfig {
   consumerGroup?: string;
   maxStreamLen?: number;
   maxDlqLen?: number;
+  /** Max payload size stored intact in DLQ before wrapping with preview (default 2MB so normalized batches stay replayable) */
+  maxDlqPayloadBytes?: number;
   metrics?: MetricsRegistry;
   logger?: StructuredLogger;
 }
@@ -43,6 +45,7 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
   readonly consumerGroup: string;
   private readonly maxStreamLen: number;
   private readonly maxDlqLen: number;
+  private readonly maxDlqPayloadBytes: number;
   private readonly metrics?: MetricsRegistry;
   private readonly logger?: StructuredLogger;
 
@@ -57,6 +60,7 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
     this.consumerGroup = config.consumerGroup ?? 'prooftrace-workers';
     this.maxStreamLen = config.maxStreamLen ?? 1_000_000;
     this.maxDlqLen = config.maxDlqLen ?? 50_000;
+    this.maxDlqPayloadBytes = Math.max(65_536, config.maxDlqPayloadBytes ?? 2 * 1024 * 1024);
     this.metrics = config.metrics;
     this.logger = config.logger;
 
@@ -299,13 +303,14 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
           deliveries: prevDeliveries,
           max_deliveries: maxDeliveries,
         });
-        // Preserve full JSON up to 512KB (gateway max batch size); wrap safely if oversized
+        // Preserve full JSON up to maxDlqPayloadBytes (default 2MB so normalized 512KB raw batches stay replayable)
+        const rawBytes = Buffer.byteLength(rawPayload, 'utf8');
         const safeDlqPayload =
-          rawPayload.length <= 524_288
+          rawBytes <= this.maxDlqPayloadBytes
             ? rawPayload
             : JSON.stringify({
                 truncated: true,
-                original_bytes: rawPayload.length,
+                original_bytes: rawBytes,
                 preview: rawPayload.slice(0, 65_536),
               });
         await this.enqueueDlq({

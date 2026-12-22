@@ -151,6 +151,7 @@ async function main() {
     redisQueue: storage.redisQueue,
     analytics: storage.analytics,
     controlPlane: storage.controlPlane,
+    checkHealth: storage.checkHealth,
     metrics: storage.metrics,
     logger,
     alerts: storage.alerts,

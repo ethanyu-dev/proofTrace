@@ -7,7 +7,9 @@ import {
   ClickHouseAnalyticsStore,
   GzipValidationError,
   MetricsRegistry,
+  PostgresControlPlaneStore,
   RedisStreamQueueAdapter,
+  SlidingWindowCounter,
   SqliteUnifiedStore,
   StructuredLogger,
   computeModuleUsageReport,
@@ -88,6 +90,9 @@ describe('@prooftrace/storage observability & resilience', () => {
     expect(text).toContain('test_latency_seconds_bucket{route="/v1/e",le="0.05"} 1');
     expect(text).toContain('test_latency_seconds_bucket{route="/v1/e",le="+Inf"} 3');
     expect(text).toContain('prooftrace_process_resident_memory_bytes');
+    expect(text).toContain('prooftrace_nodejs_heap_size_limit_bytes');
+    expect(text).toContain('prooftrace_process_cpu_seconds_total{mode="user"}');
+    expect(text).toContain('prooftrace_process_cpu_seconds_total{mode="system"}');
     expect(text).toContain('prooftrace_nodejs_eventloop_lag_p99_seconds');
 
     // Token auth helper
@@ -649,10 +654,286 @@ describe('@prooftrace/storage observability & resilience', () => {
       expect(prom).toContain('prooftrace_worker_events_processed_total 1');
       expect(prom).toContain('prooftrace_worker_reclaimed_messages_total 2');
       expect(prom).toContain('prooftrace_worker_dlq_messages_total 1');
+      expect(prom).toContain('prooftrace_worker_last_tick_age_seconds');
     } finally {
       await queue.close();
       await store.close();
       redisProc?.kill('SIGTERM');
     }
+  });
+
+  it('expires SlidingWindowCounter buckets and evaluates V8 HEAP_PRESSURE_HIGH & separate alert window copy', () => {
+    const win = new SlidingWindowCounter(5 * 60_000, 60_000);
+    const t0 = 1_700_000_000_000;
+    win.inc('proj_a', 3, t0);
+    win.inc('proj_a', 2, t0 + 2 * 60_000);
+    expect(win.sum('proj_a', t0 + 4 * 60_000)).toBe(5);
+    // After t0 ages past 5m window, only the +2m bucket remains
+    expect(win.sum('proj_a', t0 + 6 * 60_000)).toBe(2);
+    // After all buckets age out, entry is pruned cleanly
+    expect(win.sum('proj_a', t0 + 8 * 60_000)).toBe(0);
+    expect(win.entries(t0 + 8 * 60_000)).toEqual([]);
+
+    const warnAlerts = evaluateOperationalAlerts({
+      service: 'console-api',
+      runtime: {
+        rssBytes: 200 * 1024 * 1024,
+        heapUsedBytes: 860 * 1024 * 1024,
+        heapTotalBytes: 900 * 1024 * 1024,
+        heapSizeLimitBytes: 1000 * 1024 * 1024,
+        externalBytes: 0,
+        uptimeSeconds: 60,
+        eventLoopLagP99Ms: 5,
+        eventLoopLagMaxMs: 10,
+      },
+      dependencies: {},
+      projectSignals: [
+        {
+          project_id: 'proj_mix',
+          rate_limited_total: 80,
+          overflow_total: 4,
+          truncated_queries_total: 2,
+          window_minutes: 5,
+          truncated_window_minutes: 15,
+        },
+      ],
+    });
+
+    const heapWarn = warnAlerts.find((a) => a.code === 'HEAP_PRESSURE_HIGH');
+    expect(heapWarn?.severity).toBe('warning');
+    expect(warnAlerts.find((a) => a.code === 'PROJECT_RATE_LIMITED')?.message).toContain('近 5 分钟内');
+    expect(warnAlerts.find((a) => a.code === 'ANALYTICS_QUERY_TRUNCATED')?.message).toContain('近 15 分钟内');
+
+    const critAlerts = evaluateOperationalAlerts({
+      service: 'console-api',
+      runtime: {
+        rssBytes: 200 * 1024 * 1024,
+        heapUsedBytes: 940 * 1024 * 1024,
+        heapTotalBytes: 960 * 1024 * 1024,
+        heapSizeLimitBytes: 1000 * 1024 * 1024,
+        externalBytes: 0,
+        uptimeSeconds: 60,
+        eventLoopLagP99Ms: 5,
+        eventLoopLagMaxMs: 10,
+      },
+      dependencies: {},
+    });
+    expect(critAlerts.find((a) => a.code === 'HEAP_PRESSURE_HIGH')?.severity).toBe('critical');
+  });
+
+  it('instruments PostgresControlPlaneStore queries with Prometheus latency histograms and error logs', async () => {
+    const reg = new MetricsRegistry();
+    const logs: string[] = [];
+    const logger = new StructuredLogger({
+      service: 'pg-test',
+      level: 'warn',
+      sink: (line) => logs.push(line),
+    });
+
+    let failNext = false;
+    const mockPool = {
+      totalCount: 4,
+      idleCount: 3,
+      waitingCount: 0,
+      on() {
+        return this;
+      },
+      async query(sql: string) {
+        if (failNext) {
+          failNext = false;
+          throw new Error('simulated pg error');
+        }
+        if (sql.includes('FROM projects')) {
+          return { rows: [] };
+        }
+        if (sql.includes('FROM auth_sessions')) {
+          return { rows: [] };
+        }
+        if (sql.includes('FROM users')) {
+          return { rows: [] };
+        }
+        return { rows: [] };
+      },
+      async end() {},
+    };
+
+    const pgStore = new PostgresControlPlaneStore('postgres://localhost/test', {
+      pool: mockPool as never,
+      metrics: reg,
+      logger,
+      slowQueryMs: 500,
+    });
+
+    expect(await pgStore.getProjectByApiKey('pk_missing')).toBeNull();
+    expect(await pgStore.getSessionByDigest('digest_missing')).toBeNull();
+    expect(await pgStore.listUsers()).toEqual([]);
+
+    failNext = true;
+    await expect(pgStore.listProjects()).rejects.toThrow('simulated pg error');
+
+    const prom = reg.renderPrometheus();
+    expect(prom).toContain(
+      'prooftrace_storage_query_duration_seconds_count{operation="get_project_by_api_key",status="ok",store="postgres"} 1'
+    );
+    expect(prom).toContain(
+      'prooftrace_storage_query_duration_seconds_count{operation="get_session_by_digest",status="ok",store="postgres"} 1'
+    );
+    expect(prom).toContain(
+      'prooftrace_storage_query_duration_seconds_count{operation="list_users",status="ok",store="postgres"} 1'
+    );
+    expect(prom).toContain(
+      'prooftrace_storage_query_duration_seconds_count{operation="list_projects",status="error",store="postgres"} 1'
+    );
+    expect(logs.some((line) => line.includes('PostgreSQL query failed'))).toBe(true);
+    await pgStore.close();
+  });
+
+  it('publishes ClickHouse diagnostics gauges and deduplicates concurrent/cached diagnostics polls', async () => {
+    const reg = new MetricsRegistry();
+    let queryCalls = 0;
+
+    const mockClient = {
+      async query(params: { query: string }) {
+        queryCalls++;
+        const q = params.query;
+        let rows: Array<Record<string, unknown>> = [];
+        if (q.includes('FROM sessions_agg')) {
+          rows = [{ project_id: 'proj_top', events_24h: 1200, errors_24h: 12 }];
+        } else if (q.includes('FROM replay_chunks_meta')) {
+          rows = [{ project_id: 'proj_top', replay_chunks_24h: 4, replay_bytes_24h: 4096 }];
+        } else if (q.includes('FROM system.parts')) {
+          rows = [{ max_parts_per_partition: 175, total_active_parts: 420 }];
+        } else if (q.includes('FROM system.mutations')) {
+          rows = [{ unfinished_mutations: 3, failed_mutations: 1 }];
+        } else if (q.includes('FROM system.dictionaries')) {
+          rows = [{ status: 'LOADED', bytes_allocated: 1048576, element_count: 5000 }];
+        } else if (q.includes('FROM system.query_log')) {
+          rows = [
+            {
+              query_id: 'pt_slow_1',
+              duration_ms: 2800,
+              read_rows: 100000,
+              memory_bytes: 500000,
+              log_comment: '{"op":"funnel"}',
+            },
+          ];
+        }
+        return {
+          async json() {
+            return rows;
+          },
+        };
+      },
+      async close() {},
+    };
+
+    const chStore = new ClickHouseAnalyticsStore({
+      url: 'http://localhost:8123',
+      client: mockClient as never,
+      metrics: reg,
+      diagnosticsCacheTtlMs: 30_000,
+    });
+
+    // Two concurrent calls + one cached follow-up should execute only 1 round of 6 ClickHouse queries
+    const [d1, d2] = await Promise.all([
+      chStore.getEngineDiagnostics(),
+      chStore.getEngineDiagnostics(),
+    ]);
+    const d3 = await chStore.getEngineDiagnostics();
+
+    expect(queryCalls).toBe(6);
+    expect(d1.top_projects_24h[0]).toMatchObject({
+      project_id: 'proj_top',
+      events_24h: 1200,
+      replay_chunks_24h: 4,
+    });
+    expect(d2).toBe(d1);
+    expect(d3).toBe(d1);
+
+    const prom = reg.renderPrometheus();
+    expect(prom).toContain('prooftrace_clickhouse_max_parts_per_partition 175');
+    expect(prom).toContain('prooftrace_clickhouse_total_active_parts 420');
+    expect(prom).toContain('prooftrace_clickhouse_unfinished_mutations 3');
+    expect(prom).toContain('prooftrace_clickhouse_failed_mutations 1');
+    expect(prom).toContain('prooftrace_clickhouse_identity_dict_healthy 1');
+    expect(prom).toContain('prooftrace_clickhouse_identity_dict_bytes 1048576');
+    expect(prom).toContain('prooftrace_clickhouse_slow_queries_1h 1');
+    await chStore.close();
+  });
+
+  it('tracks Redis readBatch errors, last_tick_age gauge, and dependency alerts in RedisIngestWorker', async () => {
+    const reg = new MetricsRegistry();
+    const store = new SqliteUnifiedStore({ dbPath: ':memory:', seedDemoProject: true });
+    await store.init();
+
+    const notifiedAlerts: Array<Array<{ code: string }>> = [];
+    const alerts = {
+      async notify(items: Array<{ code: string }>) {
+        notifiedAlerts.push(items);
+        return { sent: items.length, resolved: 0 };
+      },
+    };
+
+    let readShouldFail = true;
+    const mockRedisQueue = {
+      mode: 'redis_stream' as const,
+      streamKey: 'test:stream',
+      consumerGroup: 'test-group',
+      async ensureConsumerGroup() {},
+      async readBatch() {
+        if (readShouldFail) throw new Error('redis connection reset');
+        return [];
+      },
+      async ackBatch() {},
+      async reclaimPending() {
+        return { reclaimed: [], movedToDlq: 0 };
+      },
+      async getQueueHealth() {
+        return {
+          mode: 'redis_stream' as const,
+          stream_length: 10,
+          consumer_group_lag: 5,
+          pending_count: 0,
+          dlq_length: 0,
+          consumers: 1,
+        };
+      },
+      async enqueue() {},
+      async close() {},
+    };
+
+    const worker = new RedisIngestWorker({
+      redisQueue: mockRedisQueue as never,
+      analytics: store,
+      controlPlane: store,
+      metrics: reg,
+      alerts: alerts as never,
+      checkHealth: async () => ({
+        ok: false,
+        dependencies: {
+          clickhouse: { ok: false, latency_ms: 150, error: 'connection refused' },
+        },
+      }),
+    });
+
+    await expect(worker.tick(true)).rejects.toThrow('redis connection reset');
+    expect(worker.consecutiveErrors).toBe(1);
+
+    // Recover readBatch -> consecutiveErrors resets to 0
+    readShouldFail = false;
+    await worker.tick(true);
+    expect(worker.consecutiveErrors).toBe(0);
+
+    // Refresh health evaluates checkHealth() and notifies DEPENDENCY_UNHEALTHY
+    await worker.refreshQueueHealth();
+    expect(
+      notifiedAlerts.some((batch) => batch.some((a) => a.code === 'DEPENDENCY_UNHEALTHY'))
+    ).toBe(true);
+
+    const prom = reg.renderPrometheus();
+    expect(prom).toContain('prooftrace_worker_flush_errors_total{stage="redis_read"} 1');
+    expect(prom).toContain('prooftrace_worker_last_tick_age_seconds');
+    await worker.stop();
+    await store.close();
   });
 });

@@ -88,9 +88,13 @@ export interface ClickHouseConfig {
   maxMemoryUsage?: string;
   analyticsMaxRows?: number;
   analyticsCacheTtlMs?: number;
+  /** Cache TTL for getEngineDiagnostics() to prevent repeated admin polls from stressing ClickHouse (default 30s) */
+  diagnosticsCacheTtlMs?: number;
   slowQueryMs?: number;
   metrics?: MetricsRegistry;
   logger?: StructuredLogger;
+  /** Optional injected ClickHouseClient for unit tests */
+  client?: ClickHouseClient;
 }
 
 const ANALYTICS_CACHE_MAX_ENTRIES = 8;
@@ -140,6 +144,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
   private readonly maxMemoryUsage: string;
   private readonly analyticsMaxRows: number;
   private readonly analyticsCacheTtlMs: number;
+  private readonly diagnosticsCacheTtlMs: number;
   private readonly slowQueryMs: number;
   private readonly username: string;
   private readonly password: string;
@@ -152,6 +157,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     { rows: AnalyticsEventRow[]; expiresAt: number; projectId: string }
   >();
   private analyticsCacheEpoch = 0;
+  private cachedDiagnostics: { value: EngineDiagnostics; expiresAt: number } | null = null;
+  private inFlightDiagnostics: Promise<EngineDiagnostics> | null = null;
 
   constructor(config: ClickHouseConfig) {
     this.defaultAsyncInsert = config.defaultAsyncInsert ?? false;
@@ -171,18 +178,24 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       0,
       Number.isFinite(config.analyticsCacheTtlMs) ? Number(config.analyticsCacheTtlMs) : 15_000
     );
+    this.diagnosticsCacheTtlMs = Math.max(
+      0,
+      Number.isFinite(config.diagnosticsCacheTtlMs) ? Number(config.diagnosticsCacheTtlMs) : 30_000
+    );
     this.slowQueryMs = Math.max(100, config.slowQueryMs ?? 1000);
     this.username = config.username ?? 'default';
     this.password = config.password ?? '';
     this.database = config.database ?? 'default';
     this.metrics = config.metrics;
     this.logger = config.logger;
-    this.client = createClient({
-      url: config.url,
-      username: this.username,
-      password: this.password,
-      database: this.database,
-    });
+    this.client =
+      config.client ??
+      createClient({
+        url: config.url,
+        username: this.username,
+        password: this.password,
+        database: this.database,
+      });
   }
 
   private observeOp(op: string, startMs: number, status: 'ok' | 'error'): number {
@@ -1733,6 +1746,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           'Total analytics queries truncated by max row safety limit'
         )
         .inc({ project_id: projectId, operation });
+      this.metrics?.windowedCounter('analytics_truncated', 15 * 60_000, 60_000).inc(projectId, 1);
       this.logger?.warn('Analytics query hit row limit and was truncated', {
         project_id: projectId,
         operation,
@@ -3508,123 +3522,206 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     }
   }
 
+  private publishClickHouseDiagnosticsMetrics(diag: EngineDiagnostics): void {
+    const ch = diag.clickhouse;
+    if (!this.metrics || !ch) return;
+
+    this.metrics
+      .gauge(
+        'prooftrace_clickhouse_max_parts_per_partition',
+        'Maximum active parts in any single ClickHouse partition'
+      )
+      .set(ch.max_parts_per_partition);
+    this.metrics
+      .gauge(
+        'prooftrace_clickhouse_total_active_parts',
+        'Total active MergeTree parts across the ClickHouse database'
+      )
+      .set(ch.total_active_parts);
+    this.metrics
+      .gauge(
+        'prooftrace_clickhouse_unfinished_mutations',
+        'Current count of unfinished ClickHouse mutations'
+      )
+      .set(ch.unfinished_mutations);
+    this.metrics
+      .gauge(
+        'prooftrace_clickhouse_failed_mutations',
+        'Current count of failed ClickHouse mutations'
+      )
+      .set(ch.failed_mutations);
+    if (ch.identity_dict_status) {
+      this.metrics
+        .gauge(
+          'prooftrace_clickhouse_identity_dict_healthy',
+          'Whether ClickHouse identity_dict is in LOADED state (1=healthy, 0=unhealthy)'
+        )
+        .set(ch.identity_dict_status === 'LOADED' ? 1 : 0);
+    }
+    if (ch.identity_dict_bytes !== undefined) {
+      this.metrics
+        .gauge(
+          'prooftrace_clickhouse_identity_dict_bytes',
+          'Memory allocated in bytes by ClickHouse identity_dict'
+        )
+        .set(ch.identity_dict_bytes);
+    }
+    this.metrics
+      .gauge(
+        'prooftrace_clickhouse_slow_queries_1h',
+        'Number of ProofTrace ClickHouse queries slower than 2s in the last hour'
+      )
+      .set(ch.slow_queries_1h.length);
+  }
+
   async getEngineDiagnostics(): Promise<EngineDiagnostics> {
-    const [topEvents, topReplays, partsRows, mutRows, dictRows, slowRows] = await Promise.all([
-      this.queryJsonRows<Record<string, string | number>>('diag_top_projects', undefined, {
-        query: `
-          SELECT
-            project_id,
-            count() AS events_24h,
-            countIf(event_type = '$error' OR (event_type = '$network' AND (http_status >= 400 OR http_status = 0))) AS errors_24h
-          FROM events
-          WHERE event_time >= now() - INTERVAL 24 HOUR
-          GROUP BY project_id
-          ORDER BY events_24h DESC
-          LIMIT 20
-        `,
-      }).catch(() => [] as Array<Record<string, string | number>>),
-      this.queryJsonRows<Record<string, string | number>>('diag_top_replays', undefined, {
-        query: `
-          SELECT
-            project_id,
-            count() AS replay_chunks_24h,
-            sum(byte_size) AS replay_bytes_24h
-          FROM replay_chunks_meta
-          WHERE created_at >= now() - INTERVAL 24 HOUR
-          GROUP BY project_id
-        `,
-      }).catch(() => [] as Array<Record<string, string | number>>),
-      this.queryJsonRows<Record<string, string | number>>('diag_parts', undefined, {
-        query: `
-          SELECT
-            max(part_cnt) AS max_parts_per_partition,
-            sum(part_cnt) AS total_active_parts
-          FROM (
-            SELECT table, partition, count() AS part_cnt
-            FROM system.parts
-            WHERE active = 1 AND database = {db:String}
-            GROUP BY table, partition
-          )
-        `,
-        query_params: { db: this.database },
-      }).catch(() => [] as Array<Record<string, string | number>>),
-      this.queryJsonRows<Record<string, string | number>>('diag_mutations', undefined, {
-        query: `
-          SELECT
-            countIf(is_done = 0) AS unfinished_mutations,
-            countIf(latest_fail_reason != '') AS failed_mutations
-          FROM system.mutations
-          WHERE database = {db:String}
-        `,
-        query_params: { db: this.database },
-      }).catch(() => [] as Array<Record<string, string | number>>),
-      this.queryJsonRows<Record<string, string | number>>('diag_dict', undefined, {
-        query: `
-          SELECT status, bytes_allocated, element_count
-          FROM system.dictionaries
-          WHERE database = {db:String} AND name = 'identity_dict'
-          LIMIT 1
-        `,
-        query_params: { db: this.database },
-      }).catch(() => [] as Array<Record<string, string | number>>),
-      this.queryJsonRows<Record<string, string | number>>('diag_slow_queries', undefined, {
-        query: `
-          SELECT
-            query_id,
-            query_duration_ms AS duration_ms,
-            read_rows,
-            memory_usage AS memory_bytes,
-            log_comment
-          FROM system.query_log
-          WHERE type = 'QueryFinish'
-            AND event_time >= now() - INTERVAL 1 HOUR
-            AND query_duration_ms >= 2000
-            AND startsWith(query_id, 'pt_')
-          ORDER BY query_duration_ms DESC
-          LIMIT 10
-        `,
-      }).catch(() => [] as Array<Record<string, string | number>>),
-    ]);
+    const now = Date.now();
+    if (this.cachedDiagnostics && this.cachedDiagnostics.expiresAt > now) {
+      return this.cachedDiagnostics.value;
+    }
+    if (this.inFlightDiagnostics) {
+      return this.inFlightDiagnostics;
+    }
 
-    const replayMap = new Map(topReplays.map((r) => [String(r.project_id), r]));
-    const eventMap = new Map(topEvents.map((e) => [String(e.project_id), e]));
-    const projectIds = new Set<string>([...eventMap.keys(), ...replayMap.keys()]);
+    const fetchDiag = async (): Promise<EngineDiagnostics> => {
+      const [topEvents, topReplays, partsRows, mutRows, dictRows, slowRows] = await Promise.all([
+        // Query lightweight pre-aggregated sessions_agg instead of scanning raw events partition
+        this.queryJsonRows<Record<string, string | number>>('diag_top_projects', undefined, {
+          query: `
+            SELECT
+              project_id,
+              greatest(
+                sum(pv_count + custom_event_count + js_error_count + api_error_count),
+                count()
+              ) AS events_24h,
+              sum(js_error_count + api_error_count) AS errors_24h
+            FROM sessions_agg
+            WHERE session_date >= today() - 1
+              AND end_time >= now() - INTERVAL 24 HOUR
+            GROUP BY project_id
+            ORDER BY events_24h DESC
+            LIMIT 20
+          `,
+        }).catch(() => [] as Array<Record<string, string | number>>),
+        this.queryJsonRows<Record<string, string | number>>('diag_top_replays', undefined, {
+          query: `
+            SELECT
+              project_id,
+              count() AS replay_chunks_24h,
+              sum(byte_size) AS replay_bytes_24h
+            FROM replay_chunks_meta
+            WHERE created_at >= now() - INTERVAL 24 HOUR
+            GROUP BY project_id
+          `,
+        }).catch(() => [] as Array<Record<string, string | number>>),
+        this.queryJsonRows<Record<string, string | number>>('diag_parts', undefined, {
+          query: `
+            SELECT
+              max(part_cnt) AS max_parts_per_partition,
+              sum(part_cnt) AS total_active_parts
+            FROM (
+              SELECT table, partition, count() AS part_cnt
+              FROM system.parts
+              WHERE active = 1 AND database = {db:String}
+              GROUP BY table, partition
+            )
+          `,
+          query_params: { db: this.database },
+        }).catch(() => [] as Array<Record<string, string | number>>),
+        this.queryJsonRows<Record<string, string | number>>('diag_mutations', undefined, {
+          query: `
+            SELECT
+              countIf(is_done = 0) AS unfinished_mutations,
+              countIf(latest_fail_reason != '') AS failed_mutations
+            FROM system.mutations
+            WHERE database = {db:String}
+          `,
+          query_params: { db: this.database },
+        }).catch(() => [] as Array<Record<string, string | number>>),
+        this.queryJsonRows<Record<string, string | number>>('diag_dict', undefined, {
+          query: `
+            SELECT status, bytes_allocated, element_count
+            FROM system.dictionaries
+            WHERE database = {db:String} AND name = 'identity_dict'
+            LIMIT 1
+          `,
+          query_params: { db: this.database },
+        }).catch(() => [] as Array<Record<string, string | number>>),
+        this.queryJsonRows<Record<string, string | number>>('diag_slow_queries', undefined, {
+          query: `
+            SELECT
+              query_id,
+              query_duration_ms AS duration_ms,
+              read_rows,
+              memory_usage AS memory_bytes,
+              log_comment
+            FROM system.query_log
+            WHERE type = 'QueryFinish'
+              AND event_time >= now() - INTERVAL 1 HOUR
+              AND query_duration_ms >= 2000
+              AND startsWith(query_id, 'pt_')
+            ORDER BY query_duration_ms DESC
+            LIMIT 10
+          `,
+        }).catch(() => [] as Array<Record<string, string | number>>),
+      ]);
 
-    const top_projects_24h = Array.from(projectIds)
-      .map((pid) => ({
-        project_id: pid,
-        events_24h: Number(eventMap.get(pid)?.events_24h ?? 0),
-        errors_24h: Number(eventMap.get(pid)?.errors_24h ?? 0),
-        replay_chunks_24h: Number(replayMap.get(pid)?.replay_chunks_24h ?? 0),
-        replay_bytes_24h: Number(replayMap.get(pid)?.replay_bytes_24h ?? 0),
-      }))
-      .sort((a, b) => b.events_24h - a.events_24h || b.replay_bytes_24h - a.replay_bytes_24h)
-      .slice(0, 20);
+      const replayMap = new Map(topReplays.map((r) => [String(r.project_id), r]));
+      const eventMap = new Map(topEvents.map((e) => [String(e.project_id), e]));
+      const projectIds = new Set<string>([...eventMap.keys(), ...replayMap.keys()]);
 
-    const parts = partsRows[0] ?? {};
-    const muts = mutRows[0] ?? {};
-    const dict = dictRows[0];
+      const top_projects_24h = Array.from(projectIds)
+        .map((pid) => ({
+          project_id: pid,
+          events_24h: Number(eventMap.get(pid)?.events_24h ?? 0),
+          errors_24h: Number(eventMap.get(pid)?.errors_24h ?? 0),
+          replay_chunks_24h: Number(replayMap.get(pid)?.replay_chunks_24h ?? 0),
+          replay_bytes_24h: Number(replayMap.get(pid)?.replay_bytes_24h ?? 0),
+        }))
+        .sort((a, b) => b.events_24h - a.events_24h || b.replay_bytes_24h - a.replay_bytes_24h)
+        .slice(0, 20);
 
-    return {
-      engine: 'clickhouse',
-      top_projects_24h,
-      clickhouse: {
-        max_parts_per_partition: Number(parts.max_parts_per_partition ?? 0),
-        total_active_parts: Number(parts.total_active_parts ?? 0),
-        unfinished_mutations: Number(muts.unfinished_mutations ?? 0),
-        failed_mutations: Number(muts.failed_mutations ?? 0),
-        identity_dict_status: dict?.status ? String(dict.status) : undefined,
-        identity_dict_bytes: dict?.bytes_allocated !== undefined ? Number(dict.bytes_allocated) : undefined,
-        identity_dict_elements: dict?.element_count !== undefined ? Number(dict.element_count) : undefined,
-        slow_queries_1h: slowRows.map((s) => ({
-          query_id: String(s.query_id ?? ''),
-          duration_ms: Number(s.duration_ms ?? 0),
-          read_rows: Number(s.read_rows ?? 0),
-          memory_bytes: Number(s.memory_bytes ?? 0),
-          log_comment: String(s.log_comment ?? ''),
-        })),
-      },
+      const parts = partsRows[0] ?? {};
+      const muts = mutRows[0] ?? {};
+      const dict = dictRows[0];
+
+      const diag: EngineDiagnostics = {
+        engine: 'clickhouse',
+        top_projects_24h,
+        clickhouse: {
+          max_parts_per_partition: Number(parts.max_parts_per_partition ?? 0),
+          total_active_parts: Number(parts.total_active_parts ?? 0),
+          unfinished_mutations: Number(muts.unfinished_mutations ?? 0),
+          failed_mutations: Number(muts.failed_mutations ?? 0),
+          identity_dict_status: dict?.status ? String(dict.status) : undefined,
+          identity_dict_bytes:
+            dict?.bytes_allocated !== undefined ? Number(dict.bytes_allocated) : undefined,
+          identity_dict_elements:
+            dict?.element_count !== undefined ? Number(dict.element_count) : undefined,
+          slow_queries_1h: slowRows.map((s) => ({
+            query_id: String(s.query_id ?? ''),
+            duration_ms: Number(s.duration_ms ?? 0),
+            read_rows: Number(s.read_rows ?? 0),
+            memory_bytes: Number(s.memory_bytes ?? 0),
+            log_comment: String(s.log_comment ?? ''),
+          })),
+        },
+      };
+
+      this.publishClickHouseDiagnosticsMetrics(diag);
+      if (this.diagnosticsCacheTtlMs > 0) {
+        this.cachedDiagnostics = {
+          value: diag,
+          expiresAt: Date.now() + this.diagnosticsCacheTtlMs,
+        };
+      }
+      return diag;
     };
+
+    this.inFlightDiagnostics = fetchDiag().finally(() => {
+      this.inFlightDiagnostics = null;
+    });
+    return this.inFlightDiagnostics;
   }
 
   async close(): Promise<void> {

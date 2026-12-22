@@ -322,6 +322,7 @@ export class IngestMetrics {
         overflow_total: readRollingCount(this.overflowByProject, pid, now),
         schema_names_count: this.schemaNamesByProject.get(pid),
         schema_names_limit: maxDistinctNames,
+        window_minutes: Math.round(ALERT_WINDOW_MS / 60_000),
       }));
   }
 

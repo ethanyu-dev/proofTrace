@@ -1144,4 +1144,38 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
     expect(streamJson.css_diagnostics.blocked_external_stylesheets).toBe(1);
     expect(streamJson.css_diagnostics.blocked_origins).toEqual(['https://untrusted-tracker.evil']);
   });
+
+  it('evaluates ANALYTICS_QUERY_TRUNCATED from sliding window in /api/admin/ops/health and auto-resolves when cleared', async () => {
+    const truncWindow = storage.metrics.windowedCounter('analytics_truncated', 15 * 60_000, 60_000);
+    truncWindow.clear();
+    truncWindow.inc('proj_demo', 2);
+
+    const activeRes = await app.request('/api/admin/ops/health');
+    expect(activeRes.status).toBe(200);
+    const activeJson = (await activeRes.json()) as {
+      alerts: Array<{ code: string; project_id?: string; message: string }>;
+    };
+    const truncAlert = activeJson.alerts.find(
+      (a) => a.code === 'ANALYTICS_QUERY_TRUNCATED' && a.project_id === 'proj_demo'
+    );
+    expect(truncAlert).toBeDefined();
+    expect(truncAlert?.message).toContain('近 15 分钟内');
+
+    // Even if lifetime counter stays non-zero, clearing/expiring the sliding window resolves the alert
+    storage.metrics
+      .counter('prooftrace_analytics_truncated_total', 'Total analytics queries truncated')
+      .inc({ project_id: 'proj_demo', operation: 'funnel' }, 1);
+    truncWindow.clear();
+
+    const resolvedRes = await app.request('/api/admin/ops/health');
+    expect(resolvedRes.status).toBe(200);
+    const resolvedJson = (await resolvedRes.json()) as {
+      alerts: Array<{ code: string; project_id?: string }>;
+    };
+    expect(
+      resolvedJson.alerts.some(
+        (a) => a.code === 'ANALYTICS_QUERY_TRUNCATED' && a.project_id === 'proj_demo'
+      )
+    ).toBe(false);
+  });
 });

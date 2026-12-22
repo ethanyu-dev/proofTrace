@@ -73,11 +73,18 @@ export interface EngineDiagnostics {
 
 export interface ProjectMetricsSignal {
   project_id: string;
+  /** Rate-limited requests observed within the recent sliding window */
   rate_limited_total: number;
+  /** Cardinality overflow events observed within the recent sliding window */
   overflow_total: number;
   schema_names_count?: number;
   schema_names_limit?: number;
+  /** Analytics queries truncated by row limit within the recent sliding window */
   truncated_queries_total?: number;
+  /** Sliding window size in minutes used for overflow_total / rate_limited_total */
+  window_minutes?: number;
+  /** Sliding window size in minutes used for truncated_queries_total (defaults to window_minutes) */
+  truncated_window_minutes?: number;
 }
 
 export interface AlertEvaluationInput {
@@ -156,7 +163,7 @@ export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert
     });
   }
 
-  // 3. Process RSS memory pressure
+  // 3. Process RSS memory & V8 heap ratio pressure
   const rssMb = Math.round(input.runtime.rssBytes / (1024 * 1024));
   if (rssMb >= rssCritMb) {
     alerts.push({
@@ -184,6 +191,41 @@ export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert
       hint: '持续观察内存走势与 GC 回收情况',
       detected_at: nowIso,
     });
+  }
+
+  if (input.runtime.heapSizeLimitBytes && input.runtime.heapSizeLimitBytes > 0) {
+    const heapRatioPct = Number(
+      ((input.runtime.heapUsedBytes / input.runtime.heapSizeLimitBytes) * 100).toFixed(1)
+    );
+    const heapWarnPct = Number(env.ALERT_HEAP_RATIO_WARN_PCT ?? 85);
+    const heapCritPct = Number(env.ALERT_HEAP_RATIO_CRIT_PCT ?? 92);
+    if (heapRatioPct >= heapCritPct) {
+      alerts.push({
+        code: 'HEAP_PRESSURE_HIGH',
+        fingerprint: `HEAP_PRESSURE_HIGH:${input.service}`,
+        severity: 'critical',
+        service: input.service,
+        title: 'Node.js V8 堆内存使用率逼近上限',
+        message: `${input.service} V8 Heap Used 达到上限的 ${heapRatioPct}%（${Math.round(input.runtime.heapUsedBytes / (1024 * 1024))}MB / ${Math.round(input.runtime.heapSizeLimitBytes / (1024 * 1024))}MB）`,
+        metric_value: heapRatioPct,
+        threshold: heapCritPct,
+        hint: '检查内存泄漏或超大查询对象驻留，必要时调整 --max-old-space-size 或扩容副本',
+        detected_at: nowIso,
+      });
+    } else if (heapRatioPct >= heapWarnPct) {
+      alerts.push({
+        code: 'HEAP_PRESSURE_HIGH',
+        fingerprint: `HEAP_PRESSURE_HIGH:${input.service}`,
+        severity: 'warning',
+        service: input.service,
+        title: 'Node.js V8 堆内存使用率偏高',
+        message: `${input.service} V8 Heap Used 达到上限的 ${heapRatioPct}%`,
+        metric_value: heapRatioPct,
+        threshold: heapWarnPct,
+        hint: '关注 GC 停顿与大查询并发情况',
+        detected_at: nowIso,
+      });
+    }
   }
 
   // 4. PostgreSQL Pool saturation
@@ -411,6 +453,8 @@ export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert
       }
     }
 
+    const windowPrefix = sig.window_minutes ? `近 ${sig.window_minutes} 分钟内` : '窗口内';
+
     if (sig.overflow_total > 0) {
       alerts.push({
         code: 'PROJECT_OVERFLOW_EVENTS',
@@ -419,7 +463,7 @@ export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert
         service: input.service,
         project_id: sig.project_id,
         title: `项目触发基数溢出保护: ${sig.project_id}`,
-        message: `项目 ${sig.project_id} 已有 ${sig.overflow_total} 条自定义事件被重映射为 $overflow_event`,
+        message: `项目 ${sig.project_id} ${windowPrefix}有 ${sig.overflow_total} 条自定义事件被重映射为 $overflow_event`,
         metric_value: sig.overflow_total,
         threshold: 0,
         hint: '联系项目负责人规范事件命名，避免动态字符串进入 event_name',
@@ -435,7 +479,7 @@ export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert
         service: input.service,
         project_id: sig.project_id,
         title: `项目频繁触发写入限流 (429): ${sig.project_id}`,
-        message: `项目 ${sig.project_id} 累计触发 ${sig.rate_limited_total} 次限流拒收`,
+        message: `项目 ${sig.project_id} ${windowPrefix}触发 ${sig.rate_limited_total} 次限流拒收`,
         metric_value: sig.rate_limited_total,
         threshold: 50,
         hint: '确认是业务正常增长（需调高 rate_limit_qps）还是前端死循环异常上报',
@@ -444,6 +488,8 @@ export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert
     }
 
     if ((sig.truncated_queries_total ?? 0) > 0) {
+      const truncWindowMinutes = sig.truncated_window_minutes ?? sig.window_minutes;
+      const truncWindowPrefix = truncWindowMinutes ? `近 ${truncWindowMinutes} 分钟内` : '窗口内';
       alerts.push({
         code: 'ANALYTICS_QUERY_TRUNCATED',
         fingerprint: `ANALYTICS_QUERY_TRUNCATED:${sig.project_id}`,
@@ -451,7 +497,7 @@ export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert
         service: input.service,
         project_id: sig.project_id,
         title: `项目分析查询触发行数截断保护: ${sig.project_id}`,
-        message: `项目 ${sig.project_id} 已有 ${sig.truncated_queries_total} 次查询触及分析行上限`,
+        message: `项目 ${sig.project_id} ${truncWindowPrefix}有 ${sig.truncated_queries_total} 次查询触及分析行上限`,
         metric_value: sig.truncated_queries_total ?? 0,
         threshold: 0,
         hint: '该项目的原始事件量已进入中大型体量，建议缩小默认查询窗口或使用预聚合查询',
