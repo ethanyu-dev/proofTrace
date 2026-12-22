@@ -318,7 +318,7 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
   const htmlEsmSnippet = `<!-- 建议放在 <head> 底部或 </body> 前；无需 Vite / Webpack 等构建工具 -->
 <script type="module">
   // 推荐直接走 ProofTrace 自托管全球边缘 CDN（免第三方 esm.sh / jsdelivr 跨境抖动）
-  // 生产环境可锁定版本：${cleanIngestEndpoint}/sdk/v0.4.2/prooftrace-sdk.js
+  // 生产环境可锁定版本：${cleanIngestEndpoint}/sdk/v0.4.3/prooftrace-sdk.js
   import { createTracker } from '${cleanIngestEndpoint}/sdk/latest/prooftrace-sdk.js';
 
   const tracker = createTracker({
