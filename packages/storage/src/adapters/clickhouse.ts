@@ -711,6 +711,9 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           ? {
               async_insert: 1,
               wait_for_async_insert: 0,
+              // Disable ClickHouse 24.2+ adaptive busy timeout (which defaults min_ms=50ms and flushes
+              // 1-row replay chunks individually) so replay_chunks_meta honors the full batching window.
+              async_insert_use_adaptive_busy_timeout: 0,
               async_insert_busy_timeout_ms: this.replayMetaAsyncTimeoutMs,
               async_insert_max_data_size: '10485760',
             }
