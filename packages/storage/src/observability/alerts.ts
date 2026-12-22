@@ -509,6 +509,151 @@ export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert
   return alerts;
 }
 
+const MAX_FEISHU_CARD_ITEMS = 8;
+
+function compactText(input: string, maxLen = 220): string {
+  const normalized = input.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= maxLen) return normalized;
+  return `${normalized.slice(0, maxLen - 1)}…`;
+}
+
+function formatAlertTimestampCst(date: Date): string {
+  const shifted = new Date(date.getTime() + 8 * 60 * 60_000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())} ${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}`;
+}
+
+export interface FeishuInteractiveCard {
+  config: { wide_screen_mode: boolean };
+  header: {
+    template: 'red' | 'orange' | 'green';
+    title: { tag: 'plain_text'; content: string };
+  };
+  elements: Array<
+    | { tag: 'markdown'; content: string }
+    | { tag: 'hr' }
+    | { tag: 'note'; elements: Array<{ tag: 'plain_text'; content: string }> }
+  >;
+}
+
+/**
+ * Builds a concise Feishu interactive card keeping only actionable operational signal:
+ * severity-coded header, essential symptom/hint lines, and compact service/code/time footer.
+ */
+export function buildFeishuAlertCard(
+  firing: OpsAlert[],
+  resolved: OpsAlert[],
+  now: Date = new Date()
+): FeishuInteractiveCard {
+  const orderedFiring = [...firing].sort((a, b) => {
+    if (a.severity === b.severity) return 0;
+    return a.severity === 'critical' ? -1 : 1;
+  });
+
+  const hasCritical = orderedFiring.some((a) => a.severity === 'critical');
+  const template: 'red' | 'orange' | 'green' = hasCritical
+    ? 'red'
+    : orderedFiring.length > 0
+      ? 'orange'
+      : 'green';
+
+  const services = Array.from(
+    new Set([...orderedFiring, ...resolved].map((a) => a.service).filter(Boolean))
+  );
+  const svcLabel =
+    services.length === 1
+      ? services[0]
+      : services.length > 1
+        ? services.slice(0, 2).join(',')
+        : 'ops';
+
+  let headerTitle: string;
+  if (orderedFiring.length === 1 && resolved.length === 0) {
+    const a = orderedFiring[0];
+    const sevTag = a.severity === 'critical' ? '严重' : '警告';
+    headerTitle = `ProofTrace · ${svcLabel}｜[${sevTag}] ${compactText(a.title, 48)}`;
+  } else if (orderedFiring.length > 0) {
+    const resolvedPart = resolved.length > 0 ? ` / ${resolved.length} 项恢复` : '';
+    headerTitle = `ProofTrace · ${svcLabel}｜${orderedFiring.length} 项运维告警${resolvedPart}`;
+  } else if (resolved.length === 1) {
+    headerTitle = `ProofTrace · ${svcLabel}｜[已恢复] ${compactText(resolved[0].title, 48)}`;
+  } else {
+    headerTitle = `ProofTrace · ${svcLabel}｜${resolved.length} 项告警已恢复`;
+  }
+
+  const elements: FeishuInteractiveCard['elements'] = [];
+
+  if (orderedFiring.length === 1 && resolved.length === 0) {
+    const a = orderedFiring[0];
+    const lines = [
+      a.project_id ? `**项目**：\`${a.project_id}\`` : '',
+      `**现象**：${compactText(a.message, 220)}`,
+      a.hint ? `**建议**：${compactText(a.hint, 160)}` : '',
+    ].filter(Boolean);
+    elements.push({ tag: 'markdown', content: lines.join('\n') });
+  } else if (orderedFiring.length > 0) {
+    const shown = orderedFiring.slice(0, MAX_FEISHU_CARD_ITEMS);
+    const blocks = shown.map((a) => {
+      const sevTag = a.severity === 'critical' ? '[严重]' : '[警告]';
+      const scope = a.project_id ? ` · \`${a.project_id}\`` : '';
+      const hintLine = a.hint ? `\n<font color='grey'>建议：${compactText(a.hint, 120)}</font>` : '';
+      return `**${sevTag} ${compactText(a.title, 60)}**${scope}\n${compactText(a.message, 160)}${hintLine}`;
+    });
+    if (orderedFiring.length > MAX_FEISHU_CARD_ITEMS) {
+      blocks.push(
+        `<font color='grey'>…另有 ${orderedFiring.length - MAX_FEISHU_CARD_ITEMS} 项告警，请查看 /api/admin/ops/health</font>`
+      );
+    }
+    elements.push({ tag: 'markdown', content: blocks.join('\n\n') });
+  }
+
+  if (resolved.length > 0) {
+    if (orderedFiring.length > 0) {
+      elements.push({ tag: 'hr' });
+    }
+    if (resolved.length === 1 && orderedFiring.length === 0) {
+      const r = resolved[0];
+      const lines = [
+        r.project_id ? `**项目**：\`${r.project_id}\`` : '',
+        '指标已恢复正常。',
+      ].filter(Boolean);
+      elements.push({ tag: 'markdown', content: lines.join('\n') });
+    } else {
+      const shownResolved = resolved.slice(0, MAX_FEISHU_CARD_ITEMS);
+      const resLines = shownResolved.map((r) => {
+        const scope = r.project_id ? `（\`${r.project_id}\`）` : '';
+        return `• ${compactText(r.title, 60)}${scope}`;
+      });
+      if (resolved.length > MAX_FEISHU_CARD_ITEMS) {
+        resLines.push(`• …及其他 ${resolved.length - MAX_FEISHU_CARD_ITEMS} 项`);
+      }
+      const prefix = orderedFiring.length > 0 ? `**已恢复 (${resolved.length})**\n` : '';
+      elements.push({ tag: 'markdown', content: `${prefix}${resLines.join('\n')}` });
+    }
+  }
+
+  const singleAlert =
+    orderedFiring.length === 1 && resolved.length === 0
+      ? orderedFiring[0]
+      : orderedFiring.length === 0 && resolved.length === 1
+        ? resolved[0]
+        : null;
+  const noteParts = [svcLabel, singleAlert?.code, formatAlertTimestampCst(now)].filter(Boolean);
+  elements.push({
+    tag: 'note',
+    elements: [{ tag: 'plain_text', content: noteParts.join(' · ') }],
+  });
+
+  return {
+    config: { wide_screen_mode: true },
+    header: {
+      template,
+      title: { tag: 'plain_text', content: headerTitle },
+    },
+    elements,
+  };
+}
+
 export interface AlertDispatcherOptions {
   logger: StructuredLogger;
   feishuWebhookUrl?: string;
@@ -637,24 +782,11 @@ export class AlertDispatcher {
   private async sendFeishuNotification(firing: OpsAlert[], resolved: OpsAlert[]): Promise<void> {
     if (!this.feishuWebhookUrl) return;
 
-    const lines: string[] = [];
-    for (const a of firing) {
-      const icon = a.severity === 'critical' ? '[CRITICAL]' : '[WARN]';
-      const scope = a.project_id ? ` project=${a.project_id}` : '';
-      lines.push(`${icon} ${a.title}${scope}\n• 详情: ${a.message}\n• 建议: ${a.hint}`);
-    }
-    for (const r of resolved) {
-      const scope = r.project_id ? ` project=${r.project_id}` : '';
-      lines.push(`[RESOLVED] ${r.title}${scope}`);
-    }
-
     const timestamp = String(Math.floor(Date.now() / 1000));
     const sign = this.buildFeishuSign(timestamp);
     const body: Record<string, unknown> = {
-      msg_type: 'text',
-      content: {
-        text: `ProofTrace 运维告警通知\n${lines.join('\n\n')}`,
-      },
+      msg_type: 'interactive',
+      card: buildFeishuAlertCard(firing, resolved),
       ...(sign ? { timestamp, sign } : {}),
     };
 

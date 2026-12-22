@@ -12,6 +12,7 @@ import {
   SlidingWindowCounter,
   SqliteUnifiedStore,
   StructuredLogger,
+  buildFeishuAlertCard,
   computeModuleUsageReport,
   evaluateOperationalAlerts,
   isMetricsAuthorized,
@@ -500,17 +501,65 @@ describe('@prooftrace/storage observability & resilience', () => {
     const first = await dispatcher.notify(alerts);
     expect(first.sent).toBe(alerts.length);
     expect(webhookCalls.length).toBe(1);
+    expect(webhookCalls[0].body.msg_type).toBe('interactive');
     expect(typeof webhookCalls[0].body.sign).toBe('string');
+    const firstCard = webhookCalls[0].body.card as {
+      header: { template: string; title: { content: string } };
+      elements: Array<{ tag: string; content?: string }>;
+    };
+    expect(firstCard.header.template).toBe('red');
+    expect(firstCard.header.title.content).toContain('ProofTrace');
+    expect(firstCard.elements.some((e) => e.tag === 'markdown' && e.content?.includes('另有'))).toBe(
+      true
+    );
 
     // Second notify within cooldown should deduplicate
     const second = await dispatcher.notify(alerts);
     expect(second.sent).toBe(0);
     expect(webhookCalls.length).toBe(1);
 
-    // Clearing all alerts emits RESOLVED notification
+    // Clearing all alerts emits green RESOLVED interactive card
     const cleared = await dispatcher.notify([]);
     expect(cleared.resolved).toBe(alerts.length);
     expect(webhookCalls.length).toBe(2);
+    const resolvedCard = webhookCalls[1].body.card as {
+      header: { template: string; title: { content: string } };
+    };
+    expect(webhookCalls[1].body.msg_type).toBe('interactive');
+    expect(resolvedCard.header.template).toBe('green');
+    expect(resolvedCard.header.title.content).toContain('已恢复');
+
+    // Verify single warning card & single resolved card keep only concise essential fields
+    const singleWarnCard = buildFeishuAlertCard(
+      [
+        {
+          code: 'HEAP_PRESSURE_HIGH',
+          fingerprint: 'HEAP_PRESSURE_HIGH:console-api',
+          severity: 'warning',
+          service: 'console-api',
+          title: 'Node.js V8 堆内存使用率偏高',
+          message: 'console-api V8 Heap Used 达到上限的 86%',
+          metric_value: 86,
+          threshold: 85,
+          hint: '关注 GC 停顿与大查询并发情况',
+          detected_at: '2026-12-22T07:45:00.000Z',
+        },
+      ],
+      [],
+      new Date('2026-12-22T07:45:00.000Z')
+    );
+    expect(singleWarnCard.header.template).toBe('orange');
+    expect(singleWarnCard.header.title.content).toBe(
+      'ProofTrace · console-api｜[警告] Node.js V8 堆内存使用率偏高'
+    );
+    expect(singleWarnCard.elements[0]).toEqual({
+      tag: 'markdown',
+      content: '**现象**：console-api V8 Heap Used 达到上限的 86%\n**建议**：关注 GC 停顿与大查询并发情况',
+    });
+    expect(singleWarnCard.elements[1]).toEqual({
+      tag: 'note',
+      elements: [{ tag: 'plain_text', content: 'console-api · HEAP_PRESSURE_HIGH · 2026-12-22 15:45:00' }],
+    });
 
     // Feishu webhook returning HTTP 200 with non-zero JSON code logs a warning cleanly
     const loggedWarnings: string[] = [];
