@@ -410,7 +410,7 @@ describe('@prooftrace/sdk-web', () => {
           hdrs[k.toLowerCase()] = v;
         });
       }
-      if (url.endsWith('/v1/config')) {
+      if (url.includes('/v1/config')) {
         requests.push({ url, headers: hdrs, body: null });
         return new Response(JSON.stringify({ project_id: 'proj_cfg', config: remoteConfig }), {
           status: 200,
@@ -440,7 +440,13 @@ describe('@prooftrace/sdk-web', () => {
     });
 
     await tracker.syncRemoteConfig();
-    expect(requests.some((r) => r.url === 'http://ingest.test/v1/config' && r.headers['x-api-key'] === 'pk_test_remote_sync')).toBe(true);
+    expect(
+      requests.some(
+        (r) =>
+          r.url === 'http://ingest.test/v1/config?api_key=pk_test_remote_sync' &&
+          !r.headers['x-api-key']
+      )
+    ).toBe(true);
     expect(tracker.getState().replay.mode).toBe('always');
     expect(tracker.getState().replay.sampleRate).toBe(1);
     expect(tracker.getState().replay.triggered).toBe(true);

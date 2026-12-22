@@ -528,6 +528,45 @@ export class EventTransport {
     }, delay);
   }
 
+  private splitForBeacon(
+    base: Omit<BatchEnvelope, 'sent_at' | 'events'>,
+    events: RawTelemetryEvent[]
+  ): RawTelemetryEvent[][] {
+    if (events.length <= 1) return [events];
+    const probe: BatchEnvelope = { ...base, sent_at: Date.now(), events };
+    try {
+      if (strToU8(JSON.stringify(probe)).byteLength <= BEACON_MAX_BYTES) {
+        return [events];
+      }
+    } catch {
+      return [events];
+    }
+
+    const result: RawTelemetryEvent[][] = [];
+    let current: RawTelemetryEvent[] = [];
+    for (const ev of events) {
+      const candidate = [...current, ev];
+      let candidateBytes = 0;
+      try {
+        candidateBytes = strToU8(
+          JSON.stringify({ ...base, sent_at: Date.now(), events: candidate })
+        ).byteLength;
+      } catch {
+        candidateBytes = BEACON_MAX_BYTES + 1;
+      }
+      if (current.length > 0 && candidateBytes > BEACON_MAX_BYTES) {
+        result.push(current);
+        current = [ev];
+      } else {
+        current = candidate;
+      }
+    }
+    if (current.length > 0) {
+      result.push(current);
+    }
+    return result;
+  }
+
   async flush(useBeacon = false): Promise<void> {
     if (this.queue.length === 0) {
       if (this.inFlightFlushes.size > 0) {
@@ -539,10 +578,16 @@ export class EventTransport {
     const allEvents = this.queue.splice(0, this.queue.length);
     const base = this.config.getEnvelopeBase();
 
-    // Respect protocol MAX_EVENTS_PER_BATCH (200) per envelope
+    // Respect protocol MAX_EVENTS_PER_BATCH (200) per envelope, and for unload beacons also split
+    // oversized payloads into <=60KB sub-envelopes so navigator.sendBeacon / keepalive succeeds.
     const slices: RawTelemetryEvent[][] = [];
     for (let i = 0; i < allEvents.length; i += MAX_EVENTS_PER_ENVELOPE) {
-      slices.push(allEvents.slice(i, i + MAX_EVENTS_PER_ENVELOPE));
+      const chunk = allEvents.slice(i, i + MAX_EVENTS_PER_ENVELOPE);
+      if (useBeacon) {
+        slices.push(...this.splitForBeacon(base, chunk));
+      } else {
+        slices.push(chunk);
+      }
     }
 
     const delivery = (async () => {
@@ -711,57 +756,77 @@ export class EventTransport {
     },
     gzipPayload: Uint8Array
   ): Promise<boolean> {
-    const slot = this.acquireRequestSlot();
-    if (!slot) {
-      return false;
-    }
-
     const url = `${this.config.endpoint.replace(/\/+$/, '')}/v1/r`;
-    let outcome: RequestOutcome = 'transient_failure';
-    let retryAfterMs: number | null = null;
+    const maxAttempts = meta.useBeacon ? 1 : meta.hasFullSnapshot ? 3 : 2;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/gzip',
+      'X-Api-Key': this.config.apiKey,
+      'X-Session-Id': meta.sessionId,
+      'X-Tab-Id': meta.tabId,
+      'X-Chunk-Index': String(meta.chunkIndex),
+      'X-Start-Client-Ts': String(meta.startClientTs),
+      'X-End-Client-Ts': String(meta.endClientTs),
+      'X-Has-Full-Snapshot': meta.hasFullSnapshot ? '1' : '0',
+      'X-Events-Count': String(meta.eventsCount),
+    };
+    const canKeepalive = Boolean(meta.useBeacon) && gzipPayload.byteLength <= BEACON_MAX_BYTES;
 
-    try {
-      const { res, json } = await this.fetchJsonWithTimeout(
-        url,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/gzip',
-            'X-Api-Key': this.config.apiKey,
-            'X-Session-Id': meta.sessionId,
-            'X-Tab-Id': meta.tabId,
-            'X-Chunk-Index': String(meta.chunkIndex),
-            'X-Start-Client-Ts': String(meta.startClientTs),
-            'X-End-Client-Ts': String(meta.endClientTs),
-            'X-Has-Full-Snapshot': meta.hasFullSnapshot ? '1' : '0',
-            'X-Events-Count': String(meta.eventsCount),
-          },
-          body: gzipPayload as unknown as BodyInit,
-          keepalive: Boolean(meta.useBeacon) && gzipPayload.byteLength <= BEACON_MAX_BYTES,
-        },
-        Boolean(this.config.onRemoteConfig)
-      );
-
-      if (res.ok || res.status === 202) {
-        outcome = 'success';
-        if (this.config.onRemoteConfig) {
-          const remoteCfg = parseRemoteSdkConfig(json);
-          if (remoteCfg) this.config.onRemoteConfig(remoteCfg);
-        }
-        return true;
-      }
-      if (res.status >= 400 && res.status < 500 && res.status !== 429) {
-        outcome = 'non_retriable';
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (this.stopped || isBrowserOffline() || this.isCircuitOpen()) {
         return false;
       }
-      retryAfterMs = parseRetryAfterMs(readResponseHeader(res, 'retry-after'));
-      return false;
-    } catch {
-      outcome = 'transient_failure';
-      return false;
-    } finally {
-      this.releaseRequestSlot(slot, outcome, retryAfterMs);
+
+      const slot = this.acquireRequestSlot();
+      if (!slot) {
+        return false;
+      }
+
+      let outcome: RequestOutcome = 'transient_failure';
+      let retryAfterMs: number | null = null;
+      let shouldRetry = false;
+
+      try {
+        const { res, json } = await this.fetchJsonWithTimeout(
+          url,
+          {
+            method: 'POST',
+            headers,
+            body: gzipPayload as unknown as BodyInit,
+            keepalive: canKeepalive,
+          },
+          Boolean(this.config.onRemoteConfig)
+        );
+
+        if (res.ok || res.status === 202) {
+          outcome = 'success';
+          if (this.config.onRemoteConfig) {
+            const remoteCfg = parseRemoteSdkConfig(json);
+            if (remoteCfg) this.config.onRemoteConfig(remoteCfg);
+          }
+          return true;
+        }
+        if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+          outcome = 'non_retriable';
+          return false;
+        }
+        retryAfterMs = parseRetryAfterMs(readResponseHeader(res, 'retry-after'));
+        shouldRetry = attempt < maxAttempts;
+      } catch {
+        outcome = 'transient_failure';
+        shouldRetry = attempt < maxAttempts;
+      } finally {
+        this.releaseRequestSlot(slot, outcome, retryAfterMs);
+      }
+
+      if (!shouldRetry || this.stopped || isBrowserOffline() || this.isCircuitOpen()) {
+        return false;
+      }
+
+      const backoffMs = Math.min(2_500, Math.max(attempt * 400, retryAfterMs ?? 0));
+      await new Promise((r) => setTimeout(r, backoffMs));
     }
+
+    return false;
   }
 
   async fetchRemoteConfig(): Promise<RemoteSdkConfig | null> {
@@ -770,7 +835,9 @@ export class EventTransport {
       return null;
     }
 
-    const url = `${this.config.endpoint.replace(/\/+$/, '')}/v1/config`;
+    // Pass api_key via query string with NO custom headers so browsers treat GET /v1/config
+    // as a CORS simple request (0 OPTIONS preflight RTTs on every page load).
+    const url = `${this.config.endpoint.replace(/\/+$/, '')}/v1/config?api_key=${encodeURIComponent(this.config.apiKey)}`;
     let outcome: RequestOutcome = 'transient_failure';
     let retryAfterMs: number | null = null;
 
@@ -779,9 +846,6 @@ export class EventTransport {
         url,
         {
           method: 'GET',
-          headers: {
-            'X-Api-Key': this.config.apiKey,
-          },
         },
         true
       );

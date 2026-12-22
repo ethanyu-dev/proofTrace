@@ -11,3 +11,5 @@ dist/
 coverage/
 .prooftrace-release/
 release-artifacts/
+deploy/cloudflare/edge-ingest-worker/sdk-dist/
+.wrangler/

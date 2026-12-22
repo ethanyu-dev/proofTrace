@@ -1,0 +1,36 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "prooftrace-edge-ingest",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-22",
+  "compatibility_flags": ["nodejs_compat"],
+  "routes": [
+    {
+      "pattern": "ingest.prooftrace.dev/*",
+      "zone_name": "prooftrace.dev"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "SDK_CDN_BUCKET",
+      "bucket_name": "prooftrace-sdk-cdn"
+    }
+  ],
+  "vars": {
+    "ENABLE_EDGE_FAST_ACK": "1",
+    "CONFIG_CACHE_TTL_SEC": "30",
+    "AUTH_CACHE_TTL_SEC": "60",
+    "ORIGIN_TIMEOUT_MS": "15000"
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  }
+}

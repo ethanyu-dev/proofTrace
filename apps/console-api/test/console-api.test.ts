@@ -1178,4 +1178,61 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
       )
     ).toBe(false);
   });
+
+  it('serves direct immutable gzip replay chunks and supports maxChunks + settled Cache-Control on /stream', async () => {
+    const { gzipSync, gunzipSync } = await import('node:zlib');
+    const oldTs = Date.now() - 10 * 60_000;
+    const chunk0Key = 'replays/proj_demo/2026-12-22/sess_cdn_chunk/tab_1_0.json.gz';
+    const chunk1Key = 'replays/proj_demo/2026-12-22/sess_cdn_chunk/tab_1_1.json.gz';
+    const events0 = [{ type: 2, timestamp: oldTs, data: { node: { type: 0, id: 1, childNodes: [] } } }];
+    const events1 = [{ type: 3, timestamp: oldTs + 1500, data: { source: 0 } }];
+
+    await storage.blobs.putChunk(chunk0Key, new Uint8Array(gzipSync(Buffer.from(JSON.stringify(events0)))));
+    await storage.blobs.putChunk(chunk1Key, new Uint8Array(gzipSync(Buffer.from(JSON.stringify(events1)))));
+    await storage.analytics.insertReplayChunkMeta({
+      project_id: 'proj_demo',
+      session_id: 'sess_cdn_chunk',
+      tab_id: 'tab_1',
+      chunk_index: 0,
+      start_client_ts: oldTs,
+      end_client_ts: oldTs + 500,
+      has_full_snapshot: true,
+      events_count: 1,
+      byte_size: 120,
+      object_key: chunk0Key,
+      created_at: new Date(oldTs).toISOString(),
+    });
+    await storage.analytics.insertReplayChunkMeta({
+      project_id: 'proj_demo',
+      session_id: 'sess_cdn_chunk',
+      tab_id: 'tab_1',
+      chunk_index: 1,
+      start_client_ts: oldTs + 1000,
+      end_client_ts: oldTs + 1500,
+      has_full_snapshot: false,
+      events_count: 1,
+      byte_size: 100,
+      object_key: chunk1Key,
+      created_at: new Date(oldTs + 1500).toISOString(),
+    });
+
+    const rawChunkRes = await app.request(
+      '/api/replays/sess_cdn_chunk/chunks/0?projectId=proj_demo&tabId=tab_1'
+    );
+    expect(rawChunkRes.status).toBe(200);
+    expect(rawChunkRes.headers.get('content-encoding')).toBe('gzip');
+    expect(rawChunkRes.headers.get('cache-control')).toContain('immutable');
+    const decoded = JSON.parse(gunzipSync(Buffer.from(await rawChunkRes.arrayBuffer())).toString('utf8'));
+    expect(decoded).toEqual(events0);
+
+    const streamRes = await app.request(
+      '/api/replays/sess_cdn_chunk/stream?projectId=proj_demo&maxChunks=1'
+    );
+    expect(streamRes.status).toBe(200);
+    expect(streamRes.headers.get('cache-control')).toBe('private, max-age=300');
+    const streamBody = (await streamRes.json()) as { loaded_chunks: number; total_chunks: number; truncated: boolean };
+    expect(streamBody.total_chunks).toBe(2);
+    expect(streamBody.loaded_chunks).toBe(1);
+    expect(streamBody.truncated).toBe(true);
+  });
 });

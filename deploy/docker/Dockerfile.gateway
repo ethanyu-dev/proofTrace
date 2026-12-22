@@ -17,20 +17,25 @@ COPY apps/console-api/package.json apps/console-api/
 COPY apps/web-console/package.json apps/web-console/
 COPY apps/demo-site/package.json apps/demo-site/
 
-RUN pnpm install --frozen-lockfile --filter . --filter @prooftrace/ingest-gateway... --filter @prooftrace/console-api...
+RUN pnpm install --frozen-lockfile --filter . --filter @prooftrace/ingest-gateway... --filter @prooftrace/console-api... --filter @prooftrace/sdk-web...
 
 COPY packages/protocol packages/protocol
 COPY packages/storage packages/storage
+COPY packages/sdk-web packages/sdk-web
 COPY apps/ingest-gateway apps/ingest-gateway
 COPY apps/console-api apps/console-api
+COPY scripts/build-sdk-cdn.mjs scripts/build-sdk-cdn.mjs
 
 RUN pnpm --filter @prooftrace/protocol build \
  && pnpm --filter @prooftrace/storage build \
  && pnpm --filter @prooftrace/ingest-gateway build \
  && pnpm --filter @prooftrace/console-api build \
+ && node scripts/build-sdk-cdn.mjs \
  && CI=true pnpm install --prod --offline --frozen-lockfile --ignore-scripts --filter . --filter @prooftrace/ingest-gateway... --filter @prooftrace/console-api... \
  && rm -rf packages/protocol/src packages/protocol/test \
            packages/storage/test \
+           packages/sdk-web/src packages/sdk-web/test \
+           scripts/build-sdk-cdn.mjs \
            apps/ingest-gateway/src apps/ingest-gateway/test \
            apps/console-api/src apps/console-api/test
 
@@ -38,6 +43,7 @@ FROM node:26-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=4000
+ENV SDK_CDN_DIR=/app/deploy/cloudflare/edge-ingest-worker/sdk-dist
 RUN mkdir -p /app/.data && chown node:node /app /app/.data
 COPY --from=builder --chown=node:node /app ./
 

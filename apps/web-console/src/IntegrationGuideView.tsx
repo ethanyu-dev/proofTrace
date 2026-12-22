@@ -289,6 +289,7 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
   ).__PROOFTRACE_CONFIG__;
 
   const ingestEndpoint = runtimeCfg?.ingestEndpoint || 'https://ingest.prooftrace.dev';
+  const cleanIngestEndpoint = ingestEndpoint.replace(/\/+$/, '');
   const consoleOrigin = (runtimeCfg?.consoleUrl || window.location.origin).replace(/\/+$/, '');
 
   const isMaskedKey = Boolean(selectedProject?.public_api_key.includes('••••'));
@@ -316,8 +317,9 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
   // ==================== Code Snippets ====================
   const htmlEsmSnippet = `<!-- 建议放在 <head> 底部或 </body> 前；无需 Vite / Webpack 等构建工具 -->
 <script type="module">
-  // 生产环境可锁定版本，例如：https://esm.sh/@prooftrace/sdk-web@0.4.0
-  import { createTracker } from 'https://esm.sh/@prooftrace/sdk-web';
+  // 推荐直接走 ProofTrace 自托管全球边缘 CDN（免第三方 esm.sh / jsdelivr 跨境抖动）
+  // 生产环境可锁定版本：${cleanIngestEndpoint}/sdk/v0.4.2/prooftrace-sdk.js
+  import { createTracker } from '${cleanIngestEndpoint}/sdk/latest/prooftrace-sdk.js';
 
   const tracker = createTracker({
     apiKey: '${snippetApiKey}',

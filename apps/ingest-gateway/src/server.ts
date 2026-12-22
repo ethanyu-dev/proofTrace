@@ -9,7 +9,9 @@ async function main() {
     ...process.env,
   });
   const logger = storage.logger.child('ingest-gateway');
-  const gateway = createIngestGatewayApp({ storage });
+  const asyncReplayPersist =
+    process.env.REPLAY_ASYNC_PERSIST !== '0' && process.env.DEPLOY_MODE !== 'serverless';
+  const gateway = createIngestGatewayApp({ storage, asyncReplayPersist });
 
   // Optional proactive background alert monitor for standalone ingest-gateway deployments
   let alertTimer: ReturnType<typeof setInterval> | null = null;
@@ -88,6 +90,7 @@ async function main() {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
+    await gateway.flushPendingWork();
     await storage.close();
     clearTimeout(forceTimer);
     logger.info('ingest-gateway stopped cleanly');

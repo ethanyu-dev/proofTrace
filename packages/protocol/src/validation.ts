@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { truncateString } from './privacy.js';
-import type { WebVitalMetricName, WebVitalRating } from './types.js';
 
 export const MAX_EVENTS_PER_BATCH = 200;
 export const MAX_PROPS_KEYS = 64;
@@ -216,24 +215,7 @@ export const WebVitalMetricNameSchema = z.enum(['LCP', 'INP', 'CLS', 'FCP', 'TTF
 export const MAX_SOURCEMAP_COMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB gzipped
 export const MAX_SOURCEMAP_DECOMPRESSED_BYTES = 80 * 1024 * 1024; // 80 MB unzipped guard
 
-/**
- * Google Core Web Vitals standard thresholds.
- */
-export const WEB_VITAL_THRESHOLDS: Record<WebVitalMetricName, { good: number; poor: number }> = {
-  LCP: { good: 2500, poor: 4000 },
-  INP: { good: 200, poor: 500 },
-  CLS: { good: 0.1, poor: 0.25 },
-  FCP: { good: 1800, poor: 3000 },
-  TTFB: { good: 800, poor: 1800 },
-};
-
-export function rateWebVital(metric: WebVitalMetricName, value: number): WebVitalRating {
-  const t = WEB_VITAL_THRESHOLDS[metric];
-  if (!t || !Number.isFinite(value)) return 'needs-improvement';
-  if (value <= t.good) return 'good';
-  if (value > t.poor) return 'poor';
-  return 'needs-improvement';
-}
+export { WEB_VITAL_THRESHOLDS, rateWebVital } from './analytics.js';
 
 /**
  * Validates outbound project alert webhook URLs (http/https only; blocks cloud metadata endpoints).

@@ -489,7 +489,7 @@ describe('@prooftrace/sdk-nextjs client (ProofTraceNextProvider)', () => {
       vi.fn(async (input: RequestInfo | URL) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         requestedUrls.push(url);
-        if (url.endsWith('/__pt/v1/config')) {
+        if (url.includes('/__pt/v1/config')) {
           return new Response(
             JSON.stringify({
               project_id: 'proj_next',
@@ -519,7 +519,7 @@ describe('@prooftrace/sdk-nextjs client (ProofTraceNextProvider)', () => {
     expect(tracker.config.replay?.sampleRate).toBe(0.45);
     await tracker.syncRemoteConfig();
 
-    expect(requestedUrls.some((u) => u.endsWith('/__pt/v1/config'))).toBe(true);
+    expect(requestedUrls.some((u) => u.includes('/__pt/v1/config?api_key='))).toBe(true);
     expect(tracker.getState().replay.mode).toBe('always');
     expect(tracker.getState().replay.sampleRate).toBe(1);
     expect(tracker.getState().replay.triggered).toBe(true);

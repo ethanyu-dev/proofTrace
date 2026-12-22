@@ -3,7 +3,29 @@ import type {
   ModuleResolution,
   SemanticEventDoc,
   TimeInterval,
+  WebVitalMetricName,
+  WebVitalRating,
 } from './types.js';
+
+/**
+ * Google Core Web Vitals standard thresholds.
+ * Kept in this Zod-free module so browser SDK bundles stay slim without importing server validation schemas.
+ */
+export const WEB_VITAL_THRESHOLDS: Record<WebVitalMetricName, { good: number; poor: number }> = {
+  LCP: { good: 2500, poor: 4000 },
+  INP: { good: 200, poor: 500 },
+  CLS: { good: 0.1, poor: 0.25 },
+  FCP: { good: 1800, poor: 3000 },
+  TTFB: { good: 800, poor: 1800 },
+};
+
+export function rateWebVital(metric: WebVitalMetricName, value: number): WebVitalRating {
+  const t = WEB_VITAL_THRESHOLDS[metric];
+  if (!t || !Number.isFinite(value)) return 'needs-improvement';
+  if (value <= t.good) return 'good';
+  if (value > t.poor) return 'poor';
+  return 'needs-improvement';
+}
 
 /**
  * Merges overlapping [start, end] millisecond intervals and returns total deduplicated duration (ms).
