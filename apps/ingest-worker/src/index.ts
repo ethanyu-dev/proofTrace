@@ -99,7 +99,7 @@ function startWorkerOpsServer(params: {
           res.end(JSON.stringify({ error: 'Unauthorized metrics scrape' }));
           return;
         }
-        await worker.refreshQueueHealth(false);
+        await worker.refreshQueueHealth(false, { evaluateAlerts: false });
         const body = worker.metrics.renderPrometheus();
         res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
         res.end(body);
@@ -157,6 +157,7 @@ async function main() {
     alerts: storage.alerts,
     batchFlushSize: parseFiniteEnv(process.env.BATCH_FLUSH_SIZE, 2000),
     batchFlushMs: parseFiniteEnv(process.env.BATCH_FLUSH_MS, 5000),
+    alertCheckIntervalMs: Math.max(15_000, parseFiniteEnv(process.env.ALERT_CHECK_INTERVAL_MS, 60_000)),
     identityDedupeTtlMs: parseFiniteEnv(process.env.WORKER_IDENTITY_DEDUPE_TTL_MS, 30 * 60_000),
     reclaimIdleMs: parseFiniteEnv(process.env.WORKER_RECLAIM_IDLE_MS, 30_000),
     maxDeliveries: parseFiniteEnv(process.env.WORKER_MAX_DELIVERIES, 5),

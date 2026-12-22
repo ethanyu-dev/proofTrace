@@ -100,21 +100,29 @@ export interface AlertEvaluationInput {
   env?: Record<string, string | undefined>;
 }
 
+function parseEnvNumber(raw: string | undefined, fallback: number, min?: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return min !== undefined ? Math.max(min, parsed) : parsed;
+}
+
 export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert[] {
   const env = input.env ?? process.env;
   const nowIso = new Date().toISOString();
   const alerts: OpsAlert[] = [];
 
-  const elWarnMs = Number(env.ALERT_EVENTLOOP_LAG_WARN_MS ?? 100);
-  const elCritMs = Number(env.ALERT_EVENTLOOP_LAG_CRIT_MS ?? 300);
-  const rssWarnMb = Number(env.ALERT_RSS_WARN_MB ?? 420);
-  const rssCritMb = Number(env.ALERT_RSS_CRIT_MB ?? 480);
-  const queueLagWarn = Number(env.ALERT_QUEUE_LAG_WARN ?? 10_000);
-  const queueLagCrit = Number(env.ALERT_QUEUE_LAG_CRIT ?? 50_000);
-  const pelWarn = Number(env.ALERT_PEL_WARN ?? 500);
-  const chPartsWarn = Number(env.ALERT_CH_PARTS_WARN ?? 120);
-  const chPartsCrit = Number(env.ALERT_CH_PARTS_CRIT ?? 220);
-  const chDictWarnMb = Number(env.ALERT_CH_DICT_WARN_MB ?? 512);
+  const elWarnMs = parseEnvNumber(env.ALERT_EVENTLOOP_LAG_WARN_MS, 150, 1);
+  const elCritMs = parseEnvNumber(env.ALERT_EVENTLOOP_LAG_CRIT_MS, 300, elWarnMs);
+  const elWarmupSec = parseEnvNumber(env.ALERT_EVENTLOOP_WARMUP_SEC, 30, 0);
+  const rssWarnMb = parseEnvNumber(env.ALERT_RSS_WARN_MB, 420, 1);
+  const rssCritMb = parseEnvNumber(env.ALERT_RSS_CRIT_MB, 480, rssWarnMb);
+  const queueLagWarn = parseEnvNumber(env.ALERT_QUEUE_LAG_WARN, 10_000, 1);
+  const queueLagCrit = parseEnvNumber(env.ALERT_QUEUE_LAG_CRIT, 50_000, queueLagWarn);
+  const pelWarn = parseEnvNumber(env.ALERT_PEL_WARN, 500, 1);
+  const chPartsWarn = parseEnvNumber(env.ALERT_CH_PARTS_WARN, 120, 1);
+  const chPartsCrit = parseEnvNumber(env.ALERT_CH_PARTS_CRIT, 220, chPartsWarn);
+  const chDictWarnMb = parseEnvNumber(env.ALERT_CH_DICT_WARN_MB, 512, 1);
 
   // 1. Dependency failures
   for (const [dep, status] of Object.entries(input.dependencies)) {
@@ -134,33 +142,35 @@ export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert
     }
   }
 
-  // 2. Node.js Event Loop Lag
-  if (input.runtime.eventLoopLagP99Ms >= elCritMs) {
-    alerts.push({
-      code: 'EVENT_LOOP_LAG_HIGH',
-      fingerprint: `EVENT_LOOP_LAG_HIGH:${input.service}`,
-      severity: 'critical',
-      service: input.service,
-      title: 'Node.js 主线程事件循环严重阻塞',
-      message: `${input.service} Event Loop P99 延迟达到 ${input.runtime.eventLoopLagP99Ms}ms`,
-      metric_value: input.runtime.eventLoopLagP99Ms,
-      threshold: elCritMs,
-      hint: '检查是否存在大批量 JSON 序列化/反序列化、超大分析查询或 CPU 饱和，考虑扩容副本',
-      detected_at: nowIso,
-    });
-  } else if (input.runtime.eventLoopLagP99Ms >= elWarnMs) {
-    alerts.push({
-      code: 'EVENT_LOOP_LAG_HIGH',
-      fingerprint: `EVENT_LOOP_LAG_HIGH:${input.service}`,
-      severity: 'warning',
-      service: input.service,
-      title: 'Node.js 事件循环延迟偏高',
-      message: `${input.service} Event Loop P99 延迟达到 ${input.runtime.eventLoopLagP99Ms}ms`,
-      metric_value: input.runtime.eventLoopLagP99Ms,
-      threshold: elWarnMs,
-      hint: '关注当前高流量项目与慢查询指标，确认是否接近单核 CPU 瓶颈',
-      detected_at: nowIso,
-    });
+  // 2. Node.js Event Loop Lag (skip cold-start warmup window right after boot)
+  if (input.runtime.uptimeSeconds >= elWarmupSec) {
+    if (input.runtime.eventLoopLagP99Ms >= elCritMs) {
+      alerts.push({
+        code: 'EVENT_LOOP_LAG_HIGH',
+        fingerprint: `EVENT_LOOP_LAG_HIGH:${input.service}`,
+        severity: 'critical',
+        service: input.service,
+        title: 'Node.js 主线程事件循环严重阻塞',
+        message: `${input.service} Event Loop P99 延迟达到 ${input.runtime.eventLoopLagP99Ms}ms`,
+        metric_value: input.runtime.eventLoopLagP99Ms,
+        threshold: elCritMs,
+        hint: '检查是否存在大批量 JSON 序列化/反序列化、超大分析查询或 CPU 饱和，考虑扩容副本',
+        detected_at: nowIso,
+      });
+    } else if (input.runtime.eventLoopLagP99Ms >= elWarnMs) {
+      alerts.push({
+        code: 'EVENT_LOOP_LAG_HIGH',
+        fingerprint: `EVENT_LOOP_LAG_HIGH:${input.service}`,
+        severity: 'warning',
+        service: input.service,
+        title: 'Node.js 事件循环延迟偏高',
+        message: `${input.service} Event Loop P99 延迟达到 ${input.runtime.eventLoopLagP99Ms}ms`,
+        metric_value: input.runtime.eventLoopLagP99Ms,
+        threshold: elWarnMs,
+        hint: '关注当前高流量项目与慢查询指标，确认是否接近单核 CPU 瓶颈或宿主机 CPU 抢占',
+        detected_at: nowIso,
+      });
+    }
   }
 
   // 3. Process RSS memory & V8 heap ratio pressure
@@ -654,12 +664,24 @@ export function buildFeishuAlertCard(
   };
 }
 
+export const DEFAULT_ALERT_MIN_CONSECUTIVE_BY_CODE: Readonly<Record<string, number>> = {
+  EVENT_LOOP_LAG_HIGH: 2,
+};
+
 export interface AlertDispatcherOptions {
   logger: StructuredLogger;
   feishuWebhookUrl?: string;
   feishuWebhookSecret?: string;
   cooldownMs?: number;
+  /**
+   * Minimum consecutive notify() evaluations a fingerprint must remain active before
+   * firing (analogous to Prometheus `for:` duration). Defaults to requiring 2 consecutive
+   * hits for jitter-prone `EVENT_LOOP_LAG_HIGH`.
+   */
+  minConsecutiveByCode?: Record<string, number>;
   fetcher?: typeof fetch;
+  /** Optional clock override for deterministic tests */
+  now?: () => number;
 }
 
 /**
@@ -671,16 +693,34 @@ export class AlertDispatcher {
   private readonly feishuWebhookUrl?: string;
   private readonly feishuWebhookSecret?: string;
   private readonly cooldownMs: number;
+  private readonly minConsecutiveByCode: Record<string, number>;
   private readonly fetcher: typeof fetch;
+  private readonly nowFn: () => number;
   private readonly lastSentAt = new Map<string, number>();
+  private readonly lastSentSeverity = new Map<string, AlertSeverity>();
   private readonly activeFingerprints = new Map<string, OpsAlert>();
+  private readonly notifiedActive = new Set<string>();
+  private readonly consecutiveHits = new Map<string, number>();
 
   constructor(options: AlertDispatcherOptions) {
     this.logger = options.logger;
     this.feishuWebhookUrl = options.feishuWebhookUrl?.trim() || undefined;
     this.feishuWebhookSecret = options.feishuWebhookSecret?.trim() || undefined;
-    this.cooldownMs = options.cooldownMs ?? 5 * 60_000;
+    this.cooldownMs =
+      options.cooldownMs !== undefined && Number.isFinite(options.cooldownMs)
+        ? Math.max(0, options.cooldownMs)
+        : 5 * 60_000;
+    this.minConsecutiveByCode = options.minConsecutiveByCode
+      ? { ...options.minConsecutiveByCode }
+      : { ...DEFAULT_ALERT_MIN_CONSECUTIVE_BY_CODE };
     this.fetcher = options.fetcher ?? fetch;
+    this.nowFn = options.now ?? (() => Date.now());
+  }
+
+  private getRequiredConsecutiveHits(alert: OpsAlert): number {
+    const configured = this.minConsecutiveByCode[alert.code];
+    if (configured === undefined || !Number.isFinite(configured)) return 1;
+    return Math.max(1, Math.floor(configured));
   }
 
   isWebhookConfigured(): boolean {
@@ -692,24 +732,53 @@ export class AlertDispatcher {
   }
 
   async notify(alerts: OpsAlert[]): Promise<{ sent: number; resolved: number }> {
-    const now = Date.now();
-    const currentSet = new Set<string>();
+    const now = this.nowFn();
+    const observedSet = new Set<string>();
+    const confirmedSet = new Set<string>();
     const toSend: OpsAlert[] = [];
 
     for (const alert of alerts) {
-      currentSet.add(alert.fingerprint);
-      const prev = this.activeFingerprints.get(alert.fingerprint);
-      const lastSent = this.lastSentAt.get(alert.fingerprint) ?? 0;
-      const severityEscalated = prev?.severity === 'warning' && alert.severity === 'critical';
+      const fp = alert.fingerprint;
+      if (observedSet.has(fp)) continue;
+      observedSet.add(fp);
 
-      this.activeFingerprints.set(alert.fingerprint, alert);
+      const hits = (this.consecutiveHits.get(fp) ?? 0) + 1;
+      this.consecutiveHits.set(fp, hits);
 
-      if (!prev || severityEscalated || now - lastSent >= this.cooldownMs) {
-        this.lastSentAt.set(alert.fingerprint, now);
+      const alreadyActive = this.activeFingerprints.has(fp);
+      const requiredHits = this.getRequiredConsecutiveHits(alert);
+      if (!alreadyActive && hits < requiredHits) {
+        this.logger.debug(`ALERT_PENDING: ${alert.title} (${hits}/${requiredHits})`, {
+          alert_code: alert.code,
+          alert_fingerprint: fp,
+          alert_severity: alert.severity,
+          project_id: alert.project_id,
+          metric_value: alert.metric_value,
+          threshold: alert.threshold,
+          consecutive_hits: hits,
+          required_hits: requiredHits,
+        });
+        continue;
+      }
+
+      confirmedSet.add(fp);
+      const prevNotifiedSeverity = this.lastSentSeverity.get(fp);
+      const hasLastSent = this.lastSentAt.has(fp);
+      const lastSent = this.lastSentAt.get(fp) ?? 0;
+      const severityEscalated = prevNotifiedSeverity === 'warning' && alert.severity === 'critical';
+      const cooldownElapsed = !hasLastSent || now - lastSent >= this.cooldownMs;
+
+      this.activeFingerprints.set(fp, alert);
+
+      // Enforce cooldown even across resolve/re-fire flapping (unless severity escalates)
+      if (severityEscalated || cooldownElapsed) {
+        this.lastSentAt.set(fp, now);
+        this.lastSentSeverity.set(fp, alert.severity);
+        this.notifiedActive.add(fp);
         toSend.push(alert);
         const logFields = {
           alert_code: alert.code,
-          alert_fingerprint: alert.fingerprint,
+          alert_fingerprint: fp,
           alert_severity: alert.severity,
           project_id: alert.project_id,
           metric_value: alert.metric_value,
@@ -724,16 +793,25 @@ export class AlertDispatcher {
       }
     }
 
+    for (const fp of Array.from(this.consecutiveHits.keys())) {
+      if (!observedSet.has(fp)) {
+        this.consecutiveHits.delete(fp);
+      }
+    }
+
     const resolvedAlerts: OpsAlert[] = [];
     for (const [fp, prev] of Array.from(this.activeFingerprints.entries())) {
-      if (!currentSet.has(fp)) {
+      if (!confirmedSet.has(fp)) {
         this.activeFingerprints.delete(fp);
-        resolvedAlerts.push(prev);
-        this.logger.info(`ALERT_RESOLVED: ${prev.title}`, {
-          alert_code: prev.code,
-          alert_fingerprint: fp,
-          project_id: prev.project_id,
-        });
+        // Only send a RESOLVED notification if a matching FIRING alert was actually dispatched
+        if (this.notifiedActive.delete(fp)) {
+          resolvedAlerts.push(prev);
+          this.logger.info(`ALERT_RESOLVED: ${prev.title}`, {
+            alert_code: prev.code,
+            alert_fingerprint: fp,
+            project_id: prev.project_id,
+          });
+        }
       }
     }
 
@@ -745,13 +823,16 @@ export class AlertDispatcher {
   }
 
   async emitImmediate(alert: Omit<OpsAlert, 'detected_at'>): Promise<void> {
-    const full: OpsAlert = { ...alert, detected_at: new Date().toISOString() };
-    const now = Date.now();
+    const now = this.nowFn();
+    const full: OpsAlert = { ...alert, detected_at: new Date(now).toISOString() };
+    const hasLastSent = this.lastSentAt.has(full.fingerprint);
     const lastSent = this.lastSentAt.get(full.fingerprint) ?? 0;
-    if (now - lastSent < this.cooldownMs) return;
+    if (hasLastSent && now - lastSent < this.cooldownMs) return;
 
     this.lastSentAt.set(full.fingerprint, now);
+    this.lastSentSeverity.set(full.fingerprint, full.severity);
     this.activeFingerprints.set(full.fingerprint, full);
+    this.notifiedActive.add(full.fingerprint);
 
     const logFields = {
       alert_code: full.code,

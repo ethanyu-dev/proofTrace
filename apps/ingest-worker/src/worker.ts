@@ -39,6 +39,7 @@ export interface IngestWorkerOptions {
   reclaimIdleMs?: number; // default 30_000 ms
   reclaimIntervalMs?: number; // default 15_000 ms
   healthPollIntervalMs?: number; // default 10_000 ms
+  alertCheckIntervalMs?: number; // default 60_000 ms (matches gateway / console-api)
   consumerPruneIntervalMs?: number; // default 3_600_000 ms
   maxDeliveries?: number; // default 5 retries before DLQ
   schemaDedupeTtlMs?: number; // default 10 min
@@ -77,6 +78,7 @@ export class RedisIngestWorker {
   private readonly reclaimIdleMs: number;
   private readonly reclaimIntervalMs: number;
   private readonly healthPollIntervalMs: number;
+  private readonly alertCheckIntervalMs: number;
   private readonly consumerPruneIntervalMs: number;
   private readonly maxDeliveries: number;
   private readonly schemaDedupeTtlMs: number;
@@ -105,6 +107,7 @@ export class RedisIngestWorker {
   private lastTickTs = Date.now();
   private lastReclaimTs = 0;
   private lastHealthPollTs = 0;
+  private lastAlertCheckTs = 0;
   private lastConsumerPruneTs = 0;
   private lastQueueHealth: QueueHealthStats | null = null;
 
@@ -146,6 +149,7 @@ export class RedisIngestWorker {
     this.reclaimIdleMs = opts.reclaimIdleMs ?? 30_000;
     this.reclaimIntervalMs = opts.reclaimIntervalMs ?? 15_000;
     this.healthPollIntervalMs = opts.healthPollIntervalMs ?? 10_000;
+    this.alertCheckIntervalMs = opts.alertCheckIntervalMs ?? 60_000;
     this.consumerPruneIntervalMs = opts.consumerPruneIntervalMs ?? 3_600_000;
     this.maxDeliveries = opts.maxDeliveries ?? 5;
     this.schemaDedupeTtlMs = opts.schemaDedupeTtlMs ?? 10 * 60_000;
@@ -251,7 +255,10 @@ export class RedisIngestWorker {
   async init(): Promise<void> {
     await this.opts.redisQueue.ensureConsumerGroup();
     await this.pruneStaleConsumers(true);
-    await this.refreshQueueHealth(true);
+    await this.refreshQueueHealth(true, { evaluateAlerts: false });
+    // Defer the first proactive alert evaluation by one full interval after startup
+    // (matching setInterval cadence in ingest-gateway and console-api).
+    this.lastAlertCheckTs = Date.now();
   }
 
   private async pruneStaleConsumers(force = false): Promise<void> {
@@ -387,29 +394,44 @@ export class RedisIngestWorker {
     return { reclaimed: result.reclaimed.length, movedToDlq: result.movedToDlq };
   }
 
-  async refreshQueueHealth(force = false): Promise<QueueHealthStats | null> {
+  async refreshQueueHealth(
+    force = false,
+    options?: { evaluateAlerts?: boolean }
+  ): Promise<QueueHealthStats | null> {
     const now = Date.now();
-    if (!force && now - this.lastHealthPollTs < this.healthPollIntervalMs) {
+    const allowAlerts = options?.evaluateAlerts ?? true;
+    const queueDue = force || now - this.lastHealthPollTs >= this.healthPollIntervalMs;
+    const alertsDue =
+      allowAlerts &&
+      Boolean(this.alerts) &&
+      (force || now - this.lastAlertCheckTs >= this.alertCheckIntervalMs);
+
+    if (!queueDue && !alertsDue) {
       return this.lastQueueHealth;
     }
-    this.lastHealthPollTs = now;
-    try {
-      await this.pruneStaleConsumers(false);
-      const q = await this.opts.redisQueue.getQueueHealth();
-      this.lastQueueHealth = q;
-      const labels = {
-        stream: this.opts.redisQueue.streamKey,
-        group: this.opts.redisQueue.consumerGroup,
-      };
-      this.gStreamLength.set(q.stream_length ?? 0, labels);
-      if (q.consumer_group_lag !== null && q.consumer_group_lag !== undefined) {
-        this.gConsumerLag.set(q.consumer_group_lag, labels);
-      }
-      this.gPendingCount.set(q.pending_count ?? 0, labels);
-      this.gDlqLength.set(q.dlq_length ?? 0, labels);
-      this.gConsumers.set(q.consumers ?? 0, labels);
 
-      if (this.alerts) {
+    try {
+      let q = this.lastQueueHealth;
+      if (queueDue || !q) {
+        this.lastHealthPollTs = now;
+        await this.pruneStaleConsumers(false);
+        q = await this.opts.redisQueue.getQueueHealth();
+        this.lastQueueHealth = q;
+        const labels = {
+          stream: this.opts.redisQueue.streamKey,
+          group: this.opts.redisQueue.consumerGroup,
+        };
+        this.gStreamLength.set(q.stream_length ?? 0, labels);
+        if (q.consumer_group_lag !== null && q.consumer_group_lag !== undefined) {
+          this.gConsumerLag.set(q.consumer_group_lag, labels);
+        }
+        this.gPendingCount.set(q.pending_count ?? 0, labels);
+        this.gDlqLength.set(q.dlq_length ?? 0, labels);
+        this.gConsumers.set(q.consumers ?? 0, labels);
+      }
+
+      if (alertsDue && this.alerts) {
+        this.lastAlertCheckTs = now;
         const depHealth = this.opts.checkHealth
           ? await this.opts.checkHealth().catch((err) => ({
               ok: false,
