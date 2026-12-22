@@ -257,6 +257,7 @@ describe('@prooftrace/storage observability & resilience', () => {
       settings: {
         async_insert: 1,
         wait_for_async_insert: 0,
+        async_insert_use_adaptive_busy_timeout: 0,
         async_insert_busy_timeout_ms: 10_000,
         async_insert_max_data_size: '10485760',
       },
