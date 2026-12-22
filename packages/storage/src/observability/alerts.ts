@@ -55,6 +55,7 @@ export interface EngineDiagnostics {
     unfinished_mutations: number;
     failed_mutations: number;
     identity_dict_status?: string;
+    identity_dict_last_exception?: string;
     identity_dict_bytes?: number;
     identity_dict_elements?: number;
     slow_queries_1h: Array<{
@@ -398,18 +399,24 @@ export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert
     }
 
     if (ch.identity_dict_status && ch.identity_dict_status !== 'LOADED') {
-      alerts.push({
-        code: 'CLICKHOUSE_DICT_ERROR',
-        fingerprint: 'CLICKHOUSE_DICT_ERROR:identity_dict',
-        severity: 'critical',
-        service: input.service,
-        title: 'ClickHouse identity_dict 字典状态异常',
-        message: `identity_dict 当前状态为 ${ch.identity_dict_status}`,
-        metric_value: ch.identity_dict_status,
-        threshold: 'LOADED',
-        hint: '检查 ClickHouse system.dictionaries last_exception，用户匿名转实名归并可能失效',
-        detected_at: nowIso,
-      });
+      const lastException = ch.identity_dict_last_exception?.trim() || '';
+      const isBenignLazyColdStart =
+        ch.identity_dict_status === 'NOT_LOADED' && lastException.length === 0;
+      if (!isBenignLazyColdStart) {
+        const excSuffix = lastException ? ` (${compactText(lastException, 140)})` : '';
+        alerts.push({
+          code: 'CLICKHOUSE_DICT_ERROR',
+          fingerprint: 'CLICKHOUSE_DICT_ERROR:identity_dict',
+          severity: 'critical',
+          service: input.service,
+          title: 'ClickHouse identity_dict 字典状态异常',
+          message: `identity_dict 当前状态为 ${ch.identity_dict_status}${excSuffix}`,
+          metric_value: ch.identity_dict_status,
+          threshold: 'LOADED',
+          hint: '检查 ClickHouse system.dictionaries last_exception，用户匿名转实名归并可能失效',
+          detected_at: nowIso,
+        });
+      }
     } else if (ch.identity_dict_bytes && ch.identity_dict_bytes / (1024 * 1024) >= chDictWarnMb) {
       const dictMb = Math.round(ch.identity_dict_bytes / (1024 * 1024));
       alerts.push({
@@ -668,6 +675,27 @@ export const DEFAULT_ALERT_MIN_CONSECUTIVE_BY_CODE: Readonly<Record<string, numb
   EVENT_LOOP_LAG_HIGH: 2,
 };
 
+export interface AlertCooldownLock {
+  /**
+   * Atomically claims a cluster-wide cooldown window for a shared alert key.
+   * Returns `true` if this replica won the dispatch right, or `false` if another replica
+   * already dispatched the same alert within `ttlMs`.
+   */
+  claimAlertCooldown(key: string, ttlMs: number): Promise<boolean>;
+}
+
+/**
+ * Returns true for cluster-wide infrastructure alert fingerprints that are observed by every
+ * replica/service and therefore should be deduplicated across replicas via Redis when available.
+ */
+export function isClusterWideAlertFingerprint(fingerprint: string): boolean {
+  return (
+    fingerprint.endsWith(':global') ||
+    fingerprint.endsWith(':identity_dict') ||
+    fingerprint.startsWith('DEPENDENCY_UNHEALTHY:')
+  );
+}
+
 export interface AlertDispatcherOptions {
   logger: StructuredLogger;
   feishuWebhookUrl?: string;
@@ -679,6 +707,8 @@ export interface AlertDispatcherOptions {
    * hits for jitter-prone `EVENT_LOOP_LAG_HIGH`.
    */
   minConsecutiveByCode?: Record<string, number>;
+  /** Optional distributed lock (e.g. Redis SET PX NX) to deduplicate cluster-wide alerts across replicas */
+  distributedLock?: AlertCooldownLock;
   fetcher?: typeof fetch;
   /** Optional clock override for deterministic tests */
   now?: () => number;
@@ -694,6 +724,7 @@ export class AlertDispatcher {
   private readonly feishuWebhookSecret?: string;
   private readonly cooldownMs: number;
   private readonly minConsecutiveByCode: Record<string, number>;
+  private distributedLock?: AlertCooldownLock;
   private readonly fetcher: typeof fetch;
   private readonly nowFn: () => number;
   private readonly lastSentAt = new Map<string, number>();
@@ -713,8 +744,34 @@ export class AlertDispatcher {
     this.minConsecutiveByCode = options.minConsecutiveByCode
       ? { ...options.minConsecutiveByCode }
       : { ...DEFAULT_ALERT_MIN_CONSECUTIVE_BY_CODE };
+    this.distributedLock = options.distributedLock;
     this.fetcher = options.fetcher ?? fetch;
     this.nowFn = options.now ?? (() => Date.now());
+  }
+
+  setDistributedLock(lock: AlertCooldownLock | undefined): void {
+    this.distributedLock = lock;
+  }
+
+  private async tryClaimDistributedDispatch(
+    kind: 'fire' | 'resolve',
+    fingerprint: string,
+    severity?: AlertSeverity
+  ): Promise<boolean> {
+    if (!this.distributedLock || !isClusterWideAlertFingerprint(fingerprint)) {
+      return true;
+    }
+    const ttlMs =
+      kind === 'fire'
+        ? Math.max(5_000, this.cooldownMs)
+        : Math.max(5_000, Math.min(this.cooldownMs || 60_000, 60_000));
+    const lockKey = kind === 'fire' ? `fire:${fingerprint}:${severity ?? 'warning'}` : `resolve:${fingerprint}`;
+    try {
+      return await this.distributedLock.claimAlertCooldown(lockKey, ttlMs);
+    } catch {
+      // Fail open on Redis errors so outages are never silently dropped
+      return true;
+    }
   }
 
   private getRequiredConsecutiveHits(alert: OpsAlert): number {
@@ -775,6 +832,19 @@ export class AlertDispatcher {
         this.lastSentAt.set(fp, now);
         this.lastSentSeverity.set(fp, alert.severity);
         this.notifiedActive.add(fp);
+        const wonClusterDispatch = await this.tryClaimDistributedDispatch(
+          'fire',
+          fp,
+          alert.severity
+        );
+        if (!wonClusterDispatch) {
+          this.logger.debug(`ALERT_DEDUPED_BY_CLUSTER: ${alert.title}`, {
+            alert_code: alert.code,
+            alert_fingerprint: fp,
+            alert_severity: alert.severity,
+          });
+          continue;
+        }
         toSend.push(alert);
         const logFields = {
           alert_code: alert.code,
@@ -805,6 +875,8 @@ export class AlertDispatcher {
         this.activeFingerprints.delete(fp);
         // Only send a RESOLVED notification if a matching FIRING alert was actually dispatched
         if (this.notifiedActive.delete(fp)) {
+          const wonResolveDispatch = await this.tryClaimDistributedDispatch('resolve', fp);
+          if (!wonResolveDispatch) continue;
           resolvedAlerts.push(prev);
           this.logger.info(`ALERT_RESOLVED: ${prev.title}`, {
             alert_code: prev.code,
@@ -833,6 +905,20 @@ export class AlertDispatcher {
     this.lastSentSeverity.set(full.fingerprint, full.severity);
     this.activeFingerprints.set(full.fingerprint, full);
     this.notifiedActive.add(full.fingerprint);
+
+    const wonClusterDispatch = await this.tryClaimDistributedDispatch(
+      'fire',
+      full.fingerprint,
+      full.severity
+    );
+    if (!wonClusterDispatch) {
+      this.logger.debug(`ALERT_DEDUPED_BY_CLUSTER: ${full.title}`, {
+        alert_code: full.code,
+        alert_fingerprint: full.fingerprint,
+        alert_severity: full.severity,
+      });
+      return;
+    }
 
     const logFields = {
       alert_code: full.code,

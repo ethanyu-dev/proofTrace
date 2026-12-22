@@ -1,5 +1,11 @@
 <clickhouse>
     <!--
+      Preload ClickHouse dictionaries (e.g. identity_dict) eagerly on server boot instead of
+      staying NOT_LOADED until the first dictGet query, avoiding cold-start latency & false alerts.
+    -->
+    <dictionaries_lazy_load>false</dictionaries_lazy_load>
+
+    <!--
       Prevent system.* log tables from exhausting CPU and disk on containerized hosts
       (e.g. Railway ZFS hosts exposing 1,000+ /dev/zd* block devices to asynchronous_metric_log).
     -->

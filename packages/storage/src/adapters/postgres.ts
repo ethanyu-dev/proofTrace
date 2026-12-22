@@ -611,7 +611,11 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     for (const e of entries) {
       dedup.set(`${e.project_id}\0${e.event_name}\0${e.prop_key}`, e);
     }
-    const list = Array.from(dedup.values());
+    // Sort deterministically by PK so concurrent multi-replica worker flushes acquire PG row locks
+    // in a canonical order and never deadlock (SQLSTATE 40P01) on overlapping schema batches.
+    const list = Array.from(dedup.entries())
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([, v]) => v);
     const projectIds: string[] = [];
     const eventNames: string[] = [];
     const propKeys: string[] = [];
@@ -1158,8 +1162,13 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       }
     }
 
+    // Sort deterministically by (project_id, fingerprint) to avoid lock-order deadlocks across worker replicas
+    const orderedItems = Array.from(dedup.entries())
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([, v]) => v);
+
     try {
-      for (const item of dedup.values()) {
+      for (const item of orderedItems) {
         const existingRes = await this.pool.query(
           `SELECT status, resolved_in_release, resolved_at, first_seen_at, first_seen_release
            FROM error_issues

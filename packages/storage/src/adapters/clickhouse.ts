@@ -97,10 +97,14 @@ export interface ClickHouseConfig {
   client?: ClickHouseClient;
 }
 
-const ANALYTICS_CACHE_MAX_ENTRIES = 8;
+const ANALYTICS_CACHE_MAX_ENTRIES = 24;
+const ANALYTICS_COMPUTED_CACHE_MAX_ENTRIES = 64;
 const ANALYTICS_CACHE_MAX_ROWS = 50_000;
-const ANALYTICS_WINDOW_BUCKET_MS = 15_000;
+const ANALYTICS_WINDOW_BUCKET_SHORT_MS = 15_000;
+const ANALYTICS_WINDOW_BUCKET_MEDIUM_MS = 30_000;
+const ANALYTICS_WINDOW_BUCKET_LONG_MS = 60_000;
 const ANALYTICS_SLIDING_WINDOW_MIN_SPAN_MS = 5 * 60_000;
+const IDENTITY_DICT_WARMUP_INTERVAL_MS = 60_000;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -156,9 +160,14 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     string,
     { rows: AnalyticsEventRow[]; expiresAt: number; projectId: string }
   >();
+  private readonly analyticsComputedCache = new Map<
+    string,
+    { value: unknown; expiresAt: number; projectId: string }
+  >();
   private analyticsCacheEpoch = 0;
   private cachedDiagnostics: { value: EngineDiagnostics; expiresAt: number } | null = null;
   private inFlightDiagnostics: Promise<EngineDiagnostics> | null = null;
+  private lastIdentityDictWarmupAt = 0;
 
   constructor(config: ClickHouseConfig) {
     this.defaultAsyncInsert = config.defaultAsyncInsert ?? false;
@@ -176,7 +185,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     this.analyticsMaxRows = Math.max(1000, config.analyticsMaxRows ?? 200_000);
     this.analyticsCacheTtlMs = Math.max(
       0,
-      Number.isFinite(config.analyticsCacheTtlMs) ? Number(config.analyticsCacheTtlMs) : 15_000
+      Number.isFinite(config.analyticsCacheTtlMs) ? Number(config.analyticsCacheTtlMs) : 30_000
     );
     this.diagnosticsCacheTtlMs = Math.max(
       0,
@@ -195,6 +204,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         username: this.username,
         password: this.password,
         database: this.database,
+        compression: { response: true, request: false },
       });
   }
 
@@ -766,7 +776,9 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             uniqExact(session_id) AS total_sessions,
             ifNull(avgIf(active_duration_ms, active_duration_ms > 0), 0) AS avg_active_duration_ms
           FROM events
-          WHERE project_id = {projectId:String}
+          PREWHERE project_id = {projectId:String}
+            AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+            AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
             AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
             AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
         `,
@@ -780,7 +792,9 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             countIf(event_type = 'custom') AS custom_events,
             countIf(event_type = '$error' OR (event_type = '$network' AND http_status >= 400)) AS errors
           FROM events
-          WHERE project_id = {projectId:String}
+          PREWHERE project_id = {projectId:String}
+            AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+            AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
             AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
             AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
           GROUP BY bucket
@@ -801,8 +815,10 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
               )
             ) AS unique_actors
           FROM events
-          WHERE project_id = {projectId:String}
+          PREWHERE project_id = {projectId:String}
             AND event_type = 'custom'
+            AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+            AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
             AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
             AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
           GROUP BY event_name
@@ -819,8 +835,10 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             count() AS count,
             uniqExact(session_id) AS affected_sessions
           FROM events
-          WHERE project_id = {projectId:String}
+          PREWHERE project_id = {projectId:String}
             AND (event_type = '$error' OR (event_type = '$network' AND http_status >= 400))
+            AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+            AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
             AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
             AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
           GROUP BY error_fingerprint
@@ -1518,6 +1536,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     this.analyticsCacheEpoch++;
     if (!projectId) {
       this.analyticsRowsCache.clear();
+      this.analyticsComputedCache.clear();
       return;
     }
     for (const [key, entry] of this.analyticsRowsCache.entries()) {
@@ -1525,6 +1544,85 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         this.analyticsRowsCache.delete(key);
       }
     }
+    for (const [key, entry] of this.analyticsComputedCache.entries()) {
+      if (entry.projectId === projectId) {
+        this.analyticsComputedCache.delete(key);
+      }
+    }
+  }
+
+  private resolveAnalyticsWindowKey(params: {
+    projectId: string;
+    fromTsMs: number;
+    toTsMs: number;
+    actorId?: string;
+    brand?: string;
+    runtimeMode?: string;
+    moduleGroup?: string;
+    moduleKey?: string;
+    now?: number;
+  }): { effectiveFromTsMs: number; effectiveToTsMs: number; cacheKey: string } {
+    const { projectId, fromTsMs, toTsMs, actorId, brand, runtimeMode, moduleGroup, moduleKey } = params;
+    const now = params.now ?? Date.now();
+    const spanMs = toTsMs - fromTsMs;
+    // Scale sliding-window bucket size with span (15s for 5m..1h, 30s for 1h..24h, 60s for >=24h)
+    // so dashboard reloads & concurrent /analytics/users + /analytics/modules share singleflight + cache cleanly.
+    const isSlidingWindow =
+      spanMs >= ANALYTICS_SLIDING_WINDOW_MIN_SPAN_MS &&
+      toTsMs >= now - 5_000 &&
+      toTsMs <= now + 120_000;
+    const bucketMs =
+      spanMs >= 24 * 3_600_000
+        ? ANALYTICS_WINDOW_BUCKET_LONG_MS
+        : spanMs >= 3_600_000
+          ? ANALYTICS_WINDOW_BUCKET_MEDIUM_MS
+          : ANALYTICS_WINDOW_BUCKET_SHORT_MS;
+    const effectiveFromTsMs = isSlidingWindow
+      ? Math.floor(fromTsMs / bucketMs) * bucketMs
+      : fromTsMs;
+    const effectiveToTsMs = isSlidingWindow
+      ? Math.ceil(toTsMs / bucketMs) * bucketMs
+      : toTsMs;
+
+    const cacheKey = JSON.stringify([
+      projectId,
+      effectiveFromTsMs,
+      effectiveToTsMs,
+      actorId ?? '',
+      (brand ?? '').toLowerCase(),
+      (runtimeMode ?? '').toLowerCase(),
+      moduleGroup ?? '',
+      moduleKey ?? '',
+    ]);
+    return { effectiveFromTsMs, effectiveToTsMs, cacheKey };
+  }
+
+  private getComputedAnalyticsCache<T>(key: string, now: number): T | undefined {
+    if (this.analyticsCacheTtlMs <= 0) return undefined;
+    const cached = this.analyticsComputedCache.get(key);
+    if (!cached) return undefined;
+    if (cached.expiresAt <= now) {
+      this.analyticsComputedCache.delete(key);
+      return undefined;
+    }
+    this.analyticsComputedCache.delete(key);
+    this.analyticsComputedCache.set(key, cached);
+    return cached.value as T;
+  }
+
+  private setComputedAnalyticsCache<T>(key: string, projectId: string, value: T, startEpoch: number): void {
+    if (this.analyticsCacheTtlMs <= 0 || startEpoch !== this.analyticsCacheEpoch) return;
+    if (this.analyticsComputedCache.size >= ANALYTICS_COMPUTED_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.analyticsComputedCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.analyticsComputedCache.delete(oldestKey);
+      }
+    }
+    this.analyticsComputedCache.set(key, {
+      value,
+      expiresAt: Date.now() + this.analyticsCacheTtlMs,
+      projectId,
+    });
   }
 
   private async queryAnalyticsRows(params: {
@@ -1541,29 +1639,17 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     const { projectId, fromTsMs, toTsMs, operation, actorId, brand, runtimeMode, moduleGroup, moduleKey } =
       params;
     const now = Date.now();
-    // Bucket sliding "now" windows (>= 5m span) to 15s so concurrent /analytics/users + /analytics/modules
-    // requests share a single ClickHouse query and JSON decode via singleflight + short TTL cache.
-    const isSlidingWindow =
-      toTsMs - fromTsMs >= ANALYTICS_SLIDING_WINDOW_MIN_SPAN_MS &&
-      toTsMs >= now - 5_000 &&
-      toTsMs <= now + 120_000;
-    const effectiveFromTsMs = isSlidingWindow
-      ? Math.floor(fromTsMs / ANALYTICS_WINDOW_BUCKET_MS) * ANALYTICS_WINDOW_BUCKET_MS
-      : fromTsMs;
-    const effectiveToTsMs = isSlidingWindow
-      ? Math.ceil(toTsMs / ANALYTICS_WINDOW_BUCKET_MS) * ANALYTICS_WINDOW_BUCKET_MS
-      : toTsMs;
-
-    const cacheKey = JSON.stringify([
+    const { effectiveFromTsMs, effectiveToTsMs, cacheKey } = this.resolveAnalyticsWindowKey({
       projectId,
-      effectiveFromTsMs,
-      effectiveToTsMs,
-      actorId ?? '',
-      (brand ?? '').toLowerCase(),
-      (runtimeMode ?? '').toLowerCase(),
-      moduleGroup ?? '',
-      moduleKey ?? '',
-    ]);
+      fromTsMs,
+      toTsMs,
+      actorId,
+      brand,
+      runtimeMode,
+      moduleGroup,
+      moduleKey,
+      now,
+    });
 
     if (this.analyticsCacheTtlMs > 0) {
       const cached = this.analyticsRowsCache.get(cacheKey);
@@ -1647,40 +1733,43 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     const extraFilters: string[] = [];
     if (actorId) {
       extraFilters.push(
-        `AND if(user_id != '', user_id, dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), anonymous_id)) = {actorId:String}`
+        `if(user_id != '', user_id, dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), anonymous_id)) = {actorId:String}`
       );
       queryParams.actorId = actorId;
     }
     if (brand) {
-      extraFilters.push(`AND lower(props_str['brand']) = lower({brand:String})`);
+      extraFilters.push(`lower(props_str['brand']) = lower({brand:String})`);
       queryParams.brand = brand;
     }
     if (runtimeMode) {
-      extraFilters.push(`AND lower(props_str['runtime_mode']) = lower({runtimeMode:String})`);
+      extraFilters.push(`lower(props_str['runtime_mode']) = lower({runtimeMode:String})`);
       queryParams.runtimeMode = runtimeMode;
     }
     // Preserve path-derived fallback rows when props_str['module_group'/'module_key'] is empty
     if (moduleGroup) {
       extraFilters.push(
-        `AND (props_str['module_group'] = {moduleGroup:String} OR props_str['module_group'] = '')`
+        `(props_str['module_group'] = {moduleGroup:String} OR props_str['module_group'] = '')`
       );
       queryParams.moduleGroup = moduleGroup;
     }
     if (moduleKey) {
       extraFilters.push(
-        `AND (props_str['module_key'] = {moduleKey:String} OR props_str['module_key'] = '')`
+        `(props_str['module_key'] = {moduleKey:String} OR props_str['module_key'] = '')`
       );
       queryParams.moduleKey = moduleKey;
     }
 
-    // Filter to analytics-relevant event_types to hit the (project_id, event_type, ...) primary key
-    // and skip high-volume $vital / $frustration / 2xx $network telemetry that does not affect dwell or module metrics.
-    // Project ONLY required columns and targeted map keys to cut network & Node.js heap by 5-10x.
+    const whereClause =
+      extraFilters.length > 0 ? `WHERE ${extraFilters.join('\n          AND ')}` : '';
+
+    // Push selective primitive predicates into PREWHERE + toStartOfHour(event_time) primary-key pruning
+    // so ClickHouse skips decompressing heavy props_str/props_num Map columns for out-of-window & 2xx $network rows.
+    // Project compact nullable map keys & epoch millis directly to reduce wire payload and avoid Node.js Date.parse churn.
     const rawRows = await this.queryJsonRows<Record<string, unknown>>(operation, projectId, {
       query: `
         SELECT
           seq_id,
-          event_time,
+          toUnixTimestamp64Milli(event_time) AS event_time_ms,
           client_ts,
           event_type,
           event_name,
@@ -1701,36 +1790,28 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           props_str['sub_module'] AS p_sub_module,
           props_str['brand'] AS p_brand,
           props_str['runtime_mode'] AS p_runtime_mode,
-          props_str['display_name'] AS p_display_name,
-          props_str['displayName'] AS p_displayName,
-          props_str['user_name'] AS p_user_name,
-          props_str['name'] AS p_name,
+          coalesce(nullIf(props_str['display_name'], ''), nullIf(props_str['displayName'], ''), nullIf(props_str['user_name'], ''), props_str['name']) AS p_display_name,
           props_str['is_mutation'] AS p_is_mutation,
           props_str['biz_success'] AS p_biz_success,
           props_str['category'] AS p_category,
           props_str['status'] AS p_status,
           props_str['leave_reason'] AS p_leave_reason,
-          mapContains(props_num, 'active_start_ts') AS has_active_start_ts,
-          props_num['active_start_ts'] AS n_active_start_ts,
-          mapContains(props_num, 'active_end_ts') AS has_active_end_ts,
-          props_num['active_end_ts'] AS n_active_end_ts,
-          mapContains(props_num, 'wall_duration_ms') AS has_wall_duration_ms,
-          props_num['wall_duration_ms'] AS n_wall_duration_ms,
-          mapContains(props_num, 'total_duration_ms') AS has_total_duration_ms,
-          props_num['total_duration_ms'] AS n_total_duration_ms,
-          mapContains(props_num, 'duration_ms') AS has_duration_ms,
-          props_num['duration_ms'] AS n_duration_ms,
-          mapContains(props_num, 'is_mutation') AS has_n_is_mutation,
-          props_num['is_mutation'] AS n_is_mutation,
-          mapContains(props_num, 'biz_success') AS has_n_biz_success,
-          props_num['biz_success'] AS n_biz_success
+          if(mapContains(props_num, 'active_start_ts'), toNullable(props_num['active_start_ts']), NULL) AS n_active_start_ts,
+          if(mapContains(props_num, 'active_end_ts'), toNullable(props_num['active_end_ts']), NULL) AS n_active_end_ts,
+          if(mapContains(props_num, 'wall_duration_ms'), toNullable(props_num['wall_duration_ms']), NULL) AS n_wall_duration_ms,
+          if(mapContains(props_num, 'total_duration_ms'), toNullable(props_num['total_duration_ms']), NULL) AS n_total_duration_ms,
+          if(mapContains(props_num, 'duration_ms'), toNullable(props_num['duration_ms']), NULL) AS n_duration_ms,
+          if(mapContains(props_num, 'is_mutation'), toNullable(props_num['is_mutation']), NULL) AS n_is_mutation,
+          if(mapContains(props_num, 'biz_success'), toNullable(props_num['biz_success']), NULL) AS n_biz_success
         FROM events
-        WHERE project_id = {projectId:String}
+        PREWHERE project_id = {projectId:String}
           AND event_type IN ('$pageview', '$pageleave', '$heartbeat', '$subview', 'custom', '$error', '$identify', '$network')
-          AND (event_type != '$network' OR http_status >= 400 OR http_status = 0)
+          AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+          AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
           AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
           AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
-          ${extraFilters.join('\n          ')}
+          AND (event_type != '$network' OR http_status >= 400 OR http_status = 0)
+        ${whereClause}
         ORDER BY client_ts ASC, seq_id ASC
         LIMIT {limitPlusOne:UInt32}
       `,
@@ -1756,46 +1837,79 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       });
     }
 
+    const readNullableNum = (
+      row: Record<string, unknown>,
+      numCol: string,
+      legacyHasCol: string
+    ): number | undefined => {
+      if (row[legacyHasCol] !== undefined) {
+        return Number(row[legacyHasCol]) === 1 ? Number(row[numCol]) : undefined;
+      }
+      const val = row[numCol];
+      if (val === undefined || val === null) return undefined;
+      const num = Number(val);
+      return Number.isFinite(num) ? num : undefined;
+    };
+
+    const strFields: Array<[string, string]> = [
+      ['normalized_path', 'p_normalized_path'],
+      ['module_group', 'p_module_group'],
+      ['module_key', 'p_module_key'],
+      ['module_label', 'p_module_label'],
+      ['sub_module', 'p_sub_module'],
+      ['brand', 'p_brand'],
+      ['runtime_mode', 'p_runtime_mode'],
+      ['display_name', 'p_display_name'],
+      ['displayName', 'p_displayName'],
+      ['user_name', 'p_user_name'],
+      ['name', 'p_name'],
+      ['is_mutation', 'p_is_mutation'],
+      ['biz_success', 'p_biz_success'],
+      ['category', 'p_category'],
+      ['status', 'p_status'],
+      ['leave_reason', 'p_leave_reason'],
+    ];
+
     return rows.map((r) => {
-      const eventTimeIso = parseClickHouseUtcIso(r.event_time);
+      const rawMs = r.event_time_ms !== undefined && r.event_time_ms !== null ? Number(r.event_time_ms) : NaN;
+      let eventTimeMs: number;
+      let eventTimeIso: string;
+      if (Number.isFinite(rawMs)) {
+        eventTimeMs = rawMs;
+        eventTimeIso = new Date(rawMs).toISOString();
+      } else {
+        eventTimeIso = parseClickHouseUtcIso(r.event_time);
+        eventTimeMs = Date.parse(eventTimeIso);
+      }
+
       const props_str: Record<string, string> = {};
-      const strFields: Array<[string, string]> = [
-        ['normalized_path', 'p_normalized_path'],
-        ['module_group', 'p_module_group'],
-        ['module_key', 'p_module_key'],
-        ['module_label', 'p_module_label'],
-        ['sub_module', 'p_sub_module'],
-        ['brand', 'p_brand'],
-        ['runtime_mode', 'p_runtime_mode'],
-        ['display_name', 'p_display_name'],
-        ['displayName', 'p_displayName'],
-        ['user_name', 'p_user_name'],
-        ['name', 'p_name'],
-        ['is_mutation', 'p_is_mutation'],
-        ['biz_success', 'p_biz_success'],
-        ['category', 'p_category'],
-        ['status', 'p_status'],
-        ['leave_reason', 'p_leave_reason'],
-      ];
-      for (const [k, col] of strFields) {
+      for (let i = 0; i < strFields.length; i++) {
+        const [k, col] = strFields[i];
         const val = r[col];
         if (typeof val === 'string' && val !== '') props_str[k] = val;
       }
 
       const props_num: Record<string, number> = {};
-      if (Number(r.has_active_start_ts) === 1) props_num.active_start_ts = Number(r.n_active_start_ts);
-      if (Number(r.has_active_end_ts) === 1) props_num.active_end_ts = Number(r.n_active_end_ts);
-      if (Number(r.has_wall_duration_ms) === 1) props_num.wall_duration_ms = Number(r.n_wall_duration_ms);
-      if (Number(r.has_total_duration_ms) === 1) props_num.total_duration_ms = Number(r.n_total_duration_ms);
-      if (Number(r.has_duration_ms) === 1) props_num.duration_ms = Number(r.n_duration_ms);
-      if (Number(r.has_n_is_mutation) === 1) props_num.is_mutation = Number(r.n_is_mutation);
-      if (Number(r.has_n_biz_success) === 1) props_num.biz_success = Number(r.n_biz_success);
+      const activeStartTs = readNullableNum(r, 'n_active_start_ts', 'has_active_start_ts');
+      if (activeStartTs !== undefined) props_num.active_start_ts = activeStartTs;
+      const activeEndTs = readNullableNum(r, 'n_active_end_ts', 'has_active_end_ts');
+      if (activeEndTs !== undefined) props_num.active_end_ts = activeEndTs;
+      const wallDurationMs = readNullableNum(r, 'n_wall_duration_ms', 'has_wall_duration_ms');
+      if (wallDurationMs !== undefined) props_num.wall_duration_ms = wallDurationMs;
+      const totalDurationMs = readNullableNum(r, 'n_total_duration_ms', 'has_total_duration_ms');
+      if (totalDurationMs !== undefined) props_num.total_duration_ms = totalDurationMs;
+      const durationMs = readNullableNum(r, 'n_duration_ms', 'has_duration_ms');
+      if (durationMs !== undefined) props_num.duration_ms = durationMs;
+      const isMutation = readNullableNum(r, 'n_is_mutation', 'has_n_is_mutation');
+      if (isMutation !== undefined) props_num.is_mutation = isMutation;
+      const bizSuccess = readNullableNum(r, 'n_biz_success', 'has_n_biz_success');
+      if (bizSuccess !== undefined) props_num.biz_success = bizSuccess;
 
       return {
         event_id: '',
         seq_id: Number(r.seq_id),
         event_time: eventTimeIso,
-        event_time_ms: Date.parse(eventTimeIso),
+        event_time_ms: eventTimeMs,
         client_ts: Number(r.client_ts),
         event_type: String(r.event_type),
         event_name: String(r.event_name),
@@ -1821,6 +1935,26 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
   }
 
   async getUserActivitySummaries(filter: UserActivityQueryFilter): Promise<UserActivitySummary[]> {
+    const now = Date.now();
+    const { cacheKey: rowsKey } = this.resolveAnalyticsWindowKey({
+      projectId: filter.projectId,
+      fromTsMs: filter.fromTsMs,
+      toTsMs: filter.toTsMs,
+      actorId: filter.actorId,
+      brand: filter.brand,
+      runtimeMode: filter.runtimeMode,
+      now,
+    });
+    const computedKey = JSON.stringify([
+      'users',
+      rowsKey,
+      (filter.actorQuery ?? '').toLowerCase(),
+      filter.limit ?? 0,
+    ]);
+    const cached = this.getComputedAnalyticsCache<UserActivitySummary[]>(computedKey, now);
+    if (cached) return cached;
+
+    const startEpoch = this.analyticsCacheEpoch;
     const rows = await this.queryAnalyticsRows({
       projectId: filter.projectId,
       fromTsMs: filter.fromTsMs,
@@ -1830,10 +1964,35 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       brand: filter.brand,
       runtimeMode: filter.runtimeMode,
     });
-    return computeUserActivitySummaries(filter.projectId, rows, filter);
+    const result = computeUserActivitySummaries(filter.projectId, rows, filter);
+    this.setComputedAnalyticsCache(computedKey, filter.projectId, result, startEpoch);
+    return result;
   }
 
   async getModuleUsageReport(filter: ModuleUsageQueryFilter): Promise<ModuleUsageReport> {
+    const now = Date.now();
+    const { cacheKey: rowsKey } = this.resolveAnalyticsWindowKey({
+      projectId: filter.projectId,
+      fromTsMs: filter.fromTsMs,
+      toTsMs: filter.toTsMs,
+      actorId: filter.actorId,
+      brand: filter.brand,
+      runtimeMode: filter.runtimeMode,
+      moduleGroup: filter.moduleGroup,
+      moduleKey: filter.moduleKey,
+      now,
+    });
+    const computedKey = JSON.stringify(['modules', rowsKey, filter.groupBy ?? 'module_key']);
+    const cached = this.getComputedAnalyticsCache<ModuleUsageReport>(computedKey, now);
+    if (cached) {
+      return {
+        ...cached,
+        from_ts_ms: filter.fromTsMs,
+        to_ts_ms: filter.toTsMs,
+      };
+    }
+
+    const startEpoch = this.analyticsCacheEpoch;
     const rows = await this.queryAnalyticsRows({
       projectId: filter.projectId,
       fromTsMs: filter.fromTsMs,
@@ -1845,7 +2004,9 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       moduleGroup: filter.moduleGroup,
       moduleKey: filter.moduleKey,
     });
-    return computeModuleUsageReport(filter.projectId, rows, filter);
+    const result = computeModuleUsageReport(filter.projectId, rows, filter);
+    this.setComputedAnalyticsCache(computedKey, filter.projectId, result, startEpoch);
+    return result;
   }
 
   async compareCohorts(req: CohortCompareRequest): Promise<CohortCompareResult> {
@@ -3551,12 +3712,15 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       )
       .set(ch.failed_mutations);
     if (ch.identity_dict_status) {
+      const dictHealthy =
+        ch.identity_dict_status === 'LOADED' ||
+        (ch.identity_dict_status === 'NOT_LOADED' && !ch.identity_dict_last_exception);
       this.metrics
         .gauge(
           'prooftrace_clickhouse_identity_dict_healthy',
-          'Whether ClickHouse identity_dict is in LOADED state (1=healthy, 0=unhealthy)'
+          'Whether ClickHouse identity_dict is healthy (1=LOADED or clean lazy NOT_LOADED, 0=unhealthy)'
         )
-        .set(ch.identity_dict_status === 'LOADED' ? 1 : 0);
+        .set(dictHealthy ? 1 : 0);
     }
     if (ch.identity_dict_bytes !== undefined) {
       this.metrics
@@ -3640,7 +3804,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         }).catch(() => [] as Array<Record<string, string | number>>),
         this.queryJsonRows<Record<string, string | number>>('diag_dict', undefined, {
           query: `
-            SELECT status, bytes_allocated, element_count
+            SELECT status, bytes_allocated, element_count, last_exception
             FROM system.dictionaries
             WHERE database = {db:String} AND name = 'identity_dict'
             LIMIT 1
@@ -3685,6 +3849,24 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       const muts = mutRows[0] ?? {};
       const dict = dictRows[0];
 
+      const dictStatus = dict?.status ? String(dict.status) : undefined;
+      const dictLastException =
+        typeof dict?.last_exception === 'string' && dict.last_exception.trim() !== ''
+          ? dict.last_exception.trim()
+          : undefined;
+
+      // Auto-warm lazy-loaded identity_dict after a ClickHouse restart (rate-limited, fire-and-forget)
+      if (
+        dictStatus === 'NOT_LOADED' &&
+        !dictLastException &&
+        Date.now() - this.lastIdentityDictWarmupAt >= IDENTITY_DICT_WARMUP_INTERVAL_MS
+      ) {
+        this.lastIdentityDictWarmupAt = Date.now();
+        void this.queryJsonRows<Record<string, unknown>>('warmup_identity_dict', undefined, {
+          query: `SELECT dictHas('identity_dict', ('', '')) AS warmed`,
+        }).catch(() => {});
+      }
+
       const diag: EngineDiagnostics = {
         engine: 'clickhouse',
         top_projects_24h,
@@ -3693,7 +3875,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           total_active_parts: Number(parts.total_active_parts ?? 0),
           unfinished_mutations: Number(muts.unfinished_mutations ?? 0),
           failed_mutations: Number(muts.failed_mutations ?? 0),
-          identity_dict_status: dict?.status ? String(dict.status) : undefined,
+          identity_dict_status: dictStatus,
+          ...(dictLastException ? { identity_dict_last_exception: dictLastException } : {}),
           identity_dict_bytes:
             dict?.bytes_allocated !== undefined ? Number(dict.bytes_allocated) : undefined,
           identity_dict_elements:

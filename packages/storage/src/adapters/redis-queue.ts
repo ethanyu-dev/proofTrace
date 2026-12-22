@@ -533,6 +533,17 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
     return Number(res) === 1;
   }
 
+  /**
+   * Atomically claims a cluster-wide alert cooldown window across multi-replica services.
+   * Returns `true` if this replica acquired the lock (no other replica dispatched within `ttlMs`).
+   */
+  async claimAlertCooldown(key: string, ttlMs: number): Promise<boolean> {
+    const safeTtl = Math.max(1000, Math.floor(ttlMs));
+    const redisKey = `prooftrace:alert:cd:${key}`;
+    const res = await this.redis.set(redisKey, '1', 'PX', safeTtl, 'NX');
+    return res === 'OK';
+  }
+
   async close(): Promise<void> {
     await this.redis.quit();
   }

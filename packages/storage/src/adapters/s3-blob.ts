@@ -16,11 +16,17 @@ export interface S3BlobConfig {
   secretAccessKey: string;
   forcePathStyle?: boolean;
   timeoutMs?: number;
+  /** Number of retries on transient S3 408/429/5xx or network failures (default 2 -> 3 total attempts) */
+  maxRetries?: number;
+  /** Base delay in ms for exponential backoff between retries (default 150ms) */
+  retryBaseDelayMs?: number;
   deleteConcurrency?: number;
   fetcher?: typeof fetch;
   metrics?: MetricsRegistry;
   logger?: StructuredLogger;
 }
+
+const RETRYABLE_S3_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 /**
  * Pure Web Standard Fetch + AWS SigV4 S3-compatible blob store (Cloudflare R2, AWS S3, MinIO).
@@ -32,6 +38,8 @@ export class S3ReplayBlobStore implements ReplayBlobStore {
   private readonly bucket: string;
   private readonly forcePathStyle: boolean;
   private readonly timeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly retryBaseDelayMs: number;
   private readonly deleteConcurrency: number;
   private readonly fetcher: typeof fetch;
   private readonly metrics?: MetricsRegistry;
@@ -42,6 +50,8 @@ export class S3ReplayBlobStore implements ReplayBlobStore {
     this.bucket = config.bucket;
     this.forcePathStyle = config.forcePathStyle ?? true;
     this.timeoutMs = config.timeoutMs ?? 15_000;
+    this.maxRetries = Math.max(0, Math.min(5, config.maxRetries ?? 2));
+    this.retryBaseDelayMs = Math.max(0, Math.min(5_000, config.retryBaseDelayMs ?? 150));
     this.deleteConcurrency = Math.max(1, Math.min(32, config.deleteConcurrency ?? 8));
     this.fetcher = config.fetcher ?? fetch;
     this.metrics = config.metrics;
@@ -97,25 +107,65 @@ export class S3ReplayBlobStore implements ReplayBlobStore {
     return this.fetcher(req);
   }
 
+  private async sleepBackoff(attempt: number): Promise<void> {
+    if (this.retryBaseDelayMs <= 0) return;
+    const base = this.retryBaseDelayMs * Math.pow(2, attempt - 1);
+    const jitter = Math.floor(Math.random() * Math.max(10, Math.round(base * 0.25)));
+    await new Promise((r) => setTimeout(r, base + jitter));
+  }
+
   async putChunk(objectKey: string, gzipData: Uint8Array): Promise<void> {
     const start = performance.now();
     const targetUrl = this.buildObjectUrl(objectKey);
-    try {
-      const signed = await this.aws.sign(targetUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/gzip',
-          'Content-Length': String(gzipData.byteLength),
-        },
-        body: gzipData as unknown as BodyInit,
-      });
+    const totalAttempts = this.maxRetries + 1;
 
-      const res = await this.fetchWithTimeout(signed);
-      if (!res.ok) {
-        const body = await res.text().catch(() => '');
-        throw new Error(`S3 putChunk failed (${res.status}): ${body.slice(0, 200)}`);
+    try {
+      for (let attempt = 1; attempt <= totalAttempts; attempt++) {
+        try {
+          const signed = await this.aws.sign(targetUrl, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/gzip',
+              'Content-Length': String(gzipData.byteLength),
+            },
+            body: gzipData as unknown as BodyInit,
+          });
+
+          const res = await this.fetchWithTimeout(signed);
+          if (res.ok) {
+            this.observeOp('put_chunk', start, 'ok');
+            return;
+          }
+          const body = await res.text().catch(() => '');
+          const retryable = RETRYABLE_S3_STATUSES.has(res.status);
+          if (retryable && attempt < totalAttempts) {
+            this.logger?.warn('S3 putChunk transient error; retrying', {
+              object_key: objectKey,
+              status: res.status,
+              attempt,
+              max_attempts: totalAttempts,
+              bytes: gzipData.byteLength,
+            });
+            await this.sleepBackoff(attempt);
+            continue;
+          }
+          throw new Error(`S3 putChunk failed (${res.status}): ${body.slice(0, 200)}`);
+        } catch (err) {
+          const isHttpError = err instanceof Error && err.message.startsWith('S3 putChunk failed (');
+          if (!isHttpError && attempt < totalAttempts) {
+            this.logger?.warn('S3 putChunk network error; retrying', {
+              object_key: objectKey,
+              attempt,
+              max_attempts: totalAttempts,
+              bytes: gzipData.byteLength,
+              err,
+            });
+            await this.sleepBackoff(attempt);
+            continue;
+          }
+          throw err;
+        }
       }
-      this.observeOp('put_chunk', start, 'ok');
     } catch (err) {
       this.observeOp('put_chunk', start, 'error');
       this.logger?.error('S3 putChunk failed', { object_key: objectKey, bytes: gzipData.byteLength, err });
@@ -126,19 +176,50 @@ export class S3ReplayBlobStore implements ReplayBlobStore {
   async getChunk(objectKey: string): Promise<Uint8Array | null> {
     const start = performance.now();
     const targetUrl = this.buildObjectUrl(objectKey);
+    const totalAttempts = this.maxRetries + 1;
+
     try {
-      const signed = await this.aws.sign(targetUrl, { method: 'GET' });
-      const res = await this.fetchWithTimeout(signed);
-      if (res.status === 404) {
-        this.observeOp('get_chunk', start, 'ok');
-        return null;
+      for (let attempt = 1; attempt <= totalAttempts; attempt++) {
+        try {
+          const signed = await this.aws.sign(targetUrl, { method: 'GET' });
+          const res = await this.fetchWithTimeout(signed);
+          if (res.status === 404) {
+            this.observeOp('get_chunk', start, 'ok');
+            return null;
+          }
+          if (res.ok) {
+            const bytes = new Uint8Array(await res.arrayBuffer());
+            this.observeOp('get_chunk', start, 'ok');
+            return bytes;
+          }
+          const retryable = RETRYABLE_S3_STATUSES.has(res.status);
+          if (retryable && attempt < totalAttempts) {
+            this.logger?.warn('S3 getChunk transient error; retrying', {
+              object_key: objectKey,
+              status: res.status,
+              attempt,
+              max_attempts: totalAttempts,
+            });
+            await this.sleepBackoff(attempt);
+            continue;
+          }
+          throw new Error(`S3 getChunk failed (${res.status})`);
+        } catch (err) {
+          const isHttpError = err instanceof Error && err.message.startsWith('S3 getChunk failed (');
+          if (!isHttpError && attempt < totalAttempts) {
+            this.logger?.warn('S3 getChunk network error; retrying', {
+              object_key: objectKey,
+              attempt,
+              max_attempts: totalAttempts,
+              err,
+            });
+            await this.sleepBackoff(attempt);
+            continue;
+          }
+          throw err;
+        }
       }
-      if (!res.ok) {
-        throw new Error(`S3 getChunk failed (${res.status})`);
-      }
-      const bytes = new Uint8Array(await res.arrayBuffer());
-      this.observeOp('get_chunk', start, 'ok');
-      return bytes;
+      throw new Error('S3 getChunk exhausted retries');
     } catch (err) {
       this.observeOp('get_chunk', start, 'error');
       this.logger?.warn('S3 getChunk failed', { object_key: objectKey, err });
