@@ -181,6 +181,8 @@ installHostReplayBridge({
 
 ## Step 4：双套认证身份缝合与登出清理
 
+> **身份缝合（Identity Stitching）**：登录后调用 `identify(userId)` 将该浏览器此前以匿名 ID 产生的访问与异常记录动态归并到同一实名账号下；登出时调用 `reset()` 轮换匿名 ID 与会话 ID，防止共用浏览器跨账号数据混淆。
+
 ### 4.1 独立模式（`src/views/Layout.tsx`）
 
 - 登录成功拉取 `userInfo` 后（注意 `userInfo.id || userInfo.username || userInfo.email` 才是稳定主键，不要用 `state.user.email` 中的 `displayName`）：
@@ -353,6 +355,6 @@ export async function syncCatalog(
 - `get_semantic_catalog`：获取指标口径、模块树、Route Spec 摘要、事件 Schema 与表结构
 - `get_user_activity_summary`：查目标用户平台去重活跃时长、会话跨度、按天趋势与 Top 模块
 - `get_module_usage_breakdown`：按一级模块 / 页面 / 子 Tab / 人×模块 统计耗时、P50/P90、写操作与首写耗时
-- `compare_cohorts`：对比不同品牌（novita vs ppio vs jiekou）、standalone vs wujie、不同人员或发布前后效率差异
+- `compare_cohorts`：群组对比（Cohort，按特征划分的用户群组），横向对比不同品牌（novita vs ppio vs jiekou）、standalone vs wujie、不同人员或发布前后的效率差异
 - `get_behavior_narrative`：获取已折叠心跳的紧凑用户/会话叙事与 Replay 跳转定位
 - `run_readonly_sql`：受控只读 SQL（强制 `project_id` 租户隔离、表白名单、拦截写语句与敏感表），支持任意开放性追问
