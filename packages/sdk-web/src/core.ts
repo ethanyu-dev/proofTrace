@@ -287,6 +287,21 @@ export class BehaviorTracker implements TrackerKernel {
     return this.ids.getSessionId();
   }
 
+  ensureFreshSession(now = Date.now()): boolean {
+    if (this.destroyed) return false;
+    const rotated = this.ids.checkAndRotateIfExpired(now);
+    if (rotated) {
+      for (const p of this.plugins) {
+        try {
+          p.onSessionRotated?.();
+        } catch {
+          // Isolate plugin errors during session rotation
+        }
+      }
+    }
+    return rotated;
+  }
+
   getTabId(): string {
     return this.ids.getTabId();
   }

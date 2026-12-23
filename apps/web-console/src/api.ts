@@ -328,6 +328,7 @@ export const consoleApi = {
     sortBy?: SessionSortBy;
     hasErrors?: boolean;
     hasReplay?: boolean;
+    meaningfulReplay?: boolean;
     q?: string;
   }) => {
     const sp = new URLSearchParams({ projectId: params.projectId });
@@ -341,6 +342,7 @@ export const consoleApi = {
     if (params.sortBy && params.sortBy !== 'recent') sp.set('sortBy', params.sortBy);
     if (params.hasErrors) sp.set('hasErrors', '1');
     if (params.hasReplay) sp.set('hasReplay', '1');
+    if (params.meaningfulReplay) sp.set('meaningfulReplay', '1');
     if (params.q) sp.set('q', params.q);
     return requestJson<{
       sessions: SessionSummary[];

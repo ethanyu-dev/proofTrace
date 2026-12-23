@@ -273,6 +273,10 @@ export interface SessionSummary {
   triggered_events: string[];
   has_replay: boolean;
   replay_chunk_count: number;
+  replay_playable?: boolean;
+  replay_events_count?: number;
+  replay_byte_size?: number;
+  replay_duration_ms?: number;
 }
 
 export interface TimelineEvent extends NormalizedEvent {

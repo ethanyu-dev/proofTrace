@@ -64,6 +64,7 @@ export class IngestMetrics {
   private readonly cEventsAccepted: CounterMetric;
   private readonly cEventsDropped: CounterMetric;
   private readonly cReplayChunksAccepted: CounterMetric;
+  private readonly cReplayChunksIgnored: CounterMetric;
   private readonly cReplayBytesTotal: CounterMetric;
   private readonly cRateLimitedRequests: CounterMetric;
   private readonly cAuthRejectedRequests: CounterMetric;
@@ -106,6 +107,10 @@ export class IngestMetrics {
       'prooftrace_ingest_replay_chunks_total',
       'Total rrweb replay chunks stored'
     );
+    this.cReplayChunksIgnored = this.registry.counter(
+      'prooftrace_ingest_replay_ignored_total',
+      'Total low-value or bot rrweb replay chunks ignored by quality guardrails'
+    );
     this.cReplayBytesTotal = this.registry.counter(
       'prooftrace_ingest_replay_bytes_total',
       'Total compressed replay bytes ingested'
@@ -136,6 +141,7 @@ export class IngestMetrics {
     this.cEventsAccepted.inc(undefined, 0);
     this.cEventsDropped.inc(undefined, 0);
     this.cReplayChunksAccepted.inc(undefined, 0);
+    this.cReplayChunksIgnored.inc(undefined, 0);
     this.cReplayBytesTotal.inc(undefined, 0);
     this.cRateLimitedRequests.inc(undefined, 0);
     this.cAuthRejectedRequests.inc(undefined, 0);
@@ -199,6 +205,9 @@ export class IngestMetrics {
   }
   get replayChunksAccepted(): number {
     return this.cReplayChunksAccepted.get();
+  }
+  get replayChunksIgnored(): number {
+    return this.cReplayChunksIgnored.get();
   }
   get replayBytesTotal(): number {
     return this.cReplayBytesTotal.get();
@@ -301,6 +310,11 @@ export class IngestMetrics {
 
   recordReplayRejected(projectId: string, reason: string): void {
     this.projectReplayChunks.inc({ project_id: projectId, outcome: `rejected_${reason}` });
+  }
+
+  recordReplayIgnored(projectId: string, reason: string): void {
+    this.cReplayChunksIgnored.inc();
+    this.projectReplayChunks.inc({ project_id: projectId, outcome: `ignored_${reason}` });
   }
 
   recordAsyncError(route: string): void {

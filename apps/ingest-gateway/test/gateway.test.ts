@@ -502,4 +502,99 @@ describe('@prooftrace/ingest-gateway', () => {
 
     await fs.rm(tmpSdkDir, { recursive: true, force: true });
   });
+
+  it('ignores bot replay uploads, consecutive idle FullSnapshot spam, and over-cap sessions on /v1/r', async () => {
+    const gw = createIngestGatewayApp({
+      storage,
+      disableRateLimit: true,
+      maxConsecutiveIdleSnapshots: 2,
+      maxReplayChunksPerSession: 4,
+    });
+    const now = Date.now();
+    const validGz = gzipSync(
+      strToU8(JSON.stringify([{ type: 4, timestamp: now }, { type: 2, timestamp: now + 10 }]))
+    );
+
+    const postChunk = (opts: {
+      sessionId: string;
+      chunkIndex: number;
+      hasSnap: boolean;
+      eventsCount: number;
+      ua?: string;
+    }) =>
+      gw.app.request('/v1/r', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/gzip',
+          'User-Agent':
+            opts.ua ??
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+          'X-Api-Key': DEFAULT_DEMO_API_KEY,
+          'X-Session-Id': opts.sessionId,
+          'X-Tab-Id': 't1',
+          'X-Chunk-Index': String(opts.chunkIndex),
+          'X-Start-Client-Ts': String(now + opts.chunkIndex * 60_000),
+          'X-End-Client-Ts': String(now + opts.chunkIndex * 60_000 + 50),
+          'X-Has-Full-Snapshot': opts.hasSnap ? '1' : '0',
+          'X-Events-Count': String(opts.eventsCount),
+        },
+        body: validGz,
+      });
+
+    // 1. Bot User-Agent is gracefully ignored with 202 and never stored
+    const botRes = await postChunk({
+      sessionId: 'sess_bot_guard',
+      chunkIndex: 0,
+      hasSnap: true,
+      eventsCount: 2,
+      ua: 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+    });
+    expect(botRes.status).toBe(202);
+    expect(await botRes.json()).toMatchObject({ accepted: false, ignored: 'bot_user_agent' });
+    expect(await storage.analytics.listReplayChunks('proj_demo', 'sess_bot_guard')).toHaveLength(0);
+
+    // 2. Repeated idle FullSnapshot spam (has_full_snapshot=1, events_count=2):
+    //    chunk 0 (initial) + chunks 1 & 2 (2 consecutive idle snapshots) accepted; chunk 3 ignored!
+    const sidIdle = 'sess_idle_spam_guard';
+    for (let i = 0; i < 3; i++) {
+      const r = await postChunk({ sessionId: sidIdle, chunkIndex: i, hasSnap: true, eventsCount: 2 });
+      expect(r.status).toBe(202);
+      expect((await r.json() as { accepted: boolean }).accepted).toBe(true);
+    }
+    const spamRes = await postChunk({
+      sessionId: sidIdle,
+      chunkIndex: 3,
+      hasSnap: true,
+      eventsCount: 2,
+    });
+    expect(spamRes.status).toBe(202);
+    expect(await spamRes.json()).toMatchObject({
+      accepted: false,
+      ignored: 'redundant_idle_snapshot',
+    });
+
+    // 3. Active chunk (events_count >= 5) accepted as 4th chunk -> hits maxReplayChunksPerSession (4)
+    const activeRes = await postChunk({
+      sessionId: sidIdle,
+      chunkIndex: 4,
+      hasSnap: false,
+      eventsCount: 25,
+    });
+    expect(activeRes.status).toBe(202);
+    expect((await activeRes.json() as { accepted: boolean }).accepted).toBe(true);
+
+    // 4. 5th chunk exceeds session cap -> ignored cleanly
+    const capRes = await postChunk({
+      sessionId: sidIdle,
+      chunkIndex: 5,
+      hasSnap: false,
+      eventsCount: 25,
+    });
+    expect(capRes.status).toBe(202);
+    expect(await capRes.json()).toMatchObject({ accepted: false, ignored: 'session_replay_cap' });
+
+    expect(gw.metrics.replayChunksIgnored).toBe(3);
+    const prom = gw.metrics.renderPrometheus();
+    expect(prom).toContain('prooftrace_ingest_replay_ignored_total 3');
+  });
 });

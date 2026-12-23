@@ -12,6 +12,7 @@ function openNodeSqlite(dbPath: string): NodeDatabaseSync {
 import {
   computePercentile,
   computeReplaySeekOffsetMs,
+  isMeaningfulReplaySession,
   normalizeApiRoute,
   type ApiHealthDetailResult,
   type ApiHealthEndpointRow,
@@ -1378,7 +1379,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       .prepare(
         `SELECT COUNT(DISTINCT session_id) AS cnt
          FROM replay_chunks_meta
-         WHERE project_id = ?`
+         WHERE project_id = ? AND has_full_snapshot = 1`
       )
       .get(projectId) as { cnt?: number } | undefined;
 
@@ -1432,15 +1433,39 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       )
       .all(filter.projectId, fromMs, toMs) as Array<Record<string, unknown>>;
 
-    const replayCountsRaw = this.db
+    const replayStatsRaw = this.db
       .prepare(
-        `SELECT session_id, COUNT(*) AS cnt
+        `SELECT
+           session_id,
+           COUNT(*) AS cnt,
+           MAX(has_full_snapshot) AS has_full_snapshot,
+           SUM(events_count) AS replay_events_count,
+           SUM(byte_size) AS replay_byte_size,
+           MAX(0, MAX(end_client_ts) - MIN(start_client_ts)) AS replay_duration_ms
          FROM replay_chunks_meta
          WHERE project_id = ?
          GROUP BY session_id`
       )
-      .all(filter.projectId) as Array<{ session_id: string; cnt: number }>;
-    const replayCountMap = new Map(replayCountsRaw.map((r) => [r.session_id, Number(r.cnt)]));
+      .all(filter.projectId) as Array<{
+      session_id: string;
+      cnt: number;
+      has_full_snapshot: number;
+      replay_events_count: number;
+      replay_byte_size: number;
+      replay_duration_ms: number;
+    }>;
+    const replayStatsMap = new Map(
+      replayStatsRaw.map((r) => [
+        r.session_id,
+        {
+          cnt: Number(r.cnt ?? 0),
+          playable: Number(r.cnt ?? 0) > 0 && Number(r.has_full_snapshot ?? 0) > 0,
+          eventsCount: Number(r.replay_events_count ?? 0),
+          byteSize: Number(r.replay_byte_size ?? 0),
+          durationMs: Number(r.replay_duration_ms ?? 0),
+        },
+      ])
+    );
 
     const bySession = new Map<
       string,
@@ -1487,7 +1512,9 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         const runtimeModes = new Set<string>();
         if (rowBrand) brands.add(rowBrand);
         if (rowRuntime) runtimeModes.add(rowRuntime);
-        const chunkCount = replayCountMap.get(sid) ?? 0;
+        const replayStat = replayStatsMap.get(sid);
+        const chunkCount = replayStat?.cnt ?? 0;
+        const playable = replayStat?.playable ?? false;
         bySession.set(sid, {
           project_id: filter.projectId,
           session_id: sid,
@@ -1507,8 +1534,12 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
           api_error_count: isApiErr ? 1 : 0,
           total_active_ms: Number(r.active_duration_ms ?? 0),
           triggered_events: [],
-          has_replay: chunkCount > 0,
+          has_replay: playable,
           replay_chunk_count: chunkCount,
+          replay_playable: playable,
+          replay_events_count: replayStat?.eventsCount ?? 0,
+          replay_byte_size: replayStat?.byteSize ?? 0,
+          replay_duration_ms: replayStat?.durationMs ?? 0,
           _eventSet: eventSet,
           _paths: paths,
           _brands: brands,
@@ -1548,6 +1579,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       if (filter.eventName && !s._eventSet.has(filter.eventName)) continue;
       if (filter.hasErrors && s.js_error_count === 0 && s.api_error_count === 0) continue;
       if (filter.hasReplay && !s.has_replay) continue;
+      if (filter.meaningfulReplay && !isMeaningfulReplaySession(s)) continue;
       if (urlPathNeedle) {
         let matchedPath = false;
         for (const p of s._paths) {
@@ -1841,15 +1873,39 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       };
     }
 
-    const replayCountsRaw = this.db
+    const replayStatsRaw = this.db
       .prepare(
-        `SELECT session_id, COUNT(*) AS cnt
+        `SELECT
+           session_id,
+           COUNT(*) AS cnt,
+           MAX(has_full_snapshot) AS has_full_snapshot,
+           SUM(events_count) AS replay_events_count,
+           SUM(byte_size) AS replay_byte_size,
+           MAX(0, MAX(end_client_ts) - MIN(start_client_ts)) AS replay_duration_ms
          FROM replay_chunks_meta
          WHERE project_id = ?
          GROUP BY session_id`
       )
-      .all(req.project_id) as Array<{ session_id: string; cnt: number }>;
-    const replayCountMap = new Map(replayCountsRaw.map((r) => [r.session_id, Number(r.cnt)]));
+      .all(req.project_id) as Array<{
+      session_id: string;
+      cnt: number;
+      has_full_snapshot: number;
+      replay_events_count: number;
+      replay_byte_size: number;
+      replay_duration_ms: number;
+    }>;
+    const replayStatsMap = new Map(
+      replayStatsRaw.map((r) => [
+        r.session_id,
+        {
+          cnt: Number(r.cnt ?? 0),
+          playable: Number(r.cnt ?? 0) > 0 && Number(r.has_full_snapshot ?? 0) > 0,
+          eventsCount: Number(r.replay_events_count ?? 0),
+          byteSize: Number(r.replay_byte_size ?? 0),
+          durationMs: Number(r.replay_duration_ms ?? 0),
+        },
+      ])
+    );
 
     const bySession = new Map<
       string,
@@ -1869,7 +1925,9 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       const existing = bySession.get(sid);
 
       if (!existing) {
-        const chunkCount = replayCountMap.get(sid) ?? 0;
+        const replayStat = replayStatsMap.get(sid);
+        const chunkCount = replayStat?.cnt ?? 0;
+        const playable = replayStat?.playable ?? false;
         bySession.set(sid, {
           project_id: req.project_id,
           session_id: sid,
@@ -1889,8 +1947,12 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
           api_error_count: isApiErr ? 1 : 0,
           total_active_ms: Number(r.active_duration_ms ?? 0),
           triggered_events: [],
-          has_replay: chunkCount > 0,
+          has_replay: playable,
           replay_chunk_count: chunkCount,
+          replay_playable: playable,
+          replay_events_count: replayStat?.eventsCount ?? 0,
+          replay_byte_size: replayStat?.byteSize ?? 0,
+          replay_duration_ms: replayStat?.durationMs ?? 0,
           _eventSet: new Set<string>([String(r.event_name)]),
           _endMs: tMs,
         });

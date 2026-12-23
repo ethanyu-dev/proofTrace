@@ -8,7 +8,11 @@ export function parseUserAgent(ua: string): ParsedUserAgent {
   const s = ua || '';
 
   let device_type: ParsedUserAgent['device_type'] = 'desktop';
-  if (/bot|crawl|spider|headless/i.test(s)) {
+  if (
+    /bot|crawl|spider|slurp|headless|phantomjs|puppeteer|playwright|selenium|webdriver|lighthouse|pagespeed|gtmetrix|pingdom|uptimerobot|bingpreview|facebookexternalhit|whatsapp|slackbot|discordbot/i.test(
+      s
+    )
+  ) {
     device_type = 'bot';
   } else if (/ipad|tablet|playbook|silk/i.test(s)) {
     device_type = 'tablet';

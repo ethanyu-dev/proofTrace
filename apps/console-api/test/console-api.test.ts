@@ -108,12 +108,24 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
       }),
     });
 
-    // 4. Filter sessions by custom event + errors + replay
-    const sessRes = await app.request('/api/sessions?projectId=proj_demo&eventName=select_plan&hasErrors=1&hasReplay=1');
-    const sessJson = (await sessRes.json()) as { sessions: Array<{ session_id: string; resolved_actor_id: string; replay_chunk_count: number }> };
+    // 4. Filter sessions by custom event + errors + replay (and meaningfulReplay=1)
+    const sessRes = await app.request(
+      '/api/sessions?projectId=proj_demo&eventName=select_plan&hasErrors=1&hasReplay=1&meaningfulReplay=1'
+    );
+    const sessJson = (await sessRes.json()) as {
+      sessions: Array<{
+        session_id: string;
+        resolved_actor_id: string;
+        replay_chunk_count: number;
+        replay_playable?: boolean;
+        replay_events_count?: number;
+      }>;
+    };
     expect(sessJson.sessions.length).toBe(1);
     expect(sessJson.sessions[0].resolved_actor_id).toBe('user_bob_42');
     expect(sessJson.sessions[0].replay_chunk_count).toBe(3);
+    expect(sessJson.sessions[0].replay_playable).toBe(true);
+    expect(sessJson.sessions[0].replay_events_count).toBe(6);
 
     // 5. HLS-like keyframe seek stream from t0+14_000 -> starts cleanly at keyframe chunk #2 (skipping chunks 0 & 1!)
     const streamRes = await app.request(`/api/replays/sess_e2e_1/stream?projectId=proj_demo&fromTs=${t0 + 14_000}`);

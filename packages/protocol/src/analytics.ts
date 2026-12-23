@@ -2,6 +2,7 @@ import type {
   MetricGlossaryItem,
   ModuleResolution,
   SemanticEventDoc,
+  SessionSummary,
   TimeInterval,
   WebVitalMetricName,
   WebVitalRating,
@@ -32,6 +33,69 @@ export function rateWebVital(metric: WebVitalMetricName, value: number): WebVita
  * Essential for accurately measuring platform dwell time when users keep multiple tabs or split-screen
  * windows open simultaneously.
  */
+export type ReplayQualityTag =
+  | 'meaningful'
+  | 'idle_heavy'
+  | 'low_activity'
+  | 'bot'
+  | 'unplayable'
+  | 'none';
+
+/**
+ * Classifies a session's replay capture quality using telemetry & replay chunk metadata.
+ * Matches server-side `meaningfulReplay` filtering in ClickHouse and SQLite stores.
+ */
+export function classifyReplayQuality(
+  session: Pick<
+    SessionSummary,
+    | 'has_replay'
+    | 'replay_chunk_count'
+    | 'replay_playable'
+    | 'replay_events_count'
+    | 'replay_duration_ms'
+    | 'device_type'
+    | 'pv_count'
+    | 'custom_event_count'
+    | 'js_error_count'
+    | 'api_error_count'
+    | 'total_active_ms'
+  >
+): ReplayQualityTag {
+  const chunks = Number(session.replay_chunk_count ?? 0);
+  if (chunks <= 0) return 'none';
+  const playable =
+    session.replay_playable !== undefined ? Boolean(session.replay_playable) : Boolean(session.has_replay);
+  if (!playable) return 'unplayable';
+  if (session.device_type === 'bot') return 'bot';
+
+  const hasErrors = session.js_error_count > 0 || session.api_error_count > 0;
+  const hasCustom = session.custom_event_count > 0;
+  const replayDurMs = Number(session.replay_duration_ms ?? 0);
+  const replayEvents = Number(session.replay_events_count ?? 0);
+  const activeMs = Number(session.total_active_ms ?? 0);
+
+  if (!hasErrors && !hasCustom && replayDurMs >= 300_000 && activeMs < 10_000) {
+    return 'idle_heavy';
+  }
+
+  if (
+    hasErrors ||
+    hasCustom ||
+    session.pv_count >= 2 ||
+    (activeMs >= 5_000 && replayEvents >= 10 && replayDurMs >= 3_000)
+  ) {
+    return 'meaningful';
+  }
+
+  return 'low_activity';
+}
+
+export function isMeaningfulReplaySession(
+  session: Parameters<typeof classifyReplayQuality>[0]
+): boolean {
+  return classifyReplayQuality(session) === 'meaningful';
+}
+
 export function mergeActiveIntervals(intervals: TimeInterval[], maxSingleSpanMs = 86_400_000): number {
   const valid: TimeInterval[] = [];
   for (const iv of intervals) {

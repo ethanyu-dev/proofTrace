@@ -855,6 +855,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             SELECT uniqExact(session_id) AS sessions_with_replay
             FROM replay_chunks_meta
             WHERE project_id = {projectId:String}
+              AND has_full_snapshot = 1
               AND created_at >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
               AND created_at <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
           `,
@@ -927,7 +928,28 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       havingClauses.push(`(js_error_count > 0 OR api_error_count > 0)`);
     }
     if (filter.hasReplay) {
-      havingClauses.push(`replay_chunk_count > 0`);
+      havingClauses.push(`(replay_chunk_count > 0 AND replay_has_full_snapshot > 0)`);
+    }
+    if (filter.meaningfulReplay) {
+      havingClauses.push(`(
+        replay_chunk_count > 0
+        AND replay_has_full_snapshot > 0
+        AND device_type != 'bot'
+        AND (
+          js_error_count > 0
+          OR api_error_count > 0
+          OR custom_event_count > 0
+          OR pv_count >= 2
+          OR (total_active_ms >= 5000 AND replay_events_count >= 10 AND replay_duration_ms >= 3000)
+        )
+        AND NOT (
+          js_error_count = 0
+          AND api_error_count = 0
+          AND custom_event_count = 0
+          AND replay_duration_ms >= 300000
+          AND total_active_ms < 10000
+        )
+      )`);
     }
     if (filter.actorQuery) {
       havingClauses.push(
@@ -996,10 +1018,20 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             sum(s.api_error_count) AS api_error_count,
             sum(s.total_active_ms) AS total_active_ms,
             groupUniqArrayMerge(100)(s.triggered_events) AS triggered_events,
-            ifNull(any(r.chunk_count), 0) AS replay_chunk_count
+            ifNull(any(r.chunk_count), 0) AS replay_chunk_count,
+            ifNull(any(r.has_full_snapshot), 0) AS replay_has_full_snapshot,
+            ifNull(any(r.replay_events_count), 0) AS replay_events_count,
+            ifNull(any(r.replay_byte_size), 0) AS replay_byte_size,
+            ifNull(any(r.replay_duration_ms), 0) AS replay_duration_ms
           FROM sessions_agg AS s
           LEFT JOIN (
-            SELECT session_id, uniqExact(tuple(tab_id, chunk_index)) AS chunk_count
+            SELECT
+              session_id,
+              uniqExact(tuple(tab_id, chunk_index)) AS chunk_count,
+              max(has_full_snapshot) AS has_full_snapshot,
+              sum(events_count) AS replay_events_count,
+              sum(byte_size) AS replay_byte_size,
+              greatest(0, max(end_client_ts) - min(start_client_ts)) AS replay_duration_ms
             FROM replay_chunks_meta
             WHERE project_id = {projectId:String}
               AND created_at >= toDateTime({fromDate:String}) - INTERVAL 1 DAY
@@ -1023,6 +1055,10 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
   }
 
   private mapSessionRow(r: Record<string, unknown>): SessionSummary {
+    const replayChunkCount = Number(r.replay_chunk_count ?? 0);
+    const replayPlayable =
+      replayChunkCount > 0 &&
+      (r.replay_has_full_snapshot === undefined ? true : Number(r.replay_has_full_snapshot) > 0);
     return {
       project_id: String(r.project_id),
       session_id: String(r.session_id),
@@ -1042,8 +1078,12 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       api_error_count: Number(r.api_error_count ?? 0),
       total_active_ms: Number(r.total_active_ms ?? 0),
       triggered_events: Array.isArray(r.triggered_events) ? r.triggered_events.map(String) : [],
-      has_replay: Number(r.replay_chunk_count ?? 0) > 0,
-      replay_chunk_count: Number(r.replay_chunk_count ?? 0),
+      has_replay: replayPlayable,
+      replay_chunk_count: replayChunkCount,
+      replay_playable: replayPlayable,
+      replay_events_count: Number(r.replay_events_count ?? 0),
+      replay_byte_size: Number(r.replay_byte_size ?? 0),
+      replay_duration_ms: Number(r.replay_duration_ms ?? 0),
     };
   }
 
@@ -1437,10 +1477,20 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             sum(s.api_error_count) AS api_error_count,
             sum(s.total_active_ms) AS total_active_ms,
             groupUniqArrayMerge(100)(s.triggered_events) AS triggered_events,
-            ifNull(any(r.chunk_count), 0) AS replay_chunk_count
+            ifNull(any(r.chunk_count), 0) AS replay_chunk_count,
+            ifNull(any(r.has_full_snapshot), 0) AS replay_has_full_snapshot,
+            ifNull(any(r.replay_events_count), 0) AS replay_events_count,
+            ifNull(any(r.replay_byte_size), 0) AS replay_byte_size,
+            ifNull(any(r.replay_duration_ms), 0) AS replay_duration_ms
           FROM sessions_agg AS s
           LEFT JOIN (
-            SELECT session_id, uniqExact(tuple(tab_id, chunk_index)) AS chunk_count
+            SELECT
+              session_id,
+              uniqExact(tuple(tab_id, chunk_index)) AS chunk_count,
+              max(has_full_snapshot) AS has_full_snapshot,
+              sum(events_count) AS replay_events_count,
+              sum(byte_size) AS replay_byte_size,
+              greatest(0, max(end_client_ts) - min(start_client_ts)) AS replay_duration_ms
             FROM replay_chunks_meta
             WHERE project_id = {projectId:String}
               AND has({sessionIds:Array(String)}, session_id)

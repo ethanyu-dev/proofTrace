@@ -59,6 +59,16 @@ export interface IngestGatewayOptions {
   maxAsyncReplayInFlight?: number;
   /** Optional directory containing self-hosted browser SDK CDN assets (`v<ver>/prooftrace-sdk.mjs`, `latest/prooftrace-sdk.mjs`, `manifest.json`) */
   sdkCdnDir?: string;
+  /** Ignore /v1/r replay uploads from bot/crawler/headless User-Agents (default true) */
+  ignoreBotReplay?: boolean;
+  /** Max consecutive idle snapshot-only chunks (has_full_snapshot=1, events_count<=3) accepted per session+tab after initial snapshot (default 2; 0 disables) */
+  maxConsecutiveIdleSnapshots?: number;
+  /** Max replay chunks accepted per session+tab on this gateway instance (default 400; 0 disables) */
+  maxReplayChunksPerSession?: number;
+  /** Max compressed replay bytes accepted per session+tab (default 50MB; 0 disables) */
+  maxReplayBytesPerSession?: number;
+  /** Max wall-clock span in ms for replay uploads per session+tab (default 4h; 0 disables) */
+  maxReplaySessionSpanMs?: number;
 }
 
 const DEFAULT_PROJECT_CACHE_TTL_MS = 300_000;
@@ -66,6 +76,18 @@ const NEGATIVE_KEY_CACHE_TTL_MS = 10_000;
 const MAX_NEGATIVE_CACHE_ENTRIES = 5_000;
 const MAX_SCHEMA_DEDUPE_ENTRIES = 50_000;
 const MAX_IDENTITY_DEDUPE_ENTRIES = 50_000;
+const MAX_REPLAY_GUARD_ENTRIES = 50_000;
+const REPLAY_GUARD_TTL_MS = 4 * 3_600_000;
+
+interface ReplaySessionGuardState {
+  firstSeenMs: number;
+  lastSeenMs: number;
+  firstClientTs: number;
+  acceptedChunks: number;
+  acceptedBytes: number;
+  hasSeenFullSnapshot: boolean;
+  consecutiveIdleSnapshots: number;
+}
 
 function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
   if (raw === undefined || raw.trim() === '') return fallback;
@@ -180,6 +202,28 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
   const sdkCdnDir = options.sdkCdnDir ?? process.env.SDK_CDN_DIR?.trim() ?? '';
   const pendingAsyncPersists = new Set<Promise<void>>();
   const slowIngestMs = Number.isFinite(rawSlowIngestMs) ? rawSlowIngestMs : 300;
+  const ignoreBotReplay =
+    options.ignoreBotReplay ?? process.env.REPLAY_IGNORE_BOTS !== '0';
+  const maxConsecutiveIdleSnapshots = Math.max(
+    0,
+    options.maxConsecutiveIdleSnapshots ??
+      parsePositiveIntEnv(process.env.REPLAY_MAX_CONSECUTIVE_IDLE_SNAPSHOTS, 2)
+  );
+  const maxReplayChunksPerSession = Math.max(
+    0,
+    options.maxReplayChunksPerSession ??
+      parsePositiveIntEnv(process.env.REPLAY_MAX_CHUNKS_PER_SESSION, 400)
+  );
+  const maxReplayBytesPerSession = Math.max(
+    0,
+    options.maxReplayBytesPerSession ??
+      parsePositiveIntEnv(process.env.REPLAY_MAX_BYTES_PER_SESSION, 50 * 1024 * 1024)
+  );
+  const maxReplaySessionSpanMs = Math.max(
+    0,
+    options.maxReplaySessionSpanMs ??
+      parsePositiveIntEnv(process.env.REPLAY_MAX_SESSION_SPAN_MS, 4 * 3_600_000)
+  );
 
   const metrics = new IngestMetrics(storage.metrics);
   const logger = storage.logger.child('ingest-gateway');
@@ -199,6 +243,38 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
   const seenSchemaAt = new Map<string, number>();
   // Deduplicates repetitive unchanged (project_id, anonymous_id -> canonical_user_id) upserts against ClickHouse
   const seenIdentityByAnon = new Map<string, { canonicalUserId: string; ts: number }>();
+  // Bounded per-(project, session, tab) state guarding against runaway idle snapshot spam & multi-day tabs
+  const replaySessionGuard = new Map<string, ReplaySessionGuardState>();
+
+  function getOrCreateReplayGuard(key: string, now: number, startClientTs: number): ReplaySessionGuardState {
+    let existing = replaySessionGuard.get(key);
+    if (existing && now - existing.lastSeenMs <= REPLAY_GUARD_TTL_MS) {
+      existing.lastSeenMs = now;
+      return existing;
+    }
+    if (replaySessionGuard.size >= MAX_REPLAY_GUARD_ENTRIES) {
+      for (const [k, entry] of replaySessionGuard.entries()) {
+        if (
+          now - entry.lastSeenMs > REPLAY_GUARD_TTL_MS ||
+          replaySessionGuard.size > MAX_REPLAY_GUARD_ENTRIES * 0.8
+        ) {
+          replaySessionGuard.delete(k);
+        }
+        if (replaySessionGuard.size < MAX_REPLAY_GUARD_ENTRIES * 0.7) break;
+      }
+    }
+    existing = {
+      firstSeenMs: now,
+      lastSeenMs: now,
+      firstClientTs: startClientTs,
+      acceptedChunks: 0,
+      acceptedBytes: 0,
+      hasSeenFullSnapshot: false,
+      consecutiveIdleSnapshots: 0,
+    };
+    replaySessionGuard.set(key, existing);
+    return existing;
+  }
 
   function isIdentityFresh(anonKey: string, canonicalUserId: string, now: number): boolean {
     if (identityDedupeTtlMs <= 0) return false;
@@ -952,6 +1028,67 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         return c.json({ error: 'Session replay is disabled for this project' }, 403);
       }
 
+      // Server-side guardrail 1: Drop replay uploads from crawlers/bots/headless browsers (return 202 so clients don't retry)
+      if (ignoreBotReplay) {
+        const uaInfo = parseUserAgent(c.req.header('user-agent') || '');
+        if (uaInfo.device_type === 'bot') {
+          statusCode = 202;
+          metrics.recordReplayIgnored(project.id, 'bot');
+          return c.json(
+            {
+              accepted: false,
+              ignored: 'bot_user_agent',
+              config: buildRemoteSdkConfig(project),
+            },
+            202
+          );
+        }
+      }
+
+      // Server-side guardrail 2: Guard against runaway idle checkout snapshot spam & multi-day open tabs (also protects legacy SDKs)
+      const guardNow = Date.now();
+      const guardKey = `${project.id}:${meta.session_id}:${meta.tab_id}`;
+      const guard = getOrCreateReplayGuard(guardKey, guardNow, Math.floor(meta.start_client_ts));
+      const clientSpanMs = Math.max(0, Math.floor(meta.end_client_ts) - guard.firstClientTs);
+      const wallSpanMs = Math.max(0, guardNow - guard.firstSeenMs);
+
+      if (
+        (maxReplayChunksPerSession > 0 && guard.acceptedChunks >= maxReplayChunksPerSession) ||
+        (maxReplayBytesPerSession > 0 && guard.acceptedBytes >= maxReplayBytesPerSession) ||
+        (maxReplaySessionSpanMs > 0 &&
+          (wallSpanMs > maxReplaySessionSpanMs || clientSpanMs > maxReplaySessionSpanMs))
+      ) {
+        statusCode = 202;
+        metrics.recordReplayIgnored(project.id, 'session_cap');
+        return c.json(
+          {
+            accepted: false,
+            ignored: 'session_replay_cap',
+            config: buildRemoteSdkConfig(project),
+          },
+          202
+        );
+      }
+
+      const isIdleSnapshotOnly = meta.has_full_snapshot && meta.events_count <= 3;
+      if (
+        maxConsecutiveIdleSnapshots > 0 &&
+        isIdleSnapshotOnly &&
+        guard.hasSeenFullSnapshot &&
+        guard.consecutiveIdleSnapshots >= maxConsecutiveIdleSnapshots
+      ) {
+        statusCode = 202;
+        metrics.recordReplayIgnored(project.id, 'redundant_idle_snapshot');
+        return c.json(
+          {
+            accepted: false,
+            ignored: 'redundant_idle_snapshot',
+            config: buildRemoteSdkConfig(project),
+          },
+          202
+        );
+      }
+
       if (!options.disableRateLimit) {
         const rawIp =
           c.req.header('cf-connecting-ip') ||
@@ -994,6 +1131,18 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
           { error: err instanceof Error ? err.message : 'Invalid gzip replay payload' },
           400
         );
+      }
+
+      // Update per-session guardrail counters before async persistence so concurrent bursts cannot bypass caps
+      guard.acceptedChunks += 1;
+      guard.acceptedBytes += gzipBytes.byteLength;
+      if (isIdleSnapshotOnly && guard.hasSeenFullSnapshot) {
+        guard.consecutiveIdleSnapshots += 1;
+      } else if (meta.events_count >= 5) {
+        guard.consecutiveIdleSnapshots = 0;
+      }
+      if (meta.has_full_snapshot) {
+        guard.hasSeenFullSnapshot = true;
       }
 
       const nowIso = new Date().toISOString();

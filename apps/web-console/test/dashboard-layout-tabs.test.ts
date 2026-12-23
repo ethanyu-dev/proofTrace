@@ -350,15 +350,20 @@ describe('dashboard layout & tabs optimizations', () => {
     });
     await flushLazy();
 
-    // Defaults to hasReplay: true
+    // Defaults to hasReplay: true & meaningfulReplay: true
     expect(listSpy).toHaveBeenLastCalledWith(
-      expect.objectContaining({ projectId: 'proj_a', hasReplay: true })
+      expect.objectContaining({ projectId: 'proj_a', hasReplay: true, meaningfulReplay: true })
     );
     const replayToggle = host.querySelector<HTMLButtonElement>(
       '[data-testid="filter-has-replay-btn"]'
     )!;
+    const meaningfulToggle = host.querySelector<HTMLButtonElement>(
+      '[data-testid="filter-meaningful-replay-btn"]'
+    )!;
     expect(replayToggle.className).toContain('active');
     expect(replayToggle.getAttribute('aria-pressed')).toBe('true');
+    expect(meaningfulToggle.className).toContain('active');
+    expect(meaningfulToggle.getAttribute('aria-pressed')).toBe('true');
 
     // Full UUID is preserved in DOM with single-line class and title tooltip inside scroll container
     expect(host.querySelector('.v-table-scroll [data-testid="sessions-table"]')).not.toBeNull();
@@ -366,22 +371,31 @@ describe('dashboard layout & tabs optimizations', () => {
     expect(actorIdEl.textContent).toBe(fullUuid);
     expect(actorIdEl.getAttribute('title')).toBe(fullUuid);
 
-    // Toggling off updates URL to ?replay=0 and queries hasReplay: false
+    // Toggling off 过滤无效录像 updates URL to ?meaningful=0 and keeps hasReplay: true
+    await act(async () => meaningfulToggle.click());
+    await flushLazy();
+    expect(currentPath).toBe('/projects/proj_a/sessions?meaningful=0');
+    expect(meaningfulToggle.getAttribute('aria-pressed')).toBe('false');
+    expect(listSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ projectId: 'proj_a', hasReplay: true, meaningfulReplay: undefined })
+    );
+
+    // Toggling off 仅有 rrweb 录像 updates URL to ?replay=0 and queries hasReplay: false
     await act(async () => replayToggle.click());
     await flushLazy();
     expect(currentPath).toBe('/projects/proj_a/sessions?replay=0');
     expect(replayToggle.getAttribute('aria-pressed')).toBe('false');
     expect(listSpy).toHaveBeenLastCalledWith(
-      expect.objectContaining({ projectId: 'proj_a', hasReplay: false })
+      expect.objectContaining({ projectId: 'proj_a', hasReplay: false, meaningfulReplay: undefined })
     );
 
-    // Toggling back on restores clean URL and hasReplay: true
+    // Toggling back on restores clean URL and hasReplay: true + meaningfulReplay: true
     await act(async () => replayToggle.click());
     await flushLazy();
     expect(currentPath).toBe('/projects/proj_a/sessions');
     expect(replayToggle.getAttribute('aria-pressed')).toBe('true');
     expect(listSpy).toHaveBeenLastCalledWith(
-      expect.objectContaining({ projectId: 'proj_a', hasReplay: true })
+      expect.objectContaining({ projectId: 'proj_a', hasReplay: true, meaningfulReplay: true })
     );
   });
 });

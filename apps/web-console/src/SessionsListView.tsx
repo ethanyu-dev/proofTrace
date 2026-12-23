@@ -1,11 +1,29 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
 import { ChevronLeft, ChevronRight, Play, RefreshCw, Search, X } from 'lucide-react';
-import type { SessionSortBy, SessionSummary } from '@prooftrace/protocol';
+import { classifyReplayQuality, type SessionSortBy, type SessionSummary } from '@prooftrace/protocol';
 import { consoleApi, type SchemaResponse } from './api';
 import { formatDateTime } from './format';
 
 const PAGE_SIZE = 50;
+
+function formatCompactDuration(ms?: number): string {
+  if (!ms || ms <= 0) return '';
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m${sec % 60 > 0 ? `${sec % 60}s` : ''}`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin > 0 ? `${hr}h${remMin}m` : `${hr}h`;
+}
+
+function formatCompactBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 const RANGE_OPTIONS: Array<{ hours: number; label: string }> = [
   { hours: 24, label: '近 24 小时' },
@@ -43,6 +61,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
   const filterEventName = searchParams.get('event') ?? '';
   const filterHasErrors = searchParams.get('errors') === '1';
   const filterHasReplay = searchParams.get('replay') !== '0';
+  const filterMeaningfulReplay = filterHasReplay && searchParams.get('meaningful') !== '0';
   const urlQuery = searchParams.get('q') ?? '';
   const urlPathParam = searchParams.get('path') ?? '';
   const urlBrandParam = searchParams.get('brand') ?? '';
@@ -165,6 +184,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
         sortBy: filterSort,
         hasErrors: filterHasErrors,
         hasReplay: filterHasReplay,
+        meaningfulReplay: filterMeaningfulReplay || undefined,
         q: urlQuery || undefined,
       })
       .then((res) => {
@@ -199,6 +219,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
     filterSort,
     filterHasErrors,
     filterHasReplay,
+    filterMeaningfulReplay,
     urlQuery,
     refreshVersion,
     localRefresh,
@@ -211,6 +232,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
     filterEventName ||
       filterHasErrors ||
       !filterHasReplay ||
+      (filterHasReplay && !filterMeaningfulReplay) ||
       filterQuery ||
       filterPath ||
       filterBrand ||
@@ -357,14 +379,37 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
           data-testid="filter-has-replay-btn"
           onClick={() =>
             updateFilter((next) => {
-              if (filterHasReplay) next.set('replay', '0');
-              else next.delete('replay');
+              if (filterHasReplay) {
+                next.set('replay', '0');
+                next.delete('meaningful');
+              } else {
+                next.delete('replay');
+              }
             })
           }
         >
           <span className={`g-dot ${filterHasReplay ? 'g-dot-green' : 'g-dot-gray'}`} />
           仅有 rrweb 录像
         </button>
+
+        {filterHasReplay && (
+          <button
+            type="button"
+            className={`v-toggle-pill ${filterMeaningfulReplay ? 'active' : ''}`}
+            aria-pressed={filterMeaningfulReplay}
+            data-testid="filter-meaningful-replay-btn"
+            title="自动过滤无首帧不可播、爬虫 Bot、瞬时零交互跳出及长时间纯挂机录像"
+            onClick={() =>
+              updateFilter((next) => {
+                if (filterMeaningfulReplay) next.set('meaningful', '0');
+                else next.delete('meaningful');
+              })
+            }
+          >
+            <span className={`g-dot ${filterMeaningfulReplay ? 'g-dot-blue' : 'g-dot-gray'}`} />
+            过滤无效录像
+          </button>
+        )}
 
         {hasFilters && (
           <button
@@ -378,6 +423,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
                 next.delete('event');
                 next.delete('errors');
                 next.delete('replay');
+                next.delete('meaningful');
                 next.delete('q');
                 next.delete('path');
                 next.delete('brand');
@@ -423,20 +469,37 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
         ) : sessions.length === 0 ? (
           <div className="v-empty">
             <div>
-              {filterHasReplay
-                ? '当前筛选条件下暂无含录像的会话记录。'
-                : '暂无匹配条件的会话记录。'}
+              {filterHasReplay && filterMeaningfulReplay
+                ? '当前筛选条件下暂无有效录像会话（已自动过滤挂机、瞬时跳出与爬虫）。'
+                : filterHasReplay
+                  ? '当前筛选条件下暂无含录像的会话记录。'
+                  : '暂无匹配条件的会话记录。'}
             </div>
-            {filterHasReplay && (
-              <button
-                type="button"
-                className="g-btn g-btn-sm"
-                style={{ marginTop: 10 }}
-                onClick={() => updateFilter((next) => next.set('replay', '0'))}
-              >
-                查看全部会话（含无录像）
-              </button>
-            )}
+            <div style={{ display: 'inline-flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+              {filterHasReplay && filterMeaningfulReplay && (
+                <button
+                  type="button"
+                  className="g-btn g-btn-sm"
+                  onClick={() => updateFilter((next) => next.set('meaningful', '0'))}
+                >
+                  显示全部含录像会话（含挂机/短跳出）
+                </button>
+              )}
+              {filterHasReplay && (
+                <button
+                  type="button"
+                  className="g-btn g-btn-sm"
+                  onClick={() =>
+                    updateFilter((next) => {
+                      next.set('replay', '0');
+                      next.delete('meaningful');
+                    })
+                  }
+                >
+                  查看全部会话（含无录像）
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <>
@@ -556,13 +619,83 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
                         </div>
                       </td>
                       <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        {s.has_replay ? (
-                          <span className="g-badge g-badge-green geist-mono">
-                            <Play size={10} /> {s.replay_chunk_count} 片
-                          </span>
-                        ) : (
-                          <span className="g-badge g-badge-gray">无录像</span>
-                        )}
+                        {(() => {
+                          const quality = classifyReplayQuality(s);
+                          const hasIdleTail =
+                            s.has_replay &&
+                            (s.replay_duration_ms ?? 0) >= 300_000 &&
+                            s.total_active_ms < (s.replay_duration_ms ?? 0) * 0.15;
+                          const durLabel = formatCompactDuration(s.replay_duration_ms);
+                          const sizeLabel = formatCompactBytes(s.replay_byte_size);
+                          const metaParts = [durLabel, sizeLabel].filter(Boolean).join(' · ');
+
+                          if (s.has_replay) {
+                            return (
+                              <div
+                                style={{
+                                  display: 'inline-flex',
+                                  flexDirection: 'column',
+                                  alignItems: 'flex-end',
+                                  gap: 3,
+                                }}
+                              >
+                                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                  {quality === 'idle_heavy' && (
+                                    <span
+                                      className="g-badge g-badge-amber"
+                                      title="长时间停留但几乎无有效交互"
+                                    >
+                                      纯挂机
+                                    </span>
+                                  )}
+                                  {quality === 'low_activity' && (
+                                    <span
+                                      className="g-badge g-badge-gray"
+                                      title="极短停留或仅有静态首帧"
+                                    >
+                                      短/静帧
+                                    </span>
+                                  )}
+                                  {quality === 'bot' && (
+                                    <span className="g-badge g-badge-gray" title="爬虫或自动化脚本">
+                                      Bot
+                                    </span>
+                                  )}
+                                  {quality === 'meaningful' && hasIdleTail && (
+                                    <span
+                                      className="g-badge g-badge-amber"
+                                      title="有真实操作，但后半段存在较长挂机拖尾"
+                                    >
+                                      含长挂机
+                                    </span>
+                                  )}
+                                  <span className="g-badge g-badge-green geist-mono">
+                                    <Play size={10} /> {s.replay_chunk_count} 片
+                                  </span>
+                                </div>
+                                {metaParts && (
+                                  <span
+                                    className="geist-mono"
+                                    style={{ fontSize: 11, color: 'var(--ds-gray-700)' }}
+                                  >
+                                    {metaParts}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          }
+                          if (s.replay_chunk_count > 0) {
+                            return (
+                              <span
+                                className="g-badge g-badge-amber"
+                                title="该历史会话缺失 FullSnapshot 首帧，无法正常回放"
+                              >
+                                缺首帧不可播
+                              </span>
+                            );
+                          }
+                          return <span className="g-badge g-badge-gray">无录像</span>;
+                        })()}
                       </td>
                     </tr>
                   ))}

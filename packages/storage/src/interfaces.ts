@@ -67,6 +67,8 @@ export interface SessionFilter {
   runtimeMode?: string;
   hasErrors?: boolean;
   hasReplay?: boolean;
+  /** When true, filters to playable, non-bot replays excluding instant zero-interaction bounces & pure long-idle hangs. */
+  meaningfulReplay?: boolean;
   actorQuery?: string;
   sortBy?: SessionSortBy;
   limit?: number;
