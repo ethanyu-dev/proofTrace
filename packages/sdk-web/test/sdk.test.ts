@@ -740,4 +740,197 @@ describe('@prooftrace/sdk-web', () => {
       delete (globalThis as unknown as { _debugIds?: Record<string, string> })._debugIds;
     }
   });
+
+  it('falls back to on_error ring-buffer in sample mode for unsampled sessions when errorFallback is enabled, and disables when errorFallback is false', async () => {
+    let emitRrweb: ((ev: { type: number; data: unknown; timestamp: number }, isCheckout?: boolean) => void) | null = null;
+    const replayUploads: Array<{ url: string; headers: Record<string, string> }> = [];
+
+    window.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const hdrs: Record<string, string> = {};
+      if (init?.headers) {
+        new Headers(init.headers).forEach((v, k) => {
+          hdrs[k.toLowerCase()] = v;
+        });
+      }
+      if (url.endsWith('/v1/r')) {
+        replayUploads.push({ url, headers: hdrs });
+      }
+      return new Response(JSON.stringify({ accepted: true }), {
+        status: 202,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof window.fetch;
+
+    // 1. Default errorFallback=true with ultra-low positive sampleRate -> unsampled session enters ring-buffer standby
+    const hybridReplay = new ReplayPlugin(
+      {
+        mode: 'sample',
+        sampleRate: 0.000001,
+        chunkIntervalMs: 60_000,
+        remoteConfig: false,
+      } as never,
+      (opts) => {
+        emitRrweb = opts.emit;
+        return () => {};
+      }
+    );
+
+    tracker = createTracker({
+      apiKey: 'pk_hybrid_test',
+      endpoint: 'http://ingest.test',
+      remoteConfig: false,
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      replay: { enabled: false },
+      plugins: [hybridReplay],
+    });
+
+    const st0 = tracker.getState().replay;
+    expect(st0.mode).toBe('sample');
+    expect(st0.active).toBe(true);
+    expect(st0.fallbackActive).toBe(true);
+    expect(st0.triggered).toBe(false);
+
+    // Emit rrweb frames while healthy -> zero network uploads
+    emitRrweb?.({ type: 4, data: { width: 1280, height: 720 }, timestamp: Date.now() - 5000 }, true);
+    emitRrweb?.({ type: 2, data: { node: {} }, timestamp: Date.now() - 4900 }, true);
+    emitRrweb?.({ type: 3, data: { source: 2 }, timestamp: Date.now() - 1000 }, false);
+    await tracker.flush();
+    expect(replayUploads).toHaveLength(0);
+
+    // Triggering an error retroactively flushes the buffered replay evidence!
+    tracker.captureException(new Error('Unsampled session crashed'));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(replayUploads.length).toBeGreaterThanOrEqual(1);
+    expect(tracker.getState().replay.triggered).toBe(true);
+
+    tracker.destroy();
+    replayUploads.length = 0;
+    emitRrweb = null;
+
+    // 2. Explicit errorFallback=false -> unsampled session does NOT start rrweb or upload on error
+    const strictSampleReplay = new ReplayPlugin(
+      {
+        mode: 'sample',
+        sampleRate: 0.000001,
+        errorFallback: false,
+        chunkIntervalMs: 60_000,
+      },
+      (opts) => {
+        emitRrweb = opts.emit;
+        return () => {};
+      }
+    );
+
+    tracker = createTracker({
+      apiKey: 'pk_strict_sample',
+      endpoint: 'http://ingest.test',
+      remoteConfig: false,
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      replay: { enabled: false },
+      plugins: [strictSampleReplay],
+    });
+
+    expect(tracker.getState().replay.active).toBe(false);
+    expect(tracker.getState().replay.fallbackActive).toBe(false);
+    expect(emitRrweb).toBeNull();
+    tracker.captureException(new Error('Should not upload replay'));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(replayUploads).toHaveLength(0);
+  });
+
+  it('enforces per-session chunk/byte caps, resets caps on session reset, and pauses recording when tab is hidden', async () => {
+    let emitRrweb: ((ev: { type: number; data: unknown; timestamp: number }, isCheckout?: boolean) => void) | null = null;
+    let stopCount = 0;
+    let uploadCount = 0;
+
+    window.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/r')) {
+        uploadCount++;
+      }
+      return new Response(JSON.stringify({ accepted: true }), {
+        status: 202,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof window.fetch;
+
+    const cappedReplay = new ReplayPlugin(
+      {
+        mode: 'always',
+        chunkIntervalMs: 60_000,
+        maxSessionChunks: 2,
+        maxSessionBytes: 10 * 1024 * 1024,
+        pauseOnHidden: true,
+      },
+      (opts) => {
+        emitRrweb = opts.emit;
+        return () => {
+          stopCount++;
+        };
+      }
+    );
+
+    tracker = createTracker({
+      apiKey: 'pk_caps_test',
+      endpoint: 'http://ingest.test',
+      remoteConfig: false,
+      batchSize: 50,
+      flushIntervalMs: 60_000,
+      replay: { enabled: false },
+      plugins: [cappedReplay],
+    });
+
+    // Tab visibility hidden auto-pauses and seals pending chunk cleanly
+    emitRrweb?.({ type: 4, data: { width: 1280, height: 720 }, timestamp: Date.now() - 2000 }, true);
+    emitRrweb?.({ type: 2, data: { node: {} }, timestamp: Date.now() - 1900 }, true);
+
+    const origVisDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    try {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await new Promise((r) => setTimeout(r, 60));
+
+      expect(tracker.getState().replay.paused).toBe(true);
+      expect(tracker.getState().replay.active).toBe(false);
+      expect(uploadCount).toBe(1);
+
+      // Events emitted while hidden must be suppressed
+      emitRrweb?.({ type: 3, data: { source: 2, note: 'hidden_noise' }, timestamp: Date.now() - 1000 }, false);
+      expect(tracker.getState().replay.bufferedChunks).toBe(0);
+
+      // Returning to visible resumes recording
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(tracker.getState().replay.paused).toBe(false);
+      expect(tracker.getState().replay.active).toBe(true);
+    } finally {
+      if (origVisDescriptor) {
+        Object.defineProperty(document, 'visibilityState', origVisDescriptor);
+      } else {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      }
+    }
+
+    // 2nd uploaded chunk reaches maxSessionChunks=2 -> tears down recorder & blocks further uploads
+    emitRrweb?.({ type: 3, data: { source: 2, note: 'chunk_2' }, timestamp: Date.now() }, false);
+    await tracker.flush();
+    expect(uploadCount).toBe(2);
+    expect(tracker.getState().replay.capReached).toBe(true);
+    expect(tracker.getState().replay.capReason).toBe('chunks');
+    expect(tracker.getState().replay.active).toBe(false);
+    expect(stopCount).toBe(1);
+
+    // Subsequent flush does not upload past cap
+    await tracker.flush();
+    expect(uploadCount).toBe(2);
+
+    // Session reset clears cap and restarts recorder cleanly
+    await tracker.reset();
+    expect(tracker.getState().replay.capReached).toBe(false);
+    expect(tracker.getState().replay.active).toBe(true);
+    expect(tracker.getState().replay.uploadedChunks).toBe(0);
+  });
 });

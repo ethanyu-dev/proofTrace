@@ -213,10 +213,25 @@ export interface ReplayPluginConfig {
   enabled?: boolean;
   mode?: ReplayMode; // 'off' | 'sample' | 'on_error' | 'always'
   sampleRate?: number; // 0..1
+  /**
+   * When true (default) in `sample` mode with `sampleRate > 0`, sessions not selected by baseline
+   * sampling automatically fall back to `on_error` 60s local ring-buffer mode so 100% of error
+   * sessions still capture video evidence. Set to `false` (or `sampleRate: 0`) to disable recording
+   * completely on unsampled sessions.
+   */
+  errorFallback?: boolean;
   chunkIntervalMs?: number; // default 8_000
   checkoutEveryNms?: number; // default 60_000 (periodic FullSnapshot)
   bufferWindowMs?: number; // default 60_000 (ring buffer for on_error mode)
   postTriggerMs?: number; // default 30_000 (continue uploading after trigger)
+  /** Max active upload duration per session in ms before stopping replay for that session (default 30min; 0 = unlimited). */
+  maxSessionDurationMs?: number;
+  /** Max uploaded chunks per session before stopping replay for that session (default 200; 0 = unlimited). */
+  maxSessionChunks?: number;
+  /** Max cumulative gzipped upload bytes per session before stopping replay for that session (default 10MB; 0 = unlimited). */
+  maxSessionBytes?: number;
+  /** When true (default), pauses recording when `document.visibilityState === 'hidden'` and resumes with a keyframe on return. */
+  pauseOnHidden?: boolean;
   triggerEvents?: string[]; // custom event names that also flush on_error buffer
   /** When true (default), `$rage_click` and `$dead_click` also trigger retroactive flush in `on_error` mode. */
   triggerOnFrustration?: boolean;
@@ -328,8 +343,13 @@ export interface ReplayRuntimeStatus {
   sampleRate?: number;
   active: boolean;
   triggered: boolean;
+  /** True when in `sample` mode, not baseline-sampled, and standing by in `on_error` ring-buffer fallback. */
+  fallbackActive?: boolean;
   bufferedChunks: number;
   uploadedChunks: number;
+  uploadedBytes?: number;
+  capReached?: boolean;
+  capReason?: 'duration' | 'chunks' | 'bytes';
   runtime?: MicroFrontendRuntime;
   strategy?: ReplayRecordingStrategy;
   paused?: boolean;

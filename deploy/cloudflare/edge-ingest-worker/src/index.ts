@@ -672,11 +672,24 @@ export function createEdgeIngestHandler(deps: EdgeHandlerDeps = {}) {
             'x-prooftrace-edge-colo': request.cf?.colo || 'unknown',
           });
 
-          // Fast-Ack path: only when enabled AND `(apiKey, origin)` was recently verified by origin
+          // Check cached origin auth + remote config before forwarding
           const cachedAuth =
-            enableFastAck && apiKey ? await readAuthCache(cache, apiKey, origin) : null;
+            (enableFastAck || isReplay) && apiKey ? await readAuthCache(cache, apiKey, origin) : null;
 
-          if (cachedAuth && apiKey) {
+          // Zero-origin-bandwidth rejection when cached project config already disables replay
+          if (isReplay && cachedAuth?.config?.replay_mode === 'off') {
+            return jsonResponse(
+              {
+                error: 'Session replay is disabled for this project',
+                config: cachedAuth.config,
+              },
+              403,
+              origin,
+              { 'X-ProofTrace-Edge': 'edge-replay-off' }
+            );
+          }
+
+          if (enableFastAck && cachedAuth && apiKey) {
             const forwardWithRetry = async () => {
               const maxAttempts = 3;
               for (let attempt = 1; attempt <= maxAttempts; attempt++) {
