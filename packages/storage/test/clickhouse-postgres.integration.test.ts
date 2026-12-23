@@ -568,6 +568,231 @@ describe.skipIf(!TEST_CLICKHOUSE_URL)('ClickHouse AnalyticsStore real integratio
     expect(chFrust.total_rage_clicks).toBe(1);
     expect(chFrust.hotspots[0].target_selector).toBe('button#submit');
 
+    // SQL-pushed analytics parity: multi-tab interval merge, module visit state machine, and cohort comparison
+    const dwellBase = baseTs - 300_000;
+    await chStore.insertEvents(
+      [
+        // Alice Tab 1: [0..30s] active on /pricing/discount
+        makeEvent({
+          project_id: projectId,
+          session_id: 'sess_dwell_a',
+          tab_id: 'tab_1',
+          user_id: 'alice_dwell',
+          anonymous_id: 'anon_dwell_a',
+          seq_id: 1,
+          event_type: '$pageview',
+          event_name: '$pageview',
+          url_path: '/pricing/discount',
+          event_time_ms: dwellBase,
+          client_ts: dwellBase,
+          props_str: {
+            display_name: 'Alice Dwell',
+            brand: 'novita',
+            runtime_mode: 'standalone',
+            module_group: 'pricing',
+            module_key: 'pricing-discount',
+            module_label: 'Discount',
+          },
+        }),
+        makeEvent({
+          project_id: projectId,
+          session_id: 'sess_dwell_a',
+          tab_id: 'tab_1',
+          user_id: 'alice_dwell',
+          anonymous_id: 'anon_dwell_a',
+          seq_id: 2,
+          event_type: '$heartbeat',
+          event_name: '$heartbeat',
+          url_path: '/pricing/discount',
+          event_time_ms: dwellBase + 30_000,
+          client_ts: dwellBase + 30_000,
+          active_duration_ms: 30_000,
+          props_str: {
+            brand: 'novita',
+            runtime_mode: 'standalone',
+            module_group: 'pricing',
+            module_key: 'pricing-discount',
+            module_label: 'Discount',
+          },
+          props_num: {
+            active_start_ts: dwellBase,
+            active_end_ts: dwellBase + 30_000,
+            wall_duration_ms: 30_000,
+          },
+        }),
+        // Alice Tab 2 overlapping [20s..40s] => deduped = 40_000ms (raw = 50_000ms) + first successful write at +25s
+        makeEvent({
+          project_id: projectId,
+          session_id: 'sess_dwell_a',
+          tab_id: 'tab_2',
+          user_id: 'alice_dwell',
+          anonymous_id: 'anon_dwell_a',
+          seq_id: 1,
+          event_type: '$pageview',
+          event_name: '$pageview',
+          url_path: '/api-product/multimodal',
+          event_time_ms: dwellBase + 20_000,
+          client_ts: dwellBase + 20_000,
+          props_str: {
+            brand: 'novita',
+            runtime_mode: 'standalone',
+            module_group: 'api-product',
+            module_key: 'api-product-multimodal',
+            module_label: 'Multimodal',
+            sub_module: 'schema',
+          },
+        }),
+        makeEvent({
+          project_id: projectId,
+          session_id: 'sess_dwell_a',
+          tab_id: 'tab_2',
+          user_id: 'alice_dwell',
+          anonymous_id: 'anon_dwell_a',
+          seq_id: 2,
+          event_type: '$heartbeat',
+          event_name: '$heartbeat',
+          url_path: '/api-product/multimodal',
+          event_time_ms: dwellBase + 40_000,
+          client_ts: dwellBase + 40_000,
+          active_duration_ms: 20_000,
+          props_str: {
+            brand: 'novita',
+            runtime_mode: 'standalone',
+            module_group: 'api-product',
+            module_key: 'api-product-multimodal',
+            module_label: 'Multimodal',
+            sub_module: 'schema',
+          },
+          props_num: {
+            active_start_ts: dwellBase + 20_000,
+            active_end_ts: dwellBase + 40_000,
+            wall_duration_ms: 20_000,
+          },
+        }),
+        makeEvent({
+          project_id: projectId,
+          session_id: 'sess_dwell_a',
+          tab_id: 'tab_2',
+          user_id: 'alice_dwell',
+          anonymous_id: 'anon_dwell_a',
+          seq_id: 3,
+          event_type: 'custom',
+          event_name: '$api_action',
+          url_path: '/api-product/multimodal',
+          event_time_ms: dwellBase + 45_000,
+          client_ts: dwellBase + 45_000,
+          props_str: {
+            brand: 'novita',
+            runtime_mode: 'standalone',
+            module_group: 'api-product',
+            module_key: 'api-product-multimodal',
+            module_label: 'Multimodal',
+            sub_module: 'schema',
+            is_mutation: 'true',
+            biz_success: 'true',
+            category: 'ai_tool',
+          },
+          props_num: { duration_ms: 320 },
+        }),
+        // Bob in ppio brand: 15_000ms active on path-derived fallback route
+        makeEvent({
+          project_id: projectId,
+          session_id: 'sess_dwell_b',
+          tab_id: 'tab_b',
+          user_id: 'bob_dwell',
+          anonymous_id: 'anon_dwell_b',
+          seq_id: 1,
+          event_type: '$pageview',
+          event_name: '$pageview',
+          url_path: '/pricing/discount',
+          event_time_ms: dwellBase + 5_000,
+          client_ts: dwellBase + 5_000,
+          props_str: { brand: 'ppio', runtime_mode: 'wujie' },
+        }),
+        makeEvent({
+          project_id: projectId,
+          session_id: 'sess_dwell_b',
+          tab_id: 'tab_b',
+          user_id: 'bob_dwell',
+          anonymous_id: 'anon_dwell_b',
+          seq_id: 2,
+          event_type: '$pageleave',
+          event_name: '$pageleave',
+          url_path: '/pricing/discount',
+          event_time_ms: dwellBase + 20_000,
+          client_ts: dwellBase + 20_000,
+          active_duration_ms: 15_000,
+          props_str: { brand: 'ppio', runtime_mode: 'wujie', leave_reason: 'spa_navigation' },
+          props_num: {
+            active_start_ts: dwellBase + 5_000,
+            active_end_ts: dwellBase + 20_000,
+            wall_duration_ms: 15_000,
+          },
+        }),
+      ],
+      { asyncInsert: false }
+    );
+
+    const dwellUsers = await chStore.getUserActivitySummaries({
+      projectId,
+      fromTsMs: dwellBase - 10_000,
+      toTsMs: dwellBase + 120_000,
+    });
+    const aliceDwell = dwellUsers.find((u) => u.actor_id === 'alice_dwell');
+    expect(aliceDwell).toBeDefined();
+    expect(aliceDwell?.display_name).toBe('Alice Dwell');
+    expect(aliceDwell?.deduped_active_ms).toBe(40_000);
+    expect(aliceDwell?.raw_active_ms).toBe(50_000);
+    expect(aliceDwell?.write_action_count).toBe(1);
+    expect(aliceDwell?.write_success_count).toBe(1);
+    expect(aliceDwell?.ai_tool_call_count).toBe(1);
+    expect(aliceDwell?.daily_breakdown.length).toBeGreaterThanOrEqual(1);
+    expect(aliceDwell?.top_modules.length).toBe(2);
+
+    const searchedUsers = await chStore.getUserActivitySummaries({
+      projectId,
+      fromTsMs: dwellBase - 10_000,
+      toTsMs: dwellBase + 120_000,
+      actorQuery: 'Alice Dwell',
+    });
+    expect(searchedUsers.map((u) => u.actor_id)).toEqual(['alice_dwell']);
+
+    const dwellModReport = await chStore.getModuleUsageReport({
+      projectId,
+      fromTsMs: dwellBase - 10_000,
+      toTsMs: dwellBase + 120_000,
+      groupBy: 'module_key',
+    });
+    const chDiscount = dwellModReport.rows.find((r) => r.module_key === 'pricing-discount');
+    expect(chDiscount?.total_active_ms).toBe(45_000);
+    expect(chDiscount?.unique_actors).toBe(2);
+    const chMulti = dwellModReport.rows.find((r) => r.module_key === 'api-product-multimodal');
+    expect(chMulti?.avg_first_write_ms).toBe(25_000);
+    expect(chMulti?.ai_tool_call_count).toBe(1);
+    expect(chMulti?.ai_tool_total_ms).toBe(320);
+
+    const subModReport = await chStore.getModuleUsageReport({
+      projectId,
+      fromTsMs: dwellBase - 10_000,
+      toTsMs: dwellBase + 120_000,
+      groupBy: 'sub_module',
+      moduleKey: 'api-product-multimodal',
+    });
+    expect(subModReport.rows).toHaveLength(1);
+    expect(subModReport.rows[0].sub_module).toBe('schema');
+
+    const chCohortCmp = await chStore.compareCohorts({
+      project_id: projectId,
+      dimension: 'brand',
+      from_ts_ms: dwellBase - 10_000,
+      to_ts_ms: dwellBase + 120_000,
+      left: { value: 'novita', label: 'Novita' },
+      right: { value: 'ppio', label: 'PPIO' },
+    });
+    expect(chCohortCmp.left.total_deduped_active_ms).toBe(40_000);
+    expect(chCohortCmp.right.total_deduped_active_ms).toBe(15_000);
+    expect(chCohortCmp.left.avg_first_write_ms).toBe(25_000);
+
     await expect(
       chStore.runReadonlySql(
         projectId,

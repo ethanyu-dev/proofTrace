@@ -7,6 +7,7 @@ export * from './project-alerts.js';
 export * from './safe-sql.js';
 export * from './observability/index.js';
 export * from './adapters/clickhouse.js';
+export * from './adapters/clickhouse-analytics-sql.js';
 export * from './adapters/postgres.js';
 export * from './adapters/s3-blob.js';
 export * from './adapters/redis-queue.js';

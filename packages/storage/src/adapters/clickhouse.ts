@@ -37,13 +37,23 @@ import {
 } from '@prooftrace/protocol';
 import {
   buildSessionNarrative,
-  computeCohortComparisonFromSplitRows,
-  computeModuleUsageReport,
-  computeUserActivitySummaries,
-  type AnalyticsEventRow,
   type ModuleUsageQueryFilter,
   type UserActivityQueryFilter,
 } from '../analytics-compute.js';
+import {
+  assembleCohortSnapshot,
+  assembleModuleUsageReport,
+  assembleUserActivitySummaries,
+  buildCohortActorSummaryQuery,
+  buildCohortVisitSummaryQuery,
+  buildModuleUsageReportQuery,
+  buildUserActivityDailyQuery,
+  buildUserActivityTopActorsQuery,
+  buildUserActivityTopModulesQuery,
+  buildUserActivityWallSpanQuery,
+  computeCohortPctDelta,
+  unwrapClickHouseJsonRows,
+} from './clickhouse-analytics-sql.js';
 import {
   ALL_WEB_VITAL_METRICS,
   buildBreakdownItems,
@@ -86,6 +96,7 @@ export interface ClickHouseConfig {
   queryTimeoutSec?: number;
   maxRowsToRead?: string;
   maxMemoryUsage?: string;
+  /** @deprecated No longer needed after ClickHouse SQL pushdown; kept optional for config compatibility */
   analyticsMaxRows?: number;
   analyticsCacheTtlMs?: number;
   /** Cache TTL for getEngineDiagnostics() to prevent repeated admin polls from stressing ClickHouse (default 30s) */
@@ -97,12 +108,11 @@ export interface ClickHouseConfig {
   client?: ClickHouseClient;
 }
 
-const ANALYTICS_CACHE_MAX_ENTRIES = 24;
-const ANALYTICS_COMPUTED_CACHE_MAX_ENTRIES = 64;
-const ANALYTICS_CACHE_MAX_ROWS = 50_000;
+const ANALYTICS_COMPUTED_CACHE_MAX_ENTRIES = 128;
+const ANALYTICS_CACHE_MAX_TTL_MS = 5 * 60_000;
 const ANALYTICS_WINDOW_BUCKET_SHORT_MS = 15_000;
 const ANALYTICS_WINDOW_BUCKET_MEDIUM_MS = 30_000;
-const ANALYTICS_WINDOW_BUCKET_LONG_MS = 60_000;
+const ANALYTICS_WINDOW_BUCKET_LONG_MS = 120_000;
 const ANALYTICS_SLIDING_WINDOW_MIN_SPAN_MS = 5 * 60_000;
 const IDENTITY_DICT_WARMUP_INTERVAL_MS = 60_000;
 
@@ -146,7 +156,6 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
   private readonly queryTimeoutSec: number;
   private readonly maxRowsToRead: string;
   private readonly maxMemoryUsage: string;
-  private readonly analyticsMaxRows: number;
   private readonly analyticsCacheTtlMs: number;
   private readonly diagnosticsCacheTtlMs: number;
   private readonly slowQueryMs: number;
@@ -155,11 +164,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
   private readonly database: string;
   private readonly metrics?: MetricsRegistry;
   private readonly logger?: StructuredLogger;
-  private readonly inFlightAnalyticsQueries = new Map<string, Promise<AnalyticsEventRow[]>>();
-  private readonly analyticsRowsCache = new Map<
-    string,
-    { rows: AnalyticsEventRow[]; expiresAt: number; projectId: string }
-  >();
+  private readonly inFlightComputedAnalytics = new Map<string, Promise<unknown>>();
   private readonly analyticsComputedCache = new Map<
     string,
     { value: unknown; expiresAt: number; projectId: string }
@@ -182,7 +187,6 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     this.queryTimeoutSec = Math.max(2, config.queryTimeoutSec ?? 15);
     this.maxRowsToRead = config.maxRowsToRead ?? '20000000';
     this.maxMemoryUsage = config.maxMemoryUsage ?? '2000000000';
-    this.analyticsMaxRows = Math.max(1000, config.analyticsMaxRows ?? 200_000);
     this.analyticsCacheTtlMs = Math.max(
       0,
       Number.isFinite(config.analyticsCacheTtlMs) ? Number(config.analyticsCacheTtlMs) : 30_000
@@ -246,15 +250,17 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       query: string;
       query_params?: Record<string, unknown>;
       clickhouse_settings?: Record<string, string | number | boolean | undefined>;
+      format?: 'JSONCompact' | 'JSONEachRow';
     }
   ): Promise<T[]> {
     const start = performance.now();
     const { queryId, logComment } = this.buildQueryTelemetry(op, projectId);
+    const format = params.format ?? 'JSONCompact';
     try {
       const res = await this.client.query({
         query: params.query,
         query_params: params.query_params,
-        format: 'JSONEachRow',
+        format,
         query_id: queryId,
         clickhouse_settings: {
           max_execution_time: this.queryTimeoutSec,
@@ -264,7 +270,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           ...(params.clickhouse_settings ?? {}),
         },
       });
-      const rows = await res.json<T>();
+      const raw = await res.json<unknown>();
+      const rows = unwrapClickHouseJsonRows<T>(raw);
       const durMs = this.observeOp(op, start, 'ok');
       if (durMs >= this.slowQueryMs) {
         this.logger?.warn('Slow ClickHouse query detected', {
@@ -975,10 +982,12 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         ? `AND s.session_id IN (
             SELECT DISTINCT session_id
             FROM events
-            WHERE project_id = {projectId:String}
+            PREWHERE project_id = {projectId:String}
+              AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+              AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
               AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
               AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
-              AND ${eventFilterClauses.join(' AND ')}
+            WHERE ${eventFilterClauses.join(' AND ')}
           )`
         : '';
 
@@ -1134,26 +1143,33 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           WHERE project_id = {projectId:String}
             AND created_at >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC') - INTERVAL 1 DAY
           GROUP BY session_id, tab_id
+        ),
+        actor_events AS (
+          SELECT
+            *,
+            coalesce(
+              nullIf(user_id, ''),
+              nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''),
+              anonymous_id
+            ) AS resolved_actor_id
+          FROM events
+          PREWHERE project_id = {projectId:String}
+            AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+            AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+          WHERE coalesce(
+              nullIf(user_id, ''),
+              nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''),
+              anonymous_id
+            ) = {actorId:String}
+          ORDER BY client_ts ASC, seq_id ASC
+          LIMIT 2000
         )
         SELECT
           e.*,
-          coalesce(
-            nullIf(e.user_id, ''),
-            nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (e.project_id, e.anonymous_id), ''), ''),
-            e.anonymous_id
-          ) AS resolved_actor_id,
           ifNull(r.replay_start_ts, 0) AS replay_start_ts
-        FROM events AS e
+        FROM actor_events AS e
         LEFT JOIN replay_base AS r ON e.session_id = r.session_id AND e.tab_id = r.tab_id
-        WHERE e.project_id = {projectId:String}
-          AND e.event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
-          AND coalesce(
-            nullIf(e.user_id, ''),
-            nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (e.project_id, e.anonymous_id), ''), ''),
-            e.anonymous_id
-          ) = {actorId:String}
         ORDER BY e.client_ts ASC, e.seq_id ASC
-        LIMIT 2000
       `,
       query_params: { projectId, actorId, fromIso },
     });
@@ -1187,10 +1203,12 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
 
     const fromIso = toClickHouseDateTime(new Date(req.from_ts_ms).toISOString());
     const toIso = toClickHouseDateTime(new Date(req.to_ts_ms).toISOString());
+    const stepEventTypes = Array.from(new Set(req.steps.map((s) => s.event_type)));
     const params: Record<string, unknown> = {
       projectId: req.project_id,
       fromIso,
       toIso,
+      stepEventTypes,
       windowSeconds: Math.max(1, Math.floor(req.window_seconds)),
     };
 
@@ -1220,7 +1238,10 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
                   anonymous_id
                 ) AS actor_id
               FROM events
-              WHERE project_id = {projectId:String}
+              PREWHERE project_id = {projectId:String}
+                AND event_type IN ({stepEventTypes:Array(String)})
+                AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+                AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
                 AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
                 AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
             )
@@ -1279,7 +1300,10 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
                     anonymous_id
                   ) AS actor_id
                 FROM events
-                WHERE project_id = {projectId:String}
+                PREWHERE project_id = {projectId:String}
+                  AND event_type IN ({stepEventTypes:Array(String)})
+                  AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+                  AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
                   AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
                   AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
               )
@@ -1304,7 +1328,10 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
                   anonymous_id
                 ) AS actor_id
               FROM events
-              WHERE project_id = {projectId:String}
+              PREWHERE project_id = {projectId:String}
+                AND event_type IN ('$error', '$network')
+                AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+                AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
                 AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
                 AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
                 AND (
@@ -1382,10 +1409,12 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     const targetStep = req.outcome === 'dropped' ? req.step_index - 1 : req.step_index;
     const comparator = req.outcome === 'dropped' ? '=' : '>=';
 
+    const stepEventTypes = Array.from(new Set(req.steps.map((s) => s.event_type)));
     const params: Record<string, unknown> = {
       projectId: req.project_id,
       fromIso,
       toIso,
+      stepEventTypes,
       windowSeconds: Math.max(1, Math.floor(req.window_seconds)),
       targetStep,
       limit,
@@ -1410,7 +1439,10 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
               anonymous_id
             ) AS actor_id
           FROM events
-          WHERE project_id = {projectId:String}
+          PREWHERE project_id = {projectId:String}
+            AND event_type IN ({stepEventTypes:Array(String)})
+            AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+            AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
             AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
             AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
         ),
@@ -1585,14 +1617,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
   private invalidateAnalyticsCache(projectId?: string): void {
     this.analyticsCacheEpoch++;
     if (!projectId) {
-      this.analyticsRowsCache.clear();
       this.analyticsComputedCache.clear();
       return;
-    }
-    for (const [key, entry] of this.analyticsRowsCache.entries()) {
-      if (entry.projectId === projectId) {
-        this.analyticsRowsCache.delete(key);
-      }
     }
     for (const [key, entry] of this.analyticsComputedCache.entries()) {
       if (entry.projectId === projectId) {
@@ -1611,12 +1637,13 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     moduleGroup?: string;
     moduleKey?: string;
     now?: number;
-  }): { effectiveFromTsMs: number; effectiveToTsMs: number; cacheKey: string } {
+  }): { effectiveFromTsMs: number; effectiveToTsMs: number; cacheKey: string; ttlMs: number } {
     const { projectId, fromTsMs, toTsMs, actorId, brand, runtimeMode, moduleGroup, moduleKey } = params;
     const now = params.now ?? Date.now();
-    const spanMs = toTsMs - fromTsMs;
-    // Scale sliding-window bucket size with span (15s for 5m..1h, 30s for 1h..24h, 60s for >=24h)
-    // so dashboard reloads & concurrent /analytics/users + /analytics/modules share singleflight + cache cleanly.
+    const spanMs = Math.max(0, toTsMs - fromTsMs);
+    // Scale sliding-window bucket size and cache TTL with query span
+    // (15s/1x for <1h, 30s/2x for 1h..24h, 120s/6x capped at 5m for >=24h)
+    // so 7d/30d dashboard reloads share computed cache cleanly without storing raw events in memory.
     const isSlidingWindow =
       spanMs >= ANALYTICS_SLIDING_WINDOW_MIN_SPAN_MS &&
       toTsMs >= now - 5_000 &&
@@ -1634,6 +1661,15 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       ? Math.ceil(toTsMs / bucketMs) * bucketMs
       : toTsMs;
 
+    const ttlMs =
+      this.analyticsCacheTtlMs <= 0
+        ? 0
+        : spanMs >= 24 * 3_600_000
+          ? Math.min(ANALYTICS_CACHE_MAX_TTL_MS, this.analyticsCacheTtlMs * 6)
+          : spanMs >= 3_600_000
+            ? Math.min(ANALYTICS_CACHE_MAX_TTL_MS, this.analyticsCacheTtlMs * 2)
+            : this.analyticsCacheTtlMs;
+
     const cacheKey = JSON.stringify([
       projectId,
       effectiveFromTsMs,
@@ -1644,7 +1680,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       moduleGroup ?? '',
       moduleKey ?? '',
     ]);
-    return { effectiveFromTsMs, effectiveToTsMs, cacheKey };
+    return { effectiveFromTsMs, effectiveToTsMs, cacheKey, ttlMs };
   }
 
   private getComputedAnalyticsCache<T>(key: string, now: number): T | undefined {
@@ -1660,8 +1696,14 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     return cached.value as T;
   }
 
-  private setComputedAnalyticsCache<T>(key: string, projectId: string, value: T, startEpoch: number): void {
-    if (this.analyticsCacheTtlMs <= 0 || startEpoch !== this.analyticsCacheEpoch) return;
+  private setComputedAnalyticsCache<T>(
+    key: string,
+    projectId: string,
+    value: T,
+    startEpoch: number,
+    ttlMs: number
+  ): void {
+    if (ttlMs <= 0 || startEpoch !== this.analyticsCacheEpoch) return;
     if (this.analyticsComputedCache.size >= ANALYTICS_COMPUTED_CACHE_MAX_ENTRIES) {
       const oldestKey = this.analyticsComputedCache.keys().next().value;
       if (oldestKey !== undefined) {
@@ -1670,415 +1712,262 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     }
     this.analyticsComputedCache.set(key, {
       value,
-      expiresAt: Date.now() + this.analyticsCacheTtlMs,
+      expiresAt: Date.now() + ttlMs,
       projectId,
     });
   }
 
-  private async queryAnalyticsRows(params: {
-    projectId: string;
-    fromTsMs: number;
-    toTsMs: number;
-    operation: string;
-    actorId?: string;
-    brand?: string;
-    runtimeMode?: string;
-    moduleGroup?: string;
-    moduleKey?: string;
-  }): Promise<AnalyticsEventRow[]> {
-    const { projectId, fromTsMs, toTsMs, operation, actorId, brand, runtimeMode, moduleGroup, moduleKey } =
-      params;
+  private async runCachedComputedAnalytics<T>(
+    cacheKey: string,
+    projectId: string,
+    ttlMs: number,
+    loader: () => Promise<T>
+  ): Promise<T> {
     const now = Date.now();
-    const { effectiveFromTsMs, effectiveToTsMs, cacheKey } = this.resolveAnalyticsWindowKey({
-      projectId,
-      fromTsMs,
-      toTsMs,
-      actorId,
-      brand,
-      runtimeMode,
-      moduleGroup,
-      moduleKey,
-      now,
-    });
+    const cached = this.getComputedAnalyticsCache<T>(cacheKey, now);
+    if (cached !== undefined) return cached;
 
-    if (this.analyticsCacheTtlMs > 0) {
-      const cached = this.analyticsRowsCache.get(cacheKey);
-      if (cached && cached.expiresAt > now) {
-        this.analyticsRowsCache.delete(cacheKey);
-        this.analyticsRowsCache.set(cacheKey, cached);
-        return cached.rows;
-      }
-      if (cached) {
-        this.analyticsRowsCache.delete(cacheKey);
-      }
-    }
-
-    const inFlight = this.inFlightAnalyticsQueries.get(cacheKey);
+    const inFlight = this.inFlightComputedAnalytics.get(cacheKey);
     if (inFlight) {
-      return inFlight;
+      return inFlight as Promise<T>;
     }
 
     const startEpoch = this.analyticsCacheEpoch;
-    const fetchPromise = this.fetchAnalyticsRowsFromClickHouse({
-      projectId,
-      fromTsMs: effectiveFromTsMs,
-      toTsMs: effectiveToTsMs,
-      operation,
-      actorId,
-      brand,
-      runtimeMode,
-      moduleGroup,
-      moduleKey,
-    })
-      .then((mapped) => {
-        if (
-          this.analyticsCacheTtlMs > 0 &&
-          startEpoch === this.analyticsCacheEpoch &&
-          mapped.length <= ANALYTICS_CACHE_MAX_ROWS
-        ) {
-          if (this.analyticsRowsCache.size >= ANALYTICS_CACHE_MAX_ENTRIES) {
-            const oldestKey = this.analyticsRowsCache.keys().next().value;
-            if (oldestKey !== undefined) {
-              this.analyticsRowsCache.delete(oldestKey);
-            }
-          }
-          this.analyticsRowsCache.set(cacheKey, {
-            rows: mapped,
-            expiresAt: Date.now() + this.analyticsCacheTtlMs,
-            projectId,
-          });
-        }
-        return mapped;
+    const promise = loader()
+      .then((value) => {
+        this.setComputedAnalyticsCache(cacheKey, projectId, value, startEpoch, ttlMs);
+        return value;
       })
       .finally(() => {
-        this.inFlightAnalyticsQueries.delete(cacheKey);
+        this.inFlightComputedAnalytics.delete(cacheKey);
       });
 
-    this.inFlightAnalyticsQueries.set(cacheKey, fetchPromise);
-    return fetchPromise;
-  }
-
-  private async fetchAnalyticsRowsFromClickHouse(params: {
-    projectId: string;
-    fromTsMs: number;
-    toTsMs: number;
-    operation: string;
-    actorId?: string;
-    brand?: string;
-    runtimeMode?: string;
-    moduleGroup?: string;
-    moduleKey?: string;
-  }): Promise<AnalyticsEventRow[]> {
-    const { projectId, fromTsMs, toTsMs, operation, actorId, brand, runtimeMode, moduleGroup, moduleKey } =
-      params;
-    const fromIso = toClickHouseDateTime(new Date(fromTsMs).toISOString());
-    const toIso = toClickHouseDateTime(new Date(toTsMs).toISOString());
-    const queryParams: Record<string, unknown> = {
-      projectId,
-      fromIso,
-      toIso,
-      limitPlusOne: this.analyticsMaxRows + 1,
-    };
-
-    const extraFilters: string[] = [];
-    if (actorId) {
-      extraFilters.push(
-        `if(user_id != '', user_id, dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), anonymous_id)) = {actorId:String}`
-      );
-      queryParams.actorId = actorId;
-    }
-    if (brand) {
-      extraFilters.push(`lower(props_str['brand']) = lower({brand:String})`);
-      queryParams.brand = brand;
-    }
-    if (runtimeMode) {
-      extraFilters.push(`lower(props_str['runtime_mode']) = lower({runtimeMode:String})`);
-      queryParams.runtimeMode = runtimeMode;
-    }
-    // Preserve path-derived fallback rows when props_str['module_group'/'module_key'] is empty
-    if (moduleGroup) {
-      extraFilters.push(
-        `(props_str['module_group'] = {moduleGroup:String} OR props_str['module_group'] = '')`
-      );
-      queryParams.moduleGroup = moduleGroup;
-    }
-    if (moduleKey) {
-      extraFilters.push(
-        `(props_str['module_key'] = {moduleKey:String} OR props_str['module_key'] = '')`
-      );
-      queryParams.moduleKey = moduleKey;
-    }
-
-    const whereClause =
-      extraFilters.length > 0 ? `WHERE ${extraFilters.join('\n          AND ')}` : '';
-
-    // Push selective primitive predicates into PREWHERE + toStartOfHour(event_time) primary-key pruning
-    // so ClickHouse skips decompressing heavy props_str/props_num Map columns for out-of-window & 2xx $network rows.
-    // Project compact nullable map keys & epoch millis directly to reduce wire payload and avoid Node.js Date.parse churn.
-    const rawRows = await this.queryJsonRows<Record<string, unknown>>(operation, projectId, {
-      query: `
-        SELECT
-          seq_id,
-          toUnixTimestamp64Milli(event_time) AS event_time_ms,
-          client_ts,
-          event_type,
-          event_name,
-          session_id,
-          tab_id,
-          anonymous_id,
-          user_id,
-          if(user_id != '', user_id, dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), anonymous_id)) AS resolved_actor_id,
-          url_path,
-          release_version,
-          active_duration_ms,
-          http_status,
-          net_duration_ms,
-          props_str['normalized_path'] AS p_normalized_path,
-          props_str['module_group'] AS p_module_group,
-          props_str['module_key'] AS p_module_key,
-          props_str['module_label'] AS p_module_label,
-          props_str['sub_module'] AS p_sub_module,
-          props_str['brand'] AS p_brand,
-          props_str['runtime_mode'] AS p_runtime_mode,
-          coalesce(nullIf(props_str['display_name'], ''), nullIf(props_str['displayName'], ''), nullIf(props_str['user_name'], ''), props_str['name']) AS p_display_name,
-          props_str['is_mutation'] AS p_is_mutation,
-          props_str['biz_success'] AS p_biz_success,
-          props_str['category'] AS p_category,
-          props_str['status'] AS p_status,
-          props_str['leave_reason'] AS p_leave_reason,
-          if(mapContains(props_num, 'active_start_ts'), toNullable(props_num['active_start_ts']), NULL) AS n_active_start_ts,
-          if(mapContains(props_num, 'active_end_ts'), toNullable(props_num['active_end_ts']), NULL) AS n_active_end_ts,
-          if(mapContains(props_num, 'wall_duration_ms'), toNullable(props_num['wall_duration_ms']), NULL) AS n_wall_duration_ms,
-          if(mapContains(props_num, 'total_duration_ms'), toNullable(props_num['total_duration_ms']), NULL) AS n_total_duration_ms,
-          if(mapContains(props_num, 'duration_ms'), toNullable(props_num['duration_ms']), NULL) AS n_duration_ms,
-          if(mapContains(props_num, 'is_mutation'), toNullable(props_num['is_mutation']), NULL) AS n_is_mutation,
-          if(mapContains(props_num, 'biz_success'), toNullable(props_num['biz_success']), NULL) AS n_biz_success
-        FROM events
-        PREWHERE project_id = {projectId:String}
-          AND event_type IN ('$pageview', '$pageleave', '$heartbeat', '$subview', 'custom', '$error', '$identify', '$network')
-          AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
-          AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
-          AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
-          AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
-          AND (event_type != '$network' OR http_status >= 400 OR http_status = 0)
-        ${whereClause}
-        ORDER BY client_ts ASC, seq_id ASC
-        LIMIT {limitPlusOne:UInt32}
-      `,
-      query_params: queryParams,
-    });
-
-    const truncated = rawRows.length > this.analyticsMaxRows;
-    const rows = truncated ? rawRows.slice(0, this.analyticsMaxRows) : rawRows;
-    if (truncated) {
-      this.metrics
-        ?.counter(
-          'prooftrace_analytics_truncated_total',
-          'Total analytics queries truncated by max row safety limit'
-        )
-        .inc({ project_id: projectId, operation });
-      this.metrics?.windowedCounter('analytics_truncated', 15 * 60_000, 60_000).inc(projectId, 1);
-      this.logger?.warn('Analytics query hit row limit and was truncated', {
-        project_id: projectId,
-        operation,
-        max_rows: this.analyticsMaxRows,
-        from_iso: fromIso,
-        to_iso: toIso,
-      });
-    }
-
-    const readNullableNum = (
-      row: Record<string, unknown>,
-      numCol: string,
-      legacyHasCol: string
-    ): number | undefined => {
-      if (row[legacyHasCol] !== undefined) {
-        return Number(row[legacyHasCol]) === 1 ? Number(row[numCol]) : undefined;
-      }
-      const val = row[numCol];
-      if (val === undefined || val === null) return undefined;
-      const num = Number(val);
-      return Number.isFinite(num) ? num : undefined;
-    };
-
-    const strFields: Array<[string, string]> = [
-      ['normalized_path', 'p_normalized_path'],
-      ['module_group', 'p_module_group'],
-      ['module_key', 'p_module_key'],
-      ['module_label', 'p_module_label'],
-      ['sub_module', 'p_sub_module'],
-      ['brand', 'p_brand'],
-      ['runtime_mode', 'p_runtime_mode'],
-      ['display_name', 'p_display_name'],
-      ['displayName', 'p_displayName'],
-      ['user_name', 'p_user_name'],
-      ['name', 'p_name'],
-      ['is_mutation', 'p_is_mutation'],
-      ['biz_success', 'p_biz_success'],
-      ['category', 'p_category'],
-      ['status', 'p_status'],
-      ['leave_reason', 'p_leave_reason'],
-    ];
-
-    return rows.map((r) => {
-      const rawMs = r.event_time_ms !== undefined && r.event_time_ms !== null ? Number(r.event_time_ms) : NaN;
-      let eventTimeMs: number;
-      let eventTimeIso: string;
-      if (Number.isFinite(rawMs)) {
-        eventTimeMs = rawMs;
-        eventTimeIso = new Date(rawMs).toISOString();
-      } else {
-        eventTimeIso = parseClickHouseUtcIso(r.event_time);
-        eventTimeMs = Date.parse(eventTimeIso);
-      }
-
-      const props_str: Record<string, string> = {};
-      for (let i = 0; i < strFields.length; i++) {
-        const [k, col] = strFields[i];
-        const val = r[col];
-        if (typeof val === 'string' && val !== '') props_str[k] = val;
-      }
-
-      const props_num: Record<string, number> = {};
-      const activeStartTs = readNullableNum(r, 'n_active_start_ts', 'has_active_start_ts');
-      if (activeStartTs !== undefined) props_num.active_start_ts = activeStartTs;
-      const activeEndTs = readNullableNum(r, 'n_active_end_ts', 'has_active_end_ts');
-      if (activeEndTs !== undefined) props_num.active_end_ts = activeEndTs;
-      const wallDurationMs = readNullableNum(r, 'n_wall_duration_ms', 'has_wall_duration_ms');
-      if (wallDurationMs !== undefined) props_num.wall_duration_ms = wallDurationMs;
-      const totalDurationMs = readNullableNum(r, 'n_total_duration_ms', 'has_total_duration_ms');
-      if (totalDurationMs !== undefined) props_num.total_duration_ms = totalDurationMs;
-      const durationMs = readNullableNum(r, 'n_duration_ms', 'has_duration_ms');
-      if (durationMs !== undefined) props_num.duration_ms = durationMs;
-      const isMutation = readNullableNum(r, 'n_is_mutation', 'has_n_is_mutation');
-      if (isMutation !== undefined) props_num.is_mutation = isMutation;
-      const bizSuccess = readNullableNum(r, 'n_biz_success', 'has_n_biz_success');
-      if (bizSuccess !== undefined) props_num.biz_success = bizSuccess;
-
-      return {
-        event_id: '',
-        seq_id: Number(r.seq_id),
-        event_time: eventTimeIso,
-        event_time_ms: eventTimeMs,
-        client_ts: Number(r.client_ts),
-        event_type: String(r.event_type),
-        event_name: String(r.event_name),
-        session_id: String(r.session_id),
-        tab_id: String(r.tab_id),
-        anonymous_id: String(r.anonymous_id),
-        user_id: String(r.user_id ?? ''),
-        resolved_actor_id: String(r.resolved_actor_id),
-        url: '',
-        url_path: String(r.url_path ?? '/'),
-        release_version: String(r.release_version ?? ''),
-        active_duration_ms: Number(r.active_duration_ms ?? 0),
-        max_scroll_pct: 0,
-        http_status: Number(r.http_status ?? 0),
-        net_duration_ms: Number(r.net_duration_ms ?? 0),
-        trace_id: '',
-        error_fingerprint: '',
-        error_message: '',
-        props_str,
-        props_num,
-      };
-    });
+    this.inFlightComputedAnalytics.set(cacheKey, promise);
+    return promise;
   }
 
   async getUserActivitySummaries(filter: UserActivityQueryFilter): Promise<UserActivitySummary[]> {
-    const now = Date.now();
-    const { cacheKey: rowsKey } = this.resolveAnalyticsWindowKey({
-      projectId: filter.projectId,
-      fromTsMs: filter.fromTsMs,
-      toTsMs: filter.toTsMs,
-      actorId: filter.actorId,
-      brand: filter.brand,
-      runtimeMode: filter.runtimeMode,
-      now,
-    });
+    const { effectiveFromTsMs, effectiveToTsMs, cacheKey: rowsKey, ttlMs } =
+      this.resolveAnalyticsWindowKey({
+        projectId: filter.projectId,
+        fromTsMs: filter.fromTsMs,
+        toTsMs: filter.toTsMs,
+        actorId: filter.actorId,
+        brand: filter.brand,
+        runtimeMode: filter.runtimeMode,
+      });
     const computedKey = JSON.stringify([
       'users',
       rowsKey,
-      (filter.actorQuery ?? '').toLowerCase(),
+      (filter.actorQuery ?? '').trim().toLowerCase(),
       filter.limit ?? 0,
     ]);
-    const cached = this.getComputedAnalyticsCache<UserActivitySummary[]>(computedKey, now);
-    if (cached) return cached;
 
-    const startEpoch = this.analyticsCacheEpoch;
-    const rows = await this.queryAnalyticsRows({
-      projectId: filter.projectId,
-      fromTsMs: filter.fromTsMs,
-      toTsMs: filter.toTsMs,
-      operation: 'user_activity_summaries',
-      actorId: filter.actorId,
-      brand: filter.brand,
-      runtimeMode: filter.runtimeMode,
+    return this.runCachedComputedAnalytics(computedKey, filter.projectId, ttlMs, async () => {
+      const effectiveFilter = {
+        ...filter,
+        fromTsMs: effectiveFromTsMs,
+        toTsMs: effectiveToTsMs,
+      };
+      const topQuery = buildUserActivityTopActorsQuery(effectiveFilter);
+      const topActorRows = await this.queryJsonRows<Record<string, unknown>>(
+        'user_activity_top_actors',
+        filter.projectId,
+        topQuery
+      );
+      if (topActorRows.length === 0) return [];
+
+      const topActors = topActorRows.map((r) => String(r.actor_id ?? '')).filter(Boolean);
+      if (topActors.length === 0) return [];
+      const wallQuery = buildUserActivityWallSpanQuery(effectiveFilter, topActors);
+      const dailyQuery = buildUserActivityDailyQuery(effectiveFilter, topActors);
+      const modulesQuery = buildUserActivityTopModulesQuery(effectiveFilter, topActors);
+
+      const [wallRows, dailyRows, moduleRows] = await Promise.all([
+        this.queryJsonRows<Record<string, unknown>>(
+          'user_activity_wall_span',
+          filter.projectId,
+          wallQuery
+        ),
+        this.queryJsonRows<Record<string, unknown>>(
+          'user_activity_daily',
+          filter.projectId,
+          dailyQuery
+        ),
+        this.queryJsonRows<Record<string, unknown>>(
+          'user_activity_top_modules',
+          filter.projectId,
+          modulesQuery
+        ),
+      ]);
+
+      return assembleUserActivitySummaries(
+        filter.projectId,
+        topActorRows,
+        wallRows,
+        dailyRows,
+        moduleRows
+      );
     });
-    const result = computeUserActivitySummaries(filter.projectId, rows, filter);
-    this.setComputedAnalyticsCache(computedKey, filter.projectId, result, startEpoch);
-    return result;
   }
 
   async getModuleUsageReport(filter: ModuleUsageQueryFilter): Promise<ModuleUsageReport> {
-    const now = Date.now();
-    const { cacheKey: rowsKey } = this.resolveAnalyticsWindowKey({
-      projectId: filter.projectId,
-      fromTsMs: filter.fromTsMs,
-      toTsMs: filter.toTsMs,
-      actorId: filter.actorId,
-      brand: filter.brand,
-      runtimeMode: filter.runtimeMode,
-      moduleGroup: filter.moduleGroup,
-      moduleKey: filter.moduleKey,
-      now,
-    });
+    const { effectiveFromTsMs, effectiveToTsMs, cacheKey: rowsKey, ttlMs } =
+      this.resolveAnalyticsWindowKey({
+        projectId: filter.projectId,
+        fromTsMs: filter.fromTsMs,
+        toTsMs: filter.toTsMs,
+        actorId: filter.actorId,
+        brand: filter.brand,
+        runtimeMode: filter.runtimeMode,
+        moduleGroup: filter.moduleGroup,
+        moduleKey: filter.moduleKey,
+      });
     const computedKey = JSON.stringify(['modules', rowsKey, filter.groupBy ?? 'module_key']);
-    const cached = this.getComputedAnalyticsCache<ModuleUsageReport>(computedKey, now);
-    if (cached) {
-      return {
-        ...cached,
-        from_ts_ms: filter.fromTsMs,
-        to_ts_ms: filter.toTsMs,
-      };
-    }
 
-    const startEpoch = this.analyticsCacheEpoch;
-    const rows = await this.queryAnalyticsRows({
-      projectId: filter.projectId,
-      fromTsMs: filter.fromTsMs,
-      toTsMs: filter.toTsMs,
-      operation: 'module_usage_report',
-      actorId: filter.actorId,
-      brand: filter.brand,
-      runtimeMode: filter.runtimeMode,
-      moduleGroup: filter.moduleGroup,
-      moduleKey: filter.moduleKey,
-    });
-    const result = computeModuleUsageReport(filter.projectId, rows, filter);
-    this.setComputedAnalyticsCache(computedKey, filter.projectId, result, startEpoch);
-    return result;
+    const report = await this.runCachedComputedAnalytics(
+      computedKey,
+      filter.projectId,
+      ttlMs,
+      async () => {
+        const effectiveFilter = {
+          ...filter,
+          fromTsMs: effectiveFromTsMs,
+          toTsMs: effectiveToTsMs,
+        };
+        const modQuery = buildModuleUsageReportQuery(effectiveFilter);
+        const rawRows = await this.queryJsonRows<Record<string, unknown>>(
+          'module_usage_report',
+          filter.projectId,
+          modQuery
+        );
+        return assembleModuleUsageReport(effectiveFilter, rawRows);
+      }
+    );
+
+    return {
+      ...report,
+      from_ts_ms: filter.fromTsMs,
+      to_ts_ms: filter.toTsMs,
+    };
   }
 
   async compareCohorts(req: CohortCompareRequest): Promise<CohortCompareResult> {
-    // Query left and right cohorts independently so CH_ANALYTICS_MAX_ROWS on cohort A
-    // never starves cohort B (especially on time_window comparisons).
-    const buildQueryOpts = (sel: CohortCompareRequest['left'], op: string) => ({
+    const leftFromRaw = req.left.from_ts_ms ?? req.from_ts_ms;
+    const leftToRaw = req.left.to_ts_ms ?? req.to_ts_ms;
+    const rightFromRaw = req.right.from_ts_ms ?? req.from_ts_ms;
+    const rightToRaw = req.right.to_ts_ms ?? req.to_ts_ms;
+
+    const leftWin = this.resolveAnalyticsWindowKey({
       projectId: req.project_id,
-      fromTsMs: sel.from_ts_ms ?? req.from_ts_ms,
-      toTsMs: sel.to_ts_ms ?? req.to_ts_ms,
-      operation: op,
+      fromTsMs: leftFromRaw,
+      toTsMs: leftToRaw,
       moduleGroup: req.module_group,
       moduleKey: req.module_key,
-      ...(req.dimension === 'brand' && sel.value ? { brand: sel.value } : {}),
-      ...(req.dimension === 'runtime_mode' && sel.value ? { runtimeMode: sel.value } : {}),
-      ...(req.dimension === 'actor_id' && sel.value ? { actorId: sel.value } : {}),
     });
-
-    const [leftRows, rightRows] = await Promise.all([
-      this.queryAnalyticsRows(buildQueryOpts(req.left, 'compare_cohorts_left')),
-      this.queryAnalyticsRows(buildQueryOpts(req.right, 'compare_cohorts_right')),
+    const rightWin = this.resolveAnalyticsWindowKey({
+      projectId: req.project_id,
+      fromTsMs: rightFromRaw,
+      toTsMs: rightToRaw,
+      moduleGroup: req.module_group,
+      moduleKey: req.module_key,
+    });
+    const computedKey = JSON.stringify([
+      'compare',
+      req.project_id,
+      req.dimension,
+      req.module_group ?? '',
+      req.module_key ?? '',
+      leftWin.effectiveFromTsMs,
+      leftWin.effectiveToTsMs,
+      (req.left.value ?? '').trim().toLowerCase(),
+      req.left.label ?? '',
+      rightWin.effectiveFromTsMs,
+      rightWin.effectiveToTsMs,
+      (req.right.value ?? '').trim().toLowerCase(),
+      req.right.label ?? '',
     ]);
-    return computeCohortComparisonFromSplitRows(leftRows, rightRows, req);
+    const ttlMs = Math.min(leftWin.ttlMs, rightWin.ttlMs);
+
+    return this.runCachedComputedAnalytics(computedKey, req.project_id, ttlMs, async () => {
+      const leftActorQ = buildCohortActorSummaryQuery(
+        req,
+        req.left,
+        leftWin.effectiveFromTsMs,
+        leftWin.effectiveToTsMs
+      );
+      const leftVisitQ = buildCohortVisitSummaryQuery(
+        req,
+        req.left,
+        leftWin.effectiveFromTsMs,
+        leftWin.effectiveToTsMs
+      );
+      const rightActorQ = buildCohortActorSummaryQuery(
+        req,
+        req.right,
+        rightWin.effectiveFromTsMs,
+        rightWin.effectiveToTsMs
+      );
+      const rightVisitQ = buildCohortVisitSummaryQuery(
+        req,
+        req.right,
+        rightWin.effectiveFromTsMs,
+        rightWin.effectiveToTsMs
+      );
+
+      const [leftActorRows, leftVisitRows, rightActorRows, rightVisitRows] = await Promise.all([
+        this.queryJsonRows<Record<string, unknown>>(
+          'compare_cohort_left_actors',
+          req.project_id,
+          leftActorQ
+        ),
+        this.queryJsonRows<Record<string, unknown>>(
+          'compare_cohort_left_visits',
+          req.project_id,
+          leftVisitQ
+        ),
+        this.queryJsonRows<Record<string, unknown>>(
+          'compare_cohort_right_actors',
+          req.project_id,
+          rightActorQ
+        ),
+        this.queryJsonRows<Record<string, unknown>>(
+          'compare_cohort_right_visits',
+          req.project_id,
+          rightVisitQ
+        ),
+      ]);
+
+      const leftLabel = req.left.label || req.left.value || 'Cohort A';
+      const rightLabel = req.right.label || req.right.value || 'Cohort B';
+      const left = assembleCohortSnapshot(leftLabel, leftActorRows[0], leftVisitRows[0]);
+      const right = assembleCohortSnapshot(rightLabel, rightActorRows[0], rightVisitRows[0]);
+
+      return {
+        project_id: req.project_id,
+        dimension: req.dimension,
+        module_filter: req.module_key || req.module_group,
+        left,
+        right,
+        deltas: {
+          avg_active_ms_per_actor_pct: computeCohortPctDelta(
+            left.avg_active_ms_per_actor,
+            right.avg_active_ms_per_actor
+          ),
+          p50_visit_active_ms_pct: computeCohortPctDelta(
+            left.p50_visit_active_ms,
+            right.p50_visit_active_ms
+          ),
+          write_error_rate_pp: Number(
+            (right.write_error_rate_pct - left.write_error_rate_pct).toFixed(2)
+          ),
+          avg_first_write_ms_pct: computeCohortPctDelta(
+            left.avg_first_write_ms,
+            right.avg_first_write_ms
+          ),
+        },
+      };
+    });
   }
 
   async getSessionNarrative(
@@ -2268,20 +2157,24 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     }
 
     // Fallback to raw `events` when MV has no rows yet (e.g., pre-migration historical window)
-    const rawConds = [
+    const rawPrewhereConds = [
       `project_id = {projectId:String}`,
       `event_type = '$error'`,
       `error_fingerprint != ''`,
+      `toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))`,
+      `toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))`,
       `event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')`,
       `event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')`,
     ];
-    if (filter.brand) rawConds.push(`props_str['brand'] = {brand:String}`);
-    if (filter.runtimeMode) rawConds.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
-    if (filter.releaseVersion) rawConds.push(`release_version = {releaseVersion:String}`);
+    if (filter.releaseVersion) rawPrewhereConds.push(`release_version = {releaseVersion:String}`);
+    const rawWhereConds: string[] = [];
+    if (filter.brand) rawWhereConds.push(`props_str['brand'] = {brand:String}`);
+    if (filter.runtimeMode) rawWhereConds.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
     if (filter.moduleKey) {
-      rawConds.push(`if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) = {moduleKey:String}`);
+      rawWhereConds.push(`if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) = {moduleKey:String}`);
     }
-    const rawWhere = rawConds.join(' AND ');
+    const rawPrewhere = rawPrewhereConds.join(' AND ');
+    const rawWhereClause = rawWhereConds.length > 0 ? `WHERE ${rawWhereConds.join(' AND ')}` : '';
     const [rawRows, rawSparks] = await Promise.all([
       this.queryJsonRows<Record<string, unknown>>('error_issues_raw_agg', filter.projectId, {
         query: `
@@ -2303,7 +2196,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             groupUniqArrayIf(3)(props_str['runtime_mode'], props_str['runtime_mode'] != '') AS top_runtime_modes,
             groupUniqArrayIf(4)(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)), url_path != '') AS top_modules
           FROM events
-          WHERE ${rawWhere}
+          PREWHERE ${rawPrewhere}
+          ${rawWhereClause}
           GROUP BY error_fingerprint
           ORDER BY last_seen_at DESC
           LIMIT 500
@@ -2320,7 +2214,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
               formatDateTime(toStartOfHour(event_time), '%Y-%m-%dT%H:00:00.000Z') AS bucket,
               count() AS cnt
             FROM events
-            WHERE ${rawWhere}
+            PREWHERE ${rawPrewhere}
+            ${rawWhereClause}
             GROUP BY error_fingerprint, toStartOfHour(event_time)
             ORDER BY bucket ASC
           `,
@@ -2374,6 +2269,14 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     const safeSampleLimit = Math.max(1, Math.min(50, sampleLimit));
     const params = { projectId, fingerprint, fromIso, toIso, safeSampleLimit };
 
+    const detailPrewhere = `PREWHERE project_id = {projectId:String}
+            AND event_type = '$error'
+            AND error_fingerprint = {fingerprint:String}
+            AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+            AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
+            AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+            AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')`;
+
     const [aggRows, tsRows, breakdownRows, sampleRows] = await Promise.all([
       this.queryJsonRows<Record<string, unknown>>('error_issue_detail_agg', projectId, {
         query: `
@@ -2394,11 +2297,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             groupUniqArrayIf(3)(props_str['runtime_mode'], props_str['runtime_mode'] != '') AS top_runtime_modes,
             groupUniqArrayIf(4)(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)), url_path != '') AS top_modules
           FROM events
-          WHERE project_id = {projectId:String}
-            AND event_type = '$error'
-            AND error_fingerprint = {fingerprint:String}
-            AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
-            AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+          ${detailPrewhere}
         `,
         query_params: params,
       }),
@@ -2412,11 +2311,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
               count() AS count,
               uniqExact(coalesce(nullIf(user_id, ''), nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''), anonymous_id)) AS affected_actors
             FROM events
-            WHERE project_id = {projectId:String}
-              AND event_type = '$error'
-              AND error_fingerprint = {fingerprint:String}
-              AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
-              AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+            ${detailPrewhere}
             GROUP BY toStartOfHour(event_time)
             ORDER BY bucket ASC
           `,
@@ -2440,11 +2335,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) AS module_key,
             count() AS cnt
           FROM events
-          WHERE project_id = {projectId:String}
-            AND event_type = '$error'
-            AND error_fingerprint = {fingerprint:String}
-            AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
-            AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+          ${detailPrewhere}
           GROUP BY brand, runtime_mode, release_version, browser_name, module_key
         `,
         query_params: params,
@@ -2468,11 +2359,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             error_message,
             props_str
           FROM events
-          WHERE project_id = {projectId:String}
-            AND event_type = '$error'
-            AND error_fingerprint = {fingerprint:String}
-            AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
-            AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+          ${detailPrewhere}
           ORDER BY event_time DESC
           LIMIT {safeSampleLimit:UInt32}
         `,
@@ -2687,22 +2574,26 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     let totalRow = mvTotalRows[0];
     if (sourceEpRows.length === 0) {
       // Fallback to raw `events` for historical pre-MV data
-      const rawConds = [
+      const rawPrewhereConds = [
         `project_id = {projectId:String}`,
         `event_type = '$network'`,
+        `toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))`,
+        `toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))`,
         `event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')`,
         `event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')`,
       ];
-      if (filter.brand) rawConds.push(`props_str['brand'] = {brand:String}`);
-      if (filter.runtimeMode) rawConds.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
-      if (filter.releaseVersion) rawConds.push(`release_version = {releaseVersion:String}`);
+      if (filter.releaseVersion) rawPrewhereConds.push(`release_version = {releaseVersion:String}`);
+      const rawWhereConds: string[] = [];
+      if (filter.brand) rawWhereConds.push(`props_str['brand'] = {brand:String}`);
+      if (filter.runtimeMode) rawWhereConds.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
       if (filter.moduleKey) {
-        rawConds.push(`if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) = {moduleKey:String}`);
+        rawWhereConds.push(`if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) = {moduleKey:String}`);
       }
       if (filter.method) {
-        rawConds.push(`if(props_str['method'] != '', upper(props_str['method']), 'GET') = {method:String}`);
+        rawWhereConds.push(`if(props_str['method'] != '', upper(props_str['method']), 'GET') = {method:String}`);
       }
-      const rawWhere = rawConds.join(' AND ');
+      const rawPrewhere = rawPrewhereConds.join(' AND ');
+      const rawWhereClause = rawWhereConds.length > 0 ? `WHERE ${rawWhereConds.join(' AND ')}` : '';
       const [rawEp, rawTot] = await Promise.all([
         this.queryJsonRows<Record<string, unknown>>('api_health_raw_endpoints', filter.projectId, {
           query: `
@@ -2720,7 +2611,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
               groupUniqArrayIf(3)(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)), url_path != '') AS top_modules,
               groupUniqArrayIf(3)(props_str['brand'], props_str['brand'] != '') AS top_brands
             FROM events
-            WHERE ${rawWhere}
+            PREWHERE ${rawPrewhere}
+            ${rawWhereClause}
             GROUP BY method, api_route
             LIMIT 500
           `,
@@ -2737,7 +2629,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
               countIf(event_name = '$api_biz_error' OR (http_status >= 200 AND http_status < 400 AND props_str['biz_success'] = 'false')) AS biz_err_count,
               quantilesTDigest(0.5, 0.9, 0.95, 0.99)(net_duration_ms) AS quantiles
             FROM events
-            WHERE ${rawWhere}
+            PREWHERE ${rawPrewhere}
+            ${rawWhereClause}
           `,
           query_params: params,
         }),
@@ -2852,13 +2745,21 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       toIso,
       safeSampleLimit,
     };
-    const conds = [
+    const prewhereConds = [
       `project_id = {projectId:String}`,
       `event_type = '$network'`,
-      `if(props_str['method'] != '', upper(props_str['method']), 'GET') = {method:String}`,
-      `if(props_str['api_route'] != '', props_str['api_route'], if(props_str['api_path'] != '', props_str['api_path'], toString(url_path))) = {apiRoute:String}`,
+      `toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))`,
+      `toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))`,
       `event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')`,
       `event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')`,
+    ];
+    if (filter.releaseVersion) {
+      prewhereConds.push(`release_version = {releaseVersion:String}`);
+      params.releaseVersion = filter.releaseVersion;
+    }
+    const conds = [
+      `if(props_str['method'] != '', upper(props_str['method']), 'GET') = {method:String}`,
+      `if(props_str['api_route'] != '', props_str['api_route'], if(props_str['api_path'] != '', props_str['api_path'], toString(url_path))) = {apiRoute:String}`,
     ];
     if (filter.brand) {
       conds.push(`props_str['brand'] = {brand:String}`);
@@ -2868,14 +2769,11 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       conds.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
       params.runtimeMode = filter.runtimeMode;
     }
-    if (filter.releaseVersion) {
-      conds.push(`release_version = {releaseVersion:String}`);
-      params.releaseVersion = filter.releaseVersion;
-    }
     if (filter.moduleKey) {
       conds.push(`if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) = {moduleKey:String}`);
       params.moduleKey = filter.moduleKey;
     }
+    const prewhereSql = prewhereConds.join(' AND ');
     const whereSql = conds.join(' AND ');
 
     const parseQuantiles = (raw: unknown): [number, number, number, number] => {
@@ -2901,6 +2799,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             groupUniqArrayIf(3)(if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)), url_path != '') AS top_modules,
             groupUniqArrayIf(3)(props_str['brand'], props_str['brand'] != '') AS top_brands
           FROM events
+          PREWHERE ${prewhereSql}
           WHERE ${whereSql}
         `,
         query_params: params,
@@ -2914,6 +2813,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             countIf(event_name = '$api_biz_error' OR (http_status >= 200 AND http_status < 400 AND props_str['biz_success'] = 'false')) AS biz_errors,
             quantilesTDigest(0.5, 0.9, 0.95, 0.99)(net_duration_ms) AS quantiles
           FROM events
+          PREWHERE ${prewhereSql}
           WHERE ${whereSql}
           GROUP BY toStartOfHour(event_time)
           ORDER BY bucket ASC
@@ -2932,6 +2832,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
               props_str['biz_success'] AS biz_success,
               count() AS cnt
             FROM events
+            PREWHERE ${prewhereSql}
             WHERE ${whereSql}
             GROUP BY http_status, event_name, biz_code, biz_success
           `,
@@ -2950,6 +2851,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
               toString(release_version) AS release_version,
               count() AS cnt
             FROM events
+            PREWHERE ${prewhereSql}
             WHERE ${whereSql}
             GROUP BY brand, runtime_mode, module_key, release_version
           `,
@@ -2974,6 +2876,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             error_message,
             props_str
           FROM events
+          PREWHERE ${prewhereSql}
           WHERE ${whereSql}
           ORDER BY
             (http_status >= 400 OR (http_status = 0 AND event_name = '$api_error') OR event_name IN ('$api_biz_error', '$api_slow') OR props_str['biz_success'] = 'false') DESC,
@@ -3457,35 +3360,41 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     const fromIso = toClickHouseDateTime(new Date(filter.fromTsMs).toISOString());
     const toIso = toClickHouseDateTime(new Date(filter.toTsMs).toISOString());
     const params: Record<string, unknown> = { projectId: filter.projectId, fromIso, toIso };
-    const conds = [
+    const prewhereBase = [
       `project_id = {projectId:String}`,
       `event_type = '$vital'`,
+      `toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))`,
+      `toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))`,
       `event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')`,
       `event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')`,
     ];
+    if (filter.releaseVersion) {
+      prewhereBase.push(`release_version = {releaseVersion:String}`);
+      params.releaseVersion = filter.releaseVersion;
+    }
+    if (filter.deviceType) {
+      prewhereBase.push(`toString(device_type) = {deviceType:String}`);
+      params.deviceType = filter.deviceType;
+    }
+    const whereConds: string[] = [];
     if (filter.brand) {
-      conds.push(`props_str['brand'] = {brand:String}`);
+      whereConds.push(`props_str['brand'] = {brand:String}`);
       params.brand = filter.brand;
     }
     if (filter.runtimeMode) {
-      conds.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
+      whereConds.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
       params.runtimeMode = filter.runtimeMode;
     }
-    if (filter.releaseVersion) {
-      conds.push(`release_version = {releaseVersion:String}`);
-      params.releaseVersion = filter.releaseVersion;
-    }
     if (filter.moduleKey) {
-      conds.push(`if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) = {moduleKey:String}`);
+      whereConds.push(`if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) = {moduleKey:String}`);
       params.moduleKey = filter.moduleKey;
     }
-    if (filter.deviceType) {
-      conds.push(`toString(device_type) = {deviceType:String}`);
-      params.deviceType = filter.deviceType;
-    }
-    const baseWhere = conds.join(' AND ');
+    const prewhereSql = prewhereBase.join(' AND ');
+    const whereClause = whereConds.length > 0 ? `WHERE ${whereConds.join(' AND ')}` : '';
 
-    const [routeRows, ltSummaryRows, ltScriptRows] = await Promise.all([
+    // Single scan for long_tasks (computing both grand_total via window sum and top 20 scripts)
+    // plus PREWHERE + primary-key toStartOfHour(event_time) pruning on both queries.
+    const [routeRows, ltScriptRows] = await Promise.all([
       this.queryJsonRows<Record<string, unknown>>('route_perf_summary', filter.projectId, {
         query: `
           SELECT
@@ -3499,31 +3408,33 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             quantileTDigest(0.75)(toFloat64(props_num['total_blocking_ms'])) AS total_blocking_p75,
             groupUniqArrayIf(3)(props_str['brand'], props_str['brand'] != '') AS top_brands
           FROM events
-          WHERE ${baseWhere} AND event_name = '$route_perf'
+          PREWHERE ${prewhereSql} AND event_name = '$route_perf'
+          ${whereClause}
           GROUP BY module_key, from_module_key, transition_type
           ORDER BY rc_quantiles[2] DESC, sample_count DESC
           LIMIT 40
         `,
         query_params: params,
       }),
-      this.queryJsonRows<{ cnt: string | number }>('long_tasks_total', filter.projectId, {
-        query: `
-          SELECT count() AS cnt
-          FROM events
-          WHERE ${baseWhere} AND event_name = '$long_task'
-        `,
-        query_params: params,
-      }),
       this.queryJsonRows<Record<string, unknown>>('long_tasks_scripts', filter.projectId, {
         query: `
           SELECT
-            if(props_str['script_url'] != '', props_str['script_url'], '(inline/unknown)') AS script_url,
-            count() AS cnt,
-            quantileTDigest(0.95)(toFloat64(props_num['duration_ms'])) AS p95_ms,
-            sum(if(mapContains(props_num, 'blocking_ms'), toFloat64(props_num['blocking_ms']), greatest(0.0, toFloat64(props_num['duration_ms']) - 50.0))) AS total_blocking_ms
-          FROM events
-          WHERE ${baseWhere} AND event_name = '$long_task'
-          GROUP BY script_url
+            script_url,
+            cnt,
+            p95_ms,
+            total_blocking_ms,
+            sum(cnt) OVER () AS grand_total
+          FROM (
+            SELECT
+              if(props_str['script_url'] != '', props_str['script_url'], '(inline/unknown)') AS script_url,
+              count() AS cnt,
+              quantileTDigest(0.95)(toFloat64(props_num['duration_ms'])) AS p95_ms,
+              sum(if(mapContains(props_num, 'blocking_ms'), toFloat64(props_num['blocking_ms']), greatest(0.0, toFloat64(props_num['duration_ms']) - 50.0))) AS total_blocking_ms
+            FROM events
+            PREWHERE ${prewhereSql} AND event_name = '$long_task'
+            ${whereClause}
+            GROUP BY script_url
+          )
           ORDER BY total_blocking_ms DESC, cnt DESC
           LIMIT 20
         `,
@@ -3562,12 +3473,20 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         : 0,
     }));
 
+    const longTasksTotal =
+      ltScriptRows.length > 0
+        ? Number(
+            ltScriptRows[0].grand_total ??
+              ltScriptRows.reduce((s, r) => s + Number(r.cnt ?? 0), 0)
+          )
+        : 0;
+
     return {
       project_id: filter.projectId,
       from_ts_ms: filter.fromTsMs,
       to_ts_ms: filter.toTsMs,
       routes,
-      long_tasks_total: Number(ltSummaryRows[0]?.cnt ?? 0),
+      long_tasks_total: longTasksTotal,
       long_task_scripts,
     };
   }
@@ -3582,30 +3501,34 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       toIso,
       limit,
     };
-    const conds = [
+    const prewhereConds = [
       `project_id = {projectId:String}`,
       `event_type = '$frustration'`,
       `event_name IN ('$rage_click', '$dead_click')`,
+      `toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))`,
+      `toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))`,
       `event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')`,
       `event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')`,
     ];
+    if (filter.releaseVersion) {
+      prewhereConds.push(`release_version = {releaseVersion:String}`);
+      params.releaseVersion = filter.releaseVersion;
+    }
+    const whereConds: string[] = [];
     if (filter.brand) {
-      conds.push(`props_str['brand'] = {brand:String}`);
+      whereConds.push(`props_str['brand'] = {brand:String}`);
       params.brand = filter.brand;
     }
     if (filter.runtimeMode) {
-      conds.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
+      whereConds.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
       params.runtimeMode = filter.runtimeMode;
     }
-    if (filter.releaseVersion) {
-      conds.push(`release_version = {releaseVersion:String}`);
-      params.releaseVersion = filter.releaseVersion;
-    }
     if (filter.moduleKey) {
-      conds.push(`if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) = {moduleKey:String}`);
+      whereConds.push(`if(props_str['module_key'] != '', props_str['module_key'], toString(url_path)) = {moduleKey:String}`);
       params.moduleKey = filter.moduleKey;
     }
-    const whereSql = conds.join(' AND ');
+    const prewhereSql = prewhereConds.join(' AND ');
+    const whereClause = whereConds.length > 0 ? `WHERE ${whereConds.join(' AND ')}` : '';
 
     const [totalsRows, hotspotRows] = await Promise.all([
       this.queryJsonRows<Record<string, unknown>>('frustration_totals', filter.projectId, {
@@ -3615,7 +3538,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             countIf(event_name = '$dead_click') AS total_dead_clicks,
             uniq(session_id) AS affected_sessions
           FROM events
-          WHERE ${whereSql}
+          PREWHERE ${prewhereSql}
+          ${whereClause}
         `,
         query_params: params,
       }),
@@ -3637,7 +3561,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             argMax(client_ts, event_time) AS sample_client_ts,
             max(event_time) AS last_seen_at
           FROM events
-          WHERE ${whereSql}
+          PREWHERE ${prewhereSql}
+          ${whereClause}
           GROUP BY event_name, target_selector, target_tag, module_key
           ORDER BY cnt DESC, affected_sessions DESC
           LIMIT {limit:UInt32}
