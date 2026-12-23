@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   assembleCohortSnapshot,
   assembleModuleUsageReport,
+  assembleUserActivityReport,
   assembleUserActivitySummaries,
   buildCohortActorSummaryQuery,
   buildCohortVisitSummaryQuery,
@@ -63,6 +64,8 @@ describe('clickhouse-analytics-sql', () => {
       expect(built.query).toContain("toDate(event_time, 'UTC')");
       expect(built.query).toContain('arrayFold(');
       expect(built.query).toContain('positionCaseInsensitive(actor_id, {actorQuery:String}) > 0');
+      expect(built.query).toContain('count() OVER () AS total_active_users');
+      expect(built.query).toContain('sum(deduped_active_ms) OVER () AS total_deduped_active_ms');
       expect(built.query).toContain('LIMIT {limit:UInt32}');
       expect(built.query_params).toMatchObject({
         projectId: 'proj_1',
@@ -180,6 +183,41 @@ describe('clickhouse-analytics-sql', () => {
       });
       expect(summaries[0].daily_breakdown).toHaveLength(1);
       expect(summaries[0].top_modules).toHaveLength(1);
+
+      const report = assembleUserActivityReport(
+        'proj_1',
+        [
+          {
+            actor_id: 'u1',
+            display_name: 'Alice',
+            linked_anonymous_ids: ['anon-1'],
+            session_count: '2',
+            active_days: '1',
+            deduped_active_ms: '30000',
+            raw_active_ms: '45000',
+            pageview_count: '3',
+            custom_event_count: '5',
+            write_action_count: '2',
+            write_success_count: '1',
+            write_error_count: '1',
+            ai_tool_call_count: '1',
+            js_error_count: '1',
+            api_error_count: '2',
+            first_seen_ms: String(FROM_MS),
+            last_seen_ms: String(TO_MS),
+            brands: ['Acme'],
+            runtime_modes: ['prod'],
+            total_active_users: '350',
+            total_deduped_active_ms: '127020000',
+          },
+        ],
+        [{ actor_id: 'u1', wall_span_ms: '35000' }],
+        [],
+        []
+      );
+      expect(report.users).toHaveLength(1);
+      expect(report.total_active_users).toBe(350);
+      expect(report.total_deduped_active_ms).toBe(127_020_000);
     });
   });
 
@@ -212,6 +250,16 @@ describe('clickhouse-analytics-sql', () => {
           expect(built.query).toContain('LIMIT 2000');
         }
       }
+
+      const withQuery = buildModuleUsageReportQuery({
+        projectId: 'proj_1',
+        fromTsMs: FROM_MS,
+        toTsMs: TO_MS,
+        actorQuery: '  Alice  ',
+      });
+      expect(withQuery.query).toContain('matched_actors AS');
+      expect(withQuery.query).toContain('actor_id IN (SELECT actor_id FROM matched_actors)');
+      expect(withQuery.query_params.actorQuery).toBe('Alice');
     });
 
     it('uses JS half-up Math.round for avg_first_write_ms and ai_tool_total_ms parity', () => {

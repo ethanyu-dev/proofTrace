@@ -404,20 +404,40 @@ export const consoleApi = {
     if (params.runtimeMode) sp.set('runtimeMode', params.runtimeMode);
     if (params.q) sp.set('q', params.q);
     if (params.limit) sp.set('limit', String(params.limit));
-    return requestJson<{ project_id: string; hours: number; users: UserActivitySummary[] }>(
-      `/api/analytics/users?${sp.toString()}`
-    );
+    return requestJson<{
+      project_id: string;
+      hours: number;
+      users: UserActivitySummary[];
+      total_active_users?: number;
+      total_deduped_active_ms?: number;
+    }>(`/api/analytics/users?${sp.toString()}`);
   },
 
-  getUserActivitySummary: (projectId: string, actorId: string, hours = 24 * 30) =>
-    requestJson<{ project_id: string; actor_id: string; hours: number; summary: UserActivitySummary | null }>(
-      `/api/analytics/users/${encodeURIComponent(actorId)}/summary?projectId=${encodeURIComponent(projectId)}&hours=${hours}`
-    ),
+  getUserActivitySummary: (
+    projectId: string,
+    actorId: string,
+    hours = 24 * 30,
+    opts?: { brand?: string; runtimeMode?: string }
+  ) => {
+    const sp = new URLSearchParams({
+      projectId,
+      hours: String(hours),
+    });
+    if (opts?.brand) sp.set('brand', opts.brand);
+    if (opts?.runtimeMode) sp.set('runtimeMode', opts.runtimeMode);
+    return requestJson<{
+      project_id: string;
+      actor_id: string;
+      hours: number;
+      summary: UserActivitySummary | null;
+    }>(`/api/analytics/users/${encodeURIComponent(actorId)}/summary?${sp.toString()}`);
+  },
 
   getModuleUsage: (params: {
     projectId: string;
     hours?: number;
     actorId?: string;
+    q?: string;
     brand?: string;
     runtimeMode?: string;
     moduleGroup?: string;
@@ -429,6 +449,7 @@ export const consoleApi = {
       groupBy: params.groupBy ?? 'module_key',
     });
     if (params.actorId) sp.set('actorId', params.actorId);
+    if (params.q) sp.set('q', params.q);
     if (params.brand) sp.set('brand', params.brand);
     if (params.runtimeMode) sp.set('runtimeMode', params.runtimeMode);
     if (params.moduleGroup) sp.set('moduleGroup', params.moduleGroup);

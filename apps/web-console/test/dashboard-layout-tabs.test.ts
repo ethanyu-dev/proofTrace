@@ -606,4 +606,192 @@ describe('dashboard layout & tabs optimizations', () => {
     expect(actorCell.textContent).toBe('actor_very_long_uuid_01a297f0-d31c-79f3');
     expect(actorCell.getAttribute('title')).toBe('actor_very_long_uuid_01a297f0-d31c-79f3');
   });
+
+  it('shows unbounded dwell KPI totals, syncs KPI on user focus & filters, and debounces/trims brand & search', async () => {
+    vi.useFakeTimers();
+    try {
+      const top200Users = makeMockUsers(200);
+      top200Users[0].deduped_active_ms = 4_500_000; // 1h 15m
+      const totalUnboundedMs = 127_020_000; // 35h 17m across 350 total users
+
+      let resolveDeferredUsers:
+        | ((val: {
+            project_id: string;
+            hours: number;
+            users: UserActivitySummary[];
+            total_active_users: number;
+            total_deduped_active_ms: number;
+          }) => void)
+        | null = null;
+
+      const getUsersSpy = vi
+        .spyOn(consoleApi, 'getUsersActivity')
+        .mockImplementationOnce(async () => ({
+          project_id: 'proj_a',
+          hours: 168,
+          users: top200Users,
+          total_active_users: 350,
+          total_deduped_active_ms: totalUnboundedMs,
+        }))
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveDeferredUsers = resolve;
+            })
+        )
+        .mockImplementation(async ({ hours }) => ({
+          project_id: 'proj_a',
+          hours: hours ?? 24,
+          users: top200Users.slice(1, 3),
+          total_active_users: 2,
+          total_deduped_active_ms: 900_000,
+        }));
+
+      const getSummarySpy = vi
+        .spyOn(consoleApi, 'getUserActivitySummary')
+        .mockResolvedValue({
+          project_id: 'proj_a',
+          actor_id: 'actor_01',
+          hours: 24,
+          summary: {
+            ...top200Users[0],
+            deduped_active_ms: 1_800_000, // 30m in 24h window outside top 200
+          },
+        });
+
+      const getModulesSpy = vi
+        .spyOn(consoleApi, 'getModuleUsage')
+        .mockResolvedValue(makeMockModuleReport());
+
+      await act(async () => {
+        root.render(
+          createElement(ModuleAnalyticsView, {
+            projectId: 'proj_a',
+            onInspectActor: vi.fn(),
+            onInspectNarrative: vi.fn(),
+          })
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const kpiUsers = () => host.querySelector<HTMLElement>('[data-testid="kpi-active-users"]')!;
+      const kpiDeduped = () =>
+        host.querySelector<HTMLElement>('[data-testid="kpi-deduped-active-time"]')!;
+
+      // Unbounded server totals are displayed instead of truncated Top 200 sums
+      expect(kpiUsers().querySelector('.v-kpi-value')?.textContent).toBe('350');
+      expect(kpiUsers().querySelector('.v-kpi-sub')?.textContent).toBe('下方列表展示 Top 200 活跃用户');
+      expect(kpiDeduped().querySelector('.v-kpi-value')?.textContent).toBe('35h 17m');
+      expect(kpiDeduped().querySelector('.v-kpi-sub')?.textContent).toContain('全员累计 · 人均 ');
+      expect(kpiDeduped().querySelector('.v-kpi-sub')?.textContent).toContain('区间合并去重');
+      expect(host.querySelector('[data-testid="user-dwell-pagination"]')?.textContent).toContain(
+        '共 200 / 350 人'
+      );
+
+      // Focusing a user row updates BOTH user KPI cards immediately without an extra summary request
+      const firstUserRow = host.querySelector<HTMLTableRowElement>(
+        '[data-testid="user-dwell-table"] tbody tr'
+      )!;
+      await act(async () => firstUserRow.click());
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(kpiUsers().querySelector('.v-kpi-value')?.textContent).toBe('1');
+      expect(kpiUsers().querySelector('.v-kpi-sub')?.textContent).toContain('已聚焦单个用户');
+      expect(kpiDeduped().querySelector('.v-kpi-value')?.textContent).toBe('1h 15m');
+      expect(kpiDeduped().querySelector('.v-kpi-sub')?.textContent).toBe(
+        '单用户去重 · 区间合并 · 剔除空闲'
+      );
+      expect(getSummarySpy).not.toHaveBeenCalled();
+      expect(getModulesSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ projectId: 'proj_a', actorId: 'actor_01', q: undefined })
+      );
+
+      // Switching time window to 24h shows loading feedback while pending and falls back to summary API if focused user leaves Top 200
+      const btn24h = Array.from(
+        host.querySelectorAll<HTMLButtonElement>('[aria-label="Time range"] button')
+      ).find((b) => b.textContent === '24h')!;
+      await act(async () => btn24h.click());
+      expect(kpiUsers().className).toContain('v-kpi-cell-loading');
+      expect(kpiUsers().getAttribute('aria-busy')).toBe('true');
+
+      await act(async () => {
+        resolveDeferredUsers?.({
+          project_id: 'proj_a',
+          hours: 24,
+          users: top200Users.slice(1, 5), // actor_01 is not in returned Top 200
+          total_active_users: 210,
+          total_deduped_active_ms: 10_000_000,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getSummarySpy).toHaveBeenCalledWith('proj_a', 'actor_01', 24, {
+        brand: undefined,
+        runtimeMode: undefined,
+      });
+      expect(kpiDeduped().querySelector('.v-kpi-value')?.textContent).toBe('30m');
+      expect(kpiUsers().querySelector('.v-kpi-value')?.textContent).toBe('1');
+
+      // Typing into brand input is debounced and trimmed before calling both users & modules endpoints
+      const setInputValue = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        'value'
+      )!.set!;
+      const brandInput = host.querySelector<HTMLInputElement>('input[placeholder*="brand"]')!;
+      const callsBeforeBrand = getUsersSpy.mock.calls.length;
+      const modCallsBeforeBrand = getModulesSpy.mock.calls.length;
+      await act(async () => {
+        setInputValue.call(brandInput, '  novita  ');
+        brandInput.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(getUsersSpy.mock.calls.length).toBe(callsBeforeBrand);
+      expect(getModulesSpy.mock.calls.length).toBe(modCallsBeforeBrand);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(310);
+      });
+      expect(getUsersSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ projectId: 'proj_a', hours: 24, brand: 'novita' })
+      );
+      expect(getModulesSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          projectId: 'proj_a',
+          hours: 24,
+          actorId: 'actor_01',
+          brand: 'novita',
+        })
+      );
+
+      // Typing into actor search clears focused user and passes trimmed q to BOTH users and modules endpoints
+      const searchInput = host.querySelector<HTMLInputElement>(
+        'input[placeholder="搜索用户 ID / 姓名..."]'
+      )!;
+      await act(async () => {
+        setInputValue.call(searchInput, '  actor_02  ');
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(310);
+      });
+      expect(getUsersSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ projectId: 'proj_a', hours: 24, brand: 'novita', q: 'actor_02' })
+      );
+      expect(getModulesSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          projectId: 'proj_a',
+          hours: 24,
+          actorId: undefined,
+          brand: 'novita',
+          q: 'actor_02',
+        })
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

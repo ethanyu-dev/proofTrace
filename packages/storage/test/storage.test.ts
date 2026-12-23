@@ -626,6 +626,18 @@ describe('@prooftrace/storage', () => {
       expect(alice.write_error_count).toBe(1);
       expect(alice.ai_tool_call_count).toBe(1);
 
+      // 1b. User activity report preserves unbounded totals even when limited to Top 1
+      const limitedUserReport = await isoStore.getUserActivityReport({
+        projectId: 'proj_demo',
+        fromTsMs: base - 10_000,
+        toTsMs: base + 120_000,
+        limit: 1,
+      });
+      expect(limitedUserReport.users.length).toBe(1);
+      expect(limitedUserReport.users[0].actor_id).toBe('alice');
+      expect(limitedUserReport.total_active_users).toBe(2);
+      expect(limitedUserReport.total_deduped_active_ms).toBe(55_000);
+
       // 2. Module usage report
       const modReport = await isoStore.getModuleUsageReport({
         projectId: 'proj_demo',
@@ -636,6 +648,18 @@ describe('@prooftrace/storage', () => {
       const discountRow = modReport.rows.find((r) => r.module_key === 'pricing-discount')!;
       expect(discountRow.total_active_ms).toBe(35_000);
       expect(discountRow.unique_actors).toBe(2);
+
+      // 2b. Module usage report supports actorQuery (display_name / actor_id fuzzy filter)
+      const aliceModReport = await isoStore.getModuleUsageReport({
+        projectId: 'proj_demo',
+        fromTsMs: base - 10_000,
+        toTsMs: base + 120_000,
+        actorQuery: 'Alice',
+        groupBy: 'module_key',
+      });
+      const aliceDiscountRow = aliceModReport.rows.find((r) => r.module_key === 'pricing-discount')!;
+      expect(aliceDiscountRow.total_active_ms).toBe(20_000);
+      expect(aliceDiscountRow.unique_actors).toBe(1);
 
       const multiRow = modReport.rows.find((r) => r.module_key === 'api-product-multimodal')!;
       expect(multiRow.avg_first_write_ms).toBe(25_000);

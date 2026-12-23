@@ -3,6 +3,7 @@ import type {
   CohortMetricSnapshot,
   ModuleUsageReport,
   ModuleUsageRow,
+  UserActivityReport,
   UserActivitySummary,
   UserDailyBreakdownItem,
   UserModuleBreakdownItem,
@@ -288,7 +289,7 @@ export function buildUserActivityTopActorsQuery(
       linked_anonymous_ids,
       session_count,
       active_days,
-      ${finalizeMergedIntervalExpr('merged_iv')} AS deduped_active_ms,
+      deduped_active_ms,
       raw_active_ms,
       pageview_count,
       custom_event_count,
@@ -301,38 +302,62 @@ export function buildUserActivityTopActorsQuery(
       first_seen_ms,
       last_seen_ms,
       brands,
-      runtime_modes
+      runtime_modes,
+      count() OVER () AS total_active_users,
+      sum(deduped_active_ms) OVER () AS total_deduped_active_ms
     FROM (
       SELECT
-        ${CH_RESOLVED_ACTOR_EXPR} AS actor_id,
-        argMinIf(
-          ${CH_DISPLAY_NAME_EXPR},
-          tuple(client_ts, seq_id),
-          ${CH_DISPLAY_NAME_EXPR} != ''
-        ) AS display_name,
-        groupUniqArrayIf(100)(anonymous_id, anonymous_id != '') AS linked_anonymous_ids,
-        uniqExact(session_id) AS session_count,
-        uniqExact(toDate(event_time, 'UTC')) AS active_days,
-        ${buildIntervalMergeFoldExpr(`groupArrayIf((${CH_IV_START_EXPR}, ${CH_IV_END_EXPR}), active_duration_ms > 0 AND (${CH_IV_END_EXPR}) > (${CH_IV_START_EXPR}))`)} AS merged_iv,
-        sum(toUInt64(active_duration_ms)) AS raw_active_ms,
-        countIf(event_type = '$pageview') AS pageview_count,
-        countIf(event_type = 'custom') AS custom_event_count,
-        countIf(event_type = 'custom' AND ${CH_IS_WRITE_EXPR}) AS write_action_count,
-        countIf(event_type = 'custom' AND ${CH_IS_WRITE_EXPR} AND ${CH_IS_WRITE_SUCCESS_EXPR}) AS write_success_count,
-        countIf(event_type = 'custom' AND ${CH_IS_WRITE_EXPR} AND NOT ${CH_IS_WRITE_SUCCESS_EXPR}) AS write_error_count,
-        countIf(event_type = 'custom' AND ${CH_IS_AI_TOOL_EXPR}) AS ai_tool_call_count,
-        countIf(event_type = '$error') AS js_error_count,
-        countIf(event_type = '$network' AND (http_status >= 400 OR http_status = 0)) AS api_error_count,
-        min(toInt64(toUnixTimestamp64Milli(event_time))) AS first_seen_ms,
-        max(toInt64(toUnixTimestamp64Milli(event_time))) AS last_seen_ms,
-        groupUniqArrayIf(20)(props_str['brand'], props_str['brand'] != '') AS brands,
-        groupUniqArrayIf(20)(props_str['runtime_mode'], props_str['runtime_mode'] != '') AS runtime_modes
-      FROM events
-      ${CH_ANALYTICS_PREWHERE}
-      ${whereClause}
-      GROUP BY actor_id
+        actor_id,
+        display_name,
+        linked_anonymous_ids,
+        session_count,
+        active_days,
+        ${finalizeMergedIntervalExpr('merged_iv')} AS deduped_active_ms,
+        raw_active_ms,
+        pageview_count,
+        custom_event_count,
+        write_action_count,
+        write_success_count,
+        write_error_count,
+        ai_tool_call_count,
+        js_error_count,
+        api_error_count,
+        first_seen_ms,
+        last_seen_ms,
+        brands,
+        runtime_modes
+      FROM (
+        SELECT
+          ${CH_RESOLVED_ACTOR_EXPR} AS actor_id,
+          argMinIf(
+            ${CH_DISPLAY_NAME_EXPR},
+            tuple(client_ts, seq_id),
+            ${CH_DISPLAY_NAME_EXPR} != ''
+          ) AS display_name,
+          groupUniqArrayIf(100)(anonymous_id, anonymous_id != '') AS linked_anonymous_ids,
+          uniqExact(session_id) AS session_count,
+          uniqExact(toDate(event_time, 'UTC')) AS active_days,
+          ${buildIntervalMergeFoldExpr(`groupArrayIf((${CH_IV_START_EXPR}, ${CH_IV_END_EXPR}), active_duration_ms > 0 AND (${CH_IV_END_EXPR}) > (${CH_IV_START_EXPR}))`)} AS merged_iv,
+          sum(toUInt64(active_duration_ms)) AS raw_active_ms,
+          countIf(event_type = '$pageview') AS pageview_count,
+          countIf(event_type = 'custom') AS custom_event_count,
+          countIf(event_type = 'custom' AND ${CH_IS_WRITE_EXPR}) AS write_action_count,
+          countIf(event_type = 'custom' AND ${CH_IS_WRITE_EXPR} AND ${CH_IS_WRITE_SUCCESS_EXPR}) AS write_success_count,
+          countIf(event_type = 'custom' AND ${CH_IS_WRITE_EXPR} AND NOT ${CH_IS_WRITE_SUCCESS_EXPR}) AS write_error_count,
+          countIf(event_type = 'custom' AND ${CH_IS_AI_TOOL_EXPR}) AS ai_tool_call_count,
+          countIf(event_type = '$error') AS js_error_count,
+          countIf(event_type = '$network' AND (http_status >= 400 OR http_status = 0)) AS api_error_count,
+          min(toInt64(toUnixTimestamp64Milli(event_time))) AS first_seen_ms,
+          max(toInt64(toUnixTimestamp64Milli(event_time))) AS last_seen_ms,
+          groupUniqArrayIf(20)(props_str['brand'], props_str['brand'] != '') AS brands,
+          groupUniqArrayIf(20)(props_str['runtime_mode'], props_str['runtime_mode'] != '') AS runtime_modes
+        FROM events
+        ${CH_ANALYTICS_PREWHERE}
+        ${whereClause}
+        GROUP BY actor_id
+      )
+      ${outerWhere}
     )
-    ${outerWhere}
     ORDER BY deduped_active_ms DESC, session_count DESC, actor_id ASC
     LIMIT {limit:UInt32}
   `;
@@ -591,6 +616,40 @@ export function assembleUserActivitySummaries(
   });
 }
 
+export function assembleUserActivityReport(
+  projectId: string,
+  topActorRows: Array<Record<string, unknown>>,
+  wallRows: Array<Record<string, unknown>>,
+  dailyRows: Array<Record<string, unknown>>,
+  moduleRows: Array<Record<string, unknown>>
+): UserActivityReport {
+  const users = assembleUserActivitySummaries(
+    projectId,
+    topActorRows,
+    wallRows,
+    dailyRows,
+    moduleRows
+  );
+  const firstRow = topActorRows[0];
+  const rawTotalUsers = firstRow?.total_active_users;
+  const rawTotalDeduped = firstRow?.total_deduped_active_ms;
+  const total_active_users =
+    rawTotalUsers !== undefined && rawTotalUsers !== null && Number.isFinite(Number(rawTotalUsers))
+      ? Number(rawTotalUsers)
+      : users.length;
+  const total_deduped_active_ms =
+    rawTotalDeduped !== undefined &&
+    rawTotalDeduped !== null &&
+    Number.isFinite(Number(rawTotalDeduped))
+      ? Number(rawTotalDeduped)
+      : users.reduce((sum, u) => sum + u.deduped_active_ms, 0);
+  return {
+    users,
+    total_active_users,
+    total_deduped_active_ms,
+  };
+}
+
 // ==================== 2. Module Usage Report Pushdown ====================
 
 export function buildModuleUsageReportQuery(
@@ -613,7 +672,17 @@ export function buildModuleUsageReportQuery(
     },
     params
   );
-  const postModuleWhere = buildResolvedModulePostWhere(filter.moduleGroup, filter.moduleKey);
+  const hasActorQuery = Boolean(filter.actorQuery?.trim());
+  if (hasActorQuery) {
+    params.actorQuery = filter.actorQuery!.trim();
+  }
+  const baseConds: string[] = [];
+  if (hasActorQuery) {
+    baseConds.push(`actor_id IN (SELECT actor_id FROM matched_actors)`);
+  }
+  if (filter.moduleGroup) baseConds.push(`mod_group = {moduleGroup:String}`);
+  if (filter.moduleKey) baseConds.push(`mod_key = {moduleKey:String}`);
+  const baseWhereClause = baseConds.length > 0 ? `WHERE ${baseConds.join(' AND ')}` : '';
 
   const groupKeyExpr =
     groupBy === 'module_group'
@@ -666,6 +735,27 @@ export function buildModuleUsageReportQuery(
 
   // Uses window functions over (session_id, tab_id) ordered by (client_ts, seq_id) to reproduce
   // the exact visit active-duration & first-write state machine inside ClickHouse.
+  const actorQuerySelectCols = hasActorQuery
+    ? `anonymous_id,\n        ${CH_DISPLAY_NAME_EXPR} AS _display_name,`
+    : '';
+  const matchedActorsCte = hasActorQuery
+    ? `
+    matched_actors AS (
+      SELECT actor_id
+      FROM (
+        SELECT
+          actor_id,
+          argMinIf(_display_name, tuple(client_ts, seq_id), _display_name != '') AS display_name,
+          groupUniqArrayIf(100)(anonymous_id, anonymous_id != '') AS linked_anonymous_ids
+        FROM raw_resolved
+        GROUP BY actor_id
+      )
+      WHERE positionCaseInsensitive(actor_id, {actorQuery:String}) > 0
+        OR positionCaseInsensitive(display_name, {actorQuery:String}) > 0
+        OR arrayExists(id -> positionCaseInsensitive(id, {actorQuery:String}) > 0, linked_anonymous_ids)
+    ),`
+    : '';
+
   const query = `
     WITH raw_resolved AS (
       SELECT
@@ -676,6 +766,7 @@ export function buildModuleUsageReportQuery(
         session_id,
         tab_id,
         ${CH_RESOLVED_ACTOR_EXPR} AS actor_id,
+        ${actorQuerySelectCols}
         active_duration_ms,
         ${CH_WALL_DURATION_EXPR} AS wall_ms,
         http_status,
@@ -697,7 +788,7 @@ export function buildModuleUsageReportQuery(
       FROM events
       ${CH_ANALYTICS_PREWHERE}
       ${whereClause}
-    ),
+    ),${matchedActorsCte}
     base AS (
       SELECT
         client_ts,
@@ -723,7 +814,7 @@ export function buildModuleUsageReportQuery(
         norm_path,
         ${groupKeyExpr} AS group_key
       FROM raw_resolved
-      ${postModuleWhere}
+      ${baseWhereClause}
     ),
     ordered AS (
       SELECT

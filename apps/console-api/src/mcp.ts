@@ -343,7 +343,7 @@ export async function executeMcpTool(
       case 'get_user_activity_summary': {
         const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24 * 7);
         const actorId = args.actor_id ? String(args.actor_id) : undefined;
-        const summaries = await storage.analytics.getUserActivitySummaries({
+        const report = await storage.analytics.getUserActivityReport({
           projectId,
           fromTsMs,
           toTsMs,
@@ -355,8 +355,14 @@ export async function executeMcpTool(
         });
         return finish('ok', {
           data: actorId
-            ? { project_id: projectId, user: summaries[0] ?? null }
-            : { project_id: projectId, count: summaries.length, users: summaries },
+            ? { project_id: projectId, user: report.users[0] ?? null }
+            : {
+                project_id: projectId,
+                count: report.users.length,
+                total_active_users: report.total_active_users,
+                total_deduped_active_ms: report.total_deduped_active_ms,
+                users: report.users,
+              },
         });
       }
 

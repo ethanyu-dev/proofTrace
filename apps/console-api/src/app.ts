@@ -2045,13 +2045,13 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const projectId = c.req.query('projectId') || 'proj_demo';
     await auth.assertProjectAccess(principal, projectId, 'read');
     const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
-    const brand = c.req.query('brand') || undefined;
-    const runtimeMode = c.req.query('runtimeMode') || undefined;
-    const actorQuery = c.req.query('q') || undefined;
+    const brand = c.req.query('brand')?.trim() || undefined;
+    const runtimeMode = c.req.query('runtimeMode')?.trim() || undefined;
+    const actorQuery = c.req.query('q')?.trim() || undefined;
     const limit = parseBoundedInt(c.req.query('limit'), 50, 1, 200);
     const now = Date.now();
 
-    const users = await storage.analytics.getUserActivitySummaries({
+    const report = await storage.analytics.getUserActivityReport({
       projectId,
       fromTsMs: now - hours * 3_600_000,
       toTsMs: now + 60_000,
@@ -2060,7 +2060,13 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       actorQuery,
       limit,
     });
-    return c.json({ project_id: projectId, hours, users });
+    return c.json({
+      project_id: projectId,
+      hours,
+      users: report.users,
+      total_active_users: report.total_active_users,
+      total_deduped_active_ms: report.total_deduped_active_ms,
+    });
   });
 
   app.get('/api/analytics/users/:actorId/summary', async (c) => {
@@ -2069,8 +2075,8 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     await auth.assertProjectAccess(principal, projectId, 'read');
     const actorId = safeDecodeParam(c.req.param('actorId'));
     const hours = parseBoundedInt(c.req.query('hours'), 24 * 30, 1, 24 * 90);
-    const brand = c.req.query('brand') || undefined;
-    const runtimeMode = c.req.query('runtimeMode') || undefined;
+    const brand = c.req.query('brand')?.trim() || undefined;
+    const runtimeMode = c.req.query('runtimeMode')?.trim() || undefined;
     const now = Date.now();
 
     const users = await storage.analytics.getUserActivitySummaries({
@@ -2095,11 +2101,12 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const projectId = c.req.query('projectId') || 'proj_demo';
     await auth.assertProjectAccess(principal, projectId, 'read');
     const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
-    const actorId = c.req.query('actorId') || undefined;
-    const brand = c.req.query('brand') || undefined;
-    const runtimeMode = c.req.query('runtimeMode') || undefined;
-    const moduleGroup = c.req.query('moduleGroup') || undefined;
-    const moduleKey = c.req.query('moduleKey') || undefined;
+    const actorId = c.req.query('actorId')?.trim() || undefined;
+    const actorQuery = c.req.query('q')?.trim() || undefined;
+    const brand = c.req.query('brand')?.trim() || undefined;
+    const runtimeMode = c.req.query('runtimeMode')?.trim() || undefined;
+    const moduleGroup = c.req.query('moduleGroup')?.trim() || undefined;
+    const moduleKey = c.req.query('moduleKey')?.trim() || undefined;
     const rawGroupBy = c.req.query('groupBy') || 'module_key';
     const groupBy = (['module_key', 'module_group', 'sub_module', 'actor'].includes(rawGroupBy)
       ? rawGroupBy
@@ -2111,6 +2118,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       fromTsMs: now - hours * 3_600_000,
       toTsMs: now + 60_000,
       actorId,
+      actorQuery,
       brand,
       runtimeMode,
       moduleGroup,

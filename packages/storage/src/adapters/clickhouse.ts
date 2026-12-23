@@ -29,6 +29,7 @@ import {
   type SessionNarrativeResult,
   type SessionSummary,
   type TimelineEvent,
+  type UserActivityReport,
   type UserActivitySummary,
   type WebVitalMetricName,
   type WebVitalMetricSummary,
@@ -43,7 +44,7 @@ import {
 import {
   assembleCohortSnapshot,
   assembleModuleUsageReport,
-  assembleUserActivitySummaries,
+  assembleUserActivityReport,
   buildCohortActorSummaryQuery,
   buildCohortVisitSummaryQuery,
   buildModuleUsageReportQuery,
@@ -1746,26 +1747,32 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     return promise;
   }
 
-  async getUserActivitySummaries(filter: UserActivityQueryFilter): Promise<UserActivitySummary[]> {
+  async getUserActivityReport(filter: UserActivityQueryFilter): Promise<UserActivityReport> {
+    const brand = filter.brand?.trim() || undefined;
+    const runtimeMode = filter.runtimeMode?.trim() || undefined;
+    const actorQuery = filter.actorQuery?.trim() || undefined;
     const { effectiveFromTsMs, effectiveToTsMs, cacheKey: rowsKey, ttlMs } =
       this.resolveAnalyticsWindowKey({
         projectId: filter.projectId,
         fromTsMs: filter.fromTsMs,
         toTsMs: filter.toTsMs,
         actorId: filter.actorId,
-        brand: filter.brand,
-        runtimeMode: filter.runtimeMode,
+        brand,
+        runtimeMode,
       });
     const computedKey = JSON.stringify([
-      'users',
+      'users_report',
       rowsKey,
-      (filter.actorQuery ?? '').trim().toLowerCase(),
+      (actorQuery ?? '').toLowerCase(),
       filter.limit ?? 0,
     ]);
 
     return this.runCachedComputedAnalytics(computedKey, filter.projectId, ttlMs, async () => {
       const effectiveFilter = {
         ...filter,
+        brand,
+        runtimeMode,
+        actorQuery,
         fromTsMs: effectiveFromTsMs,
         toTsMs: effectiveToTsMs,
       };
@@ -1775,10 +1782,14 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         filter.projectId,
         topQuery
       );
-      if (topActorRows.length === 0) return [];
+      if (topActorRows.length === 0) {
+        return { users: [], total_active_users: 0, total_deduped_active_ms: 0 };
+      }
 
       const topActors = topActorRows.map((r) => String(r.actor_id ?? '')).filter(Boolean);
-      if (topActors.length === 0) return [];
+      if (topActors.length === 0) {
+        return { users: [], total_active_users: 0, total_deduped_active_ms: 0 };
+      }
       const wallQuery = buildUserActivityWallSpanQuery(effectiveFilter, topActors);
       const dailyQuery = buildUserActivityDailyQuery(effectiveFilter, topActors);
       const modulesQuery = buildUserActivityTopModulesQuery(effectiveFilter, topActors);
@@ -1801,7 +1812,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         ),
       ]);
 
-      return assembleUserActivitySummaries(
+      return assembleUserActivityReport(
         filter.projectId,
         topActorRows,
         wallRows,
@@ -1811,19 +1822,32 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     });
   }
 
+  async getUserActivitySummaries(filter: UserActivityQueryFilter): Promise<UserActivitySummary[]> {
+    const report = await this.getUserActivityReport(filter);
+    return report.users;
+  }
+
   async getModuleUsageReport(filter: ModuleUsageQueryFilter): Promise<ModuleUsageReport> {
+    const brand = filter.brand?.trim() || undefined;
+    const runtimeMode = filter.runtimeMode?.trim() || undefined;
+    const actorQuery = filter.actorQuery?.trim() || undefined;
     const { effectiveFromTsMs, effectiveToTsMs, cacheKey: rowsKey, ttlMs } =
       this.resolveAnalyticsWindowKey({
         projectId: filter.projectId,
         fromTsMs: filter.fromTsMs,
         toTsMs: filter.toTsMs,
         actorId: filter.actorId,
-        brand: filter.brand,
-        runtimeMode: filter.runtimeMode,
+        brand,
+        runtimeMode,
         moduleGroup: filter.moduleGroup,
         moduleKey: filter.moduleKey,
       });
-    const computedKey = JSON.stringify(['modules', rowsKey, filter.groupBy ?? 'module_key']);
+    const computedKey = JSON.stringify([
+      'modules',
+      rowsKey,
+      (actorQuery ?? '').toLowerCase(),
+      filter.groupBy ?? 'module_key',
+    ]);
 
     const report = await this.runCachedComputedAnalytics(
       computedKey,
@@ -1832,6 +1856,9 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       async () => {
         const effectiveFilter = {
           ...filter,
+          brand,
+          runtimeMode,
+          actorQuery,
           fromTsMs: effectiveFromTsMs,
           toTsMs: effectiveToTsMs,
         };
