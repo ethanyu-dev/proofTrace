@@ -49,6 +49,6 @@
   "dependencies": {
     "@prooftrace/protocol": "workspace:*",
     "fflate": "^0.8.4",
-    "rrweb": "^2.4.0"
+    "rrweb": "^2.4.1"
   }
 }
