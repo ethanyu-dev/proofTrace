@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Check, Copy, KeyRound } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertCircle, Check, Copy, KeyRound } from 'lucide-react';
 import type { ApiTokenScope, CurrentUser, UserApiTokenRecord } from '@prooftrace/protocol';
 import { consoleApi } from './api';
 
@@ -15,9 +15,12 @@ export const PersonalTokensView: React.FC<PersonalTokensViewProps> = ({
   const [tokens, setTokens] = useState<UserApiTokenRecord[]>([]);
   const [tokenName, setTokenName] = useState('');
   const [tokenWriteScope, setTokenWriteScope] = useState(false);
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
   const [freshPat, setFreshPat] = useState('');
   const [copied, setCopied] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const tokenNameInputRef = useRef<HTMLInputElement>(null);
 
   const loadTokens = useCallback(async () => {
     if (!authRequired || !currentUser) return;
@@ -35,12 +38,29 @@ export const PersonalTokensView: React.FC<PersonalTokensViewProps> = ({
 
   const handleCreatePat = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!tokenName.trim()) return;
+    if (creating) return;
+
+    const trimmedName = tokenName.trim();
+    if (!trimmedName) {
+      setNotice(null);
+      setNameError('请输入令牌名称');
+      tokenNameInputRef.current?.focus();
+      return;
+    }
+    if (trimmedName.length > 128) {
+      setNotice(null);
+      setNameError('令牌名称不能超过 128 个字符');
+      tokenNameInputRef.current?.focus();
+      return;
+    }
+
+    setNameError(null);
     setNotice(null);
+    setCreating(true);
     try {
       const scopes: ApiTokenScope[] = tokenWriteScope ? ['read', 'write'] : ['read'];
       const res = await consoleApi.createToken({
-        name: tokenName.trim(),
+        name: trimmedName,
         scopes,
         expires_in_days: 90,
       });
@@ -49,12 +69,19 @@ export const PersonalTokensView: React.FC<PersonalTokensViewProps> = ({
       await loadTokens();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '创建 Token 失败');
+    } finally {
+      setCreating(false);
     }
   };
 
   const handleRevokePat = async (tokenId: string) => {
-    await consoleApi.revokeToken(tokenId);
-    await loadTokens();
+    setNotice(null);
+    try {
+      await consoleApi.revokeToken(tokenId);
+      await loadTokens();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '撤销 Token 失败');
+    }
   };
 
   const consoleOrigin =
@@ -115,27 +142,47 @@ export const PersonalTokensView: React.FC<PersonalTokensViewProps> = ({
         </div>
         <div className="v-card-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <form
+            className="v-pat-form"
+            noValidate
             onSubmit={(e) => void handleCreatePat(e)}
-            style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}
           >
-            <input
-              className="g-input"
-              style={{ width: 260 }}
-              placeholder="令牌备注（如 Cursor MCP / 效能分析 Agent）"
-              value={tokenName}
-              onChange={(e) => setTokenName(e.target.value)}
-            />
-            <label style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <input
-                type="checkbox"
-                checked={tokenWriteScope}
-                onChange={(e) => setTokenWriteScope(e.target.checked)}
-              />
-              授予写权限 (write，用于 CI 同步 Semantic Catalog)
+            <label htmlFor="personal-token-name" className="v-pat-name-label">
+              令牌名称 <span className="v-field-req" aria-hidden="true">*</span>
             </label>
-            <button type="submit" className="g-btn g-btn-primary">
-              签发个人 Token
-            </button>
+            <input
+              ref={tokenNameInputRef}
+              id="personal-token-name"
+              className={`g-input v-pat-name-input${nameError ? ' v-input-invalid' : ''}`}
+              placeholder="如 Cursor MCP / 效能分析 Agent"
+              maxLength={128}
+              aria-required="true"
+              aria-invalid={Boolean(nameError)}
+              aria-describedby={nameError ? 'personal-token-name-error' : undefined}
+              value={tokenName}
+              onChange={(e) => {
+                setTokenName(e.target.value);
+                if (nameError) setNameError(null);
+              }}
+            />
+            {nameError && (
+              <p id="personal-token-name-error" className="v-field-error v-pat-name-error" role="alert">
+                <AlertCircle size={12} aria-hidden="true" />
+                {nameError}
+              </p>
+            )}
+            <div className="v-pat-form-actions">
+              <label className="v-pat-scope-toggle">
+                <input
+                  type="checkbox"
+                  checked={tokenWriteScope}
+                  onChange={(e) => setTokenWriteScope(e.target.checked)}
+                />
+                授予写权限 (write，用于 CI 同步 Semantic Catalog)
+              </label>
+              <button type="submit" className="g-btn g-btn-primary" disabled={creating}>
+                {creating ? '签发中...' : '签发个人 Token'}
+              </button>
+            </div>
           </form>
 
           {freshPat && (
