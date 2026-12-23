@@ -122,7 +122,7 @@ jobs:
         with:
           node-version: 26
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: prooftrace-npm-release-${{ inputs.version }}
           path: release
