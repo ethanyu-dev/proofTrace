@@ -375,6 +375,8 @@ describe('@prooftrace/sdk-web API outage resilience', () => {
     const oldSessionId = tracker.getSessionId();
     emitRrweb({ type: 4, data: { width: 1280, height: 720 }, timestamp: Date.now() }, false);
     emitRrweb({ type: 2, data: { node: {} }, timestamp: Date.now() + 10 }, false);
+    // Simulate a real user click so activation gate promotes the recording before logout reset()
+    emitRrweb({ type: 3, data: { source: 2, type: 2, id: 1 }, timestamp: Date.now() + 20 }, false);
 
     await tracker.reset();
     expect(tracker.getSessionId()).not.toBe(oldSessionId);

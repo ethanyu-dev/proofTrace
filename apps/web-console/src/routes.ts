@@ -194,6 +194,7 @@ export function buildProjectSessionsPath(
     sortBy?: 'recent' | 'active_ms' | 'errors';
     hasErrors?: boolean;
     hasReplay?: boolean;
+    meaningfulReplay?: boolean;
     q?: string;
   }
 ): string {
@@ -208,6 +209,8 @@ export function buildProjectSessionsPath(
   if (filters?.hasErrors) sp.set('errors', '1');
   if (filters?.hasReplay === true) sp.set('replay', '1');
   else if (filters?.hasReplay === false) sp.set('replay', '0');
+  if (filters?.meaningfulReplay === true) sp.set('meaningful', '1');
+  else if (filters?.meaningfulReplay === false) sp.set('meaningful', '0');
   const qs = sp.toString();
   const base = `${buildProjectBasePath(projectId)}/sessions`;
   return qs ? `${base}?${qs}` : base;

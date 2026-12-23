@@ -993,6 +993,208 @@ describe('@prooftrace/storage', () => {
     expect(paged.map((s) => s.session_id)).toEqual(['sess_fn_drop']);
   });
 
+  it('filters out unplayable, bot, instant static bounce, and pure long-idle replays when meaningfulReplay is enabled', async () => {
+    const now = Date.now();
+    const project = await store.createProject({ name: 'Replay Quality Filter Project' });
+    const pid = project.id;
+
+    // 1. Meaningful active session (active 25s, 45 rrweb events, 20s replay span)
+    await store.insertEvents([
+      makeEvent({
+        project_id: pid,
+        session_id: 'sess_q_good',
+        event_type: '$pageview',
+        event_name: '$pageview',
+        event_time_ms: now - 40_000,
+        active_duration_ms: 0,
+      }),
+      makeEvent({
+        project_id: pid,
+        session_id: 'sess_q_good',
+        event_type: '$pageleave',
+        event_name: '$pageleave',
+        event_time_ms: now - 15_000,
+        active_duration_ms: 25_000,
+      }),
+    ]);
+    await store.insertReplayChunkMeta({
+      project_id: pid,
+      session_id: 'sess_q_good',
+      tab_id: 't1',
+      chunk_index: 0,
+      start_client_ts: now - 40_000,
+      end_client_ts: now - 20_000,
+      has_full_snapshot: true,
+      events_count: 45,
+      byte_size: 24_000,
+      object_key: 'replays/q/good_0.json.gz',
+      created_at: new Date(now - 20_000).toISOString(),
+    });
+
+    // 2. Short session WITH JS error (always meaningful!)
+    await store.insertEvents([
+      makeEvent({
+        project_id: pid,
+        session_id: 'sess_q_err',
+        event_type: '$error',
+        event_name: '$js_error',
+        event_time_ms: now - 30_000,
+        active_duration_ms: 1_500,
+      }),
+    ]);
+    await store.insertReplayChunkMeta({
+      project_id: pid,
+      session_id: 'sess_q_err',
+      tab_id: 't1',
+      chunk_index: 0,
+      start_client_ts: now - 31_000,
+      end_client_ts: now - 30_000,
+      has_full_snapshot: true,
+      events_count: 4,
+      byte_size: 12_000,
+      object_key: 'replays/q/err_0.json.gz',
+      created_at: new Date(now - 30_000).toISOString(),
+    });
+
+    // 3. Unplayable session (missing FullSnapshot)
+    await store.insertEvents([
+      makeEvent({
+        project_id: pid,
+        session_id: 'sess_q_broken',
+        event_type: '$pageview',
+        event_name: '$pageview',
+        event_time_ms: now - 28_000,
+        active_duration_ms: 15_000,
+      }),
+    ]);
+    await store.insertReplayChunkMeta({
+      project_id: pid,
+      session_id: 'sess_q_broken',
+      tab_id: 't1',
+      chunk_index: 1,
+      start_client_ts: now - 28_000,
+      end_client_ts: now - 20_000,
+      has_full_snapshot: false,
+      events_count: 30,
+      byte_size: 1_500,
+      object_key: 'replays/q/broken_1.json.gz',
+      created_at: new Date(now - 20_000).toISOString(),
+    });
+
+    // 4. Bot session with static snapshot
+    await store.insertEvents([
+      makeEvent({
+        project_id: pid,
+        session_id: 'sess_q_bot',
+        device_type: 'bot',
+        event_type: '$pageview',
+        event_name: '$pageview',
+        event_time_ms: now - 25_000,
+        active_duration_ms: 3_000,
+      }),
+    ]);
+    await store.insertReplayChunkMeta({
+      project_id: pid,
+      session_id: 'sess_q_bot',
+      tab_id: 't1',
+      chunk_index: 0,
+      start_client_ts: now - 25_000,
+      end_client_ts: now - 24_900,
+      has_full_snapshot: true,
+      events_count: 2,
+      byte_size: 130_000,
+      object_key: 'replays/q/bot_0.json.gz',
+      created_at: new Date(now - 24_900).toISOString(),
+    });
+
+    // 5. Pure long-idle hang (10m open, 2s active, 0 errors, 0 custom events)
+    await store.insertEvents([
+      makeEvent({
+        project_id: pid,
+        session_id: 'sess_q_idle',
+        event_type: '$pageview',
+        event_name: '$pageview',
+        event_time_ms: now - 650_000,
+        active_duration_ms: 2_000,
+      }),
+    ]);
+    await store.insertReplayChunkMeta({
+      project_id: pid,
+      session_id: 'sess_q_idle',
+      tab_id: 't1',
+      chunk_index: 0,
+      start_client_ts: now - 650_000,
+      end_client_ts: now - 50_000,
+      has_full_snapshot: true,
+      events_count: 20,
+      byte_size: 1_500_000,
+      object_key: 'replays/q/idle_0.json.gz',
+      created_at: new Date(now - 50_000).toISOString(),
+    });
+
+    // 6. Instant static bounce (<5s, 2 rrweb events, 1 PV, 0 errors)
+    await store.insertEvents([
+      makeEvent({
+        project_id: pid,
+        session_id: 'sess_q_bounce',
+        event_type: '$pageview',
+        event_name: '$pageview',
+        event_time_ms: now - 20_000,
+        active_duration_ms: 1_200,
+      }),
+    ]);
+    await store.insertReplayChunkMeta({
+      project_id: pid,
+      session_id: 'sess_q_bounce',
+      tab_id: 't1',
+      chunk_index: 0,
+      start_client_ts: now - 20_000,
+      end_client_ts: now - 19_800,
+      has_full_snapshot: true,
+      events_count: 2,
+      byte_size: 90_000,
+      object_key: 'replays/q/bounce_0.json.gz',
+      created_at: new Date(now - 19_800).toISOString(),
+    });
+
+    // All sessions (no replay filter) returns all 6; broken has replay_playable=false & has_replay=false
+    const all = await store.listSessions({ projectId: pid, fromTsMs: now - 700_000, toTsMs: now + 10_000 });
+    expect(all).toHaveLength(6);
+    const broken = all.find((s) => s.session_id === 'sess_q_broken');
+    expect(broken?.has_replay).toBe(false);
+    expect(broken?.replay_playable).toBe(false);
+    expect(broken?.replay_chunk_count).toBe(1);
+
+    // hasReplay=true excludes only unplayable broken session
+    const playable = await store.listSessions({
+      projectId: pid,
+      fromTsMs: now - 700_000,
+      toTsMs: now + 10_000,
+      hasReplay: true,
+    });
+    expect(playable.map((s) => s.session_id).sort()).toEqual([
+      'sess_q_bot',
+      'sess_q_bounce',
+      'sess_q_err',
+      'sess_q_good',
+      'sess_q_idle',
+    ]);
+
+    // meaningfulReplay=true keeps ONLY genuinely useful recordings (active & error)!
+    const meaningful = await store.listSessions({
+      projectId: pid,
+      fromTsMs: now - 700_000,
+      toTsMs: now + 10_000,
+      hasReplay: true,
+      meaningfulReplay: true,
+    });
+    expect(meaningful.map((s) => s.session_id).sort()).toEqual(['sess_q_err', 'sess_q_good']);
+    const good = meaningful.find((s) => s.session_id === 'sess_q_good');
+    expect(good?.replay_events_count).toBe(45);
+    expect(good?.replay_byte_size).toBe(24_000);
+    expect(good?.replay_duration_ms).toBe(20_000);
+  });
+
   it('tracks Error Issues lifecycle with auto-regression and aggregates API Health with HTTP/biz errors & percentiles', async () => {
     const now = Date.now();
     const t0 = now - 120_000;

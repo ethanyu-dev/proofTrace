@@ -250,28 +250,46 @@ export class IdentitySessionManager {
   }
 
   /**
-   * Ensures session is still active (rotates if 30m idle elapsed) and increments monotonic seq_id.
+   * Checks whether the session has expired (30m idle / cross-day) or been rotated by another tab,
+   * rotating session state cleanly without emitting an event or incrementing seq_id.
    */
-  touchAndNextSeq(now = Date.now()): { sessionId: string; seqId: number; rotated: boolean } {
-    let rotated = false;
-    // Synchronize with other open tabs via localStorage before checking idle expiration
+  checkAndRotateIfExpired(now = Date.now()): boolean {
     const sharedSid = safeLocalGet(SESSION_KEY);
     const sharedLastTs = Number(safeLocalGet(SESSION_LAST_KEY) || 0);
-    const effectiveLastTs = Math.max(this.lastActivityTs, Number.isFinite(sharedLastTs) ? sharedLastTs : 0);
+    const effectiveLastTs = Math.max(
+      this.lastActivityTs,
+      Number.isFinite(sharedLastTs) ? sharedLastTs : 0
+    );
 
-    if (sharedSid && sharedSid !== this.sessionId && effectiveLastTs > 0 && !this.isSessionExpired(effectiveLastTs, now)) {
-      // Also sync cross-tab anonymous_id & user_id so a logout/reset in Tab A never leaks User A into Tab B's new session
+    if (
+      sharedSid &&
+      sharedSid !== this.sessionId &&
+      effectiveLastTs > 0 &&
+      !this.isSessionExpired(effectiveLastTs, now)
+    ) {
       const sharedAnon = safeLocalGet(ANON_KEY);
       if (sharedAnon) this.anonymousId = sharedAnon;
       this.userId = safeLocalGet(USER_KEY) || '';
       this.sessionId = sharedSid;
       this.seqId = 0;
-      rotated = true;
       this.touchSession(now);
-    } else if (effectiveLastTs > 0 && this.isSessionExpired(effectiveLastTs, now)) {
+      return true;
+    }
+
+    if (effectiveLastTs > 0 && this.isSessionExpired(effectiveLastTs, now)) {
       this.startNewSession(now);
-      rotated = true;
-    } else {
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Ensures session is still active (rotates if 30m idle elapsed) and increments monotonic seq_id.
+   */
+  touchAndNextSeq(now = Date.now()): { sessionId: string; seqId: number; rotated: boolean } {
+    const rotated = this.checkAndRotateIfExpired(now);
+    if (!rotated) {
       this.touchSession(now);
     }
     this.seqId += 1;

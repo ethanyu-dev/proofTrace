@@ -254,6 +254,33 @@ export interface ReplayPluginConfig {
   recordCrossOriginIframes?: boolean; // default false (enable on both host & cross-origin iframe)
   slimDOMOptions?: boolean | 'all' | Record<string, boolean>;
   errorHandler?: (error: unknown) => void | boolean;
+  /**
+   * Automatically pause recording when the user has no real input interaction for this duration
+   * (default `60_000` ms). Passive DOM mutations (e.g., auto-playing carousels or polling updates)
+   * never reset the idle clock. Set `0` to disable idle auto-pause.
+   */
+  idlePauseMs?: number;
+  /**
+   * Minimum incremental rrweb events accumulated since the previous FullSnapshot before taking a
+   * periodic checkout FullSnapshot in `always` / `sample` mode (default `15`). Prevents uploading
+   * identical full DOM snapshots every minute when nothing meaningful happened.
+   */
+  minEventsBetweenCheckouts?: number;
+  /**
+   * Buffer initial chunks in memory until the session demonstrates meaningful engagement (real
+   * user interaction, SPA navigation, custom event, error/frustration, or `minActivationDwellMs`).
+   * Defaults to `true` in `sample` mode (preventing instant bounces and zero-interaction static
+   * screenshots from polluting replay storage) and `false` in explicit `always` mode unless opted in.
+   */
+  requireActivation?: boolean;
+  /**
+   * Optional visible active dwell duration (ms) that activates deferred `always` / `sample` uploads
+   * even without discrete interactions. Default `0` (disabled — requires interaction, navigation,
+   * custom event, or error/frustration).
+   */
+  minActivationDwellMs?: number;
+  /** Skip session replay automatically for crawlers/bots and `navigator.webdriver` (default `true`). */
+  ignoreBots?: boolean;
   microFrontend?: ReplayMicroFrontendConfig;
   /**
    * When enabled on a host application running ProofTrace, exposes a multiplexed host replay bridge
@@ -345,6 +372,8 @@ export interface ReplayRuntimeStatus {
   triggered: boolean;
   /** True when in `sample` mode, not baseline-sampled, and standing by in `on_error` ring-buffer fallback. */
   fallbackActive?: boolean;
+  /** True once continuous upload has activated (either immediately or after engagement in deferred activation mode). */
+  activated?: boolean;
   bufferedChunks: number;
   uploadedChunks: number;
   uploadedBytes?: number;
@@ -353,6 +382,7 @@ export interface ReplayRuntimeStatus {
   runtime?: MicroFrontendRuntime;
   strategy?: ReplayRecordingStrategy;
   paused?: boolean;
+  pauseReason?: 'manual' | 'hidden' | 'idle' | 'wujie_hidden' | 'session_cap' | 'bot';
 }
 
 export interface TrackerStateSnapshot {
@@ -371,6 +401,7 @@ export interface TrackerKernel {
   readonly config: Readonly<ResolvedTrackerConfig>;
   getContext(): EventContext;
   getSessionId(): string;
+  ensureFreshSession?(now?: number): boolean;
   getTabId(): string;
   getAnonymousId(): string;
   getUserId(): string;

@@ -1097,6 +1097,8 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const runtimeMode = c.req.query('runtimeMode') || undefined;
     const hasErrors = c.req.query('hasErrors') === '1' || c.req.query('hasErrors') === 'true';
     const hasReplay = c.req.query('hasReplay') === '1' || c.req.query('hasReplay') === 'true';
+    const meaningfulReplay =
+      c.req.query('meaningfulReplay') === '1' || c.req.query('meaningfulReplay') === 'true';
     const actorQuery = c.req.query('q') || undefined;
     const rawSort = c.req.query('sortBy');
     const sortBy =
@@ -1116,6 +1118,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       runtimeMode,
       hasErrors: hasErrors || undefined,
       hasReplay: hasReplay || undefined,
+      meaningfulReplay: meaningfulReplay || undefined,
       actorQuery,
       sortBy,
       limit: limit + 1,

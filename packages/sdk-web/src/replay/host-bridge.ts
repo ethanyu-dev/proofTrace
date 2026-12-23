@@ -291,9 +291,11 @@ export function installHostReplayBridge(options: HostReplayBridgeOptions = {}): 
     const merged = computeMergedPrivacy(seedOpts);
     activePrivacySignature = merged.signature;
 
+    const resolvedCheckoutMs =
+      seedOpts.checkoutEveryNms !== undefined ? seedOpts.checkoutEveryNms : 60_000;
     const recordOpts: Record<string, unknown> = {
       emit: (ev: RrwebEventLike, isCheckout?: boolean) => broadcast(ev, isCheckout),
-      checkoutEveryNms: seedOpts.checkoutEveryNms ?? 60_000,
+      ...(resolvedCheckoutMs > 0 ? { checkoutEveryNms: resolvedCheckoutMs } : {}),
       maskAllInputs: merged.maskAllInputs,
       blockClass: options.blockClass ?? seedOpts.blockClass ?? 'rr-block',
       maskTextClass: options.maskTextClass ?? seedOpts.maskTextClass ?? 'rr-mask',
