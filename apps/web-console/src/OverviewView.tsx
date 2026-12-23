@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AlertCircle, BookOpen, RefreshCw } from 'lucide-react';
 import type { OverviewMetrics } from '@prooftrace/protocol';
 import { consoleApi } from './api';
+import { EventThroughputChart } from './EventThroughputChart';
 
 interface OverviewViewProps {
   projectId: string;
@@ -93,10 +94,6 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   }
 
   const maxCustomCount = Math.max(1, ...(overview.top_custom_events.map((e) => e.count) ?? [1]));
-  const maxSeriesTotal = Math.max(
-    1,
-    ...(overview.timeseries.map((b) => b.pageviews + b.custom_events + b.errors) ?? [1])
-  );
 
   return (
     <>
@@ -208,53 +205,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
       {/* Timeseries Activity Card */}
       {overview.timeseries.length > 0 && (
-        <section className="g-card">
-          <div className="v-card-head">
-            <span className="v-card-title">事件吞吐分布 (Hourly Buckets)</span>
-            <div style={{ display: 'flex', gap: 14, fontSize: 12, color: 'var(--ds-gray-900)' }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <span className="g-dot g-dot-gray" /> PV
-              </span>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <span className="g-dot g-dot-blue" /> Custom
-              </span>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <span className="g-dot g-dot-red" /> Errors
-              </span>
-            </div>
-          </div>
-          <div className="v-card-body">
-            <div className="v-chart-bars">
-              {overview.timeseries.map((b) => {
-                const total = b.pageviews + b.custom_events + b.errors;
-                const heightPct = Math.max(8, Math.round((total / maxSeriesTotal) * 100));
-                const pvPct = total > 0 ? (b.pageviews / total) * 100 : 0;
-                const customPct = total > 0 ? (b.custom_events / total) * 100 : 0;
-                const errPct = total > 0 ? (b.errors / total) * 100 : 0;
-                return (
-                  <div
-                    key={b.bucket}
-                    className="v-chart-col"
-                    title={`${b.bucket}\nPV: ${b.pageviews} · Custom: ${b.custom_events} · Errors: ${b.errors}`}
-                  >
-                    <div className="v-chart-stack" style={{ height: `${heightPct}%` }}>
-                      {pvPct > 0 && (
-                        <div style={{ height: `${pvPct}%`, background: 'var(--ds-gray-600)' }} />
-                      )}
-                      {customPct > 0 && (
-                        <div style={{ height: `${customPct}%`, background: 'var(--ds-blue-700)' }} />
-                      )}
-                      {errPct > 0 && (
-                        <div style={{ height: `${errPct}%`, background: 'var(--ds-red-700)' }} />
-                      )}
-                    </div>
-                    <span className="v-chart-label">{b.bucket.slice(11, 16)}</span>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </section>
+        <EventThroughputChart timeseries={overview.timeseries} />
       )}
 
       {/* Two-Column Breakdown */}
