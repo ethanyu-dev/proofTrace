@@ -25,6 +25,11 @@ export default defineConfig({
               priority: 20,
             },
             {
+              name: 'vendor-charts',
+              test: /[\\/]node_modules[\\/](chart\.js|@kurkle)[\\/]/,
+              priority: 18,
+            },
+            {
               name: 'vendor-icons',
               test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
               minShareCount: 2,

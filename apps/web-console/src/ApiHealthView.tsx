@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import {
   ArrowUpRight,
@@ -18,7 +18,25 @@ import type {
 } from '@prooftrace/protocol';
 import { ApiError, consoleApi } from './api';
 import { formatDateTime, formatDuration } from './format';
+import {
+  formatHourBucketRange,
+  formatLatencyTick,
+  HourlyBarChart,
+  type HourlyBarSeries,
+} from './HourlyBarChart';
 import { buildProjectSessionDetailPath } from './routes';
+
+type ApiLatencyPoint = ApiHealthDetailResult['timeseries'][number];
+
+const API_LATENCY_SERIES: readonly HourlyBarSeries<ApiLatencyPoint>[] = [
+  {
+    key: 'p95_ms',
+    label: 'P95 延迟',
+    getValue: (pt) => pt.p95_ms,
+    colorVar: (pt) => (pt.errors > 0 ? '--ds-red-700' : '--ds-blue-700'),
+    hoverColorVar: (pt) => (pt.errors > 0 ? '--ds-red-900' : '--ds-blue-900'),
+  },
+];
 
 interface ApiHealthViewProps {
   project: ProjectConfig;
@@ -160,6 +178,11 @@ export const ApiHealthView: React.FC<ApiHealthViewProps> = ({ project, onAuthExp
     setCopiedTrace(id);
     window.setTimeout(() => setCopiedTrace((prev) => (prev === id ? '' : prev)), 1500);
   };
+
+  const visibleDetailSeries = useMemo(
+    () => (detail?.timeseries ?? []).slice(-36),
+    [detail?.timeseries]
+  );
 
   return (
     <div className="v-stability" data-testid="api-health-view">
@@ -522,35 +545,88 @@ export const ApiHealthView: React.FC<ApiHealthViewProps> = ({ project, onAuthExp
               </div>
 
               {/* Hourly Latency & Error Bars */}
-              {detail.timeseries.length > 0 && (() => {
-                const maxP95 = Math.max(100, ...detail.timeseries.map((t) => t.p95_ms));
-                return (
-                  <div>
-                    <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
+              {visibleDetailSeries.length > 0 && (
+                <div>
+                  <div className="v-chart-subhead">
+                    <span style={{ fontSize: 12, fontWeight: 600 }}>
                       小时级 P95 延迟与异常趋势
-                    </div>
-                    <div className="v-chart-bars" style={{ height: 100 }}>
-                      {detail.timeseries.slice(-36).map((pt) => (
-                        <div
-                          key={pt.bucket}
-                          className="v-chart-col"
-                          title={`${pt.bucket}\n请求: ${pt.weighted_requests} · 异常: ${pt.errors} (业务错: ${pt.biz_errors})\nP50: ${pt.p50_ms}ms · P95: ${pt.p95_ms}ms · P99: ${pt.p99_ms}ms`}
-                        >
-                          <div
-                            className="v-chart-stack"
-                            style={{
-                              height: `${Math.max(10, Math.round((pt.p95_ms / maxP95) * 100))}%`,
-                              background:
-                                pt.errors > 0 ? 'var(--ds-red-700)' : 'var(--ds-blue-700)',
-                            }}
-                          />
-                          <span className="v-chart-label">{pt.bucket.slice(11, 16)}</span>
-                        </div>
-                      ))}
+                    </span>
+                    <div className="v-chart-legend-static">
+                      <span className="v-chart-legend-item">
+                        <span className="g-dot g-dot-blue" aria-hidden="true" />
+                        正常 P95
+                      </span>
+                      <span className="v-chart-legend-item">
+                        <span className="g-dot g-dot-red" aria-hidden="true" />
+                        含异常时段
+                      </span>
                     </div>
                   </div>
-                );
-              })()}
+                  <HourlyBarChart
+                    buckets={visibleDetailSeries}
+                    series={API_LATENCY_SERIES}
+                    height={152}
+                    ariaLabel={`接口小时级 P95 延迟与异常趋势柱状图，共 ${visibleDetailSeries.length} 个小时桶`}
+                    testId="api-latency-chart"
+                    tooltipTestId="api-latency-tooltip"
+                    tooltipWidthEstimate={252}
+                    tooltipHeightEstimate={132}
+                    formatYAxisTick={formatLatencyTick}
+                    renderTooltip={(pt) => (
+                      <>
+                        <div className="v-chart-tooltip-head">
+                          <span className="v-chart-tooltip-time geist-mono">
+                            {formatHourBucketRange(pt.bucket)}
+                          </span>
+                          <span className="v-chart-tooltip-total geist-mono">
+                            请求 {Math.round(pt.weighted_requests).toLocaleString('en-US')}
+                          </span>
+                        </div>
+                        <div className="v-chart-tooltip-rows">
+                          <div className="v-chart-tooltip-row">
+                            <span className="v-chart-tooltip-label">
+                              <span
+                                className={`g-dot ${pt.errors > 0 ? 'g-dot-red' : 'g-dot-blue'}`}
+                                aria-hidden="true"
+                              />
+                              <span>P95 延迟</span>
+                            </span>
+                            <span className="v-chart-tooltip-val geist-mono">
+                              {Math.round(pt.p95_ms).toLocaleString('en-US')}ms
+                            </span>
+                          </div>
+                          <div className="v-chart-tooltip-row v-chart-tooltip-sub">
+                            <span className="v-chart-tooltip-label">P50 / P99</span>
+                            <span className="v-chart-tooltip-val geist-mono">
+                              {Math.round(pt.p50_ms).toLocaleString('en-US')}ms /{' '}
+                              {Math.round(pt.p99_ms).toLocaleString('en-US')}ms
+                            </span>
+                          </div>
+                          <div className="v-chart-tooltip-row">
+                            <span className="v-chart-tooltip-label">
+                              <span className="g-dot g-dot-red" aria-hidden="true" />
+                              <span>异常请求</span>
+                            </span>
+                            <span
+                              className={`v-chart-tooltip-val geist-mono${
+                                pt.errors > 0 ? ' is-error' : ''
+                              }`}
+                            >
+                              {pt.errors.toLocaleString('en-US')}
+                              {pt.biz_errors > 0 && (
+                                <span className="v-chart-tooltip-note">
+                                  {' '}
+                                  (业务错 {pt.biz_errors.toLocaleString('en-US')})
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  />
+                </div>
+              )}
 
               {/* Worst / Recent Error & Slow Samples with Trace Deep-Link + Replay */}
               <div>

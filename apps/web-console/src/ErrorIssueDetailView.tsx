@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import {
   AlertCircle,
@@ -22,10 +22,27 @@ import type {
 import { ApiError, consoleApi } from './api';
 import { formatDateTime, formatTime } from './format';
 import {
+  formatHourBucketRange,
+  HourlyBarChart,
+  type HourlyBarSeries,
+} from './HourlyBarChart';
+import {
   buildProjectJourneyPath,
   buildProjectSessionDetailPath,
   buildProjectStabilityIssuesPath,
 } from './routes';
+
+type ErrorTrendPoint = ErrorIssueDetail['timeseries'][number];
+
+const ERROR_TREND_SERIES: readonly HourlyBarSeries<ErrorTrendPoint>[] = [
+  {
+    key: 'count',
+    label: '触发次数',
+    getValue: (pt) => pt.count,
+    colorVar: '--ds-red-700',
+    hoverColorVar: '--ds-red-900',
+  },
+];
 
 interface ErrorIssueDetailViewProps {
   project: ProjectConfig;
@@ -137,6 +154,11 @@ export const ErrorIssueDetailView: React.FC<ErrorIssueDetailViewProps> = ({
     }
   };
 
+  const visibleTimeseries = useMemo(
+    () => (detail?.timeseries ?? []).slice(-36),
+    [detail?.timeseries]
+  );
+
   if (loading && !detail) {
     return (
       <section className="g-card" aria-busy="true">
@@ -169,7 +191,6 @@ export const ErrorIssueDetailView: React.FC<ErrorIssueDetailViewProps> = ({
   );
   const firstSymbolicatedIdx =
     activeSample?.frames.findIndex((f) => f.symbolicated && f.source_context) ?? -1;
-  const maxTsCount = Math.max(1, ...timeseries.map((t) => t.count));
 
   return (
     <div className="v-stability" data-testid="error-issue-detail-view">
@@ -358,8 +379,8 @@ export const ErrorIssueDetailView: React.FC<ErrorIssueDetailViewProps> = ({
       <div className="v-detail-grid">
         {/* Left: Trend + Stack Frames + Breadcrumbs + Notes */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          {timeseries.length > 0 && (
-            <section className="g-card">
+          {visibleTimeseries.length > 0 && (
+            <section className="g-card" data-testid="error-trend-card">
               <div className="v-card-head">
                 <span className="v-card-title">发生趋势 (Hourly)</span>
                 <span className="geist-mono" style={{ fontSize: 11.5, color: 'var(--ds-gray-700)' }}>
@@ -367,24 +388,49 @@ export const ErrorIssueDetailView: React.FC<ErrorIssueDetailViewProps> = ({
                 </span>
               </div>
               <div className="v-card-body">
-                <div className="v-chart-bars" style={{ height: 110 }}>
-                  {timeseries.slice(-36).map((pt) => (
-                    <div
-                      key={pt.bucket}
-                      className="v-chart-col"
-                      title={`${pt.bucket}\n触发: ${pt.count} · 影响用户: ${pt.affected_actors}`}
-                    >
-                      <div
-                        className="v-chart-stack"
-                        style={{
-                          height: `${Math.max(10, Math.round((pt.count / maxTsCount) * 100))}%`,
-                          background: 'var(--ds-red-700)',
-                        }}
-                      />
-                      <span className="v-chart-label">{pt.bucket.slice(11, 16)}</span>
-                    </div>
-                  ))}
-                </div>
+                <HourlyBarChart
+                  buckets={visibleTimeseries}
+                  series={ERROR_TREND_SERIES}
+                  height={148}
+                  ariaLabel={`错误发生趋势柱状图，共 ${visibleTimeseries.length} 个小时桶`}
+                  testId="error-trend-chart"
+                  tooltipTestId="error-trend-tooltip"
+                  tooltipWidthEstimate={218}
+                  tooltipHeightEstimate={96}
+                  renderTooltip={(pt) => (
+                    <>
+                      <div className="v-chart-tooltip-head">
+                        <span className="v-chart-tooltip-time geist-mono">
+                          {formatHourBucketRange(pt.bucket)}
+                        </span>
+                      </div>
+                      <div className="v-chart-tooltip-rows">
+                        <div className="v-chart-tooltip-row">
+                          <span className="v-chart-tooltip-label">
+                            <span className="g-dot g-dot-red" aria-hidden="true" />
+                            <span>触发次数</span>
+                          </span>
+                          <span
+                            className={`v-chart-tooltip-val geist-mono${
+                              pt.count > 0 ? ' is-error' : ''
+                            }`}
+                          >
+                            {pt.count.toLocaleString('en-US')}
+                          </span>
+                        </div>
+                        <div className="v-chart-tooltip-row">
+                          <span className="v-chart-tooltip-label">
+                            <span className="g-dot g-dot-purple" aria-hidden="true" />
+                            <span>影响用户</span>
+                          </span>
+                          <span className="v-chart-tooltip-val geist-mono">
+                            {pt.affected_actors.toLocaleString('en-US')}
+                          </span>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                />
               </div>
             </section>
           )}
