@@ -13,13 +13,13 @@
 
 ## 核心能力
 
-- **会话行为轨迹串联**：自动采集 SPA 路由切换 (`$pageview`)、基于 Page Visibility + 60s 空闲检测的**真实活跃停留时长**与最大滚动深度 (`$pageleave`)、任意无 Schema 业务**自定义事件** (`tracker.track`)。
-- **匿名转实名零 UPDATE 打通**：通过 `identity_mappings` + ClickHouse `identity_dict` 内存字典，登录后自动将历史匿名访问与报错归并到同一用户档案；登出 `tracker.reset()` 轮换 `anonymous_id` + `session_id` 防串号。
-- **异常聚类、SourceMap 还原与 API 健康度**：自动捕获 JS 异常/资源加载失败/Promise Rejection/React 19 根错误（带指纹限流、Console `warn/error` 与最近 15 条面包屑），支持 `@prooftrace/cli`（含 Vite 插件）上传隐藏 SourceMap 自动还原源码行号；拦截 Fetch/XHR 故障、慢请求、HTTP 200 业务错误（`inspectJsonError`）与健康请求无偏采样（`healthSampleRate`），统计接口错误率及 P50/P95/P99，并支持 `trace_url_template` 一键跳转后端链路追踪。
-- **RUM 性能监控（Web Vitals / LoAF / 软路由）与挫败信号**：内置 `VitalsPlugin` 自动采集 `LCP / INP / CLS / FCP / TTFB`、主线程长任务（LoAF）及 SPA / Wujie 软路由耗时（支持 `markRouteReady()`）；内置 `FrustrationPlugin` 自动识别连点挫败（`$rage_click`）与无响应点击（`$dead_click`），默认触发 `on_error` 录屏回溯现场。
-- **`rrweb` 视觉级会话回放与时间轴联动**：结构化事件入 ClickHouse、Gzip 压缩录像切片入 S3/R2/MinIO；支持全量/比例录制与省 85%+ 成本的 **`on_error` 60 秒环形缓冲回溯录制**；点击时间轴任意事件自动跳至事故发生前 2 秒回放；支持 Wujie / qiankun 微前端 ShadowRoot 零改动宿主录制与可选 Host Bridge。
+- **会话行为轨迹串联**：自动采集 SPA 单页应用路由切换 (`$pageview`)、基于 Page Visibility + 60s 空闲检测的**真实活跃停留时长**与最大滚动深度 (`$pageleave`)、任意无固定表结构（Schema-less）的业务**自定义事件** (`tracker.track`)。
+- **匿名转实名零 UPDATE 打通（身份缝合）**：通过 `identity_mappings` + ClickHouse `identity_dict` 内存字典（查询时动态关联映射，无需修改历史底层记录），登录后自动将历史匿名访问与报错归并到同一用户档案；登出 `tracker.reset()` 轮换 `anonymous_id` + `session_id` 防止共用设备跨账号数据混淆（防串号）。
+- **异常聚类、SourceMap 还原与 API 健康度**：自动捕获 JS 异常/资源加载失败/Promise Rejection/React 19 根错误（带指纹限流、Console `warn/error` 与最近 15 条**面包屑**——即异常发生前的用户操作与日志轨迹），支持 `@prooftrace/cli`（含 Vite 插件）上传**隐藏 SourceMap**（生产环境不公开 `.map` 源码映射文件，仅存于服务端按需还原压缩代码的真实行号）；拦截 Fetch/XHR 故障、慢请求、HTTP 200 业务错误（`inspectJsonError`）与健康请求**无偏采样**（`healthSampleRate`，按抽样率逆概率加权还原真实请求总量），统计接口错误率及 P50/P95/P99 分位延迟，并支持 `trace_url_template` 一键跳转后端链路追踪。
+- **RUM 性能监控（Web Vitals / LoAF / 软路由）与挫败信号**：内置 `VitalsPlugin` 实现 **RUM**（Real User Monitoring，真实用户体验监控），自动采集 Google 核心体验指标 `LCP / INP / CLS / FCP / TTFB`、主线程长动画帧阻塞（**LoAF**，Long Animation Frames）及 SPA / Wujie 软路由耗时（支持 `markRouteReady()`）；内置 `FrustrationPlugin` 自动识别用户交互受阻的**挫败信号**——连点挫败（`$rage_click`，短时间同区域反复点击）与无响应点击（`$dead_click`，点击交互控件后页面无反馈），默认触发 `on_error` 录屏回溯现场。
+- **`rrweb` 视觉级会话回放与时间轴联动**：结构化事件入 ClickHouse、Gzip 压缩录像切片入 S3/R2/MinIO；支持全量/比例录制与省 85%+ 成本的 **`on_error` 60 秒环形缓冲（Ring Buffer，固定时间窗循环覆盖的内存队列）回溯录制**；点击时间轴任意事件自动跳至事故发生前 2 秒回放；支持 Wujie / qiankun 微前端 ShadowRoot 零改动宿主录制与可选 Host Bridge。
 - **[转化漏斗与用户旅程](./docs/behavior-analysis.md)**　从总览的「分析入门」开始，按三步引导选用 8 个业务模板之一、核对项目事件、追踪流失（含 ClickHouse / SQLite 关联异常线索）和用户旅程。
-- **项目级稳定性告警（飞书 / Webhook）与 AI Agent MCP**：支持按项目配置 `error_regression`、`error_spike`、`api_degradation`、`vitals_regression` 四类告警规则，内置每 60 秒自动巡检调度器（`PROJECT_ALERT_SCHEDULER_ENABLED`，基于数据库原子冷却防抖实现多副本安全）推送带深链的飞书卡片；内置 MCP Server（Streamable HTTP `/mcp` 与 Stdio）暴露 9 个工具（含 `triage_error_issues`、`get_api_health_report`、`get_web_vitals_report`、`run_readonly_sql` 等）供 Cursor / Claude / Antigravity / 内置 Agent Workbench 排查定位。
+- **项目级稳定性告警（飞书 / Webhook）与 AI Agent MCP**：支持按项目配置 `error_regression`、`error_spike`、`api_degradation`、`vitals_regression` 四类告警规则，内置每 60 秒自动巡检调度器（`PROJECT_ALERT_SCHEDULER_ENABLED`，基于数据库原子冷却防抖实现多副本安全）推送带深链的飞书卡片；内置 **MCP**（Model Context Protocol，AI 模型上下文工具协议）Server（Streamable HTTP `/mcp` 与 Stdio）暴露 9 个工具（含 `triage_error_issues`、`get_api_health_report`、`get_web_vitals_report`、`run_readonly_sql` 等）供 Cursor / Claude / Antigravity / 内置 Agent Workbench 排查定位。
 - **企业飞书 SSO、多环境 Project 与团队协作**：支持接入企业飞书 OAuth 登录（租户隔离 + 单次 State 防重放 + HttpOnly Cookie + CSRF 校验）；任何成员均可自助创建 `dev / test / staging / prod` 多环境 Project 与上报 API Key（支持一键轮换并即时失效网关缓存）、通过成员管理或可过期飞书邀请链接协作，以及签发个人 MCP/API Bearer Token（`pt_pat_*`）供 AI Agent 安全调用。
 - **Geist 控制台主题**　默认跟随设备明暗模式。右上角可手动选择浅色或深色，点显示器恢复跟随。[Design Tokens 开发指南](./packages/design-tokens/README.md)列出主题变量、状态色、字体、圆角、焦点和共用控件。
 
@@ -27,9 +27,15 @@
 
 ![ProofTrace 架构概览](./docs/images/overview-architecture.png)
 
+> **架构图专有名词速览**（完整术语表见 [系统架构设计 §9](./docs/architecture.md#9-核心专有名词注释)）：
+> - **批处理 · 脏数据隔离 · DLQ**：`ingest-worker` 将消息积攒成批后一次性写入 ClickHouse（**批处理**）；若整批失败则自动退化为逐条重试，仅将异常坏消息剥离出来而不阻塞正常数据（**脏数据隔离**）；多次重试仍失败的消息转入 **DLQ**（Dead Letter Queue，死信队列）留待排查。
+> - **`identity_dict` · 5x MV**：ClickHouse 内存字典（查询期实时将匿名 ID 映射为实名用户 ID）与 5 张 **MV**（Materialized View，物化视图，在数据写入时自动预计算统计指标）。
+> - **控制面 · RBAC**：**控制面**（Control Plane）指管理账号、权限、项目配置与告警规则的 PostgreSQL 存储层（区别于存海量埋点的分析数据面）；**RBAC** 为基于角色的权限访问控制。
+> - **读时符号化 · MCP**：**读时符号化**（Read-time Symbolication）指仅在查看异常详情时按需解析 SourceMap 还原真实源码行号；**MCP**（Model Context Protocol）为供 AI Agent 安全调用分析工具的标准协议。
+
 | 文档 | 内容说明 |
 | --- | --- |
-| **[系统架构设计](./docs/architecture.md)** | 分层架构、Monorepo 依赖、ClickHouse/PostgreSQL/S3 冷热存储与物化视图、飞书 SSO 与 RBAC、按需 SourceMap 符号化、双层告警、SafeSQL 沙箱与 MCP 工具设计 |
+| **[系统架构设计](./docs/architecture.md)** | 分层架构、Monorepo 依赖、ClickHouse/PostgreSQL/S3 冷热存储与物化视图、飞书 SSO 与 RBAC、按需 SourceMap 符号化、双层告警、SafeSQL 沙箱、MCP 工具设计与专有名词术语表 |
 | **[数据采集与上报链路设计](./docs/collection-design.md)** | 10 大事件协议契约、双 Map 无 Schema 拆分、身份与多 Tab 活跃时长算法、时钟漂移校准、异常聚类指纹、API 无偏采样、Web Vitals/挫败信号、网关高防限流与 Worker 消费可靠性 |
 | **[SDK 与构建期工具链设计](./docs/sdk-design.md)** | `@prooftrace/sdk-web` 微内核与 7 大插件、离线重试传输层、`rrweb` 60s 环形缓冲与 Wujie/qiankun 微前端录制三层策略、`sdk-react`、`sdk-nextjs` 与 `@prooftrace/cli` |
 | **[漏斗与用户旅程](./docs/behavior-analysis.md)** | 转化漏斗、8 套业务模板、流失归因与用户旅程操作说明与指标口径 |
@@ -117,7 +123,7 @@ npx @prooftrace/cli sourcemaps upload \
 ### 1. Vercel (Serverless)
 仓库根目录已内置 [vercel.json](./vercel.json) 与 [api/index.ts](./api/index.ts)（采用 Hono 5 原生 Web Standard Fetch 导出）。配置环境变量即可一键部署：
 - `DEPLOY_MODE=serverless`, `STORAGE_DRIVER=clickhouse`, `QUEUE_DRIVER=direct`, `BLOB_DRIVER=s3`
-- `CLICKHOUSE_URL`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`（自动开启 `async_insert=1` 服务端攒批）
+- `CLICKHOUSE_URL`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`（自动开启 `async_insert=1` 服务端异步批处理）
 - `DATABASE_URL` (Neon / Supabase PostgreSQL)
 - `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (Cloudflare R2 / AWS S3)
 

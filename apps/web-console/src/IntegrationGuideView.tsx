@@ -142,7 +142,7 @@ const GUARDRAILS_TABLE = [
   { rule: '事件名最大长度 (event_name)', limit: '128 字符', note: '超出自动截断，建议使用稳定 snake_case 名称' },
   { rule: '单条事件最多属性键 (props)', limit: '64 个键', note: '数字写入 props_num，字符串写入 props_str，布尔双写' },
   { rule: '单属性字符串最大长度', limit: '2,048 字符', note: '超出截断；null / undefined 自动忽略' },
-  { rule: '单批次事件上报上限 (/v1/e)', limit: '200 条 / 512 KB', note: 'SDK 自动按 batchSize 与 flushIntervalMs 攒批压缩发送' },
+  { rule: '单批次事件上报上限 (/v1/e)', limit: '200 条 / 512 KB', note: 'SDK 自动按 batchSize 与 flushIntervalMs 批处理压缩发送' },
 ];
 
 function slugifyReleaseName(name: string): string {

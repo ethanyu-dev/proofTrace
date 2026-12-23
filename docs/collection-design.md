@@ -28,7 +28,7 @@ ProofTrace 将采集流量严格拆分为 **结构化遥测通道（`/v1/e`）**
 | `$heartbeat` | `$heartbeat` | `LifecyclePlugin`（30s 周期 / 60s 空闲暂停 / 子模块切换） | `active_duration_ms`、`max_scroll_pct`、`slice_reason`（`heartbeat` / `idle_pause` / `submodule_switch`）、`active_start_ts`、`active_end_ts` |
 | `$subview` | `$subview` | `tracker.setSubModule()` / `useSubModule()` | `module_key`、`sub_module`、`prev_sub_module` |
 | `custom` | 业务自定义事件名 / `$api_action` / `$overflow_event` | `tracker.track()` / `trackApiAction()` / `NetworkPlugin` | 无 Schema `props_str` + `props_num`；`$api_action` 携带 `method`、`api_route`、`is_mutation`、`biz_success`、`biz_error_code`、`category` |
-| `$error` | `$js_error` / `$unhandled_rejection` / `$resource_error` / `$server_error` | `ErrorPlugin` / ErrorBoundary / React 19 / Next.js Server | `error_fingerprint`、`error_message`、`culprit`、`handled`、`stack`、`frames_json`、`debug_ids`、`component_stack`、`breadcrumbs` |
+| `$error` | `$js_error` / `$unhandled_rejection` / `$resource_error` / `$server_error` | `ErrorPlugin` / ErrorBoundary / React 19 / Next.js Server | `error_fingerprint`、`error_message`、`culprit`、`handled`、`stack`、`frames_json`、`debug_ids`、`component_stack`、`breadcrumbs`（面包屑操作轨迹） |
 | `$network` | `$api_error` / `$api_biz_error` / `$api_slow` / `$api_request` | `NetworkPlugin`（Fetch / XHR 自动拦截） | `http_status`、`net_duration_ms`、`trace_id`、`api_route`、`method`、`sample_weight`、`biz_success`、`biz_error_code`、`error_body` |
 | `$identify` | `$identify` | `tracker.identify()` / Server `identify()` | `identified_user_id` + 用户 traits，触发服务端写入 `identity_mappings` |
 | `$vital` | `$web_vital` / `$long_task` / `$route_perf` | `VitalsPlugin` | `$web_vital`：`metric`、`value`、`rating`、`element_selector`；`$long_task`：`duration_ms`、`blocking_ms`、`script_url`；`$route_perf`：`from_module_key`、`route_change_ms`、`api_settle_ms` |
@@ -76,8 +76,8 @@ ProofTrace 将采集流量严格拆分为 **结构化遥测通道（`/v1/e`）**
 | 单事件属性 Key 上限 `MAX_PROPS_KEYS` | 64 个（单 Key ≤ 128 字符） | `sanitizeProperties()` |
 | 单属性字符串长度 `MAX_PROP_STRING_LENGTH` | 2,048 字符（超长自动截断加 `...`） | `sanitizeProperties()` |
 | `/v1/r` 回放切片压缩大小 `MAX_REPLAY_CHUNK_BYTES` | 2 MB | `ingest-gateway/src/app.ts` |
-| `/v1/r` 回放切片解压大小 `MAX_REPLAY_DECOMPRESSED_BYTES` | 15 MB（流式 Zip-Bomb 拦截） | `safeGunzipStreamWithLimit()` |
-| 单项目自定义事件名基数上限 | 2,000 个（超出折叠为 `$overflow_event`） | `ingest-gateway/src/app.ts` |
+| `/v1/r` 回放切片解压大小 `MAX_REPLAY_DECOMPRESSED_BYTES` | 15 MB（流式 Zip-Bomb 压缩炸弹拦截） | `safeGunzipStreamWithLimit()` |
+| 单项目自定义事件名基数上限（Cardinality） | 2,000 个（超出唯一事件名上限折叠为 `$overflow_event`） | `ingest-gateway/src/app.ts` |
 
 ### 2.3 无 Schema 动态属性双 Map 拆分（`sanitizeProperties`）
 
@@ -99,12 +99,12 @@ ProofTrace 将采集流量严格拆分为 **结构化遥测通道（`/v1/e`）**
 客户端 `IdentitySessionManager`（[`packages/sdk-web/src/ids.ts`](../packages/sdk-web/src/ids.ts)）维护五元组标识：
 
 1. **`anonymous_id`（设备匿名标识）**：采用 **RFC 9562 UUIDv7**（48 位毫秒时间前缀 + 加密随机数，天然时间有序），同时持久化到 First-Party Cookie（`_pt_anon_id`，`Max-Age=365d`，`SameSite=Lax`）与 `localStorage`，支持通过 `cookieDomain` 跨子域共享。
-2. **`user_id`（业务实名标识）**：调用 `tracker.identify(userId, traits)` 后写入 `localStorage` 并立即 `flush` `$identify` 事件；网关在提取 `context.user_id` 或 `$identify.props.identified_user_id` 时同步产出 `IdentityMapping`，写入 ClickHouse `identity_mappings` 供 `identity_dict` 零 UPDATE 归并历史匿名数据。
+2. **`user_id`（业务实名标识）**：调用 `tracker.identify(userId, traits)` 后写入 `localStorage` 并立即 `flush` `$identify` 事件；网关在提取 `context.user_id` 或 `$identify.props.identified_user_id` 时同步产出 `IdentityMapping`，写入 ClickHouse `identity_mappings` 供 `identity_dict` 零 UPDATE 归并历史匿名数据（即**身份缝合**，Identity Stitching）。
 3. **`session_id`（会话标识）**：同样为 UUIDv7，写入 Cookie + `localStorage`，在满足以下任一条件时自动轮换并触发插件 `onSessionRotated()`：
    - 距离上次活跃超过 `sessionTimeoutMs`（默认 30 分钟滑动窗口）；
    - 跨自然日（年/月/日变化）；
    - 落地页 `utm_source` 发生变化；
-   - 同一浏览器的其他 Tab 已经轮换会话或登出重置（每次 `touchAndNextSeq` 自动与 `localStorage` 同步 `session_id`、`anonymous_id`、`user_id`，防止 Tab A 登出后 Tab B 串号）。
+   - 同一浏览器的其他 Tab 已经轮换会话或登出重置（每次 `touchAndNextSeq` 自动与 `localStorage` 同步 `session_id`、`anonymous_id`、`user_id`，防止 Tab A 登出后 Tab B 跨账号数据混淆串号）。
 4. **`tab_id`（标签页隔离标识）**：仅保存在 `sessionStorage`（`_pt_tab_id`），确保多 Tab 并行操作时 `rrweb` DOM 快照与增量 Diff 严格隔离，互不污染。
 5. **`seq_id`（会话内单调递增序号）**：随每条事件递增，用于在毫秒时间戳相同的情况下保证绝对因果顺序。
 6. **登出隔离（`await tracker.reset()`）**：先 `flush` 清空旧用户待发事件，再清除 `user_id`、清空面包屑，并**同时轮换 `anonymous_id` 与 `session_id`**，杜绝共用浏览器场景下的跨账号数据污染。
@@ -139,38 +139,38 @@ ProofTrace 将采集流量严格拆分为 **结构化遥测通道（`/v1/e`）**
 - **抗噪声聚类指纹**：
   - 对错误消息执行 `normalizeErrorMessageForFingerprint`：将 UUID → `<uuid>`、URL → 仅保留脱敏路径、Hex → `<hex>`、长哈希 → `<hash>`、多位数字 → `<id>`；
   - 对主帧文件路径执行 `normalizeFrameFileForFingerprint`：剥离域名、查询串与 Vite/Rollup/Webpack 内容哈希（如 `/assets/App-By7vQlpE.js` → `/assets/App.js`），实现**跨发布版本自动聚为同一个 Issue**；
-  - 计算 `err_${fnv1aHex(eventName|errorName|normalizedMsg|fn@normalizedFile)}`（支持 `beforeFingerprint` 自定义覆写）。
-- **风暴限流与面包屑现场**：每会话每指纹每分钟上限 5 条防死循环报错打爆流量；每条错误自动附带最近 15 条面包屑（含 `ConsolePlugin` 捕获的 `warn/error`、导航、网络与自定义事件，裁剪至 ≤1900 字符）以及匹配到的 `window._debugIds`。
+  - 计算 `err_${fnv1aHex(eventName|errorName|normalizedMsg|fn@normalizedFile)}`（FNV-1a 为高速非加密哈希算法，用于生成固定长度的确定性聚类指纹；支持 `beforeFingerprint` 自定义覆写）。
+- **风暴限流与面包屑（Breadcrumbs）现场**：每会话每指纹每分钟上限 5 条防死循环报错打爆流量；每条错误自动附带最近 15 条面包屑（报错前的用户操作与日志上下文轨迹，含 `ConsolePlugin` 捕获的 `warn/error`、导航、网络与自定义事件，裁剪至 ≤1900 字符）以及匹配到的 `window._debugIds`。
 - **已解决 Issue 回归判定**（`shouldFlipResolvedToRegressed`）：当状态为 `resolved` 的 Issue 收到新事件时，忽略发生时间早于 `resolved_at` 的离线延迟事件；若来自不同于 `resolved_in_release` 的新版本，或在解决 10 分钟（`REGRESSION_GRACE_MS`）后再次出现，自动将状态翻转为 `regressed`，触发 `error_regression` 告警。
 
 ### 3.5 API 健康度无偏采样与路由归一化
 
-前端 API 监控如果只报错误与慢请求，就缺少健康请求分母，无法计算真实错误率与整体 P95 延迟；全量上报又会带来极高成本。`NetworkPlugin` 采用 **分层逆概率采样（Stratified Inverse-Probability Sampling）** 解决该问题：
+前端 API 监控如果只报错误与慢请求，就缺少健康请求分母，无法计算真实错误率与整体 P95 延迟；全量上报又会带来极高成本。`NetworkPlugin` 采用 **分层逆概率采样（Stratified Inverse-Probability Sampling，统计学抽样方法：将请求按“异常/慢请求”与“健康快请求”分层，前者全采、后者按比例抽样并赋予采样率倒数作为统计权重，从而无偏还原总体指标）** 解决该问题：
 
 - **100% 捕获异常与慢请求**：HTTP `status === 0` 或 `>= 400`（`$api_error`）、经 `inspectJsonError` 判定的 HTTP 200 业务错误（`$api_biz_error`）、耗时超过 `slowThresholdMs` 的慢请求（`$api_slow`）全部以 `sample_weight = 1` 上报；
 - **健康快请求按比例无偏采样**：根据 `healthSampleRate`（如 `0.1`，支持通过 `/v1/config` 下发）对健康快请求（`$api_request`）采样，并写入逆概率权重 `sample_weight = 1 / rate`（如 `10`）；
 - **加权聚合口径**：ClickHouse `api_hourly_agg_mv` 计算 `weighted_requests = SUM(sample_weight)`，由此推算出接近真实的综合错误率、5xx 率、业务错误率以及 `quantilesTDigest` 延迟分布；
-- **路由模板防基数爆炸（`normalizeApiRoute`）**：确定性替换路径中的动态实体段——保留 `v1`/`v2.0` 版本号，将 UUID → `:uuid`、纯数字/24 位 ObjectId/带前缀实体 ID（如 `ord_982341`）→ `:id`、长十六进制 → `:hash`、长随机 Token → `:token`，并完整保留 GraphQL/RPC 操作后缀（如 `/graphql::UpdatePricingRule`）。同时自动提取 W3C `traceparent`（或 `x-trace-id` / `x-request-id`），结合项目 `trace_url_template` 直达后端 APM 链路。
+- **路由模板防基数爆炸（`normalizeApiRoute`）**：防止动态参数生成海量唯一 URL 路径撑爆聚合表——确定性替换路径中的动态实体段：保留 `v1`/`v2.0` 版本号，将 UUID → `:uuid`、纯数字/24 位 ObjectId/带前缀实体 ID（如 `ord_982341`）→ `:id`、长十六进制 → `:hash`、长随机 Token → `:token`，并完整保留 GraphQL/RPC 操作后缀（如 `/graphql::UpdatePricingRule`）。同时自动提取 W3C `traceparent`（或 `x-trace-id` / `x-request-id`），结合项目 `trace_url_template` 直达后端 APM 链路。
 
 ### 3.6 Core Web Vitals、LoAF 与软路由性能
 
 `VitalsPlugin`（[`packages/sdk-web/src/plugins/vitals.ts`](../packages/sdk-web/src/plugins/vitals.ts)）零外部依赖基于原生 `PerformanceObserver` 实现：
 
-- **Google Core Web Vitals 标准口径**：
-  - `TTFB`（Navigation Timing，扣除 prerender `activationStart`）与 `FCP`（忽略后台启动标签页）；
-  - `LCP`（记录最大元素脱敏选择器与资源 URL，在首次 `keydown`/`pointerdown` 或页面隐藏时定稿）；
-  - `CLS`（严格遵循 1 秒间隔 / 5 秒最大窗口的 Session Window 累加最大值算法，排除 `hadRecentInput`）；
-  - `INP`（按 `interactionId` 归并取最大耗时，页面隐藏时按 98 百分位即每 50 次交互跳过 1 个极端离群值计算）；
+- **Google Core Web Vitals（核心页面体验指标）标准口径**：
+  - `TTFB`（首字节响应时间，Navigation Timing，扣除 prerender `activationStart`）与 `FCP`（首次内容绘制，忽略后台启动标签页）；
+  - `LCP`（最大内容绘制，记录最大元素脱敏选择器与资源 URL，在首次 `keydown`/`pointerdown` 或页面隐藏时定稿）；
+  - `CLS`（累积布局偏移，严格遵循 1 秒间隔 / 5 秒最大窗口的 Session Window 累加最大值算法，排除 `hadRecentInput`）；
+  - `INP`（交互到下一帧绘制延迟，按 `interactionId` 归并取最大耗时，页面隐藏时按 98 百分位即每 50 次交互跳过 1 个极端离群值计算）；
   - 采样采用基于 `session_id` 的确定性 FNV-1a 哈希，保证同一会话内所有指标要么全采要么全不采。
-- **主线程卡顿归因（LoAF / LongTask）**：优先监听 `long-animation-frame`（降级 `longtask`），提取耗时最高的阻塞脚本 `script_url`、`source_fn`、`invoker_type`，每分钟限流 10 条（`maxLongTasksPerMin`）上报 `$long_task`。
+- **主线程卡顿归因（LoAF / LongTask）**：优先监听浏览器原生 **LoAF**（`long-animation-frame`，长动画帧阻塞监控 API，不支持时降级 `longtask`），提取耗时最高的阻塞脚本 `script_url`、`source_fn`、`invoker_type`，每分钟限流 10 条（`maxLongTasksPerMin`）上报 `$long_task`。
 - **SPA / Wujie 软路由耗时（`$route_perf`）**：监听内部 `$pageview` 切换，通过双 `requestAnimationFrame` 捕获首帧绘制完成耗时 `route_change_ms`，并联动 `$network` 事件在 1.2s 网络静默窗口（最长 6s 封顶）后结算 `api_settle_ms` 及期间的 `long_task_count` / `total_blocking_ms`；业务也可在关键数据就绪时主动调用 `tracker.markRouteReady()` 提前精准定稿。
 
-### 3.7 挫败信号检测与录屏联动
+### 3.7 挫败信号（Frustration Signals）检测与录屏联动
 
-`FrustrationPlugin`（[`packages/sdk-web/src/plugins/frustration.ts`](../packages/sdk-web/src/plugins/frustration.ts)）兼容主文档与 Wujie `ShadowRoot`（通过 `composedPath()` 解析真实点击目标，且自动过滤 `range`/`checkbox`/`canvas`/`video` 与标记了 `data-pt-no-frustration` 的高频控件）：
+**挫败信号**是用户体验监控（RUM）领域用于自动识别用户交互受阻的标准指标。`FrustrationPlugin`（[`packages/sdk-web/src/plugins/frustration.ts`](../packages/sdk-web/src/plugins/frustration.ts)）兼容主文档与 Wujie `ShadowRoot`（通过 `composedPath()` 解析真实点击目标，且自动过滤 `range`/`checkbox`/`canvas`/`video` 与标记了 `data-pt-no-frustration` 的高频控件）：
 
-- **连点挫败（`$rage_click`）**：在 `1000ms` 时间窗且 `30px` 欧氏距离半径内连续点击 ≥ `3` 次即触发，同一选择器 3 秒冷却防刷屏。
-- **无响应点击（`$dead_click`）**：点击非禁用的可交互元素（`button`、`a[href]`、`role="button|tab|menuitem|link"`、`[data-testid]` 等）后，记录当前 DOM 变更序号（`MutationObserver`）、网络/路由序号、输入序号与 `location.href`；若 `1500ms` 后四项信号均无变化（且期间未触发 `$rage_click`），立即上报 `$dead_click`。
+- **连点挫败（`$rage_click`，Rage Click）**：用户在 `1000ms` 时间窗且 `30px` 欧氏距离半径内连续急促点击 ≥ `3` 次即触发，同一选择器 3 秒冷却防刷屏。
+- **无响应点击（`$dead_click`，Dead Click）**：点击非禁用的可交互元素（`button`、`a[href]`、`role="button|tab|menuitem|link"`、`[data-testid]` 等）后，记录当前 DOM 变更序号（`MutationObserver`）、网络/路由序号、输入序号与 `location.href`；若 `1500ms` 后四项信号均无任何变化（且期间未触发 `$rage_click`），立即上报 `$dead_click`。
 - **与回放联动**：在 `on_error` 录屏模式下，默认开启 `triggerOnFrustration: true`，捕获到 `$rage_click` 或 `$dead_click` 时自动将过去 60 秒环形缓冲回溯上传，让研发直接看到用户“点不动”的完整现场。
 
 ---
@@ -180,17 +180,17 @@ ProofTrace 将采集流量严格拆分为 **结构化遥测通道（`/v1/e`）**
 [`apps/ingest-gateway/src/app.ts`](../apps/ingest-gateway/src/app.ts) 承担直接面向公网流量的接入与清洗职责，核心防御链路按代价从低到高逐层拦截：
 
 1. **快速路径前置鉴权（Fail-Fast Auth）**：当请求携带 `X-Api-Key` Header 时，在读取 Body、Gunzip 解压和 JSON 反序列化**之前**即完成 Project 查找与 Origin 校验，彻底阻止非法 Key 洪水消耗 CPU 解压资源。
-2. **双层独立项目缓存**：
-   - 正向缓存 `projectCache`（TTL 30s）；
-   - 独立负向缓存 `negativeKeyCache`（TTL 10s，上限 5,000 条 FIFO 淘汰），**物理隔离于正向缓存之外**，确保恶意随机 Key 扫描绝不会把合法项目逐出缓存或打穿 PostgreSQL。
-3. **流式请求体限额与 Zip-Bomb 防护**：不信任可伪造的 `Content-Length`，使用 `ReadableStream` 逐块累加字节数，超过 512KB（`/v1/e`）或 2MB（`/v1/r`）立刻 `reader.cancel()` 返回 `413`；Gzip 解压统一经由 `safeGunzipStreamWithLimit` 异步流式解压并强制字节上限，防主线程阻塞与内存爆破。
+2. **双层独立项目缓存（正向缓存 + 负向缓存）**：
+   - 正向缓存 `projectCache`（TTL 30s，缓存合法项目配置）；
+   - 独立**负向缓存** `negativeKeyCache`（Negative Cache，专门缓存“查询不存在/无效 API Key”的结果，TTL 10s，上限 5,000 条 FIFO 淘汰），**物理隔离于正向缓存之外**，确保恶意随机 Key 扫描绝不会把合法项目逐出缓存或穿透打垮 PostgreSQL。
+3. **流式请求体限额与 Zip-Bomb（压缩炸弹）防护**：不信任可伪造的 `Content-Length`，使用 `ReadableStream` 逐块累加字节数，超过 512KB（`/v1/e`）或 2MB（`/v1/r`）立刻 `reader.cancel()` 返回 `413`；Gzip 解压统一经由 `safeGunzipStreamWithLimit` 异步流式解压并强制字节上限，防高膨胀率恶意压缩包阻塞主线程或撑爆内存。
 4. **三维混合分布式限流（`HybridRateLimiter`）**：
-   - 当配置 Redis 时，通过单次原子 Lua 脚本（`consumeRateLimit`）在多副本 K8s 网关间共享令牌桶配额；若 Redis 瞬断，自动静默降级至本地内存令牌桶 5 秒，**绝不因限流组件抖动造成采集不可用**。
+   - 当配置 Redis 时，通过单次原子 Lua 脚本（`consumeRateLimit`）在多副本 K8s 网关间共享**令牌桶**（Token Bucket，按恒定速率补充令牌并允许短时突发流量的限流算法）配额；若 Redis 瞬断，自动静默降级至本地内存令牌桶 5 秒，**绝不因限流组件抖动造成采集不可用**。
    - `/v1/e` 三维配额：项目级 `project.rate_limit_qps`（突发 3x）、单会话 `25 events/s`（突发 100）、脱敏 IP `50 req/s`（突发 150）。
    - `/v1/r` 三维配额：单会话 `0.5 chunk/s`（突发 25）、项目级 `20 chunk/s`（突发 100）、脱敏 IP `5 chunk/s`（突发 30）。
    - `/v1/config` 限流：脱敏 IP `30 req/s`（突发 100）。
-5. **基数爆炸保护（Cardinality Guardrail）**：单项目自定义事件名默认封顶 2,000 个；超出后将新事件折叠为 `$overflow_event`，原名称保留在 `props_str['$original_event_name']`，并立即触发 `PROJECT_OVERFLOW_EVENTS` 运维告警提示排查业务是否误将动态 ID 拼入事件名。
-6. **远程配置 Piggyback 下发**：除独立 `GET /v1/config`（`Cache-Control: no-store`）外，每次 `POST /v1/e` 与 `POST /v1/r` 的 `202` 响应体均顺带返回最新 `config: { replay_mode, replay_sample_rate }`，实现在控制台修改项目采样率后无需重启业务即可热生效。
+5. **基数爆炸保护（Cardinality Guardrail）**：限制单项目唯一自定义事件名种类上限（默认封顶 2,000 个，防止业务误将动态 ID 拼入事件名撑爆数据库索引）；超出后将新事件折叠为 `$overflow_event`，原名称保留在 `props_str['$original_event_name']`，并立即触发 `PROJECT_OVERFLOW_EVENTS` 运维告警。
+6. **远程配置 Piggyback（捎带）下发**：Piggybacking（网络通信中的“捎带确认/下发”机制）指无需客户端额外发起轮询请求——除独立 `GET /v1/config`（`Cache-Control: no-store`）外，每次 `POST /v1/e` 与 `POST /v1/r` 的 `202` 响应体均顺带返回最新 `config: { replay_mode, replay_sample_rate }`，实现在控制台修改项目采样率后无需重启业务即可热生效。
 7. **Serverless 零等待返回**：在支持 `c.executionCtx.waitUntil()` 的运行时（如 Vercel / Cloudflare Workers），立即返回 `202 Accepted` 并在后台完成持久化。
 
 ---
@@ -202,11 +202,11 @@ ProofTrace 将采集流量严格拆分为 **结构化遥测通道（`/v1/e`）**
 ![Ingest Worker 消费与容错状态机](./images/worker-lifecycle.png)
 
 核心工程机制：
-- **ClickHouse 友好攒批**：默认攒满 `2000` 条事件或满 `1.5s`（`BATCH_FLUSH_SIZE` / `BATCH_FLUSH_MS`）触发一次同步批量写入（`asyncInsert: false`），并在批内按 `(project_id, anonymous_id)` 去重身份映射，配合 10 分钟 Schema 缓存与 60 秒 Error Issue 缓存显著降低 PostgreSQL 写放大。
-- **控制面故障不阻塞主链路**：分析事件落盘 ClickHouse 成功后，若控制面 `upsertEventSchemas` 或 `upsertErrorIssues` 临时失败，仅记录告警与错误指标，**继续执行 `XACK`**，避免重放导致 ClickHouse 事件重复。
-- **毒丸隔离（Poison-Pill Isolation）**：当一批包含多条流消息的 ClickHouse 写入失败时，Worker 自动退化为逐条消息独立重放——健康的项目消息正常入库并 `XACK`，仅真正异常的毒丸消息留守 PEL，彻底杜绝“一条坏数据拖垮全集群”。
-- **PEL 自动接管与死信队列（DLQ）**：每 15 秒扫描空闲超过 30 秒的未确认消息（`XAUTOCLAIM`），支持 Worker 崩溃重启后自动续传；同一消息累计投递达到 `maxDeliveries`（默认 5 次）或 JSON 损坏时，转存至 `${streamKey}:dlq`（带 `original_id`、`reason`、`deliveries`、`failed_at`）并发送飞书运维告警。
-- **指数退避与优雅停机**：连续失败时按 $1\text{s} \times 2^{\min(4, \text{errors})}$（封顶 15s）退避；收到停机信号时主动 `flushPending('shutdown')` 确保零丢失。
+- **ClickHouse 友好批处理（Micro-batching）**：默认积攒满 `2000` 条事件或满 `1.5s`（`BATCH_FLUSH_SIZE` / `BATCH_FLUSH_MS`）触发一次同步批量写入（`asyncInsert: false`，避免高频单条插入产生过多磁盘小分片），并在批内按 `(project_id, anonymous_id)` 去重身份映射，配合 10 分钟 Schema 缓存与 60 秒 Error Issue 缓存显著降低 PostgreSQL **写放大**（Write Amplification，高频重复 `UPSERT` 带来的额外磁盘 I/O 与锁开销）。
+- **控制面故障不阻塞主链路**：分析事件落盘 ClickHouse 成功后，若控制面（PostgreSQL）`upsertEventSchemas` 或 `upsertErrorIssues` 临时失败，仅记录告警与错误指标，**继续执行 `XACK`（向 Redis 确认消息已消费完成）**，避免重复投递导致 ClickHouse 事件重复。
+- **脏数据隔离（Poison-Pill Isolation）**：当一批包含多条流消息的 ClickHouse 写入失败时，Worker 自动退化为逐条消息独立重试——健康的项目消息正常入库并 `XACK`，仅真正格式损坏或触发数据库异常的脏数据消息留守 PEL，彻底杜绝“一条坏数据拖垮全集群”。
+- **PEL 自动接管与死信队列（DLQ，Dead Letter Queue）**：**PEL**（Pending Entries List，待确认消息列表）是 Redis Streams 用于记录“已发给消费者但尚未收到 `XACK` 确认”的持久化列表。Worker 每 15 秒通过 `XAUTOCLAIM` 扫描并接管在 PEL 中空闲超过 30 秒的未确认消息，支持崩溃重启后自动续传；当同一消息累计投递达到 `maxDeliveries`（默认 5 次）仍失败或 JSON 损坏时，自动转存至**死信队列** `${streamKey}:dlq`（专门收容无法正常处理的异常消息队列，附带 `original_id`、`reason`、`deliveries`、`failed_at` 供人工排查）并发送飞书运维告警。
+- **指数退避（Exponential Backoff）与优雅停机**：连续失败时按 $1\text{s} \times 2^{\min(4, \text{errors})}$（封顶 15s）成倍拉长重试间隔，防止故障期雪崩；收到停机信号时主动 `flushPending('shutdown')` 将内存待处理批次写入落盘，确保零丢失。
 
 ---
 
