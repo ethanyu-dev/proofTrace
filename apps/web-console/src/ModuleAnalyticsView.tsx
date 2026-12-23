@@ -1,8 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Clock,
+  Copy,
   Layers,
   RefreshCw,
   Search,
@@ -18,6 +22,23 @@ export { formatDuration };
 
 const USER_PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
 const DEFAULT_USER_PAGE_SIZE = 10;
+const LONG_PATH_EXPAND_THRESHOLD = 48;
+const LONG_GROUP_REDUNDANT_THRESHOLD = 32;
+
+export function safeDecodeDisplayPath(value: string): string {
+  if (!value || !value.includes('%')) return value;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq;
+      }
+    });
+  }
+}
 
 interface ModuleAnalyticsViewProps {
   projectId: string;
@@ -52,8 +73,35 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const loading = loadingUsers || loadingModules;
   const [debouncedActorSearch, setDebouncedActorSearch] = useState(actorSearch);
+  const [expandedRowKeys, setExpandedRowKeys] = useState<Record<string, boolean>>({});
+  const [copiedRowKey, setCopiedRowKey] = useState<string>('');
   const usersSeqRef = useRef(0);
   const modulesSeqRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyPath = useCallback((rowKey: string, rawPath: string) => {
+    void navigator.clipboard?.writeText(rawPath);
+    setCopiedRowKey(rowKey);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedRowKey((prev) => (prev === rowKey ? '' : prev));
+      copyTimerRef.current = null;
+    }, 1500);
+  }, []);
+
+  const toggleExpandRow = useCallback((rowKey: string) => {
+    setExpandedRowKeys((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }));
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -124,6 +172,10 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
   useEffect(() => {
     setUserPage(1);
   }, [projectId, hours, brand, runtimeMode, debouncedActorSearch, userPageSize]);
+
+  useEffect(() => {
+    setExpandedRowKeys({});
+  }, [projectId, groupBy]);
 
   useEffect(() => {
     void loadUsers();
@@ -222,8 +274,11 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
           <option value="wujie">wujie (微前端)</option>
         </select>
         {selectedActorId && (
-          <span className="g-badge g-badge-purple geist-mono" style={{ gap: 6 }}>
-            已聚焦用户: {selectedActorId}
+          <span
+            className="g-badge g-badge-purple geist-mono v-module-focus-badge"
+            title={`已聚焦用户: ${selectedActorId}`}
+          >
+            <span className="v-module-focus-badge-text">已聚焦用户: {selectedActorId}</span>
             <button
               type="button"
               onClick={() => setSelectedActorId('')}
@@ -234,6 +289,7 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
                 color: 'inherit',
                 cursor: 'pointer',
                 display: 'inline-flex',
+                flexShrink: 0,
               }}
               title="清除用户筛选"
             >
@@ -326,11 +382,23 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
           <div className="v-empty">当前条件下暂无模块耗时数据。</div>
         ) : (
           <div className="v-table-scroll">
-            <table className="v-table" data-testid="module-usage-table">
+            <table
+              className={`v-table v-module-usage-table${groupBy === 'actor' ? ' has-actor' : ''}`}
+              data-testid="module-usage-table"
+            >
+              <colgroup>
+                <col className="v-module-col-path" />
+                {groupBy === 'actor' && <col className="v-module-col-actor" />}
+                <col className="v-module-col-active" />
+                <col className="v-module-col-dist" />
+                <col className="v-module-col-visits" />
+                <col className="v-module-col-writes" />
+                <col className="v-module-col-health" />
+              </colgroup>
               <thead>
                 <tr>
-                  <th>模块 / 路径</th>
-                  {groupBy === 'actor' && <th>用户</th>}
+                  <th className="v-module-path-col">模块 / 路径</th>
+                  {groupBy === 'actor' && <th className="v-module-actor-col">用户</th>}
                   <th>总活跃耗时</th>
                   <th>单次均 / P50 / P90</th>
                   <th>访问 / 人数</th>
@@ -340,28 +408,111 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
               </thead>
               <tbody>
                 {moduleReport.rows.map((r, idx) => {
+                  const rowKey = `${r.module_key}-${r.sub_module}-${r.actor_id ?? idx}`;
                   const widthPct = Math.max(4, Math.round((r.total_active_ms / maxModActive) * 100));
+                  const decodedLabel = safeDecodeDisplayPath(r.module_label);
+                  const decodedPath = safeDecodeDisplayPath(r.normalized_path);
+                  const decodedGroup = safeDecodeDisplayPath(r.module_group);
+                  const hasEncodedPath = decodedPath !== r.normalized_path;
+                  const isRedundantLongGroup =
+                    r.module_group.length > LONG_GROUP_REDUNDANT_THRESHOLD &&
+                    (r.normalized_path === `/${r.module_group}` || r.module_label === r.module_group);
+                  const isLongPath =
+                    r.normalized_path.length > LONG_PATH_EXPAND_THRESHOLD ||
+                    decodedLabel.length > LONG_PATH_EXPAND_THRESHOLD ||
+                    r.module_group.length > LONG_PATH_EXPAND_THRESHOLD;
+                  const isExpanded = Boolean(expandedRowKeys[rowKey]);
+                  const isCopied = copiedRowKey === rowKey;
+                  const labelTooltip = hasEncodedPath
+                    ? `${decodedLabel}\n原始路径: ${r.normalized_path}`
+                    : decodedLabel !== r.normalized_path
+                      ? `${decodedLabel} (${r.normalized_path})`
+                      : r.normalized_path;
+                  const metaTooltip = hasEncodedPath
+                    ? `原始路径: ${r.normalized_path}`
+                    : `${r.module_group} · ${r.normalized_path}`;
+
                   return (
-                    <tr key={`${r.module_key}-${r.sub_module}-${r.actor_id ?? idx}`}>
-                      <td>
-                        <div style={{ fontWeight: 500 }}>
-                          {r.module_label}
+                    <tr key={rowKey} className={isExpanded ? 'v-module-row-expanded' : undefined}>
+                      <td className="v-module-path-cell">
+                        <div className="v-module-path-main">
+                          <span
+                            className={`v-module-path-label${isExpanded ? ' expanded' : ''}`}
+                            title={labelTooltip}
+                          >
+                            {decodedLabel}
+                          </span>
                           {r.sub_module && (
-                            <span className="g-badge g-badge-blue geist-mono" style={{ marginLeft: 6 }}>
-                              tab:{r.sub_module}
+                            <span
+                              className="g-badge g-badge-blue geist-mono v-module-sub-badge"
+                              title={`tab:${r.sub_module}`}
+                            >
+                              <span className="v-module-sub-badge-text">tab:{r.sub_module}</span>
                             </span>
                           )}
+                          <div className="v-module-path-actions">
+                            <button
+                              type="button"
+                              className={`v-module-path-action-btn${isCopied ? ' copied' : ''}`}
+                              aria-label="复制完整路径"
+                              title={isCopied ? '已复制路径' : `复制路径: ${r.normalized_path}`}
+                              onClick={() => handleCopyPath(rowKey, r.normalized_path)}
+                            >
+                              {isCopied ? <Check size={12} /> : <Copy size={12} />}
+                            </button>
+                            {isLongPath && (
+                              <button
+                                type="button"
+                                className="v-module-path-action-btn"
+                                aria-label={isExpanded ? '收起完整路径' : '展开完整路径'}
+                                aria-expanded={isExpanded}
+                                title={isExpanded ? '收起' : '展开查看完整路径'}
+                                onClick={() => toggleExpandRow(rowKey)}
+                              >
+                                {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        <div className="geist-mono" style={{ fontSize: 11.5, color: 'var(--ds-gray-800)' }}>
-                          {r.module_group} · {r.normalized_path}
+                        <div
+                          className={`geist-mono v-module-path-meta${isExpanded ? ' expanded' : ''}`}
+                          title={metaTooltip}
+                        >
+                          {hasEncodedPath ? (
+                            isRedundantLongGroup ? (
+                              <span className="v-module-path-raw">原始: {r.normalized_path}</span>
+                            ) : (
+                              <>
+                                <span className="v-module-path-group">{decodedGroup}</span>
+                                <span className="v-module-path-sep" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="v-module-path-raw">{r.normalized_path}</span>
+                              </>
+                            )
+                          ) : isRedundantLongGroup ? (
+                            <span className="v-module-path-raw">
+                              原始路径 · {r.normalized_path.length} 字符
+                            </span>
+                          ) : (
+                            <>
+                              <span className="v-module-path-group">{decodedGroup}</span>
+                              <span className="v-module-path-sep" aria-hidden="true">
+                                ·
+                              </span>
+                              <span className="v-module-path-raw">{decodedPath}</span>
+                            </>
+                          )}
                         </div>
                       </td>
                       {groupBy === 'actor' && (
-                        <td className="geist-mono" style={{ fontSize: 12 }}>
-                          {r.actor_id}
+                        <td className="geist-mono v-module-actor-cell">
+                          <span className="v-module-actor-id" title={r.actor_id}>
+                            {r.actor_id}
+                          </span>
                         </td>
                       )}
-                      <td style={{ minWidth: 160 }}>
+                      <td>
                         <div className="tabular-nums" style={{ fontWeight: 600 }}>
                           {formatDuration(r.total_active_ms)}
                         </div>
@@ -388,14 +539,14 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
                         <strong>{formatDuration(r.p50_visit_active_ms)}</strong> /{' '}
                         {formatDuration(r.p90_visit_active_ms)}
                       </td>
-                      <td className="tabular-nums">
+                      <td className="tabular-nums v-module-metric-cell">
                         {r.visit_count} 次 · {r.unique_actors} 人
                       </td>
                       <td className="tabular-nums" style={{ fontSize: 12.5 }}>
-                        <div>
-                          {r.write_action_count} 次
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                          <span>{r.write_action_count} 次</span>
                           {r.write_error_count > 0 && (
-                            <span className="g-badge g-badge-amber" style={{ marginLeft: 4 }}>
+                            <span className="g-badge g-badge-amber">
                               {r.write_error_count} 败
                             </span>
                           )}
@@ -405,18 +556,22 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
                         </div>
                       </td>
                       <td className="tabular-nums" style={{ fontSize: 12 }}>
-                        {r.ai_tool_call_count > 0 && (
-                          <span className="g-badge g-badge-blue" style={{ marginRight: 4 }}>
-                            AI×{r.ai_tool_call_count} ({formatDuration(r.ai_tool_total_ms)})
-                          </span>
-                        )}
-                        {r.js_error_count + r.api_error_count > 0 ? (
-                          <span className="g-badge g-badge-red">
-                            Err {r.js_error_count + r.api_error_count}
-                          </span>
-                        ) : (
-                          <span style={{ color: 'var(--ds-gray-700)' }}>—</span>
-                        )}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                          {r.ai_tool_call_count > 0 && (
+                            <span className="g-badge g-badge-blue">
+                              AI×{r.ai_tool_call_count} ({formatDuration(r.ai_tool_total_ms)})
+                            </span>
+                          )}
+                          {r.js_error_count + r.api_error_count > 0 ? (
+                            <span className="g-badge g-badge-red">
+                              Err {r.js_error_count + r.api_error_count}
+                            </span>
+                          ) : (
+                            r.ai_tool_call_count === 0 && (
+                              <span style={{ color: 'var(--ds-gray-700)' }}>—</span>
+                            )
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -447,7 +602,16 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
         ) : (
           <>
             <div className="v-table-scroll">
-              <table className="v-table" data-testid="user-dwell-table">
+              <table className="v-table v-user-dwell-table" data-testid="user-dwell-table">
+                <colgroup>
+                  <col className="v-dwell-col-actor" />
+                  <col className="v-dwell-col-active" />
+                  <col className="v-dwell-col-span" />
+                  <col className="v-dwell-col-sessions" />
+                  <col className="v-dwell-col-writes" />
+                  <col className="v-dwell-col-modules" />
+                  <col className="v-dwell-col-actions" />
+                </colgroup>
                 <thead>
                   <tr>
                     <th>用户 (Actor)</th>
@@ -462,6 +626,7 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
                 <tbody>
                   {pagedUsers.map((u) => {
                     const isSelected = selectedActorId === u.actor_id;
+                    const actorMetaText = `${u.actor_id}${u.brands.length > 0 ? ` · ${u.brands.join(',')}` : ''}`;
                     return (
                       <tr
                         key={u.actor_id}
@@ -471,11 +636,12 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
                           background: isSelected ? 'var(--ds-gray-alpha-100)' : undefined,
                         }}
                       >
-                        <td>
-                          <div style={{ fontWeight: 500 }}>{u.display_name}</div>
-                          <div className="geist-mono" style={{ fontSize: 11.5, color: 'var(--ds-gray-800)' }}>
-                            {u.actor_id}
-                            {u.brands.length > 0 && ` · ${u.brands.join(',')}`}
+                        <td className="v-dwell-actor-cell">
+                          <div className="v-dwell-actor-name" title={u.display_name}>
+                            {u.display_name}
+                          </div>
+                          <div className="geist-mono v-dwell-actor-meta" title={actorMetaText}>
+                            {actorMetaText}
                           </div>
                         </td>
                         <td className="tabular-nums">
@@ -493,26 +659,39 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
                           {u.active_days} 天 / {u.session_count} 会话
                         </td>
                         <td className="tabular-nums">
-                          <span className="g-badge g-badge-green">{u.write_success_count} OK</span>{' '}
-                          {u.write_error_count > 0 && (
-                            <span className="g-badge g-badge-amber">{u.write_error_count} ERR</span>
-                          )}
-                          {u.ai_tool_call_count > 0 && (
-                            <span className="g-badge g-badge-blue" style={{ marginLeft: 4 }}>
-                              AI×{u.ai_tool_call_count}
-                            </span>
-                          )}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                            <span className="g-badge g-badge-green">{u.write_success_count} OK</span>
+                            {u.write_error_count > 0 && (
+                              <span className="g-badge g-badge-amber">{u.write_error_count} ERR</span>
+                            )}
+                            {u.ai_tool_call_count > 0 && (
+                              <span className="g-badge g-badge-blue">
+                                AI×{u.ai_tool_call_count}
+                              </span>
+                            )}
+                          </div>
                         </td>
-                        <td style={{ fontSize: 12 }}>
-                          {u.top_modules.slice(0, 2).map((m) => (
-                            <span
-                              key={m.module_key}
-                              className="g-badge g-badge-gray geist-mono"
-                              style={{ marginRight: 4, marginBottom: 2 }}
-                            >
-                              {m.module_key} ({formatDuration(m.active_ms)})
-                            </span>
-                          ))}
+                        <td className="v-dwell-modules-cell">
+                          <div className="v-dwell-modules-list">
+                            {u.top_modules.slice(0, 2).map((m) => {
+                              const decodedKey = safeDecodeDisplayPath(m.module_key);
+                              const durLabel = formatDuration(m.active_ms);
+                              const chipTooltip =
+                                decodedKey !== m.module_key
+                                  ? `${decodedKey} (${durLabel})\n原始模块键: ${m.module_key}`
+                                  : `${m.module_key} (${durLabel})`;
+                              return (
+                                <span
+                                  key={m.module_key}
+                                  className="g-badge g-badge-gray geist-mono v-dwell-module-chip"
+                                  title={chipTooltip}
+                                >
+                                  <span className="v-dwell-module-chip-name">{decodedKey}</span>
+                                  <span className="v-dwell-module-chip-dur">({durLabel})</span>
+                                </span>
+                              );
+                            })}
+                          </div>
                         </td>
                         <td onClick={(e) => e.stopPropagation()}>
                           <div style={{ display: 'flex', gap: 6 }}>

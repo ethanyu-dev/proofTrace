@@ -1664,6 +1664,280 @@
   flex-shrink: 0;
 }
 
+/* Module Analytics & User Dwell table column protection against long URLs */
+.v-module-focus-badge {
+  gap: 6px;
+  max-width: 320px;
+}
+
+.v-module-focus-badge-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v-module-usage-table {
+  table-layout: fixed;
+  min-width: 1080px;
+}
+
+.v-module-usage-table.has-actor {
+  min-width: 1220px;
+}
+
+.v-module-col-actor {
+  width: 164px;
+}
+
+.v-module-col-active {
+  width: 164px;
+}
+
+.v-module-col-dist {
+  width: 204px;
+}
+
+.v-module-col-visits {
+  width: 132px;
+}
+
+.v-module-col-writes {
+  width: 168px;
+}
+
+.v-module-col-health {
+  width: 144px;
+}
+
+.v-module-path-cell {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.v-module-path-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.v-module-row-expanded .v-module-path-main {
+  align-items: flex-start;
+}
+
+.v-module-path-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v-module-path-label.expanded {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.v-module-sub-badge {
+  flex-shrink: 0;
+  max-width: 136px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.v-module-sub-badge-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v-module-path-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.v-module-path-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ds-radius-xs);
+  background: transparent;
+  color: var(--ds-gray-700);
+  cursor: pointer;
+  opacity: 0.55;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.v-module-usage-table tbody tr:hover .v-module-path-action-btn,
+.v-module-path-action-btn:hover,
+.v-module-path-action-btn:focus-visible,
+.v-module-path-action-btn.copied {
+  opacity: 1;
+}
+
+.v-module-path-action-btn:hover {
+  background: var(--ds-gray-alpha-100);
+  color: var(--ds-gray-1000);
+}
+
+.v-module-path-action-btn.copied {
+  color: var(--ds-green-900);
+}
+
+.v-module-path-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--ds-gray-800);
+}
+
+.v-module-path-meta.expanded {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.v-module-path-group {
+  flex: 0 1 auto;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v-module-path-sep {
+  flex-shrink: 0;
+  color: var(--ds-gray-600);
+}
+
+.v-module-path-raw {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v-module-path-meta.expanded .v-module-path-group,
+.v-module-path-meta.expanded .v-module-path-raw {
+  display: inline;
+  max-width: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.v-module-path-meta.expanded .v-module-path-sep {
+  margin: 0 4px;
+}
+
+.v-module-actor-cell {
+  font-size: 12px;
+  overflow: hidden;
+}
+
+.v-module-actor-id {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v-module-metric-cell {
+  white-space: nowrap;
+}
+
+.v-user-dwell-table {
+  table-layout: fixed;
+  min-width: 1180px;
+}
+
+.v-dwell-col-actor {
+  width: 224px;
+}
+
+.v-dwell-col-active {
+  width: 136px;
+}
+
+.v-dwell-col-span {
+  width: 114px;
+}
+
+.v-dwell-col-sessions {
+  width: 140px;
+}
+
+.v-dwell-col-writes {
+  width: 156px;
+}
+
+.v-dwell-col-actions {
+  width: 204px;
+}
+
+.v-dwell-actor-cell {
+  overflow: hidden;
+}
+
+.v-dwell-actor-name {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v-dwell-actor-meta {
+  font-size: 11.5px;
+  color: var(--ds-gray-800);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v-dwell-modules-cell {
+  font-size: 12px;
+  overflow: hidden;
+}
+
+.v-dwell-modules-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.v-dwell-module-chip {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.v-dwell-module-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v-dwell-module-chip-dur {
+  flex-shrink: 0;
+}
+
 /* Relative proportion bar row (Vercel Web Analytics style) */
 .v-bar-row {
   position: relative;

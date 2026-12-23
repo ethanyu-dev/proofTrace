@@ -10,7 +10,7 @@ import type {
   UserActivitySummary,
 } from '@prooftrace/protocol';
 import { App } from '../src/App';
-import { ModuleAnalyticsView } from '../src/ModuleAnalyticsView';
+import { ModuleAnalyticsView, safeDecodeDisplayPath } from '../src/ModuleAnalyticsView';
 import { SessionsListView } from '../src/SessionsListView';
 import { consoleApi } from '../src/api';
 
@@ -397,5 +397,213 @@ describe('dashboard layout & tabs optimizations', () => {
     expect(listSpy).toHaveBeenLastCalledWith(
       expect.objectContaining({ projectId: 'proj_a', hasReplay: true, meaningfulReplay: true })
     );
+  });
+
+  it('safely decodes percent-encoded URLs and protects dwell/module tables against long URLs', async () => {
+    const encodedChinesePath =
+      '/billing%EF%BC%8C%E9%80%90%E5%BC%A0%E7%82%B9%E5%BC%80%E8%BF%99%E4%B8%A4%E5%BC%A0%E5%88%B8%EF%BC%8C%E6%9F%A5%E7%9C%8B%EF%BC%9A';
+    const decodedChinesePath = '/billing，逐张点开这两张券，查看：';
+    const longTokenPath =
+      '/Y2OTk1ZWEwZDFmODdiMTU2MWYzOWZlODg3NmUzMDgwNDhiODkyN2VhNGIyZGI3NmUwMTViNmRkODdlNjVlOCIsImV4cGlyZXMiOjE3OTc5NDQwNDMzODl9.NFj2bkQZezQXn5H9ozPrwreCPdfHhkN83fjc-KvQoZU';
+
+    expect(safeDecodeDisplayPath(encodedChinesePath)).toBe(decodedChinesePath);
+    expect(safeDecodeDisplayPath('/price/50%off/%E6%9F%A5%E7%9C%8B')).toBe('/price/50%off/查看');
+    expect(safeDecodeDisplayPath(longTokenPath)).toBe(longTokenPath);
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const users = makeMockUsers(1);
+    users[0].top_modules = [
+      {
+        module_group: encodedChinesePath.slice(1),
+        module_key: encodedChinesePath.slice(1),
+        module_label: encodedChinesePath,
+        active_ms: 2_000,
+        wall_ms: 2_000,
+        visit_count: 1,
+        write_action_count: 0,
+        write_error_count: 0,
+      },
+      {
+        module_group: longTokenPath.slice(1),
+        module_key: longTokenPath.slice(1),
+        module_label: longTokenPath,
+        active_ms: 1_000,
+        wall_ms: 1_000,
+        visit_count: 1,
+        write_action_count: 0,
+        write_error_count: 0,
+      },
+    ];
+
+    vi.spyOn(consoleApi, 'getUsersActivity').mockResolvedValue({
+      project_id: 'proj_a',
+      hours: 168,
+      users,
+    });
+    vi.spyOn(consoleApi, 'getModuleUsage').mockImplementation(async ({ groupBy }) => ({
+      project_id: 'proj_a',
+      from_ts_ms: 0,
+      to_ts_ms: 0,
+      group_by: groupBy ?? 'module_key',
+      total_visits: 44,
+      total_active_ms: 183_000,
+      total_write_actions: 10,
+      rows: [
+        {
+          module_key: 'orders',
+          module_label: '订单管理',
+          module_group: 'commerce',
+          sub_module: '',
+          normalized_path: '/orders',
+          ...(groupBy === 'actor' ? { actor_id: 'actor_very_long_uuid_01a297f0-d31c-79f3' } : {}),
+          visit_count: 42,
+          unique_actors: 25,
+          session_count: 25,
+          total_active_ms: 180_000,
+          total_wall_ms: 180_000,
+          avg_active_ms_per_visit: 4_285,
+          p50_visit_active_ms: 3_900,
+          p90_visit_active_ms: 8_100,
+          write_action_count: 10,
+          write_success_count: 9,
+          write_error_count: 1,
+          avg_first_write_ms: 12_000,
+          p50_first_write_ms: 10_000,
+          ai_tool_call_count: 2,
+          ai_tool_total_ms: 1_800,
+          js_error_count: 0,
+          api_error_count: 1,
+        },
+        {
+          module_key: encodedChinesePath.slice(1),
+          module_label: encodedChinesePath,
+          module_group: encodedChinesePath.slice(1),
+          sub_module: '',
+          normalized_path: encodedChinesePath,
+          ...(groupBy === 'actor' ? { actor_id: 'actor_very_long_uuid_01a297f0-d31c-79f3' } : {}),
+          visit_count: 1,
+          unique_actors: 1,
+          session_count: 1,
+          total_active_ms: 2_000,
+          total_wall_ms: 2_000,
+          avg_active_ms_per_visit: 2_000,
+          p50_visit_active_ms: 2_000,
+          p90_visit_active_ms: 2_000,
+          write_action_count: 0,
+          write_success_count: 0,
+          write_error_count: 0,
+          avg_first_write_ms: null,
+          p50_first_write_ms: null,
+          ai_tool_call_count: 0,
+          ai_tool_total_ms: 0,
+          js_error_count: 0,
+          api_error_count: 0,
+        },
+        {
+          module_key: longTokenPath.slice(1),
+          module_label: longTokenPath,
+          module_group: longTokenPath.slice(1),
+          sub_module: '',
+          normalized_path: longTokenPath,
+          ...(groupBy === 'actor' ? { actor_id: 'actor_very_long_uuid_01a297f0-d31c-79f3' } : {}),
+          visit_count: 1,
+          unique_actors: 1,
+          session_count: 1,
+          total_active_ms: 1_000,
+          total_wall_ms: 1_000,
+          avg_active_ms_per_visit: 1_000,
+          p50_visit_active_ms: 1_000,
+          p90_visit_active_ms: 1_000,
+          write_action_count: 0,
+          write_success_count: 0,
+          write_error_count: 0,
+          avg_first_write_ms: null,
+          p50_first_write_ms: null,
+          ai_tool_call_count: 0,
+          ai_tool_total_ms: 0,
+          js_error_count: 0,
+          api_error_count: 0,
+        },
+      ],
+    }));
+
+    await act(async () => {
+      root.render(
+        createElement(ModuleAnalyticsView, {
+          projectId: 'proj_a',
+          onInspectActor: vi.fn(),
+          onInspectNarrative: vi.fn(),
+        })
+      );
+    });
+    await flushLazy();
+
+    const moduleTable = host.querySelector<HTMLTableElement>('[data-testid="module-usage-table"]')!;
+    expect(moduleTable.className).toContain('v-module-usage-table');
+    expect(moduleTable.querySelectorAll('colgroup col')).toHaveLength(6);
+
+    const rows = Array.from(moduleTable.querySelectorAll('tbody tr'));
+    expect(rows).toHaveLength(3);
+
+    // Row 0 (normal short path): no expand button, normal group · path meta
+    expect(rows[0].querySelector('.v-module-path-label')?.textContent).toBe('订单管理');
+    expect(rows[0].querySelector('.v-module-path-meta')?.textContent).toContain('commerce');
+    expect(rows[0].querySelector('.v-module-path-meta')?.textContent).toContain('/orders');
+    expect(rows[0].querySelector('button[aria-expanded]')).toBeNull();
+
+    // Row 1 (percent-encoded Chinese URL): decoded label, raw path preserved in meta + tooltip
+    const encodedLabel = rows[1].querySelector<HTMLElement>('.v-module-path-label')!;
+    expect(encodedLabel.textContent).toBe(decodedChinesePath);
+    expect(encodedLabel.getAttribute('title')).toContain(encodedChinesePath);
+    expect(rows[1].querySelector('.v-module-path-meta')?.textContent).toBe(
+      `原始: ${encodedChinesePath}`
+    );
+
+    // Row 2 (long token URL): redundant group collapsed into char count, expand/copy controls present
+    const tokenLabel = rows[2].querySelector<HTMLElement>('.v-module-path-label')!;
+    expect(tokenLabel.textContent).toBe(longTokenPath);
+    expect(tokenLabel.getAttribute('title')).toBe(longTokenPath);
+    expect(rows[2].querySelector('.v-module-path-meta')?.textContent).toBe(
+      `原始路径 · ${longTokenPath.length} 字符`
+    );
+
+    // Copy button copies exact raw normalized_path
+    const copyBtn = rows[2].querySelector<HTMLButtonElement>('button[aria-label="复制完整路径"]')!;
+    await act(async () => copyBtn.click());
+    expect(writeText).toHaveBeenCalledWith(longTokenPath);
+
+    // Expand toggle toggles .expanded class in-place without changing table column count
+    const expandBtn = rows[2].querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+    expect(expandBtn.getAttribute('aria-expanded')).toBe('false');
+    await act(async () => expandBtn.click());
+    expect(expandBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(rows[2].className).toContain('v-module-row-expanded');
+    expect(tokenLabel.className).toContain('expanded');
+
+    // User dwell table top_modules chips are protected with truncatable spans & decoded display
+    const userTable = host.querySelector<HTMLTableElement>('[data-testid="user-dwell-table"]')!;
+    expect(userTable.className).toContain('v-user-dwell-table');
+    expect(userTable.querySelectorAll('colgroup col')).toHaveLength(7);
+    const chipNames = Array.from(
+      userTable.querySelectorAll<HTMLElement>('.v-dwell-module-chip-name')
+    ).map((el) => el.textContent);
+    expect(chipNames).toEqual([decodedChinesePath.slice(1), longTokenPath.slice(1)]);
+
+    // Switching to 按人 × 模块 applies has-actor 7-col layout and truncates actor_id
+    const actorGroupBtn = Array.from(
+      host.querySelectorAll<HTMLButtonElement>('[aria-label="Module grouping"] button')
+    ).find((b) => b.textContent?.includes('按人 × 模块'))!;
+    await act(async () => actorGroupBtn.click());
+    await flushLazy();
+    expect(moduleTable.className).toContain('has-actor');
+    expect(moduleTable.querySelectorAll('colgroup col')).toHaveLength(7);
+    const actorCell = moduleTable.querySelector<HTMLElement>('.v-module-actor-id')!;
+    expect(actorCell.textContent).toBe('actor_very_long_uuid_01a297f0-d31c-79f3');
+    expect(actorCell.getAttribute('title')).toBe('actor_very_long_uuid_01a297f0-d31c-79f3');
   });
 });
