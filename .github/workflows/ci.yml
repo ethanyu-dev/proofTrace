@@ -139,7 +139,7 @@ jobs:
           node-version: 26
 
       - name: Setup Helm
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@v5
 
       - name: Lint and render Kubernetes Helm Chart (default & production values)
         run: |
