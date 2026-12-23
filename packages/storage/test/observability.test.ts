@@ -20,6 +20,7 @@ import {
   isMetricsAuthorized,
   runWithRequestContext,
   safeGunzipStreamWithLimit,
+  unwrapClickHouseJsonRows,
   updateRequestContext,
   validateGzipStreamWithLimit,
   type AnalyticsEventRow,
@@ -171,45 +172,177 @@ describe('@prooftrace/storage observability & resilience', () => {
     ).rejects.toThrow(GzipValidationError);
   });
 
-  it('deduplicates concurrent analytics queries via singleflight/cache, filters PK event_types, and enforces explicit async_insert settings', async () => {
+  it('pushes down analytics queries to ClickHouse SQL with JSONCompact, singleflight/cache, PREWHERE pruning, and explicit async_insert settings', async () => {
     const store = new ClickHouseAnalyticsStore({
       url: 'http://127.0.0.1:8123',
       replayMetaAsyncTimeoutMs: 10_000,
       analyticsCacheTtlMs: 15_000,
     });
 
-    const queryCalls: Array<{ query: string }> = [];
+    const queryCalls: Array<{ query: string; format?: string; query_id?: string; query_params?: Record<string, unknown> }> = [];
     const insertCalls: Array<{ table: string; settings?: Record<string, unknown> }> = [];
     const now = Date.now();
+    let returnEmptyUsers = false;
+
+    const toCompact = (rows: Array<Record<string, unknown>>) => {
+      const keys = rows.length > 0 ? Object.keys(rows[0]) : [];
+      return {
+        meta: keys.map((name) => ({ name, type: 'String' })),
+        data: rows.map((r) => keys.map((k) => r[k])),
+      };
+    };
+
     const fakeClient = {
-      async query(args: { query: string }) {
-        queryCalls.push({ query: args.query });
+      async query(args: {
+        query: string;
+        format?: string;
+        query_id?: string;
+        query_params?: Record<string, unknown>;
+      }) {
+        queryCalls.push({
+          query: args.query,
+          format: args.format,
+          query_id: args.query_id,
+          query_params: args.query_params,
+        });
         await new Promise((r) => setTimeout(r, 15));
         return {
           async json() {
-            return [
-              {
-                seq_id: 1,
-                event_time: new Date(now - 60_000).toISOString().replace('T', ' ').replace('Z', ''),
-                client_ts: now - 60_000,
-                event_type: '$pageview',
-                event_name: '$pageview',
-                session_id: 's1',
-                tab_id: 't1',
-                anonymous_id: 'a1',
-                user_id: 'u1',
-                resolved_actor_id: 'u1',
-                url_path: '/billing',
-                release_version: '1.0.0',
-                active_duration_ms: 5000,
-                http_status: 0,
-                net_duration_ms: 0,
-                p_normalized_path: '/billing',
-                p_module_group: 'billing',
-                p_module_key: 'billing-home',
-                p_module_label: 'Billing',
-              },
-            ];
+            const qid = args.query_id ?? '';
+            if (qid.includes('user_activity_top_actors')) {
+              if (returnEmptyUsers) return toCompact([]);
+              return toCompact([
+                {
+                  actor_id: 'u1',
+                  display_name: 'Alice',
+                  linked_anonymous_ids: ['a1'],
+                  session_count: 2,
+                  active_days: 1,
+                  deduped_active_ms: 40_000,
+                  raw_active_ms: 50_000,
+                  pageview_count: 3,
+                  custom_event_count: 2,
+                  write_action_count: 2,
+                  write_success_count: 1,
+                  write_error_count: 1,
+                  ai_tool_call_count: 1,
+                  js_error_count: 0,
+                  api_error_count: 0,
+                  first_seen_ms: now - 60_000,
+                  last_seen_ms: now - 10_000,
+                  brands: ['novita'],
+                  runtime_modes: ['standalone'],
+                },
+              ]);
+            }
+            if (qid.includes('user_activity_wall_span')) {
+              return toCompact([{ actor_id: 'u1', wall_span_ms: 50_000 }]);
+            }
+            if (qid.includes('user_activity_daily')) {
+              return toCompact([
+                {
+                  actor_id: 'u1',
+                  date: '2026-12-23',
+                  deduped_active_ms: 40_000,
+                  raw_active_ms: 50_000,
+                  wall_span_ms: 50_000,
+                  sessions: 2,
+                  pageviews: 3,
+                  write_actions: 2,
+                  errors: 1,
+                },
+              ]);
+            }
+            if (qid.includes('user_activity_top_modules')) {
+              return toCompact([
+                {
+                  actor_id: 'u1',
+                  module_group: 'billing',
+                  module_key: 'billing-home',
+                  module_label: 'Billing',
+                  active_ms: 40_000,
+                  wall_ms: 45_000,
+                  visit_count: 2,
+                  write_action_count: 2,
+                  write_error_count: 1,
+                },
+              ]);
+            }
+            if (qid.includes('module_usage_report')) {
+              return toCompact([
+                {
+                  module_group: 'billing',
+                  module_key: 'billing-home',
+                  module_label: 'Billing',
+                  sub_module: '',
+                  normalized_path: '/billing',
+                  actor_id: '',
+                  unique_actors: 1,
+                  session_count: 2,
+                  visit_count: 3,
+                  total_active_ms: 40_000,
+                  p50_visit_active_ms: 15_000,
+                  p90_visit_active_ms: 25_000,
+                  total_wall_ms: 45_000,
+                  write_action_count: 2,
+                  write_success_count: 1,
+                  write_error_count: 1,
+                  avg_first_write_ms: 9732.5, // verifies Math.round half-up parity -> 9733
+                  p50_first_write_ms: 9732,
+                  ai_tool_call_count: 1,
+                  ai_tool_total_ms: 420.6,
+                  js_error_count: 0,
+                  api_error_count: 0,
+                },
+              ]);
+            }
+            if (qid.includes('compare_cohort_left_actors')) {
+              return toCompact([
+                {
+                  unique_actors: 2,
+                  session_count: 4,
+                  total_deduped_active_ms: 80_000,
+                  write_action_count: 4,
+                  write_error_count: 1,
+                  ai_tool_call_count: 2,
+                  error_count: 1,
+                },
+              ]);
+            }
+            if (qid.includes('compare_cohort_left_visits')) {
+              return toCompact([
+                {
+                  visit_count: 4,
+                  p50_visit_active_ms: 20_000,
+                  p90_visit_active_ms: 35_000,
+                  avg_first_write_ms: 10_000,
+                },
+              ]);
+            }
+            if (qid.includes('compare_cohort_right_actors')) {
+              return toCompact([
+                {
+                  unique_actors: 2,
+                  session_count: 2,
+                  total_deduped_active_ms: 40_000,
+                  write_action_count: 4,
+                  write_error_count: 0,
+                  ai_tool_call_count: 1,
+                  error_count: 0,
+                },
+              ]);
+            }
+            if (qid.includes('compare_cohort_right_visits')) {
+              return toCompact([
+                {
+                  visit_count: 2,
+                  p50_visit_active_ms: 10_000,
+                  p90_visit_active_ms: 20_000,
+                  avg_first_write_ms: 5_000,
+                },
+              ]);
+            }
+            return toCompact([]);
           },
         };
       },
@@ -223,32 +356,71 @@ describe('@prooftrace/storage observability & resilience', () => {
     const fromTsMs = now - 7 * 86_400_000;
     const toTsMs = now + 60_000;
 
-    // Concurrent /users + /modules with slight timestamp drift share a single ClickHouse query via singleflight
-    const [users, modReport] = await Promise.all([
-      store.getUserActivitySummaries({ projectId: 'proj_sf', fromTsMs, toTsMs }),
+    // 1. Concurrent identical getModuleUsageReport calls share a single ClickHouse SQL pushdown via singleflight
+    const [modA, modB] = await Promise.all([
+      store.getModuleUsageReport({ projectId: 'proj_sf', fromTsMs, toTsMs }),
       store.getModuleUsageReport({ projectId: 'proj_sf', fromTsMs: fromTsMs + 50, toTsMs: toTsMs + 50 }),
     ]);
-
     expect(queryCalls.length).toBe(1);
+    expect(queryCalls[0].format).toBe('JSONCompact');
     expect(queryCalls[0].query).toContain('PREWHERE project_id = {projectId:String}');
     expect(queryCalls[0].query).toContain('toStartOfHour(event_time) >=');
     expect(queryCalls[0].query).toContain("event_type IN ('$pageview', '$pageleave', '$heartbeat', '$subview', 'custom', '$error', '$identify', '$network')");
-    expect(users.length).toBe(1);
-    expect(users[0].actor_id).toBe('u1');
-    expect(modReport.total_visits).toBe(1);
+    expect(queryCalls[0].query).toContain('row_number() OVER (PARTITION BY session_id, tab_id');
+    expect(modA.total_visits).toBe(3);
+    expect(modB.rows[0].avg_first_write_ms).toBe(9733);
+    expect(modB.rows[0].ai_tool_total_ms).toBe(421);
 
-    // Subsequent call within TTL reuses cache without issuing another ClickHouse query
+    // Subsequent call within tiered 7d TTL hits computed cache (0 new CH queries)
     await store.getModuleUsageReport({ projectId: 'proj_sf', fromTsMs, toTsMs });
     expect(queryCalls.length).toBe(1);
 
-    // insertEvents passes explicit async_insert: 0 when asyncInsert: false AND invalidates cache
+    // 2. Concurrent identical getUserActivitySummaries share singleflight: 1 Stage-1 + 3 Stage-2 = 4 aggregate queries
+    const [usersA, usersB] = await Promise.all([
+      store.getUserActivitySummaries({ projectId: 'proj_sf', fromTsMs, toTsMs, limit: 50 }),
+      store.getUserActivitySummaries({ projectId: 'proj_sf', fromTsMs: fromTsMs + 50, toTsMs: toTsMs + 50, limit: 50 }),
+    ]);
+    expect(queryCalls.length).toBe(5);
+    const stage1Call = queryCalls[1];
+    expect(stage1Call.query).toContain('arrayFold(');
+    expect(stage1Call.query).toContain('LIMIT {limit:UInt32}');
+    expect(usersA.length).toBe(1);
+    expect(usersB[0]).toMatchObject({
+      actor_id: 'u1',
+      display_name: 'Alice',
+      deduped_active_ms: 40_000,
+      raw_active_ms: 50_000,
+      wall_span_ms: 50_000,
+    });
+    expect(usersA[0].daily_breakdown).toHaveLength(1);
+    expect(usersA[0].top_modules).toHaveLength(1);
+
+    // 3. compareCohorts runs 4 tiny 1-row queries and computes exact snapshots + deltas
+    const cmp = await store.compareCohorts({
+      project_id: 'proj_sf',
+      dimension: 'brand',
+      from_ts_ms: fromTsMs,
+      to_ts_ms: toTsMs,
+      left: { value: 'novita', label: 'Novita' },
+      right: { value: 'ppio', label: 'PPIO' },
+    });
+    expect(queryCalls.length).toBe(9);
+    expect(cmp.left.avg_active_ms_per_actor).toBe(40_000);
+    expect(cmp.right.avg_active_ms_per_actor).toBe(20_000);
+    expect(cmp.deltas.avg_active_ms_per_actor_pct).toBe(-50);
+    expect(cmp.deltas.write_error_rate_pp).toBe(-25);
+
+    // 4. insertEvents passes explicit async_insert: 0 when asyncInsert: false AND invalidates cache
     await store.insertEvents([makeEvent({ project_id: 'proj_sf' })], { asyncInsert: false });
     expect(insertCalls[0]).toEqual({ table: 'events', settings: { async_insert: 0 } });
 
-    await store.getUserActivitySummaries({ projectId: 'proj_sf', fromTsMs, toTsMs });
-    expect(queryCalls.length).toBe(2);
+    // Empty Stage-1 short-circuits without running Stage-2 queries
+    returnEmptyUsers = true;
+    const emptyUsers = await store.getUserActivitySummaries({ projectId: 'proj_sf', fromTsMs, toTsMs, limit: 50 });
+    expect(emptyUsers).toEqual([]);
+    expect(queryCalls.length).toBe(10);
 
-    // insertReplayChunkMeta uses 10s async_insert timeout & 10MB buffer size
+    // 5. insertReplayChunkMeta uses 10s async_insert timeout & 10MB buffer size
     await store.insertReplayChunkMeta({
       project_id: 'proj_sf',
       session_id: 's1',
@@ -272,6 +444,103 @@ describe('@prooftrace/storage observability & resilience', () => {
         async_insert_max_data_size: '10485760',
       },
     });
+  });
+
+  it('unwraps JSONCompact and array responses and prunes funnel, route perf, and frustration scans with PREWHERE', async () => {
+    expect(
+      unwrapClickHouseJsonRows<{ a: number; b: string }>({
+        meta: [
+          { name: 'a', type: 'UInt32' },
+          { name: 'b', type: 'String' },
+        ],
+        data: [
+          [1, 'x'],
+          [2, 'y'],
+        ],
+      })
+    ).toEqual([
+      { a: 1, b: 'x' },
+      { a: 2, b: 'y' },
+    ]);
+    expect(unwrapClickHouseJsonRows([{ a: 3 }])).toEqual([{ a: 3 }]);
+    expect(unwrapClickHouseJsonRows(null)).toEqual([]);
+
+    const calls: Array<{ query: string; query_params?: Record<string, unknown>; query_id?: string }> = [];
+    const store = new ClickHouseAnalyticsStore({
+      url: 'http://127.0.0.1:8123',
+      client: {
+        async query(args: { query: string; query_params?: Record<string, unknown>; query_id?: string }) {
+          calls.push(args);
+          return {
+            async json() {
+              if ((args.query_id ?? '').includes('long_tasks_scripts')) {
+                return {
+                  meta: [
+                    { name: 'script_url', type: 'String' },
+                    { name: 'cnt', type: 'UInt64' },
+                    { name: 'p95_ms', type: 'Float64' },
+                    { name: 'total_blocking_ms', type: 'Float64' },
+                    { name: 'grand_total', type: 'UInt64' },
+                  ],
+                  data: [['https://cdn.test/app.js', 120, 210, 4800, 350]],
+                };
+              }
+              return { meta: [], data: [] };
+            },
+          };
+        },
+        async close() {},
+      } as never,
+    });
+
+    const now = Date.now();
+    // Funnel pushes stepEventTypes + toStartOfHour into PREWHERE
+    await store.runFunnel({
+      project_id: 'proj_opt',
+      window_seconds: 1800,
+      from_ts_ms: now - 3_600_000,
+      to_ts_ms: now,
+      steps: [
+        { event_type: '$pageview', url_path: '/pricing' },
+        { event_type: 'custom', event_name: 'checkout' },
+      ],
+    });
+    expect(calls[0].query).toContain('PREWHERE project_id = {projectId:String}');
+    expect(calls[0].query).toContain('event_type IN ({stepEventTypes:Array(String)})');
+    expect(calls[0].query).toContain('toStartOfHour(event_time) >=');
+    expect(calls[0].query_params?.stepEventTypes).toEqual(['$pageview', 'custom']);
+
+    // Route perf runs only 2 queries (single-scan long_tasks_scripts computes both grand_total and top 20)
+    calls.length = 0;
+    const routePerf = await store.getRoutePerfSummary({
+      projectId: 'proj_opt',
+      fromTsMs: now - 3_600_000,
+      toTsMs: now,
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls.every((c) => c.query.includes('PREWHERE') && c.query.includes('toStartOfHour(event_time)'))).toBe(true);
+    expect(routePerf.long_tasks_total).toBe(350);
+    expect(routePerf.long_task_scripts[0].count).toBe(120);
+
+    // Frustration summary pushes primitive predicates into PREWHERE
+    calls.length = 0;
+    await store.getFrustrationSummary({
+      projectId: 'proj_opt',
+      fromTsMs: now - 3_600_000,
+      toTsMs: now,
+      brand: 'novita',
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls.every((c) => c.query.includes('PREWHERE') && c.query.includes('toStartOfHour(event_time)'))).toBe(true);
+    expect(calls.every((c) => c.query.includes("WHERE props_str['brand'] = {brand:String}"))).toBe(true);
+
+    // Actor timeline applies PREWHERE inside CTE before LEFT JOIN (ClickHouse 24.8 compatibility)
+    calls.length = 0;
+    await store.getActorTimeline('proj_opt', 'user_1', now - 3_600_000);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].query).toContain('actor_events AS');
+    expect(calls[0].query.indexOf('PREWHERE')).toBeGreaterThan(-1);
+    expect(calls[0].query.indexOf('PREWHERE')).toBeLessThan(calls[0].query.indexOf('LEFT JOIN replay_base'));
   });
 
   it('produces identical computeModuleUsageReport results for pre-sorted and unsorted rows with path memoization', () => {
