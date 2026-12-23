@@ -319,10 +319,14 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
     expect(usersRes.status).toBe(200);
     const usersJson = (await usersRes.json()) as {
       users: Array<{ actor_id: string; deduped_active_ms: number; write_action_count: number }>;
+      total_active_users: number;
+      total_deduped_active_ms: number;
     };
     const zhangsan = usersJson.users.find((u) => u.actor_id === 'ops_zhangsan')!;
     expect(zhangsan.deduped_active_ms).toBe(45_000);
     expect(zhangsan.write_action_count).toBe(1);
+    expect(usersJson.total_active_users).toBeGreaterThanOrEqual(1);
+    expect(usersJson.total_deduped_active_ms).toBeGreaterThanOrEqual(45_000);
 
     const modRes = await app.request(
       '/api/analytics/modules?projectId=proj_demo&hours=24&groupBy=sub_module'
@@ -337,6 +341,25 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
     expect(
       modJson.rows.find((r) => r.sub_module === 'product')?.total_active_ms
     ).toBe(15_000);
+
+    const filteredModRes = await app.request(
+      '/api/analytics/modules?projectId=proj_demo&hours=24&groupBy=sub_module&q=ops_zhangsan'
+    );
+    expect(filteredModRes.status).toBe(200);
+    const filteredModJson = (await filteredModRes.json()) as {
+      rows: Array<{ sub_module: string; total_active_ms: number }>;
+    };
+    expect(filteredModJson.rows.find((r) => r.sub_module === 'config')?.total_active_ms).toBe(
+      30_000
+    );
+
+    const emptyModRes = await app.request(
+      '/api/analytics/modules?projectId=proj_demo&hours=24&groupBy=sub_module&q=nobody_matches'
+    );
+    expect(emptyModRes.status).toBe(200);
+    const emptyModJson = (await emptyModRes.json()) as { rows: unknown[]; total_visits: number };
+    expect(emptyModJson.rows).toHaveLength(0);
+    expect(emptyModJson.total_visits).toBe(0);
 
     // 4. Query Agent Catalog & Narrative & Guarded SQL
     const catRes = await app.request('/api/agent/catalog?projectId=proj_demo');

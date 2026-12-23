@@ -1449,12 +1449,19 @@
   line-height: 1.15;
   color: var(--ds-gray-1000);
   font-variant-numeric: tabular-nums;
+  transition: opacity 0.16s ease;
 }
 
 .v-kpi-sub {
   font-size: 12px;
   color: var(--ds-gray-700);
   font-variant-numeric: tabular-nums;
+  transition: opacity 0.16s ease;
+}
+
+.v-kpi-cell-loading .v-kpi-value,
+.v-kpi-cell-loading .v-kpi-sub {
+  opacity: 0.45;
 }
 
 /* ==================== Card Sections & Tables ==================== */

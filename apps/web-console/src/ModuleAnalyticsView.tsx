@@ -66,18 +66,49 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
   const [userPage, setUserPage] = useState<number>(1);
   const [userPageSize, setUserPageSize] = useState<number>(DEFAULT_USER_PAGE_SIZE);
 
-  const [users, setUsers] = useState<UserActivitySummary[]>([]);
+  const [usersData, setUsersData] = useState<{
+    queryKey: string;
+    seq: number;
+    users: UserActivitySummary[];
+    totalActiveUsers: number | null;
+    totalDedupedActiveMs: number | null;
+  }>({
+    queryKey: '',
+    seq: 0,
+    users: [],
+    totalActiveUsers: null,
+    totalDedupedActiveMs: null,
+  });
+  const [focusedUserFallback, setFocusedUserFallback] = useState<{
+    actorId: string;
+    queryKey: string;
+    usersSeq: number;
+    summary: UserActivitySummary | null;
+  } | null>(null);
   const [moduleReport, setModuleReport] = useState<ModuleUsageReport | null>(null);
   const [loadingUsers, setLoadingUsers] = useState(false);
+  const [loadingFocusedUser, setLoadingFocusedUser] = useState(false);
   const [loadingModules, setLoadingModules] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const loading = loadingUsers || loadingModules;
   const [debouncedActorSearch, setDebouncedActorSearch] = useState(actorSearch);
+  const [debouncedBrand, setDebouncedBrand] = useState(brand);
   const [expandedRowKeys, setExpandedRowKeys] = useState<Record<string, boolean>>({});
   const [copiedRowKey, setCopiedRowKey] = useState<string>('');
   const usersSeqRef = useRef(0);
+  const focusedUserSeqRef = useRef(0);
   const modulesSeqRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
+
+  const normalizedBrand = debouncedBrand.trim();
+  const normalizedActorSearch = debouncedActorSearch.trim();
+  const currentUsersQueryKey = JSON.stringify([
+    projectId,
+    hours,
+    normalizedBrand,
+    runtimeMode,
+    normalizedActorSearch,
+  ]);
+  const currentFocusedQueryKey = JSON.stringify([projectId, hours, normalizedBrand, runtimeMode]);
 
   useEffect(() => {
     return () => {
@@ -110,21 +141,39 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [actorSearch]);
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedBrand(brand);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [brand]);
+
   const loadUsers = useCallback(async () => {
     const seq = ++usersSeqRef.current;
+    const queryKey = currentUsersQueryKey;
     setLoadingUsers(true);
     setLoadError(null);
     try {
       const uRes = await consoleApi.getUsersActivity({
         projectId,
         hours,
-        brand: brand || undefined,
+        brand: normalizedBrand || undefined,
         runtimeMode: runtimeMode || undefined,
-        q: debouncedActorSearch.trim() || undefined,
+        q: normalizedActorSearch || undefined,
         limit: 200,
       });
       if (seq === usersSeqRef.current) {
-        setUsers(uRes.users);
+        setUsersData({
+          queryKey,
+          seq,
+          users: uRes.users,
+          totalActiveUsers:
+            typeof uRes.total_active_users === 'number' ? uRes.total_active_users : null,
+          totalDedupedActiveMs:
+            typeof uRes.total_deduped_active_ms === 'number'
+              ? uRes.total_deduped_active_ms
+              : null,
+        });
       }
     } catch (err) {
       if (seq === usersSeqRef.current) {
@@ -136,17 +185,27 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
         setLoadingUsers(false);
       }
     }
-  }, [projectId, hours, brand, runtimeMode, debouncedActorSearch, onAuthExpired]);
+  }, [
+    projectId,
+    hours,
+    normalizedBrand,
+    runtimeMode,
+    normalizedActorSearch,
+    currentUsersQueryKey,
+    onAuthExpired,
+  ]);
 
   const loadModules = useCallback(async () => {
     const seq = ++modulesSeqRef.current;
     setLoadingModules(true);
+    setLoadError(null);
     try {
       const mRes = await consoleApi.getModuleUsage({
         projectId,
         hours,
         actorId: selectedActorId || undefined,
-        brand: brand || undefined,
+        q: selectedActorId ? undefined : normalizedActorSearch || undefined,
+        brand: normalizedBrand || undefined,
         runtimeMode: runtimeMode || undefined,
         groupBy,
       });
@@ -163,7 +222,16 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
         setLoadingModules(false);
       }
     }
-  }, [projectId, hours, selectedActorId, brand, runtimeMode, groupBy, onAuthExpired]);
+  }, [
+    projectId,
+    hours,
+    selectedActorId,
+    normalizedActorSearch,
+    normalizedBrand,
+    runtimeMode,
+    groupBy,
+    onAuthExpired,
+  ]);
 
   const loadAnalytics = useCallback(async () => {
     await Promise.all([loadUsers(), loadModules()]);
@@ -171,7 +239,7 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
 
   useEffect(() => {
     setUserPage(1);
-  }, [projectId, hours, brand, runtimeMode, debouncedActorSearch, userPageSize]);
+  }, [projectId, hours, normalizedBrand, runtimeMode, normalizedActorSearch, userPageSize]);
 
   useEffect(() => {
     setExpandedRowKeys({});
@@ -185,14 +253,155 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
     void loadModules();
   }, [loadModules, refreshVersion]);
 
-  const usersCapped = users.length >= 200;
+  const users = usersData.users;
+  const usersMatchCurrentQuery = usersData.queryKey === currentUsersQueryKey;
+  const focusedUserInList = selectedActorId
+    ? (users.find((u) => u.actor_id === selectedActorId) ?? null)
+    : null;
+  const focusedFallbackMatches = Boolean(
+    selectedActorId &&
+      focusedUserFallback &&
+      focusedUserFallback.actorId === selectedActorId &&
+      focusedUserFallback.queryKey === currentFocusedQueryKey &&
+      focusedUserFallback.usersSeq === usersData.seq
+  );
+
+  useEffect(() => {
+    if (!selectedActorId) {
+      focusedUserSeqRef.current++;
+      setLoadingFocusedUser(false);
+      setFocusedUserFallback(null);
+      return;
+    }
+    if (!usersMatchCurrentQuery || loadingUsers) {
+      return;
+    }
+    if (focusedUserInList) {
+      focusedUserSeqRef.current++;
+      setLoadingFocusedUser(false);
+      setFocusedUserFallback(null);
+      return;
+    }
+    const seq = ++focusedUserSeqRef.current;
+    const queryKey = currentFocusedQueryKey;
+    const usersSeq = usersData.seq;
+    setLoadingFocusedUser(true);
+    void consoleApi
+      .getUserActivitySummary(projectId, selectedActorId, hours, {
+        brand: normalizedBrand || undefined,
+        runtimeMode: runtimeMode || undefined,
+      })
+      .then((res) => {
+        if (seq === focusedUserSeqRef.current) {
+          setFocusedUserFallback({
+            actorId: selectedActorId,
+            queryKey,
+            usersSeq,
+            summary: res.summary,
+          });
+        }
+      })
+      .catch((err) => {
+        if (seq === focusedUserSeqRef.current) {
+          onAuthExpired?.(err);
+          setLoadError(err instanceof Error ? err.message : '加载聚焦用户活跃数据失败');
+          setFocusedUserFallback({
+            actorId: selectedActorId,
+            queryKey,
+            usersSeq,
+            summary: null,
+          });
+        }
+      })
+      .finally(() => {
+        if (seq === focusedUserSeqRef.current) {
+          setLoadingFocusedUser(false);
+        }
+      });
+  }, [
+    projectId,
+    selectedActorId,
+    hours,
+    normalizedBrand,
+    runtimeMode,
+    currentFocusedQueryKey,
+    usersMatchCurrentQuery,
+    usersData.seq,
+    loadingUsers,
+    focusedUserInList,
+    onAuthExpired,
+  ]);
+
+  const activeFocusedUser = selectedActorId
+    ? (focusedUserInList ??
+      (focusedFallbackMatches
+        ? focusedUserFallback!.summary
+        : loadingUsers && focusedUserFallback?.actorId === selectedActorId
+          ? focusedUserFallback.summary
+          : null))
+    : null;
+  const needsFocusedUserFallback = Boolean(
+    selectedActorId &&
+      usersMatchCurrentQuery &&
+      !loadingUsers &&
+      !focusedUserInList &&
+      !focusedFallbackMatches
+  );
+
+  const hasServerTotalUsers = usersData.totalActiveUsers !== null;
+  const hasServerTotalDedupedMs = usersData.totalDedupedActiveMs !== null;
+  const fallbackUsersCapped = !hasServerTotalUsers && users.length >= 200;
+  const totalActiveUsersCount = usersData.totalActiveUsers ?? users.length;
+  const isUsersListTruncated = hasServerTotalUsers
+    ? totalActiveUsersCount > users.length
+    : fallbackUsersCapped;
   const totalUserPages = Math.max(1, Math.ceil(users.length / userPageSize));
   const safeUserPage = Math.min(userPage, totalUserPages);
   const userStartIndex = (safeUserPage - 1) * userPageSize;
   const pagedUsers = users.slice(userStartIndex, userStartIndex + userPageSize);
   const userRangeStart = users.length === 0 ? 0 : userStartIndex + 1;
   const userRangeEnd = Math.min(users.length, userStartIndex + pagedUsers.length);
-  const totalDedupedActiveMs = users.reduce((s, u) => s + u.deduped_active_ms, 0);
+  const fullDedupedActiveMs =
+    usersData.totalDedupedActiveMs ?? users.reduce((s, u) => s + u.deduped_active_ms, 0);
+
+  const kpiUsersLoading =
+    loadingUsers ||
+    (Boolean(selectedActorId) && (loadingFocusedUser || needsFocusedUserFallback));
+  const kpiModulesLoading = loadingModules;
+  const loading = kpiUsersLoading || kpiModulesLoading;
+
+  const displayedUsersValue = selectedActorId
+    ? activeFocusedUser
+      ? '1'
+      : '0'
+    : fallbackUsersCapped
+      ? '200+'
+      : String(totalActiveUsersCount);
+  const displayedUsersSub = selectedActorId
+    ? activeFocusedUser
+      ? `已聚焦单个用户 · 列表共 ${fallbackUsersCapped ? '200+' : totalActiveUsersCount} 人`
+      : '已聚焦用户在当前条件下无活跃'
+    : isUsersListTruncated
+      ? `下方列表展示 Top ${users.length} 活跃用户`
+      : '归并后目标用户';
+
+  const displayedDedupedActiveMs = selectedActorId
+    ? (activeFocusedUser?.deduped_active_ms ?? 0)
+    : fullDedupedActiveMs;
+  const avgDedupedPerUserMs =
+    !selectedActorId &&
+    totalActiveUsersCount > 0 &&
+    (!fallbackUsersCapped || hasServerTotalDedupedMs)
+      ? Math.round(fullDedupedActiveMs / totalActiveUsersCount)
+      : null;
+  const displayedDedupedSub = selectedActorId
+    ? '单用户去重 · 区间合并 · 剔除空闲'
+    : fallbackUsersCapped && !hasServerTotalDedupedMs
+      ? 'Top 200 累计 · 区间合并 · 剔除空闲'
+      : avgDedupedPerUserMs !== null
+        ? `全员累计 · 人均 ${formatDuration(avgDedupedPerUserMs)} · 区间合并去重`
+        : '全员累计 · 区间合并 · 剔除空闲';
+
   // Prefer unbounded moduleReport totals for write actions / error rates so KPIs remain exact above user list limits
   const totalWrites =
     moduleReport !== null
@@ -253,7 +462,10 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
             className="g-input"
             placeholder="搜索用户 ID / 姓名..."
             value={actorSearch}
-            onChange={(e) => setActorSearch(e.target.value)}
+            onChange={(e) => {
+              setActorSearch(e.target.value);
+              if (selectedActorId) setSelectedActorId('');
+            }}
           />
         </div>
         <input
@@ -308,24 +520,36 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
           </button>
         </div>
       )}
-      <section className="v-kpi-strip v-kpi-strip-4">
-        <div className="v-kpi-cell">
+      <section className="v-kpi-strip v-kpi-strip-4" aria-busy={loading}>
+        <div
+          className={`v-kpi-cell${kpiUsersLoading ? ' v-kpi-cell-loading' : ''}`}
+          data-testid="kpi-active-users"
+          aria-busy={kpiUsersLoading}
+        >
           <div className="v-kpi-label">
             <span>活跃用户数</span>
             <span className="g-dot g-dot-purple" />
           </div>
-          <div className="v-kpi-value tabular-nums">{usersCapped ? '200+' : users.length}</div>
-          <div className="v-kpi-sub">{usersCapped ? '列表已展示 Top 200 活跃用户' : '归并后目标用户'}</div>
+          <div className="v-kpi-value tabular-nums">{displayedUsersValue}</div>
+          <div className="v-kpi-sub">{displayedUsersSub}</div>
         </div>
-        <div className="v-kpi-cell">
+        <div
+          className={`v-kpi-cell${kpiUsersLoading ? ' v-kpi-cell-loading' : ''}`}
+          data-testid="kpi-deduped-active-time"
+          aria-busy={kpiUsersLoading}
+        >
           <div className="v-kpi-label">
             <span>去重活跃总时长</span>
             <span className="g-dot g-dot-green" />
           </div>
-          <div className="v-kpi-value tabular-nums">{formatDuration(totalDedupedActiveMs)}</div>
-          <div className="v-kpi-sub">区间合并 · 剔除空闲</div>
+          <div className="v-kpi-value tabular-nums">{formatDuration(displayedDedupedActiveMs)}</div>
+          <div className="v-kpi-sub">{displayedDedupedSub}</div>
         </div>
-        <div className="v-kpi-cell">
+        <div
+          className={`v-kpi-cell${kpiModulesLoading ? ' v-kpi-cell-loading' : ''}`}
+          data-testid="kpi-module-visits"
+          aria-busy={kpiModulesLoading}
+        >
           <div className="v-kpi-label">
             <span>模块访问总次数</span>
             <span className="g-dot g-dot-blue" />
@@ -333,7 +557,11 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
           <div className="v-kpi-value tabular-nums">{moduleReport?.total_visits ?? 0}</div>
           <div className="v-kpi-sub">共 {moduleReport?.rows.length ?? 0} 个聚合维度</div>
         </div>
-        <div className="v-kpi-cell">
+        <div
+          className={`v-kpi-cell${kpiModulesLoading ? ' v-kpi-cell-loading' : ''}`}
+          data-testid="kpi-write-actions"
+          aria-busy={kpiModulesLoading}
+        >
           <div className="v-kpi-label">
             <span>API 写操作 / 失败率</span>
             <span className={`g-dot ${totalWriteErrors > 0 ? 'g-dot-amber' : 'g-dot-green'}`} />
@@ -589,7 +817,11 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
             <Clock size={14} /> 目标用户平台停留排行
             {users.length > 0 && (
               <span className="g-badge g-badge-gray geist-mono">
-                {usersCapped ? '200+' : users.length} 人
+                {hasServerTotalUsers && totalActiveUsersCount > users.length
+                  ? `Top ${users.length} / 共 ${totalActiveUsersCount} 人`
+                  : fallbackUsersCapped
+                    ? '200+ 人'
+                    : `${users.length} 人`}
               </span>
             )}
           </span>
@@ -723,8 +955,11 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
             <div className="v-table-pagination" data-testid="user-dwell-pagination">
               <span className="geist-mono">
                 第 {safeUserPage} / {totalUserPages} 页 · 显示第 {userRangeStart}–{userRangeEnd}{' '}
-                条，共 {users.length}
-                {usersCapped ? '+' : ''} 人
+                条，共{' '}
+                {hasServerTotalUsers && totalActiveUsersCount > users.length
+                  ? `${users.length} / ${totalActiveUsersCount}`
+                  : `${users.length}${fallbackUsersCapped ? '+' : ''}`}{' '}
+                人
               </span>
               <div className="v-table-pagination-controls">
                 <select

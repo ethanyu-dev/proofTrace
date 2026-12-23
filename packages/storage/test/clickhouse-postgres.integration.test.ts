@@ -757,6 +757,16 @@ describe.skipIf(!TEST_CLICKHOUSE_URL)('ClickHouse AnalyticsStore real integratio
     });
     expect(searchedUsers.map((u) => u.actor_id)).toEqual(['alice_dwell']);
 
+    const limitedDwellReport = await chStore.getUserActivityReport({
+      projectId,
+      fromTsMs: dwellBase - 10_000,
+      toTsMs: dwellBase + 120_000,
+      limit: 1,
+    });
+    expect(limitedDwellReport.users.map((u) => u.actor_id)).toEqual(['alice_dwell']);
+    expect(limitedDwellReport.total_active_users).toBe(2);
+    expect(limitedDwellReport.total_deduped_active_ms).toBe(55_000);
+
     const dwellModReport = await chStore.getModuleUsageReport({
       projectId,
       fromTsMs: dwellBase - 10_000,
@@ -766,6 +776,17 @@ describe.skipIf(!TEST_CLICKHOUSE_URL)('ClickHouse AnalyticsStore real integratio
     const chDiscount = dwellModReport.rows.find((r) => r.module_key === 'pricing-discount');
     expect(chDiscount?.total_active_ms).toBe(45_000);
     expect(chDiscount?.unique_actors).toBe(2);
+
+    const aliceModReport = await chStore.getModuleUsageReport({
+      projectId,
+      fromTsMs: dwellBase - 10_000,
+      toTsMs: dwellBase + 120_000,
+      actorQuery: 'Alice Dwell',
+      groupBy: 'module_key',
+    });
+    const aliceDiscount = aliceModReport.rows.find((r) => r.module_key === 'pricing-discount');
+    expect(aliceDiscount?.total_active_ms).toBe(30_000);
+    expect(aliceDiscount?.unique_actors).toBe(1);
     const chMulti = dwellModReport.rows.find((r) => r.module_key === 'api-product-multimodal');
     expect(chMulti?.avg_first_write_ms).toBe(25_000);
     expect(chMulti?.ai_tool_call_count).toBe(1);

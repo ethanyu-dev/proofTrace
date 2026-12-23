@@ -13,6 +13,7 @@ import {
   type SessionNarrativeResult,
   type TimeInterval,
   type TimelineEvent,
+  type UserActivityReport,
   type UserActivitySummary,
   type UserDailyBreakdownItem,
   type UserModuleBreakdownItem,
@@ -61,6 +62,7 @@ export interface ModuleUsageQueryFilter {
   fromTsMs: number;
   toTsMs: number;
   actorId?: string;
+  actorQuery?: string;
   brand?: string;
   runtimeMode?: string;
   moduleGroup?: string;
@@ -151,16 +153,56 @@ function matchesCommonFilters(
   filters: { brand?: string; runtimeMode?: string; actorId?: string }
 ): boolean {
   if (filters.actorId && r.resolved_actor_id !== filters.actorId) return false;
-  if (filters.brand && (r.props_str.brand || '').toLowerCase() !== filters.brand.toLowerCase()) {
+  const brand = filters.brand?.trim();
+  if (brand && (r.props_str.brand || '').toLowerCase() !== brand.toLowerCase()) {
     return false;
   }
+  const runtimeMode = filters.runtimeMode?.trim();
   if (
-    filters.runtimeMode &&
-    (r.props_str.runtime_mode || '').toLowerCase() !== filters.runtimeMode.toLowerCase()
+    runtimeMode &&
+    (r.props_str.runtime_mode || '').toLowerCase() !== runtimeMode.toLowerCase()
   ) {
     return false;
   }
   return true;
+}
+
+function collectMatchingActorIds(
+  rows: AnalyticsEventRow[],
+  filter: { brand?: string; runtimeMode?: string; actorId?: string; actorQuery?: string }
+): Set<string> | null {
+  const q = filter.actorQuery?.trim().toLowerCase();
+  if (!q) return null;
+  const matched = new Set<string>();
+  const displayNameSeen = new Set<string>();
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!matchesCommonFilters(r, filter)) continue;
+    const actor = r.resolved_actor_id;
+    if (matched.has(actor)) continue;
+    if (
+      actor.toLowerCase().includes(q) ||
+      (r.anonymous_id && r.anonymous_id.toLowerCase().includes(q))
+    ) {
+      matched.add(actor);
+      continue;
+    }
+    if (!displayNameSeen.has(actor)) {
+      const candidate =
+        r.props_str.display_name ||
+        r.props_str.displayName ||
+        r.props_str.user_name ||
+        r.props_str.name ||
+        '';
+      if (candidate) {
+        displayNameSeen.add(actor);
+        if (candidate.toLowerCase().includes(q)) {
+          matched.add(actor);
+        }
+      }
+    }
+  }
+  return matched;
 }
 
 function pctDelta(left: number | null, right: number | null): number | null {
@@ -179,11 +221,11 @@ function formatDurationShort(ms: number): string {
   return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
 }
 
-export function computeUserActivitySummaries(
+export function computeUserActivityReport(
   projectId: string,
   rawRows: AnalyticsEventRow[],
   filter: UserActivityQueryFilter
-): UserActivitySummary[] {
+): UserActivityReport {
   const rows = rawRows.filter((r) => matchesCommonFilters(r, filter));
 
   interface ActorAcc {
@@ -366,13 +408,13 @@ export function computeUserActivitySummaries(
   }
 
   let results: UserActivitySummary[] = [];
+  const normalizedActorQuery = filter.actorQuery?.trim().toLowerCase() || '';
   for (const acc of byActor.values()) {
-    if (filter.actorQuery) {
-      const q = filter.actorQuery.toLowerCase();
+    if (normalizedActorQuery) {
       const matched =
-        acc.actor_id.toLowerCase().includes(q) ||
-        acc.display_name.toLowerCase().includes(q) ||
-        Array.from(acc.anonIds).some((id) => id.toLowerCase().includes(q));
+        acc.actor_id.toLowerCase().includes(normalizedActorQuery) ||
+        acc.display_name.toLowerCase().includes(normalizedActorQuery) ||
+        Array.from(acc.anonIds).some((id) => id.toLowerCase().includes(normalizedActorQuery));
       if (!matched) continue;
     }
 
@@ -437,10 +479,24 @@ export function computeUserActivitySummaries(
   results.sort(
     (a, b) => b.deduped_active_ms - a.deduped_active_ms || b.session_count - a.session_count
   );
+  const total_active_users = results.length;
+  const total_deduped_active_ms = results.reduce((sum, u) => sum + u.deduped_active_ms, 0);
   if (filter.limit && filter.limit > 0) {
     results = results.slice(0, filter.limit);
   }
-  return results;
+  return {
+    users: results,
+    total_active_users,
+    total_deduped_active_ms,
+  };
+}
+
+export function computeUserActivitySummaries(
+  projectId: string,
+  rawRows: AnalyticsEventRow[],
+  filter: UserActivityQueryFilter
+): UserActivitySummary[] {
+  return computeUserActivityReport(projectId, rawRows, filter).users;
 }
 
 export function computeModuleUsageReport(
@@ -461,6 +517,7 @@ function computeModuleUsageReportInternal(
   allFirstWriteSamples: number[];
 } {
   const groupBy = filter.groupBy ?? 'module_key';
+  const matchedActors = collectMatchingActorIds(rawRows, filter);
   const pathCache = new Map<string, DerivedPathInfo>();
   const prepared: Array<{ row: AnalyticsEventRow; mod: ResolvedRowModule }> = [];
   let isSorted = true;
@@ -470,6 +527,7 @@ function computeModuleUsageReportInternal(
   for (let i = 0; i < rawRows.length; i++) {
     const r = rawRows[i];
     if (!matchesCommonFilters(r, filter)) continue;
+    if (matchedActors && !matchedActors.has(r.resolved_actor_id)) continue;
     const mod = resolveRowModule(r, pathCache);
     if (filter.moduleGroup && mod.module_group !== filter.moduleGroup) continue;
     if (filter.moduleKey && mod.module_key !== filter.moduleKey) continue;

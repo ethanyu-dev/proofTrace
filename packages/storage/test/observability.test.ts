@@ -232,6 +232,8 @@ describe('@prooftrace/storage observability & resilience', () => {
                   last_seen_ms: now - 10_000,
                   brands: ['novita'],
                   runtime_modes: ['standalone'],
+                  total_active_users: 250,
+                  total_deduped_active_ms: 950_000,
                 },
               ]);
             }
@@ -394,6 +396,17 @@ describe('@prooftrace/storage observability & resilience', () => {
     });
     expect(usersA[0].daily_breakdown).toHaveLength(1);
     expect(usersA[0].top_modules).toHaveLength(1);
+
+    // getUserActivityReport shares the exact same computed cache entry & returns unbounded window totals
+    const usersReport = await store.getUserActivityReport({
+      projectId: 'proj_sf',
+      fromTsMs,
+      toTsMs,
+      limit: 50,
+    });
+    expect(queryCalls.length).toBe(5);
+    expect(usersReport.total_active_users).toBe(250);
+    expect(usersReport.total_deduped_active_ms).toBe(950_000);
 
     // 3. compareCohorts runs 4 tiny 1-row queries and computes exact snapshots + deltas
     const cmp = await store.compareCohorts({

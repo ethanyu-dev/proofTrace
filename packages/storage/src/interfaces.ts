@@ -44,6 +44,7 @@ import type {
   SessionSortBy,
   SessionSummary,
   TimelineEvent,
+  UserActivityReport,
   UserActivitySummary,
   UserApiTokenRecord,
   UserRole,
@@ -336,6 +337,7 @@ export interface AnalyticsStore {
   listReplayChunks(projectId: string, sessionId: string, tabId?: string): Promise<ReplayChunkMeta[]>;
 
   // Phase 1 & Phase 3 Analytics & Agent Query Capabilities
+  getUserActivityReport(filter: UserActivityQueryFilter): Promise<UserActivityReport>;
   getUserActivitySummaries(filter: UserActivityQueryFilter): Promise<UserActivitySummary[]>;
   getModuleUsageReport(filter: ModuleUsageQueryFilter): Promise<ModuleUsageReport>;
   compareCohorts(req: CohortCompareRequest): Promise<CohortCompareResult>;

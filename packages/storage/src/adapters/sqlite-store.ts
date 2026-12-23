@@ -63,6 +63,7 @@ import {
   type SessionNarrativeResult,
   type SessionSummary,
   type TimelineEvent,
+  type UserActivityReport,
   type UserActivitySummary,
   type UserApiTokenRecord,
   type UserRole,
@@ -75,7 +76,7 @@ import {
   buildSessionNarrative,
   computeCohortComparison,
   computeModuleUsageReport,
-  computeUserActivitySummaries,
+  computeUserActivityReport,
   type AnalyticsEventRow,
   type ModuleUsageQueryFilter,
   type UserActivityQueryFilter,
@@ -2076,14 +2077,19 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     }));
   }
 
-  async getUserActivitySummaries(filter: UserActivityQueryFilter): Promise<UserActivitySummary[]> {
+  async getUserActivityReport(filter: UserActivityQueryFilter): Promise<UserActivityReport> {
     const rows = this.queryAnalyticsRows(
       filter.projectId,
       filter.fromTsMs,
       filter.toTsMs,
       filter.actorId
     );
-    return computeUserActivitySummaries(filter.projectId, rows, filter);
+    return computeUserActivityReport(filter.projectId, rows, filter);
+  }
+
+  async getUserActivitySummaries(filter: UserActivityQueryFilter): Promise<UserActivitySummary[]> {
+    const report = await this.getUserActivityReport(filter);
+    return report.users;
   }
 
   async getModuleUsageReport(filter: ModuleUsageQueryFilter): Promise<ModuleUsageReport> {

@@ -472,6 +472,12 @@ export interface UserActivitySummary {
   daily_breakdown: UserDailyBreakdownItem[];
 }
 
+export interface UserActivityReport {
+  users: UserActivitySummary[];
+  total_active_users: number;
+  total_deduped_active_ms: number;
+}
+
 export interface ModuleUsageRow {
   module_group: string;
   module_key: string;
