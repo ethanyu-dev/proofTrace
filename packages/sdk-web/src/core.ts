@@ -506,9 +506,9 @@ export class BehaviorTracker implements TrackerKernel {
   }
 
   /**
-   * Dynamically updates rrweb replay mode and/or sampling rate (`0..1`).
+   * Dynamically updates rrweb replay mode, sampling rate (`0..1`), and/or `errorFallback`.
    */
-  setReplayConfig(config: { mode?: ReplayMode; sampleRate?: number }): void {
+  setReplayConfig(config: { mode?: ReplayMode; sampleRate?: number; errorFallback?: boolean }): void {
     this.localReplayOverride = true;
     this.replayPlugin?.setConfig(config);
   }

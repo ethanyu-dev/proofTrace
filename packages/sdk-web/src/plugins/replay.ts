@@ -76,9 +76,16 @@ function hashSessionToUnit(sessionId: string): number {
  * Visual Session Replay Plugin powered by rrweb with full micro-frontend support:
  * - Recording modes:
  *   - 'always': continuous compressed chunk streaming
- *   - 'sample': deterministic hash sampling per session_id
+ *   - 'sample': deterministic hash sampling per session_id; when `sampleRate > 0` and
+ *     `errorFallback` is enabled (default true), unsampled sessions automatically fall back
+ *     to `on_error` 60s rolling ring-buffer standby so error sessions still capture video
  *   - 'on_error' (Buffer-until-Trigger): 60s rolling ring buffer preserving a FullSnapshot anchor,
  *     retroactively uploading prior 60s + next 30s on error / failed API / trigger event
+ * - Per-session safety guardrails:
+ *   - Bounded active upload duration (`maxSessionDurationMs`, default 30min), chunk count
+ *     (`maxSessionChunks`, default 200), and cumulative gzipped bytes (`maxSessionBytes`, default 10MB)
+ *   - Automatic pause when `document.visibilityState === 'hidden'` (`pauseOnHidden`, default true)
+ *     and keyframe checkout on return
  * - Micro-frontend embedding strategies:
  *   - Wujie: prefers optional host bridge (`installHostReplayBridge()`), otherwise automatically
  *     falls back to zero-host-change cross-realm full-host DOM + ShadowRoot recording
@@ -91,10 +98,15 @@ export class ReplayPlugin implements TrackerPlugin {
   private kernel!: TrackerKernel;
   private mode: ReplayMode;
   private sampleRate: number;
+  private errorFallback: boolean;
   private readonly chunkIntervalMs: number;
   private readonly checkoutEveryNms: number;
   private readonly bufferWindowMs: number;
   private readonly postTriggerMs: number;
+  private readonly maxSessionDurationMs: number;
+  private readonly maxSessionChunks: number;
+  private readonly maxSessionBytes: number;
+  private readonly pauseOnHidden: boolean;
   private readonly triggerEvents: Set<string>;
   private triggerOnFrustration: boolean;
   private readonly maskAllInputs: boolean;
@@ -124,12 +136,14 @@ export class ReplayPlugin implements TrackerPlugin {
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
   private unsubEventBus: (() => void) | null = null;
+  private visibilityHandler: (() => void) | null = null;
 
   private detectedRuntime: MicroFrontendRuntime = 'standalone';
   private activeStrategy: ReplayRecordingStrategy = 'native';
   private env: MicroFrontendEnvironment | null = null;
   private manualPaused = false;
   private autoPaused = false;
+  private hiddenPaused = false;
   private envMarkerEmitted = false;
 
   private currentEvents: RrwebEvent[] = [];
@@ -137,7 +151,12 @@ export class ReplayPlugin implements TrackerPlugin {
   private ringBuffer: SealedChunk[] = [];
   private chunkIndex = 0;
   private uploadedChunks = 0;
+  private uploadedBytes = 0;
+  private uploadStartedAt = 0;
+  private capReached = false;
+  private capReason: 'duration' | 'chunks' | 'bytes' | undefined = undefined;
   private isUploadingActive = false;
+  private fallbackActive = false;
   private triggerActiveUntilTs = 0;
   private triggered = false;
   private lastMetaEvent: RrwebEvent | null = null;
@@ -146,10 +165,15 @@ export class ReplayPlugin implements TrackerPlugin {
   constructor(config: ReplayPluginConfig = {}, recorderFn?: RrwebRecordFn) {
     this.mode = config.mode ?? 'on_error';
     this.sampleRate = this.clampSampleRate(config.sampleRate ?? 0.2);
+    this.errorFallback = config.errorFallback !== false;
     this.chunkIntervalMs = config.chunkIntervalMs ?? 8_000;
     this.checkoutEveryNms = config.checkoutEveryNms ?? 60_000;
     this.bufferWindowMs = config.bufferWindowMs ?? 60_000;
     this.postTriggerMs = config.postTriggerMs ?? 30_000;
+    this.maxSessionDurationMs = this.parseNonNegativeCap(config.maxSessionDurationMs, 30 * 60_000);
+    this.maxSessionChunks = this.parseNonNegativeCap(config.maxSessionChunks, 200);
+    this.maxSessionBytes = this.parseNonNegativeCap(config.maxSessionBytes, 10 * 1024 * 1024);
+    this.pauseOnHidden = config.pauseOnHidden !== false;
     this.triggerEvents = new Set(config.triggerEvents ?? []);
     this.triggerOnFrustration = config.triggerOnFrustration !== false;
     const hasMaskInputOptions = config.maskInputOptions !== undefined;
@@ -186,6 +210,16 @@ export class ReplayPlugin implements TrackerPlugin {
     return Math.max(0, Math.min(1, rate));
   }
 
+  private parseNonNegativeCap(raw: number | undefined, fallback: number): number {
+    if (raw === undefined) return fallback;
+    if (!Number.isFinite(raw)) return fallback;
+    return Math.max(0, Math.floor(raw));
+  }
+
+  private isRingBufferMode(): boolean {
+    return this.mode === 'on_error' || (this.mode === 'sample' && this.fallbackActive);
+  }
+
   private isSessionSampled(rate: number): boolean {
     if (rate >= 1) return true;
     if (rate <= 0) return false;
@@ -205,11 +239,14 @@ export class ReplayPlugin implements TrackerPlugin {
   setConfig(next: {
     mode?: ReplayMode;
     sampleRate?: number;
+    errorFallback?: boolean;
     triggerOnFrustration?: boolean;
   }): void {
     if (typeof next.triggerOnFrustration === 'boolean') {
       this.triggerOnFrustration = next.triggerOnFrustration;
     }
+    const nextErrorFallback =
+      typeof next.errorFallback === 'boolean' ? next.errorFallback : this.errorFallback;
     const nextMode = next.mode ?? this.mode;
     const nextSampleRate =
       next.sampleRate !== undefined
@@ -221,37 +258,51 @@ export class ReplayPlugin implements TrackerPlugin {
     if (!this.kernel) {
       this.mode = nextMode;
       this.sampleRate = nextSampleRate;
+      this.errorFallback = nextErrorFallback;
       return;
     }
 
     // No-op when effective recording state does not change (safe for repeated remote-config syncs)
     if (nextMode === this.mode) {
       if (nextMode !== 'sample') {
-        if (nextSampleRate !== this.sampleRate) {
+        if (nextSampleRate !== this.sampleRate || nextErrorFallback !== this.errorFallback) {
           this.sampleRate = nextSampleRate;
+          this.errorFallback = nextErrorFallback;
           this.publishStatus();
         }
         return;
       }
-      if (nextSampleRate === this.sampleRate) {
+      if (nextSampleRate === this.sampleRate && nextErrorFallback === this.errorFallback) {
         return;
       }
-      const wasSampled = this.isUploadingActive && Boolean(this.stopRecording);
-      const willBeSampled = this.isSessionSampled(nextSampleRate);
+      const wasContinuous =
+        this.isUploadingActive && !this.fallbackActive && Boolean(this.stopRecording);
+      const willBeContinuous =
+        !this.capReached && nextSampleRate > 0 && this.isSessionSampled(nextSampleRate);
+      const wasFallback = this.fallbackActive && Boolean(this.stopRecording);
+      const willBeFallback =
+        !this.capReached && nextSampleRate > 0 && !willBeContinuous && nextErrorFallback;
       this.sampleRate = nextSampleRate;
-      if (wasSampled === willBeSampled) {
+      this.errorFallback = nextErrorFallback;
+      if (wasContinuous === willBeContinuous && wasFallback === willBeFallback) {
         this.publishStatus();
         return;
       }
     } else if (
+      !this.capReached &&
       this.isUploadingActive &&
+      !this.fallbackActive &&
       Boolean(this.stopRecording) &&
-      ((this.mode === 'always' && nextMode === 'sample' && this.isSessionSampled(nextSampleRate)) ||
+      ((this.mode === 'always' &&
+        nextMode === 'sample' &&
+        nextSampleRate > 0 &&
+        this.isSessionSampled(nextSampleRate)) ||
         (this.mode === 'sample' && nextMode === 'always'))
     ) {
       // Transitioning between continuous streaming states without dropping active capture
       this.mode = nextMode;
       this.sampleRate = nextMode === 'always' ? 1 : nextSampleRate;
+      this.errorFallback = nextErrorFallback;
       this.publishStatus();
       return;
     }
@@ -259,13 +310,16 @@ export class ReplayPlugin implements TrackerPlugin {
     this.teardown();
     this.mode = nextMode;
     this.sampleRate = nextSampleRate;
+    this.errorFallback = nextErrorFallback;
     this.ringBuffer = [];
     this.currentEvents = [];
     this.currentHasFullSnapshot = false;
+    this.fallbackActive = false;
     this.triggered = false;
     this.triggerActiveUntilTs = 0;
     this.manualPaused = false;
     this.autoPaused = false;
+    this.hiddenPaused = false;
     this.envMarkerEmitted = false;
     this.startMode();
   }
@@ -289,7 +343,7 @@ export class ReplayPlugin implements TrackerPlugin {
     if (!this.manualPaused) return;
     this.manualPaused = false;
     this.publishStatus();
-    if (!this.autoPaused && this.stopRecording) {
+    if (!this.isPaused() && this.stopRecording) {
       this.takeFullSnapshot(true);
     }
   }
@@ -307,45 +361,90 @@ export class ReplayPlugin implements TrackerPlugin {
   }
 
   private isPaused(): boolean {
-    return this.manualPaused || this.autoPaused;
+    return this.manualPaused || this.autoPaused || this.hiddenPaused;
+  }
+
+  private attachErrorTriggerListener(): void {
+    this.unsubEventBus = this.kernel.onEvent((ev) => {
+      if (this.capReached) return;
+      const shouldTrigger =
+        ev.event_type === '$error' ||
+        (this.triggerOnFrustration && ev.event_type === '$frustration') ||
+        (ev.event_type === '$network' && (ev.http_status === 0 || (ev.http_status ?? 0) >= 400)) ||
+        (ev.event_type === 'custom' && this.triggerEvents.has(ev.event_name));
+      if (shouldTrigger) {
+        void this.triggerRetroactiveFlush();
+      }
+    });
+  }
+
+  private startVisibilityWatcher(): void {
+    if (!this.pauseOnHidden || typeof document === 'undefined') return;
+    this.hiddenPaused = document.visibilityState === 'hidden';
+    this.visibilityHandler = () => {
+      if (!this.stopRecording) return;
+      if (document.visibilityState === 'hidden') {
+        if (!this.hiddenPaused) {
+          this.hiddenPaused = true;
+          // Seal any pending frames immediately (using beacon when actively uploading)
+          void this.sealAndProcessCurrentChunk(this.isUploadingActive);
+          this.publishStatus();
+        }
+      } else if (this.hiddenPaused) {
+        this.hiddenPaused = false;
+        this.publishStatus();
+        if (!this.isPaused()) {
+          this.takeFullSnapshot(true);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', this.visibilityHandler);
   }
 
   private startMode(): void {
-    if (this.mode === 'off') {
+    if (this.mode === 'off' || this.capReached) {
       this.isUploadingActive = false;
+      this.fallbackActive = false;
       this.publishStatus();
       return;
     }
 
     if (this.mode === 'sample') {
-      const sampled = this.isSessionSampled(this.sampleRate);
-      if (!sampled) {
+      if (this.sampleRate <= 0) {
         this.isUploadingActive = false;
+        this.fallbackActive = false;
         this.publishStatus();
         return;
       }
-      this.isUploadingActive = true;
+      const sampled = this.isSessionSampled(this.sampleRate);
+      if (sampled) {
+        this.isUploadingActive = true;
+        this.fallbackActive = false;
+      } else if (this.errorFallback) {
+        // Hybrid fallback: unsampled sessions stay in zero-bandwidth 60s ring-buffer standby
+        // and retroactively upload only when an error / failed API / frustration occurs.
+        this.isUploadingActive = false;
+        this.fallbackActive = true;
+        this.attachErrorTriggerListener();
+      } else {
+        this.isUploadingActive = false;
+        this.fallbackActive = false;
+        this.publishStatus();
+        return;
+      }
     } else if (this.mode === 'always') {
       this.isUploadingActive = true;
+      this.fallbackActive = false;
     } else if (this.mode === 'on_error') {
       this.isUploadingActive = false;
-      this.unsubEventBus = this.kernel.onEvent((ev) => {
-        const shouldTrigger =
-          ev.event_type === '$error' ||
-          (this.triggerOnFrustration && ev.event_type === '$frustration') ||
-          (ev.event_type === '$network' && (ev.http_status === 0 || (ev.http_status ?? 0) >= 400)) ||
-          (ev.event_type === 'custom' && this.triggerEvents.has(ev.event_name));
-        if (shouldTrigger) {
-          void this.triggerRetroactiveFlush();
-        }
-      });
+      this.fallbackActive = false;
+      this.attachErrorTriggerListener();
     }
 
     try {
-      const checkoutMs =
-        this.mode === 'on_error'
-          ? Math.min(this.checkoutEveryNms, Math.max(15_000, Math.floor(this.bufferWindowMs / 2)))
-          : this.checkoutEveryNms;
+      const checkoutMs = this.isRingBufferMode()
+        ? Math.min(this.checkoutEveryNms, Math.max(15_000, Math.floor(this.bufferWindowMs / 2)))
+        : this.checkoutEveryNms;
 
       this.startRecorderWithStrategy(checkoutMs);
     } catch (err) {
@@ -359,6 +458,7 @@ export class ReplayPlugin implements TrackerPlugin {
     }, this.chunkIntervalMs);
 
     this.startWujieLivenessWatcher();
+    this.startVisibilityWatcher();
     this.publishStatus();
   }
 
@@ -726,6 +826,7 @@ export class ReplayPlugin implements TrackerPlugin {
    * Serialized so concurrent error triggers never upload chunks out of order.
    */
   async triggerRetroactiveFlush(): Promise<void> {
+    if (this.capReached) return;
     this.triggered = true;
     this.triggerActiveUntilTs = Date.now() + this.postTriggerMs;
     this.isUploadingActive = true;
@@ -736,12 +837,12 @@ export class ReplayPlugin implements TrackerPlugin {
       // Flush historical ring buffer first in chronological order
       const historical = this.ringBuffer.splice(0, this.ringBuffer.length);
       for (const chunk of historical) {
-        if (generation !== this.sessionGeneration) break;
+        if (generation !== this.sessionGeneration || this.capReached) break;
         if (this.kernel.canSendTelemetry && !this.kernel.canSendTelemetry()) break;
         await this.uploadChunk(chunk, generation, false);
       }
 
-      if (generation !== this.sessionGeneration) return;
+      if (generation !== this.sessionGeneration || this.capReached) return;
       // Also flush current in-progress buffer immediately so the triggering moment is captured
       await this.sealAndProcessCurrentChunk(false);
     };
@@ -750,8 +851,48 @@ export class ReplayPlugin implements TrackerPlugin {
     return this.retroactiveFlushChain;
   }
 
+  private enforceSessionCap(reason: 'duration' | 'chunks' | 'bytes'): void {
+    if (this.capReached) return;
+    this.capReached = true;
+    this.capReason = reason;
+    this.isUploadingActive = false;
+    this.fallbackActive = false;
+    this.triggered = false;
+    this.currentEvents = [];
+    this.currentHasFullSnapshot = false;
+    this.ringBuffer = [];
+    this.kernel?.emitDebug(`Replay per-session cap reached (${reason}); stopping recording until next session`, {
+      uploadedChunks: this.uploadedChunks,
+      uploadedBytes: this.uploadedBytes,
+    });
+    this.teardown();
+    this.publishStatus();
+  }
+
+  private checkSessionCapBeforeUpload(nextChunkBytes = 0): 'duration' | 'chunks' | 'bytes' | null {
+    if (this.capReached) return this.capReason ?? 'chunks';
+    if (this.maxSessionChunks > 0 && this.uploadedChunks >= this.maxSessionChunks) {
+      return 'chunks';
+    }
+    if (
+      this.maxSessionBytes > 0 &&
+      (this.uploadedBytes >= this.maxSessionBytes ||
+        (this.uploadedChunks > 0 && this.uploadedBytes + nextChunkBytes > this.maxSessionBytes))
+    ) {
+      return 'bytes';
+    }
+    if (
+      this.maxSessionDurationMs > 0 &&
+      this.uploadStartedAt > 0 &&
+      Date.now() - this.uploadStartedAt >= this.maxSessionDurationMs
+    ) {
+      return 'duration';
+    }
+    return null;
+  }
+
   private async sealAndProcessCurrentChunk(useBeacon = false): Promise<void> {
-    if (this.currentEvents.length === 0) return;
+    if (this.currentEvents.length === 0 || this.capReached) return;
 
     const events = this.currentEvents;
     const hasFullSnapshot = this.currentHasFullSnapshot;
@@ -770,7 +911,7 @@ export class ReplayPlugin implements TrackerPlugin {
       events,
     };
 
-    if (this.mode === 'on_error' && this.isUploadingActive && Date.now() > this.triggerActiveUntilTs) {
+    if (this.isRingBufferMode() && this.isUploadingActive && Date.now() > this.triggerActiveUntilTs) {
       // Post-trigger recording window expired; return to rolling ring buffer mode
       this.isUploadingActive = false;
       this.triggered = false;
@@ -778,7 +919,7 @@ export class ReplayPlugin implements TrackerPlugin {
 
     if (this.isUploadingActive) {
       await this.uploadChunk(chunk, generation, useBeacon);
-    } else if (this.mode === 'on_error') {
+    } else if (this.isRingBufferMode()) {
       this.ringBuffer.push(chunk);
       this.pruneRingBuffer(Date.now());
     }
@@ -827,14 +968,33 @@ export class ReplayPlugin implements TrackerPlugin {
     generation: number,
     useBeacon: boolean
   ): Promise<void> {
+    if (this.capReached) return;
     // Skip expensive JSON serialization & gzip compression when transport circuit is open/saturated
     if (this.kernel.canSendTelemetry && !this.kernel.canSendTelemetry()) {
+      return;
+    }
+
+    const preCap = this.checkSessionCapBeforeUpload(0);
+    if (preCap) {
+      this.enforceSessionCap(preCap);
       return;
     }
 
     try {
       const json = JSON.stringify(chunk.events);
       const gzipBytes = await compressGzipAsync(json);
+
+      if (generation === this.sessionGeneration) {
+        const byteCap = this.checkSessionCapBeforeUpload(gzipBytes.byteLength);
+        if (byteCap) {
+          this.enforceSessionCap(byteCap);
+          return;
+        }
+        if (this.uploadStartedAt === 0) {
+          this.uploadStartedAt = Date.now();
+        }
+      }
+
       const ok = await this.kernel.sendReplayChunk(
         {
           sessionId: chunk.sessionId,
@@ -850,6 +1010,12 @@ export class ReplayPlugin implements TrackerPlugin {
       );
       if (ok && generation === this.sessionGeneration) {
         this.uploadedChunks++;
+        this.uploadedBytes += gzipBytes.byteLength;
+        const postCap = this.checkSessionCapBeforeUpload(0);
+        if (postCap) {
+          this.enforceSessionCap(postCap);
+          return;
+        }
         this.publishStatus();
       }
     } catch (err) {
@@ -870,13 +1036,19 @@ export class ReplayPlugin implements TrackerPlugin {
   onReset(): void {
     this.chunkIndex = 0;
     this.uploadedChunks = 0;
+    this.uploadedBytes = 0;
+    this.uploadStartedAt = 0;
+    this.capReached = false;
+    this.capReason = undefined;
     this.ringBuffer = [];
     this.currentEvents = [];
     this.currentHasFullSnapshot = false;
+    this.fallbackActive = false;
     this.triggered = false;
     this.triggerActiveUntilTs = 0;
     this.manualPaused = false;
     this.autoPaused = false;
+    this.hiddenPaused = false;
     this.envMarkerEmitted = false;
     // Restart rrweb so the new session immediately re-evaluates sampling & gets a fresh FullSnapshot (chunk 0)
     this.teardown();
@@ -889,8 +1061,12 @@ export class ReplayPlugin implements TrackerPlugin {
       sampleRate: this.getEffectiveSampleRate(),
       active: Boolean(this.stopRecording) && !this.isPaused(),
       triggered: this.triggered || this.isUploadingActive,
+      fallbackActive: this.fallbackActive,
       bufferedChunks: this.ringBuffer.length + (this.currentEvents.length > 0 ? 1 : 0),
       uploadedChunks: this.uploadedChunks,
+      uploadedBytes: this.uploadedBytes,
+      capReached: this.capReached,
+      ...(this.capReason ? { capReason: this.capReason } : {}),
       runtime: this.detectedRuntime,
       strategy: this.activeStrategy,
       paused: this.isPaused(),
@@ -906,6 +1082,10 @@ export class ReplayPlugin implements TrackerPlugin {
     if (this.livenessTimer) {
       clearInterval(this.livenessTimer);
       this.livenessTimer = null;
+    }
+    if (this.visibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
     }
     if (this.unsubEventBus) {
       this.unsubEventBus();

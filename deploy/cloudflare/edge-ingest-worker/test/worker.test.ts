@@ -338,4 +338,58 @@ describe('prooftrace-edge-ingest Cloudflare Worker', () => {
     expect(json.config).toEqual(fullCfg);
     await flush();
   });
+
+  it('rejects /v1/r at edge with 403 without forwarding to origin when cached project config has replay_mode off', async () => {
+    const cache = createMemoryCache();
+    const offCfg = { replay_mode: 'off', replay_sample_rate: 0 };
+    const fetcher = vi.fn(async () =>
+      new Response(JSON.stringify({ project_id: 'proj_off', config: offCfg }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    ) as unknown as typeof fetch;
+
+    const handler = createEdgeIngestHandler({ fetcher, cache });
+    const { ctx, flush } = createWaitUntilCollector();
+
+    // Warm edge auth+config cache via GET /v1/config
+    const cfgRes = await handler.fetch(
+      new Request('https://ingest.prooftrace.dev/v1/config?api_key=pk_replay_off', {
+        method: 'GET',
+        headers: { Origin: 'https://app.example.com' },
+      }),
+      { ENABLE_EDGE_FAST_ACK: '1' },
+      ctx
+    );
+    await flush();
+    expect(cfgRes.status).toBe(200);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // Subsequent POST /v1/r is rejected directly at edge with 403 and zero origin traffic
+    const validGzip = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02]);
+    const replayRes = await handler.fetch(
+      new Request('https://ingest.prooftrace.dev/v1/r', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://app.example.com',
+          'X-Api-Key': 'pk_replay_off',
+          'X-Session-Id': 'sess_1',
+          'X-Chunk-Index': '0',
+          'X-Start-Client-Ts': '1000',
+          'X-End-Client-Ts': '2000',
+          'X-Events-Count': '5',
+        },
+        body: validGzip,
+      }),
+      { ENABLE_EDGE_FAST_ACK: '1' },
+      ctx
+    );
+    await flush();
+
+    expect(replayRes.status).toBe(403);
+    expect(replayRes.headers.get('x-prooftrace-edge')).toBe('edge-replay-off');
+    expect(fetcher).toHaveBeenCalledTimes(1); // Origin never called for /v1/r!
+    const body = (await replayRes.json()) as { config?: typeof offCfg };
+    expect(body.config).toEqual(offCfg);
+  });
 });
