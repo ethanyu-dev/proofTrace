@@ -99,7 +99,7 @@ jobs:
       - name: Pack & verify isolated external consumer install + TypeScript types
         run: node scripts/verify-npm-packages.mjs --pack-dir release-artifacts --skip-build
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: prooftrace-npm-release-${{ inputs.version }}
           path: release-artifacts/*
