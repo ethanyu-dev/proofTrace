@@ -1,6 +1,6 @@
 {
   "name": "@prooftrace/sdk-react",
-  "version": "0.4.6",
+  "version": "0.4.7",
   "description": "React Provider, hooks, typed custom event tracking, StrictMode-safe initialization, and ErrorBoundary for ProofTrace.",
   "license": "MIT",
   "type": "module",
