@@ -2208,12 +2208,32 @@
   width: 100%;
   display: flex;
   justify-content: center;
+  color-scheme: light;
 }
 
 .v-player-mount .rr-player {
   border-radius: var(--ds-radius-md);
   overflow: hidden;
   box-shadow: var(--ds-shadow-border-medium);
+  /* Isolate rrweb-player's light-themed chrome and embedded replay iframe from the console's
+     dark mode color-scheme & foreground text color (#ededed on white controller background). */
+  color-scheme: light;
+  color: #11103e;
+  --ds-focus-ring: 0 0 0 2px #ffffff, 0 0 0 4px #4950f6;
+}
+
+.v-player-mount .rr-player .replayer-wrapper > iframe {
+  color-scheme: light;
+  background-color: #ffffff;
+}
+
+.v-player-mount[data-replay-color-scheme="dark"] .rr-player .rr-player__frame {
+  background-color: #121212;
+}
+
+.v-player-mount[data-replay-color-scheme="dark"] .rr-player .replayer-wrapper > iframe {
+  color-scheme: dark;
+  background-color: #121212;
 }
 
 .v-ruler-footer {

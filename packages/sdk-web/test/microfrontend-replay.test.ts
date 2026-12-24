@@ -940,4 +940,142 @@ describe('Micro-frontend Session Replay (Wujie / qiankun / iframe)', () => {
     expect(privEmail?.attributes?.value).toBe('[LEN:17]');
     expect(privPass?.attributes?.value).toBe('[LEN:7]');
   });
+
+  it('records prefers-color-scheme metadata in $prooftrace_replay_env for standalone dark and micro-frontend recordings', async () => {
+    const origMatchMedia = window.matchMedia;
+    cleanups.push(() => {
+      if (origMatchMedia) {
+        window.matchMedia = origMatchMedia;
+      } else {
+        delete (window as unknown as Record<string, unknown>).matchMedia;
+      }
+    });
+
+    const stubMatchMedia = (dark: boolean) => {
+      window.matchMedia = vi.fn((query: string) => ({
+        matches: query === '(prefers-color-scheme: dark)' ? dark : false,
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+    };
+
+    // 1. Standalone dark mode emits $prooftrace_replay_env with color_scheme: 'dark'
+    stubMatchMedia(true);
+    let emitDark!: (ev: RrwebEvent, isCheckout?: boolean) => void;
+    const darkPlugin = new ReplayPlugin(
+      { mode: 'on_error', triggerEvents: ['err_dark'] },
+      ({ emit }) => {
+        emitDark = emit;
+        return () => {};
+      }
+    );
+    tracker = createTracker({
+      apiKey: 'pk_test_cs_dark',
+      endpoint: 'http://ingest.test',
+      replay: { enabled: false },
+      plugins: [darkPlugin],
+    });
+    const t0 = Date.now();
+    emitDark({ type: 4, data: { href: 'http://localhost/', width: 1280, height: 720 }, timestamp: t0 }, false);
+    emitDark({ type: 2, data: { node: {}, initialOffset: { top: 0, left: 0 } }, timestamp: t0 + 10 }, false);
+    tracker.track('err_dark');
+    await new Promise((r) => setTimeout(r, 40));
+
+    const darkFrames = requests
+      .filter((r) => r.url.endsWith('/v1/r'))
+      .flatMap((req) => JSON.parse(new TextDecoder().decode(gunzipSync(req.body as Uint8Array))) as RrwebEvent[]);
+    const darkEnv = darkFrames.find(
+      (e) => e.type === 5 && (e.data as { tag?: string })?.tag === '$prooftrace_replay_env'
+    );
+    expect((darkEnv?.data as { payload?: Record<string, unknown> })?.payload).toMatchObject({
+      runtime: 'standalone',
+      color_scheme: 'dark',
+    });
+
+    tracker.destroy();
+    tracker = null;
+    requests = [];
+
+    // 2. Standalone light mode omits extra env marker (ReplayViewer defaults to light)
+    stubMatchMedia(false);
+    let emitLight!: (ev: RrwebEvent, isCheckout?: boolean) => void;
+    const lightPlugin = new ReplayPlugin(
+      { mode: 'on_error', triggerEvents: ['err_light'] },
+      ({ emit }) => {
+        emitLight = emit;
+        return () => {};
+      }
+    );
+    tracker = createTracker({
+      apiKey: 'pk_test_cs_light',
+      endpoint: 'http://ingest.test',
+      replay: { enabled: false },
+      plugins: [lightPlugin],
+    });
+    const t1 = Date.now();
+    emitLight({ type: 4, data: { href: 'http://localhost/', width: 1280, height: 720 }, timestamp: t1 }, false);
+    emitLight({ type: 2, data: { node: {}, initialOffset: { top: 0, left: 0 } }, timestamp: t1 + 10 }, false);
+    tracker.track('err_light');
+    await new Promise((r) => setTimeout(r, 40));
+
+    const lightFrames = requests
+      .filter((r) => r.url.endsWith('/v1/r'))
+      .flatMap((req) => JSON.parse(new TextDecoder().decode(gunzipSync(req.body as Uint8Array))) as RrwebEvent[]);
+    const lightEnv = lightFrames.find(
+      (e) => e.type === 5 && (e.data as { tag?: string })?.tag === '$prooftrace_replay_env'
+    );
+    expect(lightEnv).toBeUndefined();
+
+    tracker.destroy();
+    tracker = null;
+    requests = [];
+
+    // 3. Wujie micro-frontend records hostWindow prefers-color-scheme on $prooftrace_replay_env
+    const dom = buildMockHostWithWujieDom(document);
+
+    stubMatchMedia(false);
+    (window as unknown as { __POWERED_BY_WUJIE__?: boolean }).__POWERED_BY_WUJIE__ = true;
+    (window as unknown as { __WUJIE?: Record<string, unknown> }).__WUJIE = {
+      id: 'billing-subapp',
+      url: 'https://billing.example.com/',
+      shadowRoot: dom.shadowRoot,
+      iframe: dom.hiddenIframe,
+      alive: true,
+    };
+    cleanups.push(() => {
+      delete (window as unknown as { __POWERED_BY_WUJIE__?: boolean }).__POWERED_BY_WUJIE__;
+      delete (window as unknown as { __WUJIE?: Record<string, unknown> }).__WUJIE;
+    });
+
+    tracker = createTracker({
+      apiKey: 'pk_test_cs_wujie',
+      endpoint: 'http://ingest.test',
+      replay: {
+        enabled: true,
+        mode: 'on_error',
+        triggerEvents: ['err_wujie'],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    tracker.track('err_wujie');
+    await new Promise((r) => setTimeout(r, 60));
+
+    const wujieFrames = requests
+      .filter((r) => r.url.endsWith('/v1/r'))
+      .flatMap((req) => JSON.parse(new TextDecoder().decode(gunzipSync(req.body as Uint8Array))) as RrwebEvent[]);
+    const wujieEnv = wujieFrames.find(
+      (e) => e.type === 5 && (e.data as { tag?: string })?.tag === '$prooftrace_replay_env'
+    );
+    expect((wujieEnv?.data as { payload?: Record<string, unknown> })?.payload).toMatchObject({
+      runtime: 'wujie',
+      strategy: 'cross_realm_host',
+      wujie_id: 'billing-subapp',
+      color_scheme: 'light',
+    });
+  });
 });
