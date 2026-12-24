@@ -43,19 +43,38 @@ interface ReplayViewerProps {
   onJumpError?: (direction: 'prev' | 'next') => void;
 }
 
-interface ReplayEnvMeta {
+export type ReplayColorScheme = 'light' | 'dark';
+
+export interface ReplayEnvMeta {
   runtime?: string;
   strategy?: string;
   wujie_id?: string;
+  color_scheme?: ReplayColorScheme;
 }
 
-interface ReplayDiagnostics {
+export interface ReplayDiagnostics {
   envMeta: ReplayEnvMeta | null;
   hasFullSnapshot: boolean;
   zeroViewportDetected: boolean;
+  colorScheme: ReplayColorScheme;
 }
 
-function inspectReplayStream(events: unknown[]): ReplayDiagnostics {
+export function isMicroFrontendEnv(meta: ReplayEnvMeta | null): meta is ReplayEnvMeta {
+  if (!meta) return false;
+  if (meta.runtime && meta.runtime !== 'standalone') return true;
+  return meta.strategy === 'host_bridge' || meta.strategy === 'cross_realm_host';
+}
+
+export function getReplayInsertStyleRules(colorScheme: ReplayColorScheme): string[] {
+  // Only supply a pre-<head> light fallback when replaying in light mode:
+  // - Prevents WebKit/Safari UA controls/Canvas from inheriting dark defaults while letting
+  //   a recorded dark-only page's own <head> color-scheme rule still win via cascade order.
+  // - Never inject `:root { color-scheme: dark; }` for dark-OS recordings, because a
+  //   light-only site visited on a dark OS still has `color-scheme: normal` (light controls).
+  return colorScheme === 'light' ? [':root { color-scheme: light; }'] : [];
+}
+
+export function inspectReplayStream(events: unknown[]): ReplayDiagnostics {
   let envMeta: ReplayEnvMeta | null = null;
   let hasFullSnapshot = false;
   let zeroViewportDetected = false;
@@ -74,7 +93,12 @@ function inspectReplayStream(events: unknown[]): ReplayDiagnostics {
       } else {
         zeroViewportDetected = true;
       }
-    } else if (ev.type === 5 && ev.data?.tag === '$prooftrace_replay_env' && ev.data.payload) {
+    } else if (
+      ev.type === 5 &&
+      ev.data?.tag === '$prooftrace_replay_env' &&
+      ev.data.payload &&
+      typeof ev.data.payload === 'object'
+    ) {
       envMeta = ev.data.payload as ReplayEnvMeta;
     }
   }
@@ -83,6 +107,7 @@ function inspectReplayStream(events: unknown[]): ReplayDiagnostics {
     envMeta,
     hasFullSnapshot,
     zeroViewportDetected: zeroViewportDetected && !hasValidViewport,
+    colorScheme: envMeta?.color_scheme === 'dark' ? 'dark' : 'light',
   };
 }
 
@@ -171,6 +196,12 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
   const totalDurationRef = useRef(totalDurationMs);
   totalDurationRef.current = totalDurationMs;
 
+  const diagnostics = useMemo(
+    () => (stream ? inspectReplayStream(stream.events) : null),
+    [stream]
+  );
+  const replayColorScheme: ReplayColorScheme = diagnostics?.colorScheme ?? 'light';
+
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
@@ -208,6 +239,7 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
             showController: true,
             skipInactive: true,
             UNSAFE_replayCanvas: false,
+            insertStyleRules: getReplayInsertStyleRules(replayColorScheme),
           },
         });
         playerRef.current = instance;
@@ -281,7 +313,7 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
       }
       container.innerHTML = '';
     };
-  }, [stream]);
+  }, [stream, replayColorScheme]);
 
   // Responsive player sizing via ResizeObserver
   useEffect(() => {
@@ -380,11 +412,6 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [stream]);
 
-  const diagnostics = useMemo(
-    () => (stream ? inspectReplayStream(stream.events) : null),
-    [stream]
-  );
-
   const tabEvents = useMemo(
     () => (stream ? timelineEvents.filter((e) => e.tab_id === stream.tab_id) : []),
     [stream, timelineEvents]
@@ -419,7 +446,7 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
             <span className="g-dot g-dot-green" />
             rrweb Visual Replay
           </span>
-          {diagnostics.envMeta && (
+          {isMicroFrontendEnv(diagnostics.envMeta) && (
             <span
               className="g-badge g-badge-blue"
               title={
@@ -555,7 +582,12 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
               {playerLoading && (
                 <div className="v-empty" role="status">正在按需加载 rrweb 回放播放器...</div>
               )}
-              <div ref={mountRef} className="v-player-mount" data-testid="rrweb-player-mount" />
+              <div
+                ref={mountRef}
+                className="v-player-mount"
+                data-testid="rrweb-player-mount"
+                data-replay-color-scheme={replayColorScheme}
+              />
             </div>
           )}
         </div>

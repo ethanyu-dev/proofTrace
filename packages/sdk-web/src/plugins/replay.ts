@@ -227,7 +227,7 @@ export class ReplayPlugin implements TrackerPlugin {
   private idlePaused = false;
   private botSkipped = false;
   private awaitingKeyframeAfterResume = false;
-  private envMarkerEmitted = false;
+  private currentChunkHasEnvMarker = false;
 
   private currentEvents: RrwebEvent[] = [];
   private currentHasFullSnapshot = false;
@@ -437,6 +437,7 @@ export class ReplayPlugin implements TrackerPlugin {
     this.currentEvents = [];
     this.currentHasFullSnapshot = false;
     this.currentChunkHasUserInput = false;
+    this.currentChunkHasEnvMarker = false;
     this.currentChunkStartedAt = 0;
     this.fallbackActive = false;
     this.triggered = false;
@@ -447,7 +448,7 @@ export class ReplayPlugin implements TrackerPlugin {
     this.idlePaused = false;
     this.botSkipped = false;
     this.awaitingKeyframeAfterResume = false;
-    this.envMarkerEmitted = false;
+    this.currentChunkHasEnvMarker = false;
     this.eventsSinceLastSnapshot = 0;
     this.userInputSinceLastSnapshot = 0;
     this.mousemoveSignals = 0;
@@ -928,6 +929,7 @@ export class ReplayPlugin implements TrackerPlugin {
     this.currentEvents = [];
     this.currentHasFullSnapshot = false;
     this.currentChunkHasUserInput = false;
+    this.currentChunkHasEnvMarker = false;
     this.currentChunkStartedAt = 0;
     this.ringBuffer = [];
     this.pendingActivationChunks = [];
@@ -1364,30 +1366,51 @@ export class ReplayPlugin implements TrackerPlugin {
     }
     this.currentEvents.push(event);
 
-    // Emit lightweight custom metadata event once right after the first FullSnapshot when recording
-    // inside a micro-frontend runtime (or via host bridge / cross-realm recorder) so ReplayViewer
-    // can display the runtime & strategy badge without backend schema changes.
-    const isMicroFrontendRecording =
-      this.activeStrategy === 'host_bridge' ||
-      this.activeStrategy === 'cross_realm_host' ||
-      (this.activeStrategy === 'native' && this.detectedRuntime !== 'standalone');
-    if (event.type === 2 && !this.envMarkerEmitted && isMicroFrontendRecording) {
-      this.envMarkerEmitted = true;
-      this.currentEvents.push({
-        type: 5, // EventType.Custom
-        timestamp: event.timestamp,
-        data: {
-          tag: '$prooftrace_replay_env',
-          payload: {
-            runtime: this.detectedRuntime,
-            strategy: this.activeStrategy,
-            wujie_id: this.env?.wujieId ?? undefined,
+    // Emit lightweight custom metadata event once per keyframe chunk (right after FullSnapshot)
+    // when recording inside a micro-frontend runtime (or via host bridge / cross-realm recorder),
+    // or when the recorded viewport prefers dark color-scheme, so ReplayViewer can faithfully
+    // isolate and restore the recorded environment even after ring-buffer eviction or segmenting.
+    if (event.type === 2 && !this.currentChunkHasEnvMarker) {
+      const recordedColorScheme = this.detectRecordedColorScheme();
+      const isMicroFrontendRecording =
+        this.activeStrategy === 'host_bridge' ||
+        this.activeStrategy === 'cross_realm_host' ||
+        (this.activeStrategy === 'native' && this.detectedRuntime !== 'standalone');
+      if (isMicroFrontendRecording || recordedColorScheme === 'dark') {
+        this.currentChunkHasEnvMarker = true;
+        this.currentEvents.push({
+          type: 5, // EventType.Custom
+          timestamp: event.timestamp,
+          data: {
+            tag: '$prooftrace_replay_env',
+            payload: {
+              runtime: this.detectedRuntime,
+              strategy: this.activeStrategy,
+              wujie_id: this.env?.wujieId ?? undefined,
+              ...(recordedColorScheme ? { color_scheme: recordedColorScheme } : {}),
+            },
           },
-        },
-      });
+        });
+      }
     }
 
     this.publishStatus();
+  }
+
+  private detectRecordedColorScheme(): 'light' | 'dark' | undefined {
+    const usesHostWindow =
+      this.activeStrategy === 'cross_realm_host' || this.activeStrategy === 'host_bridge';
+    const targetWin = usesHostWindow
+      ? (this.env?.hostWindow ?? (typeof window !== 'undefined' ? window : null))
+      : (typeof window !== 'undefined' ? window : null);
+    try {
+      if (targetWin && typeof targetWin.matchMedia === 'function') {
+        return targetWin.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+    } catch {
+      // Ignore matchMedia failures in restricted/headless realms
+    }
+    return undefined;
   }
 
   /**
@@ -1428,6 +1451,7 @@ export class ReplayPlugin implements TrackerPlugin {
     this.currentEvents = [];
     this.currentHasFullSnapshot = false;
     this.currentChunkHasUserInput = false;
+    this.currentChunkHasEnvMarker = false;
     this.currentChunkStartedAt = 0;
 
     return {
