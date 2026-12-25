@@ -392,4 +392,54 @@ describe('prooftrace-edge-ingest Cloudflare Worker', () => {
     const body = (await replayRes.json()) as { config?: typeof offCfg };
     expect(body.config).toEqual(offCfg);
   });
+
+  it('strips spoofed x-pt-edge-* headers and signs authoritative cf security telemetry with HMAC-SHA256', async () => {
+    const cache = createMemoryCache();
+    let forwardedHeaders: Headers | null = null;
+    const fetcher = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      forwardedHeaders = new Headers(init?.headers);
+      return new Response(JSON.stringify({ accepted: 1 }), {
+        status: 202,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    const handler = createEdgeIngestHandler({ fetcher, cache });
+    const { ctx, flush } = createWaitUntilCollector();
+
+    const req = new Request('https://ingest.prooftrace.dev/v1/e', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Api-Key': 'pk_edge_sig_test',
+        'cf-connecting-ip': '203.0.113.50',
+        'x-pt-edge-asn': '99999', // Client spoof attempt
+        'x-prooftrace-edge-sig': 'deadbeef', // Client spoof attempt
+      },
+      body: JSON.stringify({ api_key: 'pk_edge_sig_test', sent_at: Date.now(), context: {}, events: [] }),
+    }) as Request & { cf?: Record<string, unknown> };
+    req.cf = {
+      country: 'SG',
+      colo: 'SIN',
+      asn: 13335,
+      asOrganization: 'Cloudflare',
+      botManagement: { score: 85, ja4: 't13d1516h2' },
+      threatScore: 5,
+    };
+
+    const res = await handler.fetch(
+      req,
+      { ENABLE_EDGE_FAST_ACK: '0', EDGE_SIGNING_SECRET: 'super-secret-edge-key' },
+      ctx
+    );
+    await flush();
+    expect(res.status).toBe(202);
+    expect(forwardedHeaders?.get('x-pt-edge-asn')).toBe('13335');
+    expect(forwardedHeaders?.get('x-pt-edge-as-org')).toBe('Cloudflare');
+    expect(forwardedHeaders?.get('x-pt-edge-bot-score')).toBe('85');
+    expect(forwardedHeaders?.get('x-pt-edge-ja4')).toBe('t13d1516h2');
+    expect(forwardedHeaders?.get('x-prooftrace-edge-sig')).toMatch(/^[0-9a-f]{64}$/);
+    expect(forwardedHeaders?.get('x-prooftrace-edge-sig')).not.toBe('deadbeef');
+    expect(forwardedHeaders?.get('x-prooftrace-edge-ts')).toMatch(/^\d+$/);
+  });
 });

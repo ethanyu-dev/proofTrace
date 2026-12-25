@@ -13,6 +13,7 @@ import {
   StructuredLogger,
   evaluateOperationalAlerts,
   extractErrorIssueUpsertsFromEvents,
+  extractSecurityIncidentUpsertsFromEvents,
   type AlertDispatcher,
   type AnalyticsStore,
   type ControlPlaneStore,
@@ -102,6 +103,7 @@ export class RedisIngestWorker {
   private seenSchemaAt = new Map<string, number>();
   private seenIdentityByAnon = new Map<string, { canonicalUserId: string; ts: number }>();
   private seenIssueAt = new Map<string, number>();
+  private seenSecurityIncidentAt = new Map<string, number>();
   private readonly issueDedupeTtlMs = 60_000;
 
   private lastFlushTs = Date.now();
@@ -639,6 +641,44 @@ export class RedisIngestWorker {
               issues_count: dueIssues.length,
               err: issueErr,
             });
+          }
+        }
+      }
+
+      // Sync deduplicated security_incidents control-plane state (60s throttle per project+fingerprint)
+      const allSecUpserts = extractSecurityIncidentUpsertsFromEvents(events);
+      if (allSecUpserts.length > 0) {
+        const now = Date.now();
+        const dueSec = allSecUpserts.filter((it) => {
+          const k = `${it.project_id}:${it.fingerprint}`;
+          const prev = this.seenSecurityIncidentAt.get(k);
+          return prev === undefined || now - prev >= this.issueDedupeTtlMs;
+        });
+        if (dueSec.length > 0) {
+          const s = performance.now();
+          try {
+            await this.opts.controlPlane.upsertSecurityIncidents(dueSec);
+            this.hFlushDuration.observe((performance.now() - s) / 1000, {
+              stage: 'pg_security_incidents',
+            });
+            if (this.seenSecurityIncidentAt.size > 10_000) {
+              for (const [k, ts] of this.seenSecurityIncidentAt.entries()) {
+                if (now - ts >= this.issueDedupeTtlMs) this.seenSecurityIncidentAt.delete(k);
+              }
+            }
+            for (const it of dueSec) {
+              this.seenSecurityIncidentAt.set(`${it.project_id}:${it.fingerprint}`, now);
+            }
+          } catch (secErr) {
+            this.cFlushErrors.inc({ stage: 'pg_security_incidents' });
+            this.logger.warn(
+              'Security incidents upsert failed after analytics persistence (continuing to ACK)',
+              {
+                consumer: this.consumerName,
+                incidents_count: dueSec.length,
+                err: secErr,
+              }
+            );
           }
         }
       }

@@ -4,6 +4,7 @@ export type ProjectTabKey =
   | 'overview'
   | 'analytics'
   | 'stability'
+  | 'security'
   | 'sessions'
   | 'behavior'
   | 'agent'
@@ -13,6 +14,7 @@ export type WorkspaceTabKey = 'projects' | 'tokens' | 'guide';
 export type TabKey = ProjectTabKey | WorkspaceTabKey | 'login';
 export type BehaviorMode = 'funnel' | 'user';
 export type StabilityMode = 'vitals' | 'issues' | 'api';
+export type SecurityMode = 'posture' | 'incidents' | 'policies' | 'audit';
 
 export const ROUTES = {
   login: '/login',
@@ -27,6 +29,12 @@ export const ROUTES = {
   projectStabilityIssueDetail: '/projects/:projectId/stability/issues/:fingerprint',
   projectStabilityApi: '/projects/:projectId/stability/api',
   projectStabilityVitals: '/projects/:projectId/stability/vitals',
+  projectSecurity: '/projects/:projectId/security',
+  projectSecurityPosture: '/projects/:projectId/security/posture',
+  projectSecurityIncidents: '/projects/:projectId/security/incidents',
+  projectSecurityIncidentDetail: '/projects/:projectId/security/incidents/:fingerprint',
+  projectSecurityPolicies: '/projects/:projectId/security/policies',
+  projectSecurityAudit: '/projects/:projectId/security/audit',
   projectSessions: '/projects/:projectId/sessions',
   projectSessionDetail: '/projects/:projectId/sessions/:sessionId',
   projectBehavior: '/projects/:projectId/behavior',
@@ -73,6 +81,12 @@ export interface StabilityRouteTab {
   buildPath: (projectId: string) => string;
 }
 
+export interface SecurityRouteTab {
+  mode: SecurityMode;
+  label: string;
+  buildPath: (projectId: string) => string;
+}
+
 export interface SessionRouteState {
   fromAnalysis?: BehaviorMode;
   fromActorId?: string;
@@ -86,7 +100,9 @@ export interface ParsedConsoleRoute {
   tab: TabKey;
   behaviorMode: BehaviorMode | null;
   stabilityMode: StabilityMode | null;
+  securityMode?: SecurityMode | null;
   issueFingerprint: string | null;
+  securityFingerprint?: string | null;
   sessionId: string | null;
 }
 
@@ -183,6 +199,29 @@ export function buildProjectStabilityVitalsPath(projectId: string): string {
   return `${buildProjectBasePath(projectId)}/stability/vitals`;
 }
 
+export function buildProjectSecurityPosturePath(projectId: string): string {
+  return `${buildProjectBasePath(projectId)}/security/posture`;
+}
+
+export function buildProjectSecurityIncidentsPath(projectId: string): string {
+  return `${buildProjectBasePath(projectId)}/security/incidents`;
+}
+
+export function buildProjectSecurityIncidentDetailPath(
+  projectId: string,
+  fingerprint: string
+): string {
+  return `${buildProjectBasePath(projectId)}/security/incidents/${encodeURIComponent(fingerprint)}`;
+}
+
+export function buildProjectSecurityPoliciesPath(projectId: string): string {
+  return `${buildProjectBasePath(projectId)}/security/policies`;
+}
+
+export function buildProjectSecurityAuditPath(projectId: string): string {
+  return `${buildProjectBasePath(projectId)}/security/audit`;
+}
+
 export function buildProjectSessionsPath(
   projectId: string,
   filters?: {
@@ -277,6 +316,12 @@ export const PROJECT_ROUTE_TABS: readonly ProjectRouteTab[] = [
     testId: 'tab-stability',
   },
   {
+    key: 'security',
+    label: '安全风控',
+    buildPath: buildProjectSecurityPosturePath,
+    testId: 'tab-security',
+  },
+  {
     key: 'sessions',
     label: '会话回放',
     buildPath: (pid) => buildProjectSessionsPath(pid),
@@ -351,6 +396,29 @@ export const STABILITY_ROUTE_TABS: readonly StabilityRouteTab[] = [
     mode: 'api',
     label: 'API 健康',
     buildPath: (pid) => buildProjectStabilityApiPath(pid),
+  },
+];
+
+export const SECURITY_ROUTE_TABS: readonly SecurityRouteTab[] = [
+  {
+    mode: 'posture',
+    label: '安全态势',
+    buildPath: buildProjectSecurityPosturePath,
+  },
+  {
+    mode: 'incidents',
+    label: '事件分诊',
+    buildPath: buildProjectSecurityIncidentsPath,
+  },
+  {
+    mode: 'policies',
+    label: '风控策略与名单',
+    buildPath: buildProjectSecurityPoliciesPath,
+  },
+  {
+    mode: 'audit',
+    label: '处置与审计',
+    buildPath: buildProjectSecurityAuditPath,
   },
 ];
 
@@ -458,6 +526,60 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
         sessionId: null,
       };
     }
+    if (head === 'security') {
+      const sub = segments[1] ?? 'posture';
+      if (sub === 'incidents') {
+        const fp = segments[2] ? safeDecodeURIComponent(segments[2]) : null;
+        return {
+          scope: 'project',
+          projectId,
+          tab: 'security',
+          behaviorMode: null,
+          stabilityMode: null,
+          securityMode: 'incidents',
+          issueFingerprint: null,
+          securityFingerprint: fp,
+          sessionId: null,
+        };
+      }
+      if (sub === 'policies') {
+        return {
+          scope: 'project',
+          projectId,
+          tab: 'security',
+          behaviorMode: null,
+          stabilityMode: null,
+          securityMode: 'policies',
+          issueFingerprint: null,
+          securityFingerprint: null,
+          sessionId: null,
+        };
+      }
+      if (sub === 'audit') {
+        return {
+          scope: 'project',
+          projectId,
+          tab: 'security',
+          behaviorMode: null,
+          stabilityMode: null,
+          securityMode: 'audit',
+          issueFingerprint: null,
+          securityFingerprint: null,
+          sessionId: null,
+        };
+      }
+      return {
+        scope: 'project',
+        projectId,
+        tab: 'security',
+        behaviorMode: null,
+        stabilityMode: null,
+        securityMode: 'posture',
+        issueFingerprint: null,
+        securityFingerprint: null,
+        sessionId: null,
+      };
+    }
     if (head === 'sessions') {
       const sessionId = segments[1] ? safeDecodeURIComponent(segments[1]) : null;
       return {
@@ -554,6 +676,11 @@ export function buildSwitchProjectPath(currentPathname: string, targetProjectId:
       if (parsed.stabilityMode === 'api') return buildProjectStabilityApiPath(targetProjectId);
       if (parsed.stabilityMode === 'issues') return buildProjectStabilityIssuesPath(targetProjectId);
       return buildProjectStabilityVitalsPath(targetProjectId);
+    case 'security':
+      if (parsed.securityMode === 'incidents') return buildProjectSecurityIncidentsPath(targetProjectId);
+      if (parsed.securityMode === 'policies') return buildProjectSecurityPoliciesPath(targetProjectId);
+      if (parsed.securityMode === 'audit') return buildProjectSecurityAuditPath(targetProjectId);
+      return buildProjectSecurityPosturePath(targetProjectId);
     case 'sessions':
       return buildProjectSessionsPath(targetProjectId);
     case 'behavior':
@@ -630,6 +757,17 @@ export function getPageTitleForPathname(pathname: string, projectName?: string):
           : parsed.issueFingerprint
             ? '错误详情'
             : '错误追踪';
+  } else if (parsed.tab === 'security') {
+    sectionTitle =
+      parsed.securityMode === 'incidents'
+        ? parsed.securityFingerprint
+          ? '安全事件详情'
+          : '安全事件分诊'
+        : parsed.securityMode === 'policies'
+          ? '风控策略与名单'
+          : parsed.securityMode === 'audit'
+            ? '安全审计日志'
+            : '安全态势';
   } else if (parsed.tab === 'behavior') {
     sectionTitle = parsed.behaviorMode === 'user' ? '用户旅程' : '转化漏斗';
   } else {

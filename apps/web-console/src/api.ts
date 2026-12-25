@@ -4,8 +4,11 @@ import type {
   ApiHealthSummary,
   ApiTokenScope,
   AuthConfig,
+  BuiltinSecurityRuleTemplate,
   CohortCompareRequest,
   CohortCompareResult,
+  ControlPlaneAuditLogRecord,
+  CspSuggestionResult,
   CurrentUser,
   DirectoryUser,
   ErrorIssueDetail,
@@ -30,6 +33,8 @@ import type {
   ProjectInviteRecord,
   ProjectMemberRecord,
   ProjectMemberRole,
+  ProjectSecurityConfig,
+  ProjectSecurityConfigInput,
   ProjectSemanticCatalog,
   ProjectVisibility,
   ReadonlyQueryResult,
@@ -38,6 +43,22 @@ import type {
   ReplayCssDiagnostics,
   ReplayMode,
   RoutePerfSummaryResult,
+  SecurityActorRiskProfile,
+  SecurityCategory,
+  SecurityEnforcementLogRecord,
+  SecurityIncidentDetail,
+  SecurityIncidentListResult,
+  SecurityIncidentRecord,
+  SecurityIncidentSortBy,
+  SecurityIncidentStatus,
+  SecurityIncidentUpdateInput,
+  SecurityPolicyListEntry,
+  SecurityPolicyListInput,
+  SecurityPostureReport,
+  SecurityRiskRuleInput,
+  SecurityRiskRuleRecord,
+  SecuritySeverity,
+  SecurityTrustTier,
   SessionNarrativeResult,
   SessionSortBy,
   SessionSummary,
@@ -745,4 +766,135 @@ export const consoleApi = {
       `/api/projects/${encodeURIComponent(params.projectId)}/frustrations${qs ? `?${qs}` : ''}`
     );
   },
+
+  // Cybersecurity Telemetry & Risk Control
+  getSecurityConfig: (projectId: string) =>
+    requestJson<{ config: ProjectSecurityConfig }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/config`
+    ),
+
+  updateSecurityConfig: (projectId: string, payload: ProjectSecurityConfigInput) =>
+    requestJson<{ config: ProjectSecurityConfig }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/config`,
+      { method: 'PUT', body: JSON.stringify(payload) }
+    ),
+
+  rotateSecuritySecretKey: (projectId: string) =>
+    requestJson<{ secret_key: string; prefix: string; config: ProjectSecurityConfig }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/secret-key/rotate`,
+      { method: 'POST' }
+    ),
+
+  getSecurityPosture: (projectId: string, hours = 24 * 7) =>
+    requestJson<SecurityPostureReport>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/posture?hours=${hours}`
+    ),
+
+  getSecurityCspSuggestion: (projectId: string) =>
+    requestJson<CspSuggestionResult>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/csp-suggestion`
+    ),
+
+  listSecurityIncidents: (params: {
+    projectId: string;
+    hours?: number;
+    status?: SecurityIncidentStatus | 'all';
+    severity?: SecuritySeverity;
+    category?: SecurityCategory;
+    trustTier?: SecurityTrustTier;
+    q?: string;
+    sort?: SecurityIncidentSortBy;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params.hours) sp.set('hours', String(params.hours));
+    if (params.status) sp.set('status', params.status);
+    if (params.severity) sp.set('severity', params.severity);
+    if (params.category) sp.set('category', params.category);
+    if (params.trustTier) sp.set('trustTier', params.trustTier);
+    if (params.q) sp.set('q', params.q);
+    if (params.sort) sp.set('sort', params.sort);
+    if (params.limit) sp.set('limit', String(params.limit));
+    if (params.offset) sp.set('offset', String(params.offset));
+    const qs = sp.toString();
+    return requestJson<SecurityIncidentListResult>(
+      `/api/projects/${encodeURIComponent(params.projectId)}/security/incidents${qs ? `?${qs}` : ''}`
+    );
+  },
+
+  getSecurityIncidentDetail: (projectId: string, fingerprint: string, hours = 24 * 7) =>
+    requestJson<SecurityIncidentDetail>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/incidents/${encodeURIComponent(fingerprint)}?hours=${hours}`
+    ),
+
+  updateSecurityIncident: (
+    projectId: string,
+    fingerprint: string,
+    payload: SecurityIncidentUpdateInput
+  ) =>
+    requestJson<{ incident: SecurityIncidentRecord }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/incidents/${encodeURIComponent(fingerprint)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+
+  listSecurityRiskRules: (projectId: string) =>
+    requestJson<{
+      rules: SecurityRiskRuleRecord[];
+      builtin_templates: BuiltinSecurityRuleTemplate[];
+    }>(`/api/projects/${encodeURIComponent(projectId)}/security/rules`),
+
+  createSecurityRiskRule: (projectId: string, payload: SecurityRiskRuleInput) =>
+    requestJson<{ rule: SecurityRiskRuleRecord }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/rules`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  updateSecurityRiskRule: (
+    projectId: string,
+    ruleId: string,
+    payload: Partial<SecurityRiskRuleInput>
+  ) =>
+    requestJson<{ rule: SecurityRiskRuleRecord }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/rules/${encodeURIComponent(ruleId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+
+  deleteSecurityRiskRule: (projectId: string, ruleId: string) =>
+    requestJson<{ deleted: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/rules/${encodeURIComponent(ruleId)}`,
+      { method: 'DELETE' }
+    ),
+
+  listSecurityPolicyList: (projectId: string) =>
+    requestJson<{ entries: SecurityPolicyListEntry[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/lists`
+    ),
+
+  addSecurityPolicyEntry: (projectId: string, payload: SecurityPolicyListInput) =>
+    requestJson<{ entry: SecurityPolicyListEntry }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/lists`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  deleteSecurityPolicyEntry: (projectId: string, entryId: string) =>
+    requestJson<{ deleted: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/lists/${encodeURIComponent(entryId)}`,
+      { method: 'DELETE' }
+    ),
+
+  listSecurityEnforcementLogs: (projectId: string, limit = 100) =>
+    requestJson<{ logs: SecurityEnforcementLogRecord[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/enforcements?limit=${limit}`
+    ),
+
+  listControlPlaneAuditLogs: (projectId: string, limit = 100) =>
+    requestJson<{ logs: ControlPlaneAuditLogRecord[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/audit?limit=${limit}`
+    ),
+
+  getActorRiskProfile: (projectId: string, actorId: string, hours = 24 * 7) =>
+    requestJson<SecurityActorRiskProfile>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/actors/${encodeURIComponent(actorId)}?hours=${hours}`
+    ),
 };

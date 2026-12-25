@@ -594,4 +594,66 @@ describe('@prooftrace/sdk-nextjs client (ProofTraceNextProvider)', () => {
     expect(tracker.config.endpoint).toBe('https://ingest-cn.prooftrace.dev');
     expect(tracker.config.fallbackEndpoints).toEqual(['https://ingest.prooftrace.dev']);
   });
+
+  it('sends server-verified security events with X-Secret-Key and supports Fail-Open evaluateRisk()', async () => {
+    const calls: Array<{ url: string; headers: Record<string, string>; body: unknown }> = [];
+    const srv = createServerTracker({
+      apiKey: 'pk_live_sec_next',
+      secretKey: 'sk_live_secret_xyz',
+      endpoint: 'https://ingest.prooftrace.test',
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        calls.push({ url, headers, body });
+        if (url.endsWith('/v1/risk/evaluate')) {
+          return new Response(
+            JSON.stringify({
+              project_id: 'proj_demo',
+              risk_score: 78,
+              risk_level: 'high',
+              action: 'step_up',
+              dry_run_actions: [],
+              matched_rules: [],
+              directive: { risk_score: 78, risk_level: 'high', action: 'step_up', step_up_required: true },
+              evaluated_at: new Date().toISOString(),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ accepted: 1 }), { status: 202 });
+      },
+    });
+
+    const sendRes = await srv.trackSecurityEvent({
+      eventName: '$sec_auth_event',
+      outcome: 'fail',
+      userId: 'user_42',
+      path: '/api/login',
+      headers: { cookie: '_pt_anon_id=anon_cookie_1; _pt_session_id=sess_cookie_1' },
+    });
+    expect(sendRes.ok).toBe(true);
+    expect(calls[0].headers['X-Secret-Key']).toBe('sk_live_secret_xyz');
+
+    const verdict = await srv.evaluateRisk(
+      { action_type: 'export', actor_id: 'user_42', api_route: '/api/users/export' },
+      { headers: { cookie: '_pt_session_id=sess_cookie_1' } }
+    );
+    expect(verdict.action).toBe('step_up');
+    expect(verdict.risk_score).toBe(78);
+    expect(calls[1].headers['X-Secret-Key']).toBe('sk_live_secret_xyz');
+
+    // Fail-open when ingest is unreachable
+    const failing = createServerTracker({
+      apiKey: 'pk_live_sec_next',
+      secretKey: 'sk_live_secret_xyz',
+      endpoint: 'https://ingest.prooftrace.test',
+      fetchFn: async () => {
+        throw new Error('Network down');
+      },
+    });
+    const degraded = await failing.evaluateRisk({ action_type: 'login', outcome: 'attempt' });
+    expect(degraded.action).toBe('allow');
+    expect(degraded.degraded).toBe(true);
+  });
 });

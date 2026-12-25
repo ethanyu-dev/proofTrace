@@ -3,7 +3,11 @@ import type {
   BatchEnvelope,
   RawTelemetryEvent,
   RemoteSdkConfig,
+  RemoteSecuritySdkConfig,
   ReplayMode,
+  SecurityDirective,
+  SecurityRiskAction,
+  SecuritySeverity,
 } from '@prooftrace/protocol';
 import type { CircuitBreakerConfig } from './types.js';
 
@@ -37,6 +41,10 @@ function parseRemoteSdkConfig(payload: unknown): RemoteSdkConfig | null {
   if (typeof rawTriggerFrust === 'boolean') {
     result.replay_trigger_on_frustration = rawTriggerFrust;
   }
+  const rawTriggerSec = (raw as { replay_trigger_on_security?: unknown }).replay_trigger_on_security;
+  if (typeof rawTriggerSec === 'boolean') {
+    result.replay_trigger_on_security = rawTriggerSec;
+  }
   const rawVitalsSample = (raw as { vitals_sample_rate?: unknown }).vitals_sample_rate;
   if (typeof rawVitalsSample === 'number' && Number.isFinite(rawVitalsSample)) {
     result.vitals_sample_rate = Math.max(0, Math.min(1, rawVitalsSample));
@@ -47,7 +55,82 @@ function parseRemoteSdkConfig(payload: unknown): RemoteSdkConfig | null {
       .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
       .slice(0, 50);
   }
+  const rawSec = (raw as { security?: unknown }).security;
+  if (rawSec && typeof rawSec === 'object') {
+    const secObj = rawSec as Record<string, unknown>;
+    const toStrArr = (v: unknown): string[] | undefined =>
+      Array.isArray(v)
+        ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 256)
+        : undefined;
+    const secCfg: RemoteSecuritySdkConfig = {
+      enabled: secObj.enabled !== false,
+      ...(typeof secObj.collect_csp === 'boolean' ? { collect_csp: secObj.collect_csp } : {}),
+      ...(typeof secObj.collect_dom_tamper === 'boolean'
+        ? { collect_dom_tamper: secObj.collect_dom_tamper }
+        : {}),
+      ...(typeof secObj.collect_sri === 'boolean' ? { collect_sri: secObj.collect_sri } : {}),
+      ...(typeof secObj.collect_phishing === 'boolean'
+        ? { collect_phishing: secObj.collect_phishing }
+        : {}),
+      ...(typeof secObj.collect_exfil === 'boolean' ? { collect_exfil: secObj.collect_exfil } : {}),
+      ...(typeof secObj.collect_bot_signals === 'boolean'
+        ? { collect_bot_signals: secObj.collect_bot_signals }
+        : {}),
+      ...(typeof secObj.replay_on_security === 'boolean'
+        ? { replay_on_security: secObj.replay_on_security }
+        : {}),
+      ...(secObj.replay_min_severity === 'low' ||
+      secObj.replay_min_severity === 'medium' ||
+      secObj.replay_min_severity === 'high' ||
+      secObj.replay_min_severity === 'critical'
+        ? { replay_min_severity: secObj.replay_min_severity }
+        : {}),
+      ...(toStrArr(secObj.allowed_hosts) ? { allowed_hosts: toStrArr(secObj.allowed_hosts) } : {}),
+      ...(toStrArr(secObj.allowed_script_domains)
+        ? { allowed_script_domains: toStrArr(secObj.allowed_script_domains) }
+        : {}),
+      ...(toStrArr(secObj.allowed_connect_domains)
+        ? { allowed_connect_domains: toStrArr(secObj.allowed_connect_domains) }
+        : {}),
+      ...(toStrArr(secObj.allowed_frame_ancestors)
+        ? { allowed_frame_ancestors: toStrArr(secObj.allowed_frame_ancestors) }
+        : {}),
+      ...(toStrArr(secObj.sensitive_routes)
+        ? { sensitive_routes: toStrArr(secObj.sensitive_routes) }
+        : {}),
+    };
+    result.security = secCfg;
+  }
   return result;
+}
+
+function parseSecurityDirective(payload: unknown): SecurityDirective | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const raw = (payload as { security_directive?: unknown }).security_directive;
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const score = Number(obj.risk_score);
+  const action = obj.action;
+  const level = obj.risk_level;
+  if (!Number.isFinite(score) || typeof action !== 'string' || typeof level !== 'string') return null;
+  return {
+    risk_score: Math.max(0, Math.min(100, Math.round(score))),
+    risk_level: level as SecuritySeverity,
+    action: action as SecurityRiskAction,
+    ...(typeof obj.force_replay === 'boolean' ? { force_replay: obj.force_replay } : {}),
+    ...(typeof obj.challenge_required === 'boolean'
+      ? { challenge_required: obj.challenge_required }
+      : {}),
+    ...(typeof obj.step_up_required === 'boolean'
+      ? { step_up_required: obj.step_up_required }
+      : {}),
+    ...(Array.isArray(obj.reasons)
+      ? { reasons: obj.reasons.filter((r): r is string => typeof r === 'string').slice(0, 5) }
+      : {}),
+    ...(typeof obj.ttl_sec === 'number' && Number.isFinite(obj.ttl_sec)
+      ? { ttl_sec: obj.ttl_sec }
+      : {}),
+  };
 }
 
 function parseRetryAfterMs(headerVal: string | null | undefined): number | null {
@@ -107,6 +190,7 @@ export interface TransportConfig {
   debug?: boolean;
   getEnvelopeBase: () => Omit<BatchEnvelope, 'events' | 'sent_at'>;
   onRemoteConfig?: (config: RemoteSdkConfig) => void;
+  onSecurityDirective?: (directive: SecurityDirective) => void;
 }
 
 interface RequestSlot {
@@ -760,7 +844,7 @@ export class EventTransport {
           body,
           keepalive: canKeepalive,
         },
-        Boolean(this.config.onRemoteConfig)
+        Boolean(this.config.onRemoteConfig || this.config.onSecurityDirective)
       );
 
       if (res.ok || res.status === 202) {
@@ -768,6 +852,10 @@ export class EventTransport {
         if (this.config.onRemoteConfig) {
           const remoteCfg = parseRemoteSdkConfig(json);
           if (remoteCfg) this.config.onRemoteConfig(remoteCfg);
+        }
+        if (this.config.onSecurityDirective) {
+          const directive = parseSecurityDirective(json);
+          if (directive) this.config.onSecurityDirective(directive);
         }
         return { ok: true };
       }

@@ -6,6 +6,10 @@ import type {
   RawTelemetryEvent,
   RemoteSdkConfig,
   ReplayMode,
+  SecurityCategory,
+  SecurityDirective,
+  SecurityEventName,
+  SecuritySeverity,
 } from '@prooftrace/protocol';
 
 export interface Breadcrumb {
@@ -186,6 +190,47 @@ export interface FrustrationPluginConfig {
   interactionRoot?: EventTarget | (() => EventTarget | null | undefined);
 }
 
+export interface SecurityPluginConfig {
+  enabled?: boolean;
+  collectCsp?: boolean;
+  collectDomTamper?: boolean;
+  collectSri?: boolean;
+  collectPhishing?: boolean;
+  collectExfil?: boolean;
+  collectBotSignals?: boolean;
+  /** Authorized hostnames for reverse-proxy phishing (AiTM) detection (e.g. `['app.example.com', '*.example.com']`). */
+  allowedHosts?: string[];
+  /** Authorized script/iframe domains for DOM injection monitoring. */
+  allowedScriptDomains?: string[];
+  /** Authorized API/connect domains on sensitive routes. */
+  allowedConnectDomains?: string[];
+  /** Authorized iframe parent origins for clickjacking detection. */
+  allowedFrameAncestors?: string[];
+  /** Route prefixes treated as sensitive for outbound exfil & clipboard burst monitoring. */
+  sensitiveRoutes?: string[];
+  /** Per-fingerprint per-minute cap (default 5). */
+  maxPerFingerprintPerMin?: number;
+  /** Copy events within window on a sensitive route that trigger `$sec_exfil_suspect` (default 5). */
+  copyBurstThreshold?: number;
+  /** Copy burst window in ms (default 10000). */
+  copyBurstWindowMs?: number;
+  /** Optional secondary DOM root (e.g. Wujie shadowRoot). */
+  interactionRoot?: EventTarget | (() => EventTarget | null | undefined);
+}
+
+export interface SecurityEventInput {
+  eventName: SecurityEventName;
+  category?: SecurityCategory;
+  severity?: SecuritySeverity;
+  title?: string;
+  targetHost?: string;
+  apiRoute?: string;
+  anomalyKind?: string;
+  props?: Record<string, unknown>;
+}
+
+export type SecurityDirectiveListener = (directive: SecurityDirective) => void;
+
 export type ReplayMaskInputOptions = Partial<{
   color: boolean;
   date: boolean;
@@ -235,6 +280,10 @@ export interface ReplayPluginConfig {
   triggerEvents?: string[]; // custom event names that also flush on_error buffer
   /** When true (default), `$rage_click` and `$dead_click` also trigger retroactive flush in `on_error` mode. */
   triggerOnFrustration?: boolean;
+  /** When true (default), high/critical `$security` signals also trigger retroactive 60s forensic replay flush. */
+  triggerOnSecurity?: boolean;
+  /** Minimum `$security` severity required to trigger forensic replay flush (default `'high'`). */
+  securityTriggerSeverity?: SecuritySeverity;
   maskAllInputs?: boolean; // default true (unless maskInputOptions is explicitly specified)
   /** Granular input masking map (active when `maskAllInputs` is not `true`; defaults `password: true`). */
   maskInputOptions?: ReplayMaskInputOptions;
@@ -355,6 +404,7 @@ export interface TrackerConfig {
   network?: NetworkPluginConfig;
   vitals?: VitalsPluginConfig;
   frustration?: FrustrationPluginConfig;
+  security?: SecurityPluginConfig;
   replay?: ReplayPluginConfig;
   plugins?: TrackerPlugin[];
 }
@@ -450,4 +500,8 @@ export type {
   RawTelemetryEvent,
   RemoteSdkConfig,
   ReplayMode,
+  SecurityCategory,
+  SecurityDirective,
+  SecurityEventName,
+  SecuritySeverity,
 };

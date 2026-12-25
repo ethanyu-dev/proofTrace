@@ -31,6 +31,7 @@ import {
   buildProjectFunnelPath,
   buildProjectJourneyPath,
   buildProjectOverviewPath,
+  buildProjectSecurityPosturePath,
   buildProjectSessionDetailPath,
   buildProjectSessionsPath,
   buildProjectStabilityApiPath,
@@ -61,6 +62,8 @@ const loadModuleAnalyticsView = () =>
   import('./ModuleAnalyticsView').then((m) => ({ default: m.ModuleAnalyticsView }));
 const loadStabilityView = () =>
   import('./StabilityView').then((m) => ({ default: m.StabilityView }));
+const loadSecurityView = () =>
+  import('./SecurityView').then((m) => ({ default: m.SecurityView }));
 const loadSessionsListView = () =>
   import('./SessionsListView').then((m) => ({ default: m.SessionsListView }));
 const loadSessionDetailView = () =>
@@ -79,6 +82,7 @@ const LazyIntegrationGuideView = lazy(loadIntegrationGuideView);
 const LazyOverviewView = lazy(loadOverviewView);
 const LazyModuleAnalyticsView = lazy(loadModuleAnalyticsView);
 const LazyStabilityView = lazy(loadStabilityView);
+const LazySecurityView = lazy(loadSecurityView);
 const LazySessionsListView = lazy(loadSessionsListView);
 const LazySessionDetailView = lazy(loadSessionDetailView);
 const LazyBehaviorAnalysisView = lazy(loadBehaviorAnalysisView);
@@ -96,6 +100,9 @@ function preloadProjectTab(tabKey: ProjectTabKey): void {
     case 'stability':
       void loadStabilityView();
       void import('./VitalsFrustrationView');
+      break;
+    case 'security':
+      void loadSecurityView();
       break;
     case 'sessions':
       void loadSessionsListView();
@@ -814,6 +821,72 @@ const ConsoleApp: React.FC = () => {
                     mode="vitals"
                     issueFingerprint={null}
                     authRequired={Boolean(authConfig?.auth_required)}
+                    onAuthExpired={handleAuthExpired}
+                  />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectSecurity}
+                element={renderProjectView((proj) => (
+                  <Navigate to={buildProjectSecurityPosturePath(proj.id)} replace />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectSecurityPosture}
+                element={renderProjectView((proj) => (
+                  <LazySecurityView
+                    key={proj.id}
+                    project={proj}
+                    mode="posture"
+                    incidentFingerprint={null}
+                    onAuthExpired={handleAuthExpired}
+                  />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectSecurityIncidents}
+                element={renderProjectView((proj) => (
+                  <LazySecurityView
+                    key={proj.id}
+                    project={proj}
+                    mode="incidents"
+                    incidentFingerprint={null}
+                    onAuthExpired={handleAuthExpired}
+                  />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectSecurityIncidentDetail}
+                element={renderProjectView((proj) => (
+                  <LazySecurityView
+                    key={proj.id}
+                    project={proj}
+                    mode="incidents"
+                    incidentFingerprint={parsedRoute.securityFingerprint ?? null}
+                    onAuthExpired={handleAuthExpired}
+                  />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectSecurityPolicies}
+                element={renderProjectView((proj) => (
+                  <LazySecurityView
+                    key={proj.id}
+                    project={proj}
+                    mode="policies"
+                    incidentFingerprint={null}
+                    onAuthExpired={handleAuthExpired}
+                  />
+                ))}
+              />
+              <Route
+                path={ROUTES.projectSecurityAudit}
+                element={renderProjectView((proj) => (
+                  <LazySecurityView
+                    key={proj.id}
+                    project={proj}
+                    mode="audit"
+                    incidentFingerprint={null}
                     onAuthExpired={handleAuthExpired}
                   />
                 ))}

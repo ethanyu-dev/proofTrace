@@ -40,6 +40,8 @@ export interface WorkerEnv {
   ORIGIN_TIMEOUT_MS?: string;
   /** Optional explicit origin override (leave unset in production to route to same-zone DNS origin). */
   ORIGIN_BASE_URL?: string;
+  /** Optional shared HMAC secret used to sign `x-pt-edge-*` security headers forwarded to origin. */
+  EDGE_SIGNING_SECRET?: string;
 }
 
 export interface ExecutionContextLike {
@@ -51,6 +53,13 @@ interface RequestWithCf extends Request {
     country?: string;
     region?: string;
     colo?: string;
+    asn?: number | string;
+    asOrganization?: string;
+    botManagement?: {
+      score?: number;
+      ja4?: string;
+    };
+    threatScore?: number;
   };
 }
 
@@ -73,7 +82,7 @@ const MAX_REPLAY_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB (matches @prooftrace/pro
 const MAX_EVENT_DECOMPRESSED_BYTES = MAX_EVENT_BATCH_BYTES * 8;
 const ALLOWED_CORS_METHODS = 'POST, GET, OPTIONS';
 const ALLOWED_CORS_HEADERS =
-  'Content-Type, Content-Encoding, X-Api-Key, X-Session-Id, X-Tab-Id, X-Chunk-Index, X-Start-Client-Ts, X-End-Client-Ts, X-Has-Full-Snapshot, X-Events-Count, X-Request-Id, traceparent';
+  'Content-Type, Content-Encoding, X-Api-Key, X-Secret-Key, X-Session-Id, X-Tab-Id, X-Chunk-Index, X-Start-Client-Ts, X-End-Client-Ts, X-Has-Full-Snapshot, X-Events-Count, X-Request-Id, traceparent';
 const CACHE_HOST = 'https://edge-cache.prooftrace.internal';
 
 function buildCorsHeaders(origin: string | null): Headers {
@@ -256,6 +265,63 @@ function buildOriginUrl(requestUrl: string, env: WorkerEnv): string {
   base.pathname = incoming.pathname;
   base.search = incoming.search;
   return base.toString();
+}
+
+async function hmacSha256Hex(secret: string, payload: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(payload));
+  return Array.from(new Uint8Array(sig))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+async function attachSignedEdgeSecurityHeaders(
+  headers: Headers,
+  request: RequestWithCf,
+  env: WorkerEnv
+): Promise<Headers> {
+  const asn = request.cf?.asn !== undefined ? String(request.cf.asn) : '';
+  const asOrg = request.cf?.asOrganization || '';
+  const botScore =
+    request.cf?.botManagement?.score !== undefined ? String(request.cf.botManagement.score) : '';
+  const threatScore =
+    request.cf?.threatScore !== undefined ? String(request.cf.threatScore) : '';
+  const ja4 = request.cf?.botManagement?.ja4 || '';
+  const colo = request.cf?.colo || 'unknown';
+  const clientIp = headers.get('x-real-ip') || request.headers.get('cf-connecting-ip') || '';
+
+  // Strip any client-spoofed edge headers before setting authoritative edge values
+  headers.delete('x-pt-edge-asn');
+  headers.delete('x-pt-edge-as-org');
+  headers.delete('x-pt-edge-bot-score');
+  headers.delete('x-pt-edge-threat-score');
+  headers.delete('x-pt-edge-ja4');
+  headers.delete('x-prooftrace-edge-sig');
+  headers.delete('x-prooftrace-edge-ts');
+
+  if (asn) headers.set('x-pt-edge-asn', asn);
+  if (asOrg) headers.set('x-pt-edge-as-org', asOrg);
+  if (botScore) headers.set('x-pt-edge-bot-score', botScore);
+  if (threatScore) headers.set('x-pt-edge-threat-score', threatScore);
+  if (ja4) headers.set('x-pt-edge-ja4', ja4);
+  headers.set('x-prooftrace-edge-colo', colo);
+
+  const signingSecret = env.EDGE_SIGNING_SECRET?.trim();
+  if (signingSecret) {
+    const tsStr = String(Math.floor(Date.now() / 1000));
+    const payload = [tsStr, clientIp, asn, asOrg, botScore, threatScore, ja4, colo].join('|');
+    const sig = await hmacSha256Hex(signingSecret, payload);
+    headers.set('x-prooftrace-edge-ts', tsStr);
+    headers.set('x-prooftrace-edge-sig', sig);
+  }
+  return headers;
 }
 
 function buildOriginHeaders(request: RequestWithCf, extra?: Record<string, string>): Headers {
@@ -668,13 +734,22 @@ export function createEdgeIngestHandler(deps: EdgeHandlerDeps = {}) {
               (await extractEventApiKey(bodyRead.bytes, request.headers.get('content-encoding') || ''));
 
           const originUrl = buildOriginUrl(request.url, env);
-          const forwardHeaders = buildOriginHeaders(request, {
-            'x-prooftrace-edge-colo': request.cf?.colo || 'unknown',
-          });
+          const forwardHeaders = await attachSignedEdgeSecurityHeaders(
+            buildOriginHeaders(request, {
+              'x-prooftrace-edge-colo': request.cf?.colo || 'unknown',
+            }),
+            request,
+            env
+          );
 
           // Check cached origin auth + remote config before forwarding
+          // Requests authenticated with X-Secret-Key (server_verified) always bypass fast-ack
+          // so real-time directives & auth rejections propagate synchronously.
+          const hasSecretKey = Boolean((request.headers.get('x-secret-key') || '').trim());
           const cachedAuth =
-            (enableFastAck || isReplay) && apiKey ? await readAuthCache(cache, apiKey, origin) : null;
+            !hasSecretKey && (enableFastAck || isReplay) && apiKey
+              ? await readAuthCache(cache, apiKey, origin)
+              : null;
 
           // Zero-origin-bandwidth rejection when cached project config already disables replay
           if (isReplay && cachedAuth?.config?.replay_mode === 'off') {
@@ -811,14 +886,17 @@ export function createEdgeIngestHandler(deps: EdgeHandlerDeps = {}) {
           return new Response(bodyText, { status: upstream.status, headers: outHeaders });
         }
 
-        // 5. All other routes (`/health`, `/readyz`, `/metrics`, etc.) -> streaming pass-through
+        // 5. All other routes (`/v1/risk/evaluate`, `/health`, `/readyz`, `/metrics`, etc.) -> streaming pass-through
         const originUrl = buildOriginUrl(request.url, env);
+        const passHeaders = pathname.startsWith('/v1/')
+          ? await attachSignedEdgeSecurityHeaders(buildOriginHeaders(request), request, env)
+          : buildOriginHeaders(request);
         const upstream = await fetchOriginWithTimeout(
           fetcher,
           originUrl,
           {
             method: request.method,
-            headers: buildOriginHeaders(request),
+            headers: passHeaders,
             body: request.method === 'GET' || request.method === 'HEAD' ? undefined : request.body,
           },
           originTimeoutMs

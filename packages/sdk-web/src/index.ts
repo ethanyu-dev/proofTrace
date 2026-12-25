@@ -9,6 +9,7 @@ export * from './plugins/network.js';
 export * from './plugins/dom-selector.js';
 export * from './plugins/vitals.js';
 export * from './plugins/frustration.js';
+export * from './plugins/security.js';
 export * from './plugins/replay.js';
 export {
   PROOFTRACE_REPLAY_BRIDGE_KEY,

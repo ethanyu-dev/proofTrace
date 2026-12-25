@@ -5,6 +5,8 @@ import { compress } from 'hono/compress';
 import { z } from 'zod';
 import {
   ApiTokenScopeSchema,
+  buildCspSuggestion,
+  BUILTIN_SECURITY_RULE_TEMPLATES,
   ErrorIssueLevelSchema,
   ErrorIssueStatusSchema,
   EventTypeSchema,
@@ -17,8 +19,13 @@ import {
   ProjectAlertRuleTypeSchema,
   ProjectEnvironmentSchema,
   ProjectMemberRoleSchema,
+  ProjectSecurityConfigInputSchema,
   ProjectSemanticCatalogInputSchema,
   ProjectVisibilitySchema,
+  SecurityIncidentStatusSchema,
+  SecurityPolicyListInputSchema,
+  SecurityRiskRuleInputSchema,
+  SecuritySeveritySchema,
   UserRoleSchema,
   parseOriginListEnv,
   sanitizeReplayEventsCss,
@@ -28,18 +35,27 @@ import {
   type ErrorIssueStatus,
   type ErrorIssueSummary,
   type ReleaseSourceMapSummary,
+  type SecurityCategory,
+  type SecurityIncidentDetail,
+  type SecurityIncidentSortBy,
+  type SecurityIncidentStatus,
+  type SecuritySeverity,
+  type SecurityTrustTier,
 } from '@prooftrace/protocol';
 import {
   DEFAULT_HTTP_BUCKETS_SEC,
   SourceMapSymbolicator,
   SqlGuardError,
+  buildDefaultProjectSecurityConfig,
   buildMergedErrorIssueSummary,
+  buildMergedSecurityIncidentSummary,
   buildSourceMapObjectKey,
   evaluateOperationalAlerts,
   evaluateProjectAlertRules,
   extractOrCreateRequestIds,
   isMetricsAuthorized,
   mergeErrorIssuesList,
+  mergeSecurityIncidentsList,
   normalizeSourceMapUrlPath,
   runProjectAlertsEvaluationCycle,
   runWithRequestContext,
@@ -70,8 +86,8 @@ export interface ConsoleApiOptions {
   storage: StorageRuntime;
   enableDemoApi?: boolean;
   auth?: AuthServiceOptions;
-  /** Optional hook to immediately evict stale project API keys/origins in unified ingest-gateway */
-  onProjectMutated?: (apiKey?: string) => void;
+  /** Optional hook to immediately evict stale project API keys/origins/security configs in unified ingest-gateway */
+  onProjectMutated?: (apiKey?: string, projectId?: string) => void;
   /** Optional hook returning per-project ingest gateway alert signals in unified deployments */
   getGatewayAlertSignals?: () => ProjectMetricsSignal[];
   /** Optional draining state callback for readiness probes during graceful shutdown */
@@ -165,7 +181,11 @@ function normalizeConsoleRoute(pathname: string): string {
     if (rest[1] === 'vitals') {
       return rest[2] === 'routes' ? '/api/projects/:projectId/vitals/routes' : '/api/projects/:projectId/vitals/summary';
     }
-    if (['members', 'invites', 'rotate-key', 'catalog', 'issues', 'api-health', 'frustrations'].includes(rest[1] || '')) {
+    if (
+      ['members', 'invites', 'rotate-key', 'catalog', 'issues', 'api-health', 'frustrations', 'security'].includes(
+        rest[1] || ''
+      )
+    ) {
       return `/api/projects/:projectId/${rest[1]}`;
     }
     return '/api/projects/:projectId/other';
@@ -334,6 +354,12 @@ const AgentSqlRequestSchema = z.object({
   sql: z.string().min(1).max(16_000),
   limit: z.number().int().min(1).max(500).optional(),
 });
+
+function getPrincipalDisplayName(
+  principal: { kind: 'open_local'; name: string } | { kind: 'user' | 'api_token'; user: { name: string } }
+): string {
+  return principal.kind === 'open_local' ? principal.name : principal.user.name;
+}
 
 export function createConsoleApiApp(options: ConsoleApiOptions) {
   const { storage, onProjectMutated, getGatewayAlertSignals, isDraining } = options;
@@ -881,7 +907,17 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const rotated = await storage.controlPlane.rotateProjectApiKey(projectId);
     if (!rotated) return c.json({ error: 'Project not found' }, 404);
     auth.invalidateAccessCache({ projectId });
-    onProjectMutated?.(rotated.previous_api_key);
+    onProjectMutated?.(rotated.previous_api_key, projectId);
+    void storage.controlPlane
+      .recordControlPlaneAuditLog({
+        project_id: projectId,
+        actor_user_id: principal.userId || 'local',
+        actor_name: getPrincipalDisplayName(principal),
+        action: 'project.api_key.rotated',
+        resource_type: 'project',
+        resource_id: projectId,
+      })
+      .catch(() => {});
     return c.json({
       project: { ...rotated.project, effective_role: effectiveRole },
       rotated: true,
@@ -905,7 +941,18 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     }
     await storage.controlPlane.deleteProject(projectId);
     auth.invalidateAccessCache({ projectId });
-    onProjectMutated?.(project.public_api_key);
+    onProjectMutated?.(project.public_api_key, projectId);
+    void storage.controlPlane
+      .recordControlPlaneAuditLog({
+        project_id: projectId,
+        actor_user_id: principal.userId || 'local',
+        actor_name: getPrincipalDisplayName(principal),
+        action: 'project.deleted',
+        resource_type: 'project',
+        resource_id: projectId,
+        detail_json: { name: project.name },
+      })
+      .catch(() => {});
     return c.json({
       deleted: true,
       project_id: projectId,
@@ -1409,11 +1456,428 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     if (deletedObjectKeys.length > 0) {
       await storage.blobs.deleteChunks(deletedObjectKeys);
     }
+    void storage.controlPlane
+      .recordControlPlaneAuditLog({
+        project_id: projectId,
+        actor_user_id: principal.userId || 'local',
+        actor_name: getPrincipalDisplayName(principal),
+        action: 'privacy.actor_erased',
+        resource_type: 'actor',
+        resource_id: actorId,
+        detail_json: { purged_replay_chunks: deletedObjectKeys.length },
+      })
+      .catch(() => {});
     return c.json({
       deleted: true,
       actor_id: actorId,
       purged_replay_chunks: deletedObjectKeys.length,
     });
+  });
+
+  // ==================== Cybersecurity Telemetry & Risk Control API ====================
+  const recordAudit = (
+    principal: Awaited<ReturnType<typeof auth.authenticateRequest>>,
+    projectId: string,
+    action: string,
+    resourceType: string,
+    resourceId: string,
+    detail?: Record<string, unknown>
+  ) => {
+    void storage.controlPlane
+      .recordControlPlaneAuditLog({
+        project_id: projectId,
+        actor_user_id: principal.userId || 'local',
+        actor_name: getPrincipalDisplayName(principal),
+        action,
+        resource_type: resourceType,
+        resource_id: resourceId,
+        detail_json: detail,
+      })
+      .catch(() => {});
+  };
+
+  app.get('/api/projects/:projectId/security/config', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const config =
+      (await storage.controlPlane.getProjectSecurityConfig(projectId)) ??
+      buildDefaultProjectSecurityConfig(projectId);
+    return c.json({ config });
+  });
+
+  app.put('/api/projects/:projectId/security/config', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const { project, effectiveRole } = await auth.assertProjectAccess(principal, projectId, 'edit');
+    const body = await c.req.json().catch(() => null);
+    const parsed = ProjectSecurityConfigInputSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid security config payload', details: parsed.error.issues }, 400);
+    }
+    const patch = parsed.data;
+    if (patch.soar_webhook_url && !isValidWebhookUrl(patch.soar_webhook_url)) {
+      return c.json({ error: 'Invalid or unsafe SOAR webhook URL' }, 400);
+    }
+    if (
+      (patch.soar_webhook_url !== undefined || patch.risk_thresholds !== undefined) &&
+      effectiveRole !== 'owner' &&
+      effectiveRole !== 'admin'
+    ) {
+      return c.json({ error: 'Only project owner or admin can update SOAR webhook or risk thresholds' }, 403);
+    }
+    const saved = await storage.controlPlane.upsertProjectSecurityConfig(projectId, patch);
+    onProjectMutated?.(project.public_api_key, projectId);
+    recordAudit(principal, projectId, 'security.config.updated', 'security_config', projectId, {
+      enabled: saved.enabled,
+      replay_on_security: saved.replay_on_security,
+    });
+    return c.json({ config: saved });
+  });
+
+  app.post('/api/projects/:projectId/security/secret-key/rotate', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const { project } = await auth.assertProjectAccess(principal, projectId, 'delete');
+    const rotated = await storage.controlPlane.rotateProjectSecretKey(projectId);
+    if (!rotated) return c.json({ error: 'Project not found' }, 404);
+    onProjectMutated?.(project.public_api_key, projectId);
+    recordAudit(principal, projectId, 'security.secret_key.rotated', 'security_secret', projectId, {
+      prefix: rotated.prefix,
+    });
+    return c.json(rotated);
+  });
+
+  app.get('/api/projects/:projectId/security/posture', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
+    const now = Date.now();
+    const secCfg = await storage.controlPlane.getProjectSecurityConfig(projectId);
+    const allowedDomains = [
+      ...(secCfg?.allowed_hosts ?? []),
+      ...(secCfg?.allowed_script_domains ?? []),
+      ...(secCfg?.allowed_connect_domains ?? []),
+    ];
+    const posture = await storage.analytics.getSecurityPostureReport(
+      projectId,
+      now - hours * 3_600_000,
+      now + 60_000,
+      allowedDomains
+    );
+    return c.json(posture);
+  });
+
+  app.get('/api/projects/:projectId/security/csp-suggestion', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const secCfg = await storage.controlPlane.getProjectSecurityConfig(projectId);
+    const suggestion = buildCspSuggestion({
+      allowedScriptDomains: secCfg?.allowed_script_domains ?? [],
+      allowedConnectDomains: secCfg?.allowed_connect_domains ?? [],
+      allowedFrameAncestors: secCfg?.allowed_frame_ancestors ?? [],
+    });
+    return c.json(suggestion);
+  });
+
+  app.get('/api/projects/:projectId/security/incidents', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
+    const rawStatus = c.req.query('status') || 'open';
+    const status = (
+      ['open', 'investigating', 'confirmed', 'false_positive', 'mitigated', 'all'].includes(rawStatus)
+        ? rawStatus
+        : 'open'
+    ) as SecurityIncidentStatus | 'all';
+    const rawSeverity = c.req.query('severity')?.trim();
+    const severity =
+      rawSeverity && ['low', 'medium', 'high', 'critical'].includes(rawSeverity)
+        ? (rawSeverity as SecuritySeverity)
+        : undefined;
+    const rawCat = c.req.query('category')?.trim();
+    const category = rawCat ? (rawCat as SecurityCategory) : undefined;
+    const rawTrust = c.req.query('trustTier')?.trim();
+    const trustTier =
+      rawTrust && ['client_advisory', 'edge_observed', 'server_verified'].includes(rawTrust)
+        ? (rawTrust as SecurityTrustTier)
+        : undefined;
+    const rawSort = c.req.query('sort') || 'last_seen';
+    const sortBy = (
+      ['last_seen', 'occurrences', 'max_risk_score', 'affected_actors'].includes(rawSort)
+        ? rawSort
+        : 'last_seen'
+    ) as SecurityIncidentSortBy;
+    const limit = parseBoundedInt(c.req.query('limit'), 50, 1, 200);
+    const offset = parseBoundedInt(c.req.query('offset'), 0, 0, 10_000);
+    const query = c.req.query('q')?.trim() || undefined;
+    const now = Date.now();
+    const filter = {
+      projectId,
+      fromTsMs: now - hours * 3_600_000,
+      toTsMs: now + 60_000,
+      status,
+      severity,
+      category,
+      trustTier,
+      query,
+      sortBy,
+      limit,
+      offset,
+    };
+    const aggs = await storage.analytics.getSecurityIncidentsAggregates(filter);
+    const metas =
+      aggs.length > 0
+        ? await storage.controlPlane.listSecurityIncidentsMeta(
+            projectId,
+            aggs.map((a) => a.fingerprint)
+          )
+        : [];
+    return c.json(mergeSecurityIncidentsList(filter, aggs, metas));
+  });
+
+  app.get('/api/projects/:projectId/security/incidents/:fingerprint', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const fingerprint = safeDecodeParam(c.req.param('fingerprint'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
+    const sampleLimit = parseBoundedInt(c.req.query('sampleLimit'), 20, 1, 50);
+    const now = Date.now();
+    const fromTsMs = now - hours * 3_600_000;
+    const toTsMs = now + 60_000;
+    const [detail, meta] = await Promise.all([
+      storage.analytics.getSecurityIncidentDetailAnalytics(
+        projectId,
+        fingerprint,
+        fromTsMs,
+        toTsMs,
+        sampleLimit
+      ),
+      storage.controlPlane.getSecurityIncidentMeta(projectId, fingerprint),
+    ]);
+    if (!detail.aggregate && !meta) {
+      return c.json({ error: 'Security incident not found' }, 404);
+    }
+    const incident = detail.aggregate
+      ? buildMergedSecurityIncidentSummary(projectId, detail.aggregate, meta)
+      : {
+          ...meta!,
+          occurrences: 0,
+          affected_actors: 0,
+          affected_sessions: 0,
+          unique_ip_hashes: 0,
+          blocked_count: 0,
+          challenged_count: 0,
+          top_countries: [],
+          top_routes: [],
+          sparkline: [],
+        };
+    const resp: SecurityIncidentDetail = {
+      project_id: projectId,
+      from_ts_ms: fromTsMs,
+      to_ts_ms: toTsMs,
+      incident,
+      timeseries: detail.timeseries,
+      breakdowns: detail.breakdowns,
+      samples: detail.samples,
+    };
+    return c.json(resp);
+  });
+
+  app.patch('/api/projects/:projectId/security/incidents/:fingerprint', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const fingerprint = safeDecodeParam(c.req.param('fingerprint'));
+    await auth.assertProjectAccess(principal, projectId, 'edit');
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        status: SecurityIncidentStatusSchema.optional(),
+        severity: SecuritySeveritySchema.optional(),
+        assignee_user_id: z.string().max(64).nullable().optional(),
+        note: z.string().max(4000).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid incident patch payload', details: parsed.error.issues }, 400);
+    }
+    const updated = await storage.controlPlane.updateSecurityIncident(
+      projectId,
+      fingerprint,
+      parsed.data
+    );
+    recordAudit(principal, projectId, 'security.incident.updated', 'security_incident', fingerprint, {
+      status: parsed.data.status,
+      severity: parsed.data.severity,
+    });
+    return c.json({ incident: updated });
+  });
+
+  app.get('/api/projects/:projectId/security/rules', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const rules = await storage.controlPlane.listSecurityRiskRules(projectId);
+    return c.json({ rules, builtin_templates: BUILTIN_SECURITY_RULE_TEMPLATES });
+  });
+
+  app.post('/api/projects/:projectId/security/rules', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const { project, effectiveRole } = await auth.assertProjectAccess(principal, projectId, 'edit');
+    const body = await c.req.json().catch(() => null);
+    const parsed = SecurityRiskRuleInputSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid security risk rule payload', details: parsed.error.issues }, 400);
+    }
+    if (parsed.data.mode === 'enforce' && effectiveRole !== 'owner' && effectiveRole !== 'admin') {
+      return c.json({ error: 'Only project owner or admin can create enforce-mode security rules' }, 403);
+    }
+    const created = await storage.controlPlane.createSecurityRiskRule(projectId, parsed.data);
+    onProjectMutated?.(project.public_api_key, projectId);
+    recordAudit(principal, projectId, 'security.rule.created', 'security_rule', created.id, {
+      rule_type: created.rule_type,
+      mode: created.mode,
+      action: created.action,
+    });
+    return c.json({ rule: created }, 201);
+  });
+
+  app.patch('/api/projects/:projectId/security/rules/:ruleId', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const ruleId = safeDecodeParam(c.req.param('ruleId'));
+    const { project, effectiveRole } = await auth.assertProjectAccess(principal, projectId, 'edit');
+    const body = await c.req.json().catch(() => null);
+    const parsed = SecurityRiskRuleInputSchema.partial().safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid security rule patch', details: parsed.error.issues }, 400);
+    }
+    const existingRules = await storage.controlPlane.listSecurityRiskRules(projectId);
+    const existing = existingRules.find((r) => r.id === ruleId);
+    if (!existing) return c.json({ error: 'Security rule not found' }, 404);
+    if (
+      (existing.mode === 'enforce' || parsed.data.mode === 'enforce') &&
+      effectiveRole !== 'owner' &&
+      effectiveRole !== 'admin'
+    ) {
+      return c.json(
+        { error: 'Only project owner or admin can modify or promote enforce-mode security rules' },
+        403
+      );
+    }
+    const updated = await storage.controlPlane.updateSecurityRiskRule(projectId, ruleId, parsed.data);
+    if (!updated) return c.json({ error: 'Security rule not found' }, 404);
+    onProjectMutated?.(project.public_api_key, projectId);
+    recordAudit(principal, projectId, 'security.rule.updated', 'security_rule', ruleId, {
+      mode: updated.mode,
+      enabled: updated.enabled,
+      action: updated.action,
+    });
+    return c.json({ rule: updated });
+  });
+
+  app.delete('/api/projects/:projectId/security/rules/:ruleId', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const ruleId = safeDecodeParam(c.req.param('ruleId'));
+    const { project } = await auth.assertProjectAccess(principal, projectId, 'delete');
+    const deleted = await storage.controlPlane.deleteSecurityRiskRule(projectId, ruleId);
+    if (!deleted) return c.json({ error: 'Security rule not found' }, 404);
+    onProjectMutated?.(project.public_api_key, projectId);
+    recordAudit(principal, projectId, 'security.rule.deleted', 'security_rule', ruleId);
+    return c.json({ deleted: true });
+  });
+
+  app.get('/api/projects/:projectId/security/lists', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const entries = await storage.controlPlane.listSecurityPolicyList(projectId);
+    return c.json({ entries });
+  });
+
+  app.post('/api/projects/:projectId/security/lists', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const { project } = await auth.assertProjectAccess(principal, projectId, 'delete');
+    const body = await c.req.json().catch(() => null);
+    const parsed = SecurityPolicyListInputSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid policy list entry', details: parsed.error.issues }, 400);
+    }
+    const entry = await storage.controlPlane.addSecurityPolicyEntry(
+      projectId,
+      parsed.data,
+      getPrincipalDisplayName(principal) || principal.userId || 'admin'
+    );
+    onProjectMutated?.(project.public_api_key, projectId);
+    recordAudit(principal, projectId, 'security.list.added', 'security_policy_list', entry.id, {
+      list_type: entry.list_type,
+      entity_type: entry.entity_type,
+      entity_value: entry.entity_value,
+    });
+    return c.json({ entry }, 201);
+  });
+
+  app.delete('/api/projects/:projectId/security/lists/:entryId', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const entryId = safeDecodeParam(c.req.param('entryId'));
+    const { project } = await auth.assertProjectAccess(principal, projectId, 'delete');
+    const deleted = await storage.controlPlane.deleteSecurityPolicyEntry(projectId, entryId);
+    if (!deleted) return c.json({ error: 'Policy list entry not found' }, 404);
+    onProjectMutated?.(project.public_api_key, projectId);
+    recordAudit(principal, projectId, 'security.list.deleted', 'security_policy_list', entryId);
+    return c.json({ deleted: true });
+  });
+
+  app.get('/api/projects/:projectId/security/enforcements', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const limit = parseBoundedInt(c.req.query('limit'), 100, 1, 500);
+    const logs = await storage.controlPlane.listSecurityEnforcementLogs(projectId, limit);
+    return c.json({ logs });
+  });
+
+  app.get('/api/projects/:projectId/security/audit', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'delete');
+    const limit = parseBoundedInt(c.req.query('limit'), 100, 1, 500);
+    const logs = await storage.controlPlane.listControlPlaneAuditLogs(projectId, limit);
+    return c.json({ logs });
+  });
+
+  app.get('/api/projects/:projectId/security/actors/:actorId', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const actorId = safeDecodeParam(c.req.param('actorId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
+    const now = Date.now();
+    const policyMatches = await storage.controlPlane.matchSecurityPolicyEntries(
+      projectId,
+      'actor_id',
+      actorId
+    );
+    const profile = await storage.analytics.getActorRiskProfile(
+      projectId,
+      actorId,
+      now - hours * 3_600_000,
+      now + 60_000,
+      policyMatches
+    );
+    return c.json(profile);
   });
 
   // ==================== Route B1: Error Issues Triage & API Health ====================
@@ -2218,6 +2682,11 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
         parsed.data.sql,
         { limit: parsed.data.limit }
       );
+      recordAudit(principal, parsed.data.project_id, 'agent.sql.executed', 'sql_query', '', {
+        row_count: result.row_count,
+        elapsed_ms: result.elapsed_ms,
+        sql_preview: parsed.data.sql.slice(0, 160),
+      });
       return c.json(result);
     } catch (err) {
       if (err instanceof SqlGuardError) {

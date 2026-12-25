@@ -20,6 +20,7 @@ export const EventTypeSchema = z.enum([
   '$identify',
   '$vital',
   '$frustration',
+  '$security',
 ]);
 
 export const EventContextSchema = z.object({
@@ -208,9 +209,124 @@ export const ProjectAlertRuleTypeSchema = z.enum([
   'error_spike',
   'api_degradation',
   'vitals_regression',
+  'security_incident_critical',
+  'supply_chain_anomaly',
+  'auth_attack_spike',
+  'api_abuse_spike',
 ]);
 export const ProjectAlertChannelSchema = z.enum(['feishu', 'webhook']);
 export const WebVitalMetricNameSchema = z.enum(['LCP', 'INP', 'CLS', 'FCP', 'TTFB']);
+
+export const SecuritySeveritySchema = z.enum(['low', 'medium', 'high', 'critical']);
+export const SecurityTrustTierSchema = z.enum(['client_advisory', 'edge_observed', 'server_verified']);
+export const SecurityRiskActionSchema = z.enum([
+  'allow',
+  'observe',
+  'challenge',
+  'step_up',
+  'rate_limit',
+  'block',
+]);
+export const SecurityIncidentStatusSchema = z.enum([
+  'open',
+  'investigating',
+  'confirmed',
+  'false_positive',
+  'mitigated',
+]);
+export const SecurityRuleTypeSchema = z.enum([
+  'credential_stuffing',
+  'account_brute_force',
+  'impossible_travel',
+  'idor_api_enumeration',
+  'headless_bypass_ui',
+  'data_exfil_burst',
+  'supply_chain_tamper',
+  'phishing_clone_detect',
+]);
+export const SecurityRuleModeSchema = z.enum(['dry_run', 'enforce']);
+export const SecurityPolicyListTypeSchema = z.enum(['allow', 'watch', 'challenge', 'block']);
+export const SecurityPolicyEntityTypeSchema = z.enum([
+  'ip_hash',
+  'ip_prefix',
+  'asn',
+  'actor_id',
+  'domain',
+]);
+
+export const ProjectSecurityConfigInputSchema = z.object({
+  enabled: z.boolean().optional(),
+  collect_csp: z.boolean().optional(),
+  collect_dom_tamper: z.boolean().optional(),
+  collect_sri: z.boolean().optional(),
+  collect_phishing: z.boolean().optional(),
+  collect_exfil: z.boolean().optional(),
+  collect_bot_signals: z.boolean().optional(),
+  replay_on_security: z.boolean().optional(),
+  replay_min_severity: SecuritySeveritySchema.optional(),
+  allowed_hosts: z.array(z.string().min(1).max(255)).max(128).optional(),
+  allowed_script_domains: z.array(z.string().min(1).max(255)).max(256).optional(),
+  allowed_connect_domains: z.array(z.string().min(1).max(255)).max(256).optional(),
+  allowed_frame_ancestors: z.array(z.string().min(1).max(255)).max(64).optional(),
+  sensitive_routes: z.array(z.string().min(1).max(255)).max(128).optional(),
+  risk_thresholds: z
+    .object({
+      observe: z.number().int().min(1).max(99).optional(),
+      challenge: z.number().int().min(1).max(100).optional(),
+      block: z.number().int().min(1).max(100).optional(),
+    })
+    .optional(),
+  soar_webhook_url: z.string().max(1024).optional(),
+});
+
+export const SecurityRiskRuleInputSchema = z.object({
+  name: z.string().min(1).max(128),
+  rule_type: SecurityRuleTypeSchema,
+  enabled: z.boolean().optional(),
+  mode: SecurityRuleModeSchema.optional(),
+  window_seconds: z.number().int().min(30).max(86_400).optional(),
+  threshold_count: z.number().int().min(1).max(100_000).optional(),
+  distinct_threshold: z.number().int().min(1).max(10_000).optional(),
+  score_weight: z.number().int().min(1).max(100).optional(),
+  action: SecurityRiskActionSchema.optional(),
+  cooldown_minutes: z.number().int().min(1).max(1440).optional(),
+  filter_json: z.record(z.string().max(64), z.string().max(256)).optional(),
+});
+
+export const SecurityPolicyListInputSchema = z.object({
+  list_type: SecurityPolicyListTypeSchema,
+  entity_type: SecurityPolicyEntityTypeSchema,
+  entity_value: z.string().min(1).max(256),
+  reason: z.string().max(512).optional(),
+  source: z.string().max(64).optional(),
+  expires_at: z.string().max(64).nullable().optional(),
+});
+
+export const SecurityRiskEvaluateRequestSchema = z.object({
+  action_type: z.enum([
+    'login',
+    'mfa',
+    'password_reset',
+    'payment',
+    'export',
+    'permission_change',
+    'api_write',
+    'custom',
+  ]),
+  actor_id: z.string().max(128).optional(),
+  anonymous_id: z.string().max(128).optional(),
+  session_id: z.string().max(128).optional(),
+  target_account: z.string().max(256).optional(),
+  api_route: z.string().max(512).optional(),
+  url_path: z.string().max(512).optional(),
+  ip: z.string().max(128).optional(),
+  country: z.string().max(16).optional(),
+  asn: z.string().max(64).optional(),
+  user_agent: z.string().max(512).optional(),
+  outcome: z.enum(['attempt', 'success', 'fail']).optional(),
+  trace_id: z.string().max(128).optional(),
+  metadata: z.record(z.string().max(64), z.union([z.string().max(512), z.number().finite(), z.boolean()])).optional(),
+});
 
 export const MAX_SOURCEMAP_COMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB gzipped
 export const MAX_SOURCEMAP_DECOMPRESSED_BYTES = 80 * 1024 * 1024; // 80 MB unzipped guard

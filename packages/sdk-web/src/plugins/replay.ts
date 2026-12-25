@@ -1,5 +1,10 @@
 import { record } from 'rrweb';
-import type { ReplayMode } from '@prooftrace/protocol';
+import {
+  isSecuritySeverity,
+  meetsSecuritySeverity,
+  type ReplayMode,
+  type SecuritySeverity,
+} from '@prooftrace/protocol';
 import { compressGzipAsync } from '../transport.js';
 import type {
   MicroFrontendRuntime,
@@ -181,6 +186,8 @@ export class ReplayPlugin implements TrackerPlugin {
   private readonly pauseOnHidden: boolean;
   private readonly triggerEvents: Set<string>;
   private triggerOnFrustration: boolean;
+  private triggerOnSecurity: boolean;
+  private securityTriggerSeverity: SecuritySeverity;
   private readonly idlePauseMs: number;
   private readonly minEventsBetweenCheckouts: number;
   private readonly requireActivation?: boolean;
@@ -277,6 +284,8 @@ export class ReplayPlugin implements TrackerPlugin {
     this.pauseOnHidden = config.pauseOnHidden !== false;
     this.triggerEvents = new Set(config.triggerEvents ?? []);
     this.triggerOnFrustration = config.triggerOnFrustration !== false;
+    this.triggerOnSecurity = config.triggerOnSecurity !== false;
+    this.securityTriggerSeverity = config.securityTriggerSeverity ?? 'high';
     this.idlePauseMs = this.parseNonNegativeCap(config.idlePauseMs, 60_000);
     this.minEventsBetweenCheckouts = this.parseNonNegativeCap(config.minEventsBetweenCheckouts, 15);
     this.requireActivation = config.requireActivation;
@@ -353,9 +362,17 @@ export class ReplayPlugin implements TrackerPlugin {
     sampleRate?: number;
     errorFallback?: boolean;
     triggerOnFrustration?: boolean;
+    triggerOnSecurity?: boolean;
+    securityTriggerSeverity?: SecuritySeverity;
   }): void {
     if (typeof next.triggerOnFrustration === 'boolean') {
       this.triggerOnFrustration = next.triggerOnFrustration;
+    }
+    if (typeof next.triggerOnSecurity === 'boolean') {
+      this.triggerOnSecurity = next.triggerOnSecurity;
+    }
+    if (next.securityTriggerSeverity && isSecuritySeverity(next.securityTriggerSeverity)) {
+      this.securityTriggerSeverity = next.securityTriggerSeverity;
     }
     const nextErrorFallback =
       typeof next.errorFallback === 'boolean' ? next.errorFallback : this.errorFallback;
@@ -503,6 +520,20 @@ export class ReplayPlugin implements TrackerPlugin {
   }
 
   /**
+   * Triggers retroactive ring-buffer upload when the ingest gateway returns a Piggyback
+   * `security_directive.force_replay` instruction.
+   */
+  triggerSecurityReplay(): void {
+    if (this.capReached || !this.stopRecording) return;
+    this.recordUserActivity('telemetry', Date.now());
+    if (this.isRingBufferMode()) {
+      void this.triggerRetroactiveFlush();
+    } else if (!this.activated) {
+      this.activateRecording();
+    }
+  }
+
+  /**
    * Triggers an immediate rrweb checkout FullSnapshot if recording is active.
    */
   takeFullSnapshot(isCheckout = true): void {
@@ -615,8 +646,16 @@ export class ReplayPlugin implements TrackerPlugin {
         this.seenPageviewsCount += 1;
       }
 
+      const secSeverityRaw = ev.event_type === '$security' ? ev.props?.sec_severity : undefined;
+      const isSecurityTrigger =
+        this.triggerOnSecurity &&
+        ev.event_type === '$security' &&
+        isSecuritySeverity(secSeverityRaw) &&
+        meetsSecuritySeverity(secSeverityRaw, this.securityTriggerSeverity);
+
       const isErrorTrigger =
         ev.event_type === '$error' ||
+        isSecurityTrigger ||
         (this.triggerOnFrustration && ev.event_type === '$frustration') ||
         (ev.event_type === '$network' &&
           (ev.http_status === 0 ||
