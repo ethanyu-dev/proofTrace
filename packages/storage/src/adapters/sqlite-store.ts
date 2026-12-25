@@ -22,6 +22,7 @@ import {
   type CohortCompareRequest,
   type CohortCompareResult,
   type ConsoleUser,
+  type ControlPlaneAuditLogRecord,
   type ErrorIssueLevel,
   type ErrorIssueRecord,
   type ErrorIssueSampleEvent,
@@ -52,6 +53,8 @@ import {
   type ProjectInviteRecord,
   type ProjectMemberRecord,
   type ProjectMemberRole,
+  type ProjectSecurityConfig,
+  type ProjectSecurityConfigInput,
   type ProjectSemanticCatalog,
   type ProjectVisibility,
   type ReadonlyQueryResult,
@@ -60,6 +63,24 @@ import {
   type ReplayMode,
   type RoutePerfRow,
   type RoutePerfSummaryResult,
+  type SecurityActorRiskProfile,
+  type SecurityCategory,
+  type SecurityEnforcementLogRecord,
+  type SecurityIncidentRecord,
+  type SecurityIncidentStatus,
+  type SecurityIncidentUpdateInput,
+  type SecurityPolicyEntityType,
+  type SecurityPolicyListEntry,
+  type SecurityPolicyListInput,
+  type SecurityPolicyListType,
+  type SecurityPostureReport,
+  type SecurityRiskAction,
+  type SecurityRiskRuleInput,
+  type SecurityRiskRuleRecord,
+  type SecurityRuleMode,
+  type SecurityRuleType,
+  type SecuritySeverity,
+  type SecurityTrustTier,
   type SessionNarrativeResult,
   type SessionSummary,
   type TimelineEvent,
@@ -71,6 +92,7 @@ import {
   type WebVitalMetricSummary,
   type WebVitalsBreakdownRow,
   type WebVitalsSummaryResult,
+  SECURITY_SEVERITY_RANK,
 } from '@prooftrace/protocol';
 import {
   buildSessionNarrative,
@@ -94,15 +116,26 @@ import {
   roundVitalMetricValue,
   shouldFlipResolvedToRegressed,
 } from '../stability-compute.js';
+import {
+  buildDefaultProjectSecurityConfig,
+  computeActorRiskProfileFromRows,
+  computeSecurityIncidentAggregatesFromRows,
+  computeSecurityIncidentDetailFromRows,
+  computeSecurityPostureFromRows,
+  extractSecurityFieldsFromRow,
+  type SecurityEventRow,
+} from '../security-compute.js';
 import type {
   AnalyticsStore,
   ApiHealthDetailFilter,
   ApiHealthQueryFilter,
   ControlPlaneStore,
+  CreateControlPlaneAuditLogInput,
   CreateLoginStateInput,
   CreateProjectAlertEventInput,
   CreateProjectInput,
   CreateProjectInviteInput,
+  CreateSecurityEnforcementLogInput,
   CreateSessionInput,
   CreateUserApiTokenInput,
   ErrorIssueAggregateRow,
@@ -112,6 +145,10 @@ import type {
   ErrorIssueUpsertResult,
   FrustrationQueryFilter,
   RedeemInviteResult,
+  SecurityIncidentAggregateRow,
+  SecurityIncidentDetailAnalytics,
+  SecurityIncidentQueryFilter,
+  SecurityIncidentUpsertInput,
   SessionFilter,
   SessionWithUser,
   SymbolicatedFrameCacheEntry,
@@ -411,6 +448,121 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         triggered_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_alert_events_project ON project_alert_events (project_id, triggered_at DESC);
+
+      CREATE TABLE IF NOT EXISTS project_security_configs (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        collect_csp INTEGER NOT NULL DEFAULT 1,
+        collect_dom_tamper INTEGER NOT NULL DEFAULT 1,
+        collect_sri INTEGER NOT NULL DEFAULT 1,
+        collect_phishing INTEGER NOT NULL DEFAULT 1,
+        collect_exfil INTEGER NOT NULL DEFAULT 1,
+        collect_bot_signals INTEGER NOT NULL DEFAULT 1,
+        replay_on_security INTEGER NOT NULL DEFAULT 1,
+        replay_min_severity TEXT NOT NULL DEFAULT 'high',
+        allowed_hosts TEXT NOT NULL DEFAULT '[]',
+        allowed_script_domains TEXT NOT NULL DEFAULT '[]',
+        allowed_connect_domains TEXT NOT NULL DEFAULT '[]',
+        allowed_frame_ancestors TEXT NOT NULL DEFAULT '[]',
+        sensitive_routes TEXT NOT NULL DEFAULT '["/checkout","/billing","/settings","/admin","/account"]',
+        risk_thresholds_json TEXT NOT NULL DEFAULT '{"observe":30,"challenge":60,"block":80}',
+        soar_webhook_url TEXT NOT NULL DEFAULT '',
+        ip_hash_salt_version INTEGER NOT NULL DEFAULT 1,
+        server_secret_key_hash TEXT NOT NULL DEFAULT '',
+        server_secret_key_prefix TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sec_cfg_secret_hash ON project_security_configs (server_secret_key_hash);
+
+      CREATE TABLE IF NOT EXISTS security_risk_rules (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        rule_type TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        mode TEXT NOT NULL DEFAULT 'dry_run',
+        window_seconds INTEGER NOT NULL DEFAULT 300,
+        threshold_count INTEGER NOT NULL DEFAULT 10,
+        distinct_threshold INTEGER NOT NULL DEFAULT 1,
+        score_weight INTEGER NOT NULL DEFAULT 60,
+        action TEXT NOT NULL DEFAULT 'observe',
+        cooldown_minutes INTEGER NOT NULL DEFAULT 15,
+        filter_json TEXT NOT NULL DEFAULT '{}',
+        last_triggered_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sec_rules_project ON security_risk_rules (project_id, enabled);
+
+      CREATE TABLE IF NOT EXISTS security_incidents (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        fingerprint TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT 'api_abuse',
+        event_name TEXT NOT NULL DEFAULT '$sec_access_anomaly',
+        severity TEXT NOT NULL DEFAULT 'medium',
+        trust_tier TEXT NOT NULL DEFAULT 'client_advisory',
+        status TEXT NOT NULL DEFAULT 'open',
+        max_risk_score REAL NOT NULL DEFAULT 0,
+        target_host TEXT NOT NULL DEFAULT '',
+        api_route TEXT NOT NULL DEFAULT '',
+        assignee_user_id TEXT NOT NULL DEFAULT '',
+        first_seen_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        sample_session_id TEXT NOT NULL DEFAULT '',
+        sample_event_id TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, fingerprint)
+      );
+      CREATE INDEX IF NOT EXISTS idx_sec_incidents_project ON security_incidents (project_id, status, last_seen_at DESC);
+
+      CREATE TABLE IF NOT EXISTS security_policy_lists (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        list_type TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        entity_value TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'manual',
+        expires_at TEXT,
+        created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        UNIQUE(project_id, list_type, entity_type, entity_value)
+      );
+      CREATE INDEX IF NOT EXISTS idx_sec_policy_lists_project ON security_policy_lists (project_id, entity_type, entity_value);
+
+      CREATE TABLE IF NOT EXISTS security_enforcement_logs (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        event_id TEXT NOT NULL DEFAULT '',
+        session_id TEXT NOT NULL DEFAULT '',
+        actor_id TEXT NOT NULL DEFAULT '',
+        ip_hash TEXT NOT NULL DEFAULT '',
+        rule_id TEXT NOT NULL DEFAULT '',
+        rule_type TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL DEFAULT 'observe',
+        dry_run INTEGER NOT NULL DEFAULT 0,
+        risk_score REAL NOT NULL DEFAULT 0,
+        reasons_json TEXT NOT NULL DEFAULT '[]',
+        webhook_delivered INTEGER NOT NULL DEFAULT 0,
+        webhook_error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sec_enforce_project_time ON security_enforcement_logs (project_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS control_plane_audit_logs (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL DEFAULT '',
+        actor_user_id TEXT NOT NULL DEFAULT '',
+        actor_name TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL,
+        resource_type TEXT NOT NULL,
+        resource_id TEXT NOT NULL DEFAULT '',
+        detail_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_cp_audit_project_time ON control_plane_audit_logs (project_id, created_at DESC);
     `);
 
     // Backward-compatible schema upgrade for pre-existing local SQLite databases
@@ -4338,5 +4490,865 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         replayStartClientTs: replayStartTs,
       }),
     };
+  }
+
+  // ==================== Cybersecurity Analytics & Control Plane ====================
+
+  private querySecurityRows(
+    projectId: string,
+    fromTsMs: number,
+    toTsMs: number,
+    extraWhere = '',
+    extraParams: Array<string | number> = []
+  ): SecurityEventRow[] {
+    const raw = this.db
+      .prepare(
+        `SELECT e.event_id, e.event_time, e.event_time_ms, e.client_ts, e.event_type, e.event_name,
+                e.session_id, e.tab_id,
+                COALESCE(NULLIF(e.user_id, ''), NULLIF(im.canonical_user_id, ''), e.anonymous_id) AS resolved_actor_id,
+                e.url, e.url_path, e.country, e.device_type, e.browser_name, e.release_version,
+                e.http_status, e.props_str, e.props_num
+         FROM events e
+         LEFT JOIN identity_mappings im
+           ON im.project_id = e.project_id AND im.anonymous_id = e.anonymous_id
+         WHERE e.project_id = ? AND e.event_type = '$security'
+           AND e.event_time_ms >= ? AND e.event_time_ms <= ? ${extraWhere}
+         ORDER BY e.event_time_ms DESC
+         LIMIT 50000`
+      )
+      .all(projectId, fromTsMs, toTsMs, ...extraParams) as Array<Record<string, unknown>>;
+
+    return raw.map((r) => ({
+      event_id: String(r.event_id),
+      event_time: String(r.event_time),
+      event_time_ms: Number(r.event_time_ms),
+      client_ts: Number(r.client_ts),
+      event_type: String(r.event_type),
+      event_name: String(r.event_name),
+      session_id: String(r.session_id),
+      tab_id: String(r.tab_id),
+      resolved_actor_id: String(r.resolved_actor_id || ''),
+      url: String(r.url || ''),
+      url_path: String(r.url_path || '/'),
+      country: String(r.country || ''),
+      device_type: String(r.device_type || ''),
+      browser_name: String(r.browser_name || ''),
+      release_version: String(r.release_version || ''),
+      http_status: Number(r.http_status || 0),
+      props_str: JSON.parse(String(r.props_str || '{}')) as Record<string, string>,
+      props_num: JSON.parse(String(r.props_num || '{}')) as Record<string, number>,
+    }));
+  }
+
+  async getSecurityPostureReport(
+    projectId: string,
+    fromTsMs: number,
+    toTsMs: number,
+    allowedDomains: string[] = []
+  ): Promise<SecurityPostureReport> {
+    const rows = this.querySecurityRows(projectId, fromTsMs, toTsMs);
+    return computeSecurityPostureFromRows({
+      projectId,
+      fromTsMs,
+      toTsMs,
+      rows,
+      allowedDomains,
+    });
+  }
+
+  async getSecurityIncidentsAggregates(
+    filter: SecurityIncidentQueryFilter
+  ): Promise<SecurityIncidentAggregateRow[]> {
+    const rows = this.querySecurityRows(filter.projectId, filter.fromTsMs, filter.toTsMs);
+    return computeSecurityIncidentAggregatesFromRows(rows);
+  }
+
+  async getSecurityIncidentDetailAnalytics(
+    projectId: string,
+    fingerprint: string,
+    fromTsMs: number,
+    toTsMs: number,
+    sampleLimit = 20
+  ): Promise<SecurityIncidentDetailAnalytics> {
+    const allRows = this.querySecurityRows(projectId, fromTsMs, toTsMs);
+    const matching = allRows.filter((r) => extractSecurityFieldsFromRow(r).fingerprint === fingerprint);
+    const replayMap = this.getReplayStartMapForSessions(
+      projectId,
+      matching.map((m) => m.session_id)
+    );
+    return computeSecurityIncidentDetailFromRows({
+      rows: matching,
+      replayStartMap: replayMap,
+      sampleLimit,
+    });
+  }
+
+  async getActorRiskProfile(
+    projectId: string,
+    actorId: string,
+    fromTsMs: number,
+    toTsMs: number,
+    policyMatches: SecurityPolicyListEntry[] = []
+  ): Promise<SecurityActorRiskProfile> {
+    const allSec = this.querySecurityRows(projectId, fromTsMs, toTsMs).filter(
+      (r) => r.resolved_actor_id === actorId
+    );
+    const errRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM events e
+         LEFT JOIN identity_mappings im
+           ON im.project_id = e.project_id AND im.anonymous_id = e.anonymous_id
+         WHERE e.project_id = ? AND e.event_type = '$network'
+           AND e.event_time_ms >= ? AND e.event_time_ms <= ?
+           AND e.http_status IN (401, 403, 404)
+           AND COALESCE(NULLIF(e.user_id, ''), NULLIF(im.canonical_user_id, ''), e.anonymous_id) = ?`
+      )
+      .get(projectId, fromTsMs, toTsMs, actorId) as { cnt?: number } | undefined;
+
+    const replayMap = this.getReplayStartMapForSessions(
+      projectId,
+      allSec.map((s) => s.session_id)
+    );
+    return computeActorRiskProfileFromRows({
+      projectId,
+      actorId,
+      fromTsMs,
+      toTsMs,
+      securityRows: allSec,
+      api4xx401403Count: Number(errRow?.cnt ?? 0),
+      replayStartMap: replayMap,
+      policyMatches,
+    });
+  }
+
+  private mapSecurityConfig(row: Record<string, unknown>): ProjectSecurityConfig {
+    const parseArr = (v: unknown, fb: string[] = []): string[] => {
+      try {
+        const parsed = JSON.parse(String(v || '[]'));
+        return Array.isArray(parsed) ? parsed.map(String) : fb;
+      } catch {
+        return fb;
+      }
+    };
+    let thresholds = { observe: 30, challenge: 60, block: 80 };
+    try {
+      const t = JSON.parse(String(row.risk_thresholds_json || '{}')) as Partial<typeof thresholds>;
+      thresholds = {
+        observe: Number(t.observe ?? 30),
+        challenge: Number(t.challenge ?? 60),
+        block: Number(t.block ?? 80),
+      };
+    } catch {
+      // default
+    }
+    const secretHash = String(row.server_secret_key_hash ?? '');
+    return {
+      project_id: String(row.project_id),
+      enabled: Number(row.enabled) === 1,
+      collect_csp: Number(row.collect_csp) === 1,
+      collect_dom_tamper: Number(row.collect_dom_tamper) === 1,
+      collect_sri: Number(row.collect_sri) === 1,
+      collect_phishing: Number(row.collect_phishing) === 1,
+      collect_exfil: Number(row.collect_exfil) === 1,
+      collect_bot_signals: Number(row.collect_bot_signals) === 1,
+      replay_on_security: Number(row.replay_on_security) === 1,
+      replay_min_severity: String(row.replay_min_severity || 'high') as SecuritySeverity,
+      allowed_hosts: parseArr(row.allowed_hosts),
+      allowed_script_domains: parseArr(row.allowed_script_domains),
+      allowed_connect_domains: parseArr(row.allowed_connect_domains),
+      allowed_frame_ancestors: parseArr(row.allowed_frame_ancestors),
+      sensitive_routes: parseArr(row.sensitive_routes),
+      risk_thresholds: thresholds,
+      soar_webhook_url: String(row.soar_webhook_url ?? ''),
+      ip_hash_salt_version: Number(row.ip_hash_salt_version ?? 1),
+      has_server_secret_key: secretHash.length > 0,
+      server_secret_key_prefix: String(row.server_secret_key_prefix ?? ''),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  async getProjectSecurityConfig(projectId: string): Promise<ProjectSecurityConfig | null> {
+    const row = this.db
+      .prepare('SELECT * FROM project_security_configs WHERE project_id = ?')
+      .get(projectId) as Record<string, unknown> | undefined;
+    return row ? this.mapSecurityConfig(row) : null;
+  }
+
+  async upsertProjectSecurityConfig(
+    projectId: string,
+    patch: ProjectSecurityConfigInput
+  ): Promise<ProjectSecurityConfig> {
+    const existing = (await this.getProjectSecurityConfig(projectId)) ?? buildDefaultProjectSecurityConfig(projectId);
+    const prevSecret = this.db
+      .prepare(
+        'SELECT server_secret_key_hash, server_secret_key_prefix FROM project_security_configs WHERE project_id = ?'
+      )
+      .get(projectId) as { server_secret_key_hash?: string; server_secret_key_prefix?: string } | undefined;
+
+    const merged: ProjectSecurityConfig = {
+      ...existing,
+      enabled: patch.enabled ?? existing.enabled,
+      collect_csp: patch.collect_csp ?? existing.collect_csp,
+      collect_dom_tamper: patch.collect_dom_tamper ?? existing.collect_dom_tamper,
+      collect_sri: patch.collect_sri ?? existing.collect_sri,
+      collect_phishing: patch.collect_phishing ?? existing.collect_phishing,
+      collect_exfil: patch.collect_exfil ?? existing.collect_exfil,
+      collect_bot_signals: patch.collect_bot_signals ?? existing.collect_bot_signals,
+      replay_on_security: patch.replay_on_security ?? existing.replay_on_security,
+      replay_min_severity: patch.replay_min_severity ?? existing.replay_min_severity,
+      allowed_hosts: patch.allowed_hosts ?? existing.allowed_hosts,
+      allowed_script_domains: patch.allowed_script_domains ?? existing.allowed_script_domains,
+      allowed_connect_domains: patch.allowed_connect_domains ?? existing.allowed_connect_domains,
+      allowed_frame_ancestors: patch.allowed_frame_ancestors ?? existing.allowed_frame_ancestors,
+      sensitive_routes: patch.sensitive_routes ?? existing.sensitive_routes,
+      risk_thresholds: {
+        observe: patch.risk_thresholds?.observe ?? existing.risk_thresholds.observe,
+        challenge: patch.risk_thresholds?.challenge ?? existing.risk_thresholds.challenge,
+        block: patch.risk_thresholds?.block ?? existing.risk_thresholds.block,
+      },
+      soar_webhook_url: patch.soar_webhook_url !== undefined ? patch.soar_webhook_url : existing.soar_webhook_url,
+      updated_at: new Date().toISOString(),
+    };
+
+    this.db
+      .prepare(
+        `INSERT INTO project_security_configs (
+          project_id, enabled, collect_csp, collect_dom_tamper, collect_sri,
+          collect_phishing, collect_exfil, collect_bot_signals, replay_on_security,
+          replay_min_severity, allowed_hosts, allowed_script_domains, allowed_connect_domains,
+          allowed_frame_ancestors, sensitive_routes, risk_thresholds_json, soar_webhook_url,
+          ip_hash_salt_version, server_secret_key_hash, server_secret_key_prefix, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project_id) DO UPDATE SET
+          enabled = excluded.enabled,
+          collect_csp = excluded.collect_csp,
+          collect_dom_tamper = excluded.collect_dom_tamper,
+          collect_sri = excluded.collect_sri,
+          collect_phishing = excluded.collect_phishing,
+          collect_exfil = excluded.collect_exfil,
+          collect_bot_signals = excluded.collect_bot_signals,
+          replay_on_security = excluded.replay_on_security,
+          replay_min_severity = excluded.replay_min_severity,
+          allowed_hosts = excluded.allowed_hosts,
+          allowed_script_domains = excluded.allowed_script_domains,
+          allowed_connect_domains = excluded.allowed_connect_domains,
+          allowed_frame_ancestors = excluded.allowed_frame_ancestors,
+          sensitive_routes = excluded.sensitive_routes,
+          risk_thresholds_json = excluded.risk_thresholds_json,
+          soar_webhook_url = excluded.soar_webhook_url,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        projectId,
+        merged.enabled ? 1 : 0,
+        merged.collect_csp ? 1 : 0,
+        merged.collect_dom_tamper ? 1 : 0,
+        merged.collect_sri ? 1 : 0,
+        merged.collect_phishing ? 1 : 0,
+        merged.collect_exfil ? 1 : 0,
+        merged.collect_bot_signals ? 1 : 0,
+        merged.replay_on_security ? 1 : 0,
+        merged.replay_min_severity,
+        JSON.stringify(merged.allowed_hosts),
+        JSON.stringify(merged.allowed_script_domains),
+        JSON.stringify(merged.allowed_connect_domains),
+        JSON.stringify(merged.allowed_frame_ancestors),
+        JSON.stringify(merged.sensitive_routes),
+        JSON.stringify(merged.risk_thresholds),
+        merged.soar_webhook_url,
+        merged.ip_hash_salt_version,
+        prevSecret?.server_secret_key_hash ?? '',
+        prevSecret?.server_secret_key_prefix ?? '',
+        merged.updated_at
+      );
+
+    return (await this.getProjectSecurityConfig(projectId))!;
+  }
+
+  async rotateProjectSecretKey(
+    projectId: string
+  ): Promise<{ secret_key: string; prefix: string; config: ProjectSecurityConfig } | null> {
+    const project = await this.getProjectById(projectId);
+    if (!project) return null;
+    await this.upsertProjectSecurityConfig(projectId, {});
+    const envPrefix = project.environment === 'prod' ? 'sk_live_' : 'sk_test_';
+    const secretKey = `${envPrefix}${crypto.randomBytes(24).toString('hex')}`;
+    const digest = crypto.createHash('sha256').update(secretKey).digest('hex');
+    const prefix = `${secretKey.slice(0, 14)}...`;
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE project_security_configs
+         SET server_secret_key_hash = ?, server_secret_key_prefix = ?, updated_at = ?
+         WHERE project_id = ?`
+      )
+      .run(digest, prefix, nowIso, projectId);
+    const config = (await this.getProjectSecurityConfig(projectId))!;
+    return { secret_key: secretKey, prefix, config };
+  }
+
+  async verifyProjectSecretKey(secretKey: string): Promise<ProjectConfig | null> {
+    const trimmed = (secretKey || '').trim();
+    if (!trimmed) return null;
+    const digest = crypto.createHash('sha256').update(trimmed).digest('hex');
+    const row = this.db
+      .prepare('SELECT project_id FROM project_security_configs WHERE server_secret_key_hash = ? LIMIT 1')
+      .get(digest) as { project_id?: string } | undefined;
+    if (!row?.project_id) return null;
+    return this.getProjectById(row.project_id);
+  }
+
+  private mapSecurityRule(row: Record<string, unknown>): SecurityRiskRuleRecord {
+    let filterJson: Record<string, string> = {};
+    try {
+      filterJson = JSON.parse(String(row.filter_json || '{}')) as Record<string, string>;
+    } catch {
+      filterJson = {};
+    }
+    return {
+      id: String(row.id),
+      project_id: String(row.project_id),
+      name: String(row.name),
+      rule_type: String(row.rule_type) as SecurityRuleType,
+      enabled: Number(row.enabled) === 1,
+      mode: String(row.mode || 'dry_run') as SecurityRuleMode,
+      window_seconds: Number(row.window_seconds ?? 300),
+      threshold_count: Number(row.threshold_count ?? 10),
+      distinct_threshold: Number(row.distinct_threshold ?? 1),
+      score_weight: Number(row.score_weight ?? 60),
+      action: String(row.action || 'observe') as SecurityRiskAction,
+      cooldown_minutes: Number(row.cooldown_minutes ?? 15),
+      filter_json: filterJson,
+      last_triggered_at: row.last_triggered_at ? String(row.last_triggered_at) : null,
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  async listSecurityRiskRules(projectId: string): Promise<SecurityRiskRuleRecord[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM security_risk_rules WHERE project_id = ? ORDER BY created_at DESC')
+      .all(projectId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSecurityRule(r));
+  }
+
+  async createSecurityRiskRule(
+    projectId: string,
+    input: SecurityRiskRuleInput
+  ): Promise<SecurityRiskRuleRecord> {
+    const id = `srule_${crypto.randomBytes(8).toString('hex')}`;
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO security_risk_rules (
+          id, project_id, name, rule_type, enabled, mode, window_seconds,
+          threshold_count, distinct_threshold, score_weight, action,
+          cooldown_minutes, filter_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        projectId,
+        input.name.slice(0, 128),
+        input.rule_type,
+        input.enabled === false ? 0 : 1,
+        input.mode ?? 'dry_run',
+        input.window_seconds ?? 300,
+        input.threshold_count ?? 10,
+        input.distinct_threshold ?? 1,
+        input.score_weight ?? 60,
+        input.action ?? 'observe',
+        input.cooldown_minutes ?? 15,
+        JSON.stringify(input.filter_json ?? {}),
+        nowIso,
+        nowIso
+      );
+    const row = this.db.prepare('SELECT * FROM security_risk_rules WHERE id = ?').get(id) as Record<
+      string,
+      unknown
+    >;
+    return this.mapSecurityRule(row);
+  }
+
+  async updateSecurityRiskRule(
+    projectId: string,
+    ruleId: string,
+    patch: Partial<SecurityRiskRuleInput>
+  ): Promise<SecurityRiskRuleRecord | null> {
+    const existingRow = this.db
+      .prepare('SELECT * FROM security_risk_rules WHERE project_id = ? AND id = ?')
+      .get(projectId, ruleId) as Record<string, unknown> | undefined;
+    if (!existingRow) return null;
+    const existing = this.mapSecurityRule(existingRow);
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE security_risk_rules SET
+          name = ?, rule_type = ?, enabled = ?, mode = ?, window_seconds = ?,
+          threshold_count = ?, distinct_threshold = ?, score_weight = ?, action = ?,
+          cooldown_minutes = ?, filter_json = ?, updated_at = ?
+         WHERE project_id = ? AND id = ?`
+      )
+      .run(
+        (patch.name ?? existing.name).slice(0, 128),
+        patch.rule_type ?? existing.rule_type,
+        (patch.enabled ?? existing.enabled) ? 1 : 0,
+        patch.mode ?? existing.mode,
+        patch.window_seconds ?? existing.window_seconds,
+        patch.threshold_count ?? existing.threshold_count,
+        patch.distinct_threshold ?? existing.distinct_threshold,
+        patch.score_weight ?? existing.score_weight,
+        patch.action ?? existing.action,
+        patch.cooldown_minutes ?? existing.cooldown_minutes,
+        JSON.stringify(patch.filter_json ?? existing.filter_json),
+        nowIso,
+        projectId,
+        ruleId
+      );
+    const updated = this.db
+      .prepare('SELECT * FROM security_risk_rules WHERE project_id = ? AND id = ?')
+      .get(projectId, ruleId) as Record<string, unknown>;
+    return this.mapSecurityRule(updated);
+  }
+
+  async deleteSecurityRiskRule(projectId: string, ruleId: string): Promise<boolean> {
+    const res = this.db
+      .prepare('DELETE FROM security_risk_rules WHERE project_id = ? AND id = ?')
+      .run(projectId, ruleId);
+    return Number(res.changes) > 0;
+  }
+
+  private mapSecurityIncident(row: Record<string, unknown>): SecurityIncidentRecord {
+    return {
+      project_id: String(row.project_id),
+      fingerprint: String(row.fingerprint),
+      title: String(row.title ?? ''),
+      category: String(row.category || 'api_abuse') as SecurityCategory,
+      event_name: String(row.event_name || '$sec_access_anomaly'),
+      severity: String(row.severity || 'medium') as SecuritySeverity,
+      trust_tier: String(row.trust_tier || 'client_advisory') as SecurityTrustTier,
+      status: String(row.status || 'open') as SecurityIncidentStatus,
+      max_risk_score: Number(row.max_risk_score ?? 0),
+      target_host: String(row.target_host ?? ''),
+      api_route: String(row.api_route ?? ''),
+      assignee_user_id: String(row.assignee_user_id ?? ''),
+      assignee_name: String(row.assignee_name ?? ''),
+      first_seen_at: String(row.first_seen_at),
+      last_seen_at: String(row.last_seen_at),
+      sample_session_id: String(row.sample_session_id ?? ''),
+      sample_event_id: String(row.sample_event_id ?? ''),
+      note: String(row.note ?? ''),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  async upsertSecurityIncidents(items: SecurityIncidentUpsertInput[]): Promise<void> {
+    if (items.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const selectStmt = this.db.prepare(
+      'SELECT * FROM security_incidents WHERE project_id = ? AND fingerprint = ?'
+    );
+    const insertStmt = this.db.prepare(
+      `INSERT INTO security_incidents (
+        project_id, fingerprint, title, category, event_name, severity, trust_tier,
+        status, max_risk_score, target_host, api_route, first_seen_at, last_seen_at,
+        sample_session_id, sample_event_id, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const updateStmt = this.db.prepare(
+      `UPDATE security_incidents SET
+        title = ?, severity = ?, trust_tier = ?, max_risk_score = ?,
+        last_seen_at = ?, sample_session_id = ?, sample_event_id = ?, updated_at = ?
+       WHERE project_id = ? AND fingerprint = ?`
+    );
+
+    for (const item of items) {
+      const existing = selectStmt.get(item.project_id, item.fingerprint) as
+        | Record<string, unknown>
+        | undefined;
+      if (!existing) {
+        insertStmt.run(
+          item.project_id,
+          item.fingerprint,
+          item.title.slice(0, 256),
+          item.category,
+          item.event_name.slice(0, 64),
+          item.severity,
+          item.trust_tier,
+          item.max_risk_score,
+          item.target_host.slice(0, 256),
+          item.api_route.slice(0, 256),
+          item.event_time,
+          item.event_time,
+          item.session_id.slice(0, 128),
+          item.event_id.slice(0, 128),
+          nowIso
+        );
+      } else {
+        const curSev = String(existing.severity || 'medium') as SecuritySeverity;
+        const nextSev =
+          SECURITY_SEVERITY_RANK[item.severity] > SECURITY_SEVERITY_RANK[curSev]
+            ? item.severity
+            : curSev;
+        const curTrust = String(existing.trust_tier || 'client_advisory') as SecurityTrustTier;
+        const nextTrust =
+          item.trust_tier === 'server_verified'
+            ? 'server_verified'
+            : item.trust_tier === 'edge_observed' && curTrust === 'client_advisory'
+              ? 'edge_observed'
+              : curTrust;
+        const nextScore = Math.max(Number(existing.max_risk_score ?? 0), item.max_risk_score);
+        const lastSeen =
+          item.event_time > String(existing.last_seen_at || '')
+            ? item.event_time
+            : String(existing.last_seen_at);
+        updateStmt.run(
+          item.title.slice(0, 256) || String(existing.title),
+          nextSev,
+          nextTrust,
+          nextScore,
+          lastSeen,
+          item.session_id || String(existing.sample_session_id || ''),
+          item.event_id || String(existing.sample_event_id || ''),
+          nowIso,
+          item.project_id,
+          item.fingerprint
+        );
+      }
+    }
+  }
+
+  async listSecurityIncidentsMeta(
+    projectId: string,
+    fingerprints?: string[]
+  ): Promise<SecurityIncidentRecord[]> {
+    if (fingerprints && fingerprints.length === 0) return [];
+    if (fingerprints && fingerprints.length > 0) {
+      const placeholders = fingerprints.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(
+          `SELECT si.*, COALESCE(u.name, '') AS assignee_name
+           FROM security_incidents si
+           LEFT JOIN users u ON u.id = si.assignee_user_id
+           WHERE si.project_id = ? AND si.fingerprint IN (${placeholders})`
+        )
+        .all(projectId, ...fingerprints) as Array<Record<string, unknown>>;
+      return rows.map((r) => this.mapSecurityIncident(r));
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT si.*, COALESCE(u.name, '') AS assignee_name
+         FROM security_incidents si
+         LEFT JOIN users u ON u.id = si.assignee_user_id
+         WHERE si.project_id = ?
+         ORDER BY si.last_seen_at DESC
+         LIMIT 500`
+      )
+      .all(projectId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSecurityIncident(r));
+  }
+
+  async getSecurityIncidentMeta(
+    projectId: string,
+    fingerprint: string
+  ): Promise<SecurityIncidentRecord | null> {
+    const row = this.db
+      .prepare(
+        `SELECT si.*, COALESCE(u.name, '') AS assignee_name
+         FROM security_incidents si
+         LEFT JOIN users u ON u.id = si.assignee_user_id
+         WHERE si.project_id = ? AND si.fingerprint = ?`
+      )
+      .get(projectId, fingerprint) as Record<string, unknown> | undefined;
+    return row ? this.mapSecurityIncident(row) : null;
+  }
+
+  async updateSecurityIncident(
+    projectId: string,
+    fingerprint: string,
+    patch: SecurityIncidentUpdateInput
+  ): Promise<SecurityIncidentRecord | null> {
+    const existing = await this.getSecurityIncidentMeta(projectId, fingerprint);
+    const nowIso = new Date().toISOString();
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO security_incidents (
+            project_id, fingerprint, title, category, event_name, severity, trust_tier,
+            status, max_risk_score, assignee_user_id, first_seen_at, last_seen_at, note, updated_at
+          ) VALUES (?, ?, ?, 'api_abuse', '$sec_access_anomaly', ?, 'client_advisory', ?, 0, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          projectId,
+          fingerprint,
+          fingerprint,
+          patch.severity ?? 'medium',
+          patch.status ?? 'open',
+          patch.assignee_user_id ?? '',
+          nowIso,
+          nowIso,
+          (patch.note ?? '').slice(0, 4000),
+          nowIso
+        );
+      return this.getSecurityIncidentMeta(projectId, fingerprint);
+    }
+    this.db
+      .prepare(
+        `UPDATE security_incidents SET
+          status = ?, severity = ?, assignee_user_id = ?, note = ?, updated_at = ?
+         WHERE project_id = ? AND fingerprint = ?`
+      )
+      .run(
+        patch.status ?? existing.status,
+        patch.severity ?? existing.severity,
+        patch.assignee_user_id !== undefined ? (patch.assignee_user_id ?? '') : existing.assignee_user_id,
+        patch.note !== undefined ? patch.note.slice(0, 4000) : existing.note,
+        nowIso,
+        projectId,
+        fingerprint
+      );
+    return this.getSecurityIncidentMeta(projectId, fingerprint);
+  }
+
+  private mapPolicyListEntry(row: Record<string, unknown>): SecurityPolicyListEntry {
+    return {
+      id: String(row.id),
+      project_id: String(row.project_id),
+      list_type: String(row.list_type) as SecurityPolicyListType,
+      entity_type: String(row.entity_type) as SecurityPolicyEntityType,
+      entity_value: String(row.entity_value),
+      reason: String(row.reason ?? ''),
+      source: String(row.source ?? 'manual'),
+      expires_at: row.expires_at ? String(row.expires_at) : null,
+      created_by: String(row.created_by ?? ''),
+      created_at: String(row.created_at),
+    };
+  }
+
+  async listSecurityPolicyList(projectId: string): Promise<SecurityPolicyListEntry[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM security_policy_lists WHERE project_id = ? ORDER BY created_at DESC LIMIT 1000')
+      .all(projectId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapPolicyListEntry(r));
+  }
+
+  async addSecurityPolicyEntry(
+    projectId: string,
+    input: SecurityPolicyListInput,
+    createdBy: string
+  ): Promise<SecurityPolicyListEntry> {
+    const id = `spl_${crypto.randomBytes(8).toString('hex')}`;
+    const nowIso = new Date().toISOString();
+    const val = input.entity_value.trim();
+    this.db
+      .prepare(
+        `INSERT INTO security_policy_lists (
+          id, project_id, list_type, entity_type, entity_value, reason, source, expires_at, created_by, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project_id, list_type, entity_type, entity_value) DO UPDATE SET
+          reason = excluded.reason,
+          source = excluded.source,
+          expires_at = excluded.expires_at,
+          created_by = excluded.created_by`
+      )
+      .run(
+        id,
+        projectId,
+        input.list_type,
+        input.entity_type,
+        val,
+        (input.reason ?? '').slice(0, 512),
+        (input.source ?? 'manual').slice(0, 64),
+        input.expires_at ?? null,
+        createdBy.slice(0, 128),
+        nowIso
+      );
+    const row = this.db
+      .prepare(
+        `SELECT * FROM security_policy_lists
+         WHERE project_id = ? AND list_type = ? AND entity_type = ? AND entity_value = ?`
+      )
+      .get(projectId, input.list_type, input.entity_type, val) as Record<string, unknown>;
+    return this.mapPolicyListEntry(row);
+  }
+
+  async deleteSecurityPolicyEntry(projectId: string, entryId: string): Promise<boolean> {
+    const res = this.db
+      .prepare('DELETE FROM security_policy_lists WHERE project_id = ? AND id = ?')
+      .run(projectId, entryId);
+    return Number(res.changes) > 0;
+  }
+
+  async matchSecurityPolicyEntries(
+    projectId: string,
+    entityType: SecurityPolicyEntityType,
+    entityValue: string
+  ): Promise<SecurityPolicyListEntry[]> {
+    const nowIso = new Date().toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM security_policy_lists
+         WHERE project_id = ? AND entity_type = ? AND lower(entity_value) = lower(?)
+           AND (expires_at IS NULL OR expires_at > ?)`
+      )
+      .all(projectId, entityType, entityValue.trim(), nowIso) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapPolicyListEntry(r));
+  }
+
+  async recordSecurityEnforcementLog(
+    input: CreateSecurityEnforcementLogInput
+  ): Promise<SecurityEnforcementLogRecord> {
+    const id = input.id ?? `senf_${crypto.randomBytes(8).toString('hex')}`;
+    const createdAt = input.created_at ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO security_enforcement_logs (
+          id, project_id, event_id, session_id, actor_id, ip_hash, rule_id, rule_type,
+          action, dry_run, risk_score, reasons_json, webhook_delivered, webhook_error, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.project_id,
+        (input.event_id ?? '').slice(0, 128),
+        (input.session_id ?? '').slice(0, 128),
+        (input.actor_id ?? '').slice(0, 128),
+        (input.ip_hash ?? '').slice(0, 64),
+        (input.rule_id ?? '').slice(0, 64),
+        (input.rule_type ?? '').slice(0, 48),
+        input.action,
+        input.dry_run ? 1 : 0,
+        input.risk_score,
+        JSON.stringify(input.reasons ?? []),
+        input.webhook_delivered ? 1 : 0,
+        (input.webhook_error ?? '').slice(0, 512),
+        createdAt
+      );
+    return {
+      id,
+      project_id: input.project_id,
+      event_id: input.event_id ?? '',
+      session_id: input.session_id ?? '',
+      actor_id: input.actor_id ?? '',
+      ip_hash: input.ip_hash ?? '',
+      rule_id: input.rule_id ?? '',
+      rule_type: input.rule_type ?? '',
+      action: input.action,
+      dry_run: input.dry_run,
+      risk_score: input.risk_score,
+      reasons: input.reasons ?? [],
+      webhook_delivered: Boolean(input.webhook_delivered),
+      webhook_error: input.webhook_error ?? '',
+      created_at: createdAt,
+    };
+  }
+
+  async listSecurityEnforcementLogs(
+    projectId: string,
+    limit = 100
+  ): Promise<SecurityEnforcementLogRecord[]> {
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM security_enforcement_logs WHERE project_id = ? ORDER BY created_at DESC LIMIT ?'
+      )
+      .all(projectId, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => {
+      let reasons: string[] = [];
+      try {
+        reasons = JSON.parse(String(r.reasons_json || '[]')) as string[];
+      } catch {
+        reasons = [];
+      }
+      return {
+        id: String(r.id),
+        project_id: String(r.project_id),
+        event_id: String(r.event_id ?? ''),
+        session_id: String(r.session_id ?? ''),
+        actor_id: String(r.actor_id ?? ''),
+        ip_hash: String(r.ip_hash ?? ''),
+        rule_id: String(r.rule_id ?? ''),
+        rule_type: String(r.rule_type ?? ''),
+        action: String(r.action || 'observe') as SecurityRiskAction,
+        dry_run: Number(r.dry_run) === 1,
+        risk_score: Number(r.risk_score ?? 0),
+        reasons,
+        webhook_delivered: Number(r.webhook_delivered) === 1,
+        webhook_error: String(r.webhook_error ?? ''),
+        created_at: String(r.created_at),
+      };
+    });
+  }
+
+  async recordControlPlaneAuditLog(
+    input: CreateControlPlaneAuditLogInput
+  ): Promise<ControlPlaneAuditLogRecord> {
+    const id = input.id ?? `aud_${crypto.randomBytes(8).toString('hex')}`;
+    const createdAt = input.created_at ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO control_plane_audit_logs (
+          id, project_id, actor_user_id, actor_name, action, resource_type, resource_id, detail_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        (input.project_id ?? '').slice(0, 64),
+        (input.actor_user_id ?? '').slice(0, 64),
+        (input.actor_name ?? '').slice(0, 128),
+        input.action.slice(0, 64),
+        input.resource_type.slice(0, 64),
+        (input.resource_id ?? '').slice(0, 128),
+        JSON.stringify(input.detail_json ?? {}),
+        createdAt
+      );
+    return {
+      id,
+      project_id: input.project_id ?? '',
+      actor_user_id: input.actor_user_id,
+      actor_name: input.actor_name,
+      action: input.action,
+      resource_type: input.resource_type,
+      resource_id: input.resource_id,
+      detail_json: input.detail_json ?? {},
+      created_at: createdAt,
+    };
+  }
+
+  async listControlPlaneAuditLogs(
+    projectId?: string,
+    limit = 100
+  ): Promise<ControlPlaneAuditLogRecord[]> {
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    const rows = projectId
+      ? (this.db
+          .prepare(
+            'SELECT * FROM control_plane_audit_logs WHERE project_id = ? ORDER BY created_at DESC LIMIT ?'
+          )
+          .all(projectId, safeLimit) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM control_plane_audit_logs ORDER BY created_at DESC LIMIT ?')
+          .all(safeLimit) as Array<Record<string, unknown>>);
+
+    return rows.map((r) => {
+      let detail: Record<string, unknown> = {};
+      try {
+        detail = JSON.parse(String(r.detail_json || '{}')) as Record<string, unknown>;
+      } catch {
+        detail = {};
+      }
+      return {
+        id: String(r.id),
+        project_id: String(r.project_id ?? ''),
+        actor_user_id: String(r.actor_user_id ?? ''),
+        actor_name: String(r.actor_name ?? ''),
+        action: String(r.action),
+        resource_type: String(r.resource_type),
+        resource_id: String(r.resource_id ?? ''),
+        detail_json: detail,
+        created_at: String(r.created_at),
+      };
+    });
   }
 }

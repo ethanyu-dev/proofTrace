@@ -15,6 +15,7 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
+  ShieldAlert,
   Trash2,
   Webhook,
   X,
@@ -119,6 +120,74 @@ export const ALERT_RULE_TYPE_LIST: AlertRuleTypeMeta[] = [
       thresholdLatencyMs: 2500,
     },
   },
+  {
+    type: 'security_incident_critical',
+    label: '高危安全事件',
+    shortLabel: '高危安全',
+    description: '窗口内捕获高危或严重网络安全事件达到阈值时告警',
+    badgeClass: 'g-badge-red',
+    dotClass: 'g-dot-red',
+    namePlaceholder: '如：生产环境高危安全事件实时告警',
+    icon: ShieldAlert,
+    defaults: {
+      windowMinutes: 10,
+      cooldownMinutes: 15,
+      thresholdCount: 1,
+      thresholdRatePct: 0,
+      thresholdLatencyMs: 0,
+    },
+  },
+  {
+    type: 'supply_chain_anomaly',
+    label: '供应链 / CSP / 钓鱼异常',
+    shortLabel: '供应链异常',
+    description: '检测到未知外域脚本注入、SRI 失败或钓鱼反代域名时告警',
+    badgeClass: 'g-badge-red',
+    dotClass: 'g-dot-red',
+    namePlaceholder: '如：前端脚本投毒 / 钓鱼域名告警',
+    icon: ShieldAlert,
+    defaults: {
+      windowMinutes: 10,
+      cooldownMinutes: 15,
+      thresholdCount: 3,
+      thresholdRatePct: 0,
+      thresholdLatencyMs: 0,
+    },
+  },
+  {
+    type: 'auth_attack_spike',
+    label: '认证撞库 / 爆破突增',
+    shortLabel: '认证攻击',
+    description: '窗口内账号登录失败、撞库或异地瞬移信号突增时告警',
+    badgeClass: 'g-badge-amber',
+    dotClass: 'g-dot-amber',
+    namePlaceholder: '如：登录撞库 / 爆破攻击告警',
+    icon: ShieldAlert,
+    defaults: {
+      windowMinutes: 10,
+      cooldownMinutes: 15,
+      thresholdCount: 10,
+      thresholdRatePct: 0,
+      thresholdLatencyMs: 0,
+    },
+  },
+  {
+    type: 'api_abuse_spike',
+    label: 'API 越权枚举 / 滥用',
+    shortLabel: 'API 滥用',
+    description: '窗口内高频越权探测、401/403 枚举或风控拦截突增时告警',
+    badgeClass: 'g-badge-amber',
+    dotClass: 'g-dot-amber',
+    namePlaceholder: '如：API IDOR 越权扫描告警',
+    icon: ShieldAlert,
+    defaults: {
+      windowMinutes: 10,
+      cooldownMinutes: 15,
+      thresholdCount: 15,
+      thresholdRatePct: 0,
+      thresholdLatencyMs: 0,
+    },
+  },
 ];
 
 export const ALERT_RULE_TYPE_META: Record<ProjectAlertRuleType, AlertRuleTypeMeta> = {
@@ -126,6 +195,10 @@ export const ALERT_RULE_TYPE_META: Record<ProjectAlertRuleType, AlertRuleTypeMet
   error_regression: ALERT_RULE_TYPE_LIST[1]!,
   api_degradation: ALERT_RULE_TYPE_LIST[2]!,
   vitals_regression: ALERT_RULE_TYPE_LIST[3]!,
+  security_incident_critical: ALERT_RULE_TYPE_LIST[4]!,
+  supply_chain_anomaly: ALERT_RULE_TYPE_LIST[5]!,
+  auth_attack_spike: ALERT_RULE_TYPE_LIST[6]!,
+  api_abuse_spike: ALERT_RULE_TYPE_LIST[7]!,
 };
 
 interface AlertRuleConditionParams {
@@ -151,6 +224,14 @@ export function summarizeAlertCondition(rule: AlertRuleConditionParams): string 
       return `近 ${win} 分钟内（样本 ≥ ${count}）错误率 ≥ ${rate}% 或 P95 ≥ ${latency}ms`;
     case 'vitals_regression':
       return `近 ${win} 分钟内（样本 ≥ ${count}）LCP P75 ≥ ${latency}ms 或 Poor ≥ ${rate}%`;
+    case 'security_incident_critical':
+      return `近 ${win} 分钟内捕获高危/严重安全事件 ≥ ${count} 次`;
+    case 'supply_chain_anomaly':
+      return `近 ${win} 分钟内捕获前端供应链/CSP/钓鱼异常 ≥ ${count} 次`;
+    case 'auth_attack_spike':
+      return `近 ${win} 分钟内认证撞库/爆破信号 ≥ ${count} 次`;
+    case 'api_abuse_spike':
+      return `近 ${win} 分钟内 API 越权枚举/滥用信号 ≥ ${count} 次`;
   }
 }
 

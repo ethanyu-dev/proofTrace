@@ -1,8 +1,16 @@
 import {
+  classifySecurityCategory,
+  computeSecurityFingerprint,
+  defaultSecuritySeverity,
   sanitizeUrl,
   truncateString,
   type BatchEnvelope,
   type RawTelemetryEvent,
+  type SecurityCategory,
+  type SecurityEventName,
+  type SecurityRiskEvaluateRequest,
+  type SecurityRiskEvaluateResponse,
+  type SecuritySeverity,
 } from '@prooftrace/protocol';
 
 declare const __PROOFTRACE_NEXTJS_SDK_VERSION__: string | undefined;
@@ -38,6 +46,8 @@ export type HeadersLike =
 export interface ServerTrackerConfig {
   /** Defaults to `process.env.PROOFTRACE_API_KEY || process.env.NEXT_PUBLIC_PROOFTRACE_API_KEY`. */
   apiKey?: string;
+  /** Optional server-only secret key (`sk_*`, defaults to `process.env.PROOFTRACE_SECRET_KEY`) for `server_verified` security events and `evaluateRisk()`. */
+  secretKey?: string;
   /** Defaults to `process.env.PROOFTRACE_INGEST_ENDPOINT || process.env.NEXT_PUBLIC_PROOFTRACE_ENDPOINT` or the `region` preset. */
   endpoint?: string;
   /** Preset ingest routing region when `endpoint` is omitted (`'global'` default, or `'cn'` for `https://ingest-cn.prooftrace.dev`). */
@@ -84,6 +94,22 @@ export interface ServerErrorOptions extends ServerEventContextInput {
   routeType?: string;
   digest?: string;
   props?: Record<string, unknown>;
+}
+
+export interface ServerSecurityEventOptions extends ServerEventContextInput {
+  eventName: SecurityEventName;
+  category?: SecurityCategory;
+  severity?: SecuritySeverity;
+  title?: string;
+  targetHost?: string;
+  apiRoute?: string;
+  anomalyKind?: string;
+  outcome?: 'attempt' | 'success' | 'fail';
+  path?: string;
+  url?: string;
+  traceId?: string;
+  props?: Record<string, unknown>;
+  clientTs?: number;
 }
 
 export interface ServerSendResult {
@@ -226,6 +252,7 @@ function resolveEnvConfig(config?: ServerTrackerConfig) {
     env?.NEXT_PUBLIC_PROOFTRACE_API_KEY ??
     ''
   ).trim();
+  const secretKey = (config?.secretKey ?? env?.PROOFTRACE_SECRET_KEY ?? '').trim();
   const rawRegion = (
     config?.region ??
     env?.PROOFTRACE_REGION ??
@@ -261,6 +288,7 @@ function resolveEnvConfig(config?: ServerTrackerConfig) {
 
   return {
     apiKey,
+    secretKey,
     endpoint: endpoint || DEFAULT_INGEST_ENDPOINT,
     release,
     timeoutMs:
@@ -289,6 +317,7 @@ type ServerRequestOutcome = 'success' | 'transient_failure' | 'non_retriable';
 
 export class ServerTracker {
   private readonly apiKey: string;
+  private readonly secretKey: string;
   private readonly endpoint: string;
   private readonly release: string;
   private readonly timeoutMs: number;
@@ -309,6 +338,7 @@ export class ServerTracker {
   constructor(config?: ServerTrackerConfig) {
     const resolved = resolveEnvConfig(config);
     this.apiKey = resolved.apiKey;
+    this.secretKey = resolved.secretKey;
     this.endpoint = resolved.endpoint;
     this.release = resolved.release;
     this.timeoutMs = resolved.timeoutMs;
@@ -462,6 +492,7 @@ export class ServerTracker {
         headers: {
           'Content-Type': 'application/json',
           'X-Api-Key': this.apiKey,
+          ...(this.secretKey ? { 'X-Secret-Key': this.secretKey } : {}),
           ...(readHeader(ctx?.headers, 'user-agent')
             ? { 'User-Agent': readHeader(ctx?.headers, 'user-agent') }
             : {}),
@@ -656,6 +687,141 @@ export class ServerTracker {
     };
 
     return this.sendBatch([event], options);
+  }
+
+  /**
+   * Reports a trusted server-side `$security` event (login/MFA outcome, permission change,
+   * sensitive export, API abuse). Automatically upgraded to `server_verified` when `secretKey` (`sk_*`) is set.
+   */
+  async trackSecurityEvent(options: ServerSecurityEventOptions): Promise<ServerSendResult> {
+    const now = options.clientTs ?? Date.now();
+    const cleanedUrl = options.url ? sanitizeUrl(options.url) : null;
+    const cleanedPath = options.path ? sanitizeUrl(options.path).path : '';
+    const path = cleanedPath || cleanedUrl?.path || '/';
+    const traceId = options.traceId?.trim() || extractTraceIdFromHeaders(options.headers) || undefined;
+    const category = options.category ?? classifySecurityCategory(options.eventName);
+    const severity = options.severity ?? defaultSecuritySeverity(options.eventName);
+    const fingerprint = computeSecurityFingerprint({
+      eventName: options.eventName,
+      category,
+      targetHost: options.targetHost,
+      apiRoute: options.apiRoute,
+      anomalyKind: options.anomalyKind,
+      urlPath: path,
+    });
+
+    const event: RawTelemetryEvent = {
+      event_id: generateUuid(),
+      seq_id: this.nextSeq(),
+      event_type: '$security',
+      event_name: options.eventName,
+      client_ts: now,
+      url: cleanedUrl?.url ?? path,
+      path,
+      trace_id: traceId,
+      props: {
+        runtime: 'nextjs_server',
+        sec_category: category,
+        sec_severity: severity,
+        sec_fingerprint: fingerprint,
+        ...(options.title ? { sec_title: truncateString(options.title, 256) } : {}),
+        ...(options.targetHost ? { sec_target_host: options.targetHost } : {}),
+        ...(options.apiRoute ? { api_route: options.apiRoute } : {}),
+        ...(options.anomalyKind ? { anomaly_kind: options.anomalyKind } : {}),
+        ...(options.outcome ? { outcome: options.outcome } : {}),
+        ...this.globalProperties,
+        ...(options.props ?? {}),
+      },
+    };
+
+    return this.sendBatch([event], options);
+  }
+
+  /**
+   * Calls ProofTrace real-time risk evaluation (`POST /v1/risk/evaluate`) using `secretKey` (`sk_*`).
+   * Strictly **Fail-Open**: times out rapidly (default `300ms`) and returns `{ action: 'allow', degraded: true }`
+   * on network/circuit failures so business login/checkout paths are never blocked by telemetry outages.
+   */
+  async evaluateRisk(
+    req: SecurityRiskEvaluateRequest,
+    options?: { headers?: HeadersLike; timeoutMs?: number }
+  ): Promise<SecurityRiskEvaluateResponse> {
+    const failOpen = (): SecurityRiskEvaluateResponse => ({
+      project_id: '',
+      risk_score: 0,
+      risk_level: 'low',
+      action: 'allow',
+      dry_run_actions: [],
+      matched_rules: [],
+      directive: { risk_score: 0, risk_level: 'low', action: 'allow', ttl_sec: 30 },
+      evaluated_at: new Date().toISOString(),
+      degraded: true,
+    });
+
+    if (!this.secretKey || typeof this.fetchFn !== 'function') {
+      return failOpen();
+    }
+    const slot = this.acquireSlot();
+    if (!slot) {
+      return failOpen();
+    }
+
+    const timeoutMs = Math.max(50, options?.timeoutMs ?? Math.min(300, this.timeoutMs || 300));
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let outcome: ServerRequestOutcome = 'transient_failure';
+
+    const cookieAnonId = readCookieFromHeaders(options?.headers, '_pt_anon_id').trim();
+    const cookieSessionId = readCookieFromHeaders(options?.headers, '_pt_session_id').trim();
+    const traceId = req.trace_id || extractTraceIdFromHeaders(options?.headers) || undefined;
+    const payload: SecurityRiskEvaluateRequest = {
+      ...req,
+      anonymous_id: req.anonymous_id || cookieAnonId || undefined,
+      session_id: req.session_id || cookieSessionId || undefined,
+      trace_id: traceId,
+      user_agent: req.user_agent || readHeader(options?.headers, 'user-agent') || undefined,
+    };
+
+    try {
+      const fetchPromise = this.fetchFn(`${this.endpoint}/v1/risk/evaluate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Secret-Key': this.secretKey,
+        },
+        body: JSON.stringify(payload),
+        signal: controller?.signal,
+      });
+
+      const res = await Promise.race([
+        fetchPromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            try {
+              controller?.abort();
+            } catch {
+              // Ignore
+            }
+            reject(new Error(`Risk evaluation timed out after ${timeoutMs}ms`));
+          }, timeoutMs);
+        }),
+      ]);
+
+      if (res.ok) {
+        outcome = 'success';
+        return (await res.json()) as SecurityRiskEvaluateResponse;
+      }
+      if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+        outcome = 'non_retriable';
+      }
+      return failOpen();
+    } catch {
+      outcome = 'transient_failure';
+      return failOpen();
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      this.releaseSlot(slot, outcome, null);
+    }
   }
 }
 

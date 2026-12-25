@@ -25,7 +25,7 @@ async function main() {
   const rootApp = new Hono();
 
   let draining = false;
-  let invalidateProjectCache: ((apiKey?: string) => void) | undefined;
+  let invalidateProjectCache: ((apiKey?: string, projectId?: string) => void) | undefined;
   let setGatewayDraining: ((val: boolean) => void) | undefined;
   let getGatewayAlertSignals: (() => ProjectMetricsSignal[]) | undefined;
   let flushGatewayWork: (() => Promise<void>) | undefined;

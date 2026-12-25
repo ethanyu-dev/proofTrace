@@ -176,7 +176,7 @@ CREATE TABLE IF NOT EXISTS project_alert_rules (
     id                   VARCHAR(64) PRIMARY KEY,
     project_id           VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     name                 VARCHAR(128) NOT NULL,
-    rule_type            VARCHAR(32) NOT NULL CHECK (rule_type IN ('error_regression', 'error_spike', 'api_degradation', 'vitals_regression')),
+    rule_type            VARCHAR(32) NOT NULL CHECK (rule_type IN ('error_regression', 'error_spike', 'api_degradation', 'vitals_regression', 'security_incident_critical', 'supply_chain_anomaly', 'auth_attack_spike', 'api_abuse_spike')),
     enabled              BOOLEAN NOT NULL DEFAULT true,
     channel              VARCHAR(16) NOT NULL DEFAULT 'feishu' CHECK (channel IN ('feishu', 'webhook')),
     webhook_url          TEXT NOT NULL,
@@ -212,3 +212,148 @@ CREATE TABLE IF NOT EXISTS project_alert_events (
 );
 CREATE INDEX IF NOT EXISTS idx_project_alert_events_project_time
     ON project_alert_events (project_id, triggered_at DESC);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        WHERE t.relname = 'project_alert_rules'
+          AND c.conname = 'project_alert_rules_rule_type_check'
+          AND pg_get_constraintdef(c.oid) LIKE '%security_incident_critical%'
+    ) THEN
+        ALTER TABLE project_alert_rules DROP CONSTRAINT IF EXISTS project_alert_rules_rule_type_check;
+        ALTER TABLE project_alert_rules
+            ADD CONSTRAINT project_alert_rules_rule_type_check
+            CHECK (rule_type IN (
+                'error_regression', 'error_spike', 'api_degradation', 'vitals_regression',
+                'security_incident_critical', 'supply_chain_anomaly', 'auth_attack_spike', 'api_abuse_spike'
+            ));
+    END IF;
+EXCEPTION
+    WHEN duplicate_object THEN NULL;
+END $$;
+
+-- ==================== Cybersecurity Control Plane Schema ====================
+
+CREATE TABLE IF NOT EXISTS project_security_configs (
+    project_id               VARCHAR(64) PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    enabled                  BOOLEAN NOT NULL DEFAULT true,
+    collect_csp              BOOLEAN NOT NULL DEFAULT true,
+    collect_dom_tamper       BOOLEAN NOT NULL DEFAULT true,
+    collect_sri              BOOLEAN NOT NULL DEFAULT true,
+    collect_phishing         BOOLEAN NOT NULL DEFAULT true,
+    collect_exfil            BOOLEAN NOT NULL DEFAULT true,
+    collect_bot_signals      BOOLEAN NOT NULL DEFAULT true,
+    replay_on_security       BOOLEAN NOT NULL DEFAULT true,
+    replay_min_severity      VARCHAR(16) NOT NULL DEFAULT 'high',
+    allowed_hosts            TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    allowed_script_domains   TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    allowed_connect_domains  TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    allowed_frame_ancestors  TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    sensitive_routes         TEXT[] NOT NULL DEFAULT ARRAY['/checkout', '/billing', '/settings', '/admin', '/account'],
+    risk_thresholds_json     JSONB NOT NULL DEFAULT '{"observe":30,"challenge":60,"block":80}'::jsonb,
+    soar_webhook_url         TEXT NOT NULL DEFAULT '',
+    ip_hash_salt_version     INT NOT NULL DEFAULT 1,
+    server_secret_key_hash   VARCHAR(64) NOT NULL DEFAULT '',
+    server_secret_key_prefix VARCHAR(32) NOT NULL DEFAULT '',
+    updated_at               TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_project_security_secret_hash
+    ON project_security_configs (server_secret_key_hash) WHERE server_secret_key_hash != '';
+
+CREATE TABLE IF NOT EXISTS security_risk_rules (
+    id                 VARCHAR(64) PRIMARY KEY,
+    project_id         VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name               VARCHAR(128) NOT NULL,
+    rule_type          VARCHAR(48) NOT NULL,
+    enabled            BOOLEAN NOT NULL DEFAULT true,
+    mode               VARCHAR(16) NOT NULL DEFAULT 'dry_run' CHECK (mode IN ('dry_run', 'enforce')),
+    window_seconds     INT NOT NULL DEFAULT 300,
+    threshold_count    INT NOT NULL DEFAULT 10,
+    distinct_threshold INT NOT NULL DEFAULT 1,
+    score_weight       INT NOT NULL DEFAULT 60,
+    action             VARCHAR(24) NOT NULL DEFAULT 'observe',
+    cooldown_minutes   INT NOT NULL DEFAULT 15,
+    filter_json        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    last_triggered_at  TIMESTAMPTZ,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_security_risk_rules_project
+    ON security_risk_rules (project_id, enabled);
+
+CREATE TABLE IF NOT EXISTS security_incidents (
+    project_id        VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    fingerprint       VARCHAR(128) NOT NULL,
+    title             VARCHAR(256) NOT NULL DEFAULT '',
+    category          VARCHAR(32) NOT NULL DEFAULT 'api_abuse',
+    event_name        VARCHAR(64) NOT NULL DEFAULT '$sec_access_anomaly',
+    severity          VARCHAR(16) NOT NULL DEFAULT 'medium' CHECK (severity IN ('low', 'medium', 'high', 'critical')),
+    trust_tier        VARCHAR(24) NOT NULL DEFAULT 'client_advisory',
+    status            VARCHAR(24) NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'investigating', 'confirmed', 'false_positive', 'mitigated')),
+    max_risk_score    DOUBLE PRECISION NOT NULL DEFAULT 0,
+    target_host       VARCHAR(256) NOT NULL DEFAULT '',
+    api_route         VARCHAR(256) NOT NULL DEFAULT '',
+    assignee_user_id  VARCHAR(64) NOT NULL DEFAULT '',
+    first_seen_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    sample_session_id VARCHAR(128) NOT NULL DEFAULT '',
+    sample_event_id   VARCHAR(128) NOT NULL DEFAULT '',
+    note              TEXT NOT NULL DEFAULT '',
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_id, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_security_incidents_project_status
+    ON security_incidents (project_id, status, last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS security_policy_lists (
+    id           VARCHAR(64) PRIMARY KEY,
+    project_id   VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    list_type    VARCHAR(16) NOT NULL CHECK (list_type IN ('allow', 'watch', 'challenge', 'block')),
+    entity_type  VARCHAR(24) NOT NULL CHECK (entity_type IN ('ip_hash', 'ip_prefix', 'asn', 'actor_id', 'domain')),
+    entity_value VARCHAR(256) NOT NULL,
+    reason       TEXT NOT NULL DEFAULT '',
+    source       VARCHAR(64) NOT NULL DEFAULT 'manual',
+    expires_at   TIMESTAMPTZ,
+    created_by   VARCHAR(128) NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (project_id, list_type, entity_type, entity_value)
+);
+CREATE INDEX IF NOT EXISTS idx_security_policy_lists_project
+    ON security_policy_lists (project_id, entity_type, entity_value);
+
+CREATE TABLE IF NOT EXISTS security_enforcement_logs (
+    id                VARCHAR(64) PRIMARY KEY,
+    project_id        VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    event_id          VARCHAR(128) NOT NULL DEFAULT '',
+    session_id        VARCHAR(128) NOT NULL DEFAULT '',
+    actor_id          VARCHAR(128) NOT NULL DEFAULT '',
+    ip_hash           VARCHAR(64) NOT NULL DEFAULT '',
+    rule_id           VARCHAR(64) NOT NULL DEFAULT '',
+    rule_type         VARCHAR(48) NOT NULL DEFAULT '',
+    action            VARCHAR(24) NOT NULL DEFAULT 'observe',
+    dry_run           BOOLEAN NOT NULL DEFAULT false,
+    risk_score        DOUBLE PRECISION NOT NULL DEFAULT 0,
+    reasons_json      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    webhook_delivered BOOLEAN NOT NULL DEFAULT false,
+    webhook_error     TEXT NOT NULL DEFAULT '',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_security_enforcement_logs_project_time
+    ON security_enforcement_logs (project_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS control_plane_audit_logs (
+    id            VARCHAR(64) PRIMARY KEY,
+    project_id    VARCHAR(64) NOT NULL DEFAULT '',
+    actor_user_id VARCHAR(64) NOT NULL DEFAULT '',
+    actor_name    VARCHAR(128) NOT NULL DEFAULT '',
+    action        VARCHAR(64) NOT NULL,
+    resource_type VARCHAR(64) NOT NULL,
+    resource_id   VARCHAR(128) NOT NULL DEFAULT '',
+    detail_json   JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_control_plane_audit_project_time
+    ON control_plane_audit_logs (project_id, created_at DESC);

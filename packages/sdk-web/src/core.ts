@@ -7,6 +7,7 @@ import {
   type RawTelemetryEvent,
   type RemoteSdkConfig,
   type ReplayMode,
+  type SecurityDirective,
 } from '@prooftrace/protocol';
 import { extractUtmParams, generateUuidV7, IdentitySessionManager } from './ids.js';
 import { EventTransport } from './transport.js';
@@ -16,6 +17,7 @@ import { ErrorPlugin } from './plugins/error.js';
 import { NetworkPlugin } from './plugins/network.js';
 import { VitalsPlugin } from './plugins/vitals.js';
 import { FrustrationPlugin } from './plugins/frustration.js';
+import { SecurityPlugin } from './plugins/security.js';
 import { ReplayPlugin } from './plugins/replay.js';
 import { getViewportWindow } from './replay/microfrontend.js';
 import type {
@@ -26,6 +28,8 @@ import type {
   InternalEventListener,
   ReplayRuntimeStatus,
   ResolvedTrackerConfig,
+  SecurityDirectiveListener,
+  SecurityEventInput,
   TrackerConfig,
   TrackerKernel,
   TrackerPlugin,
@@ -147,6 +151,7 @@ export class BehaviorTracker implements TrackerKernel {
   private readonly plugins: TrackerPlugin[] = [];
   private readonly breadcrumbs: Breadcrumb[] = [];
   private readonly eventListeners = new Set<InternalEventListener>();
+  private readonly securityDirectiveListeners = new Set<SecurityDirectiveListener>();
   private globalProps: Record<string, unknown> = {};
   private replayStatus: ReplayRuntimeStatus = {
     mode: 'off',
@@ -160,6 +165,7 @@ export class BehaviorTracker implements TrackerKernel {
   private lifecyclePlugin: LifecyclePlugin | null = null;
   private vitalsPlugin: VitalsPlugin | null = null;
   private frustrationPlugin: FrustrationPlugin | null = null;
+  private securityPlugin: SecurityPlugin | null = null;
   private replayPlugin: ReplayPlugin | null = null;
   private readonly remoteConfigEnabled: boolean;
   private localReplayOverride = false;
@@ -196,6 +202,7 @@ export class BehaviorTracker implements TrackerKernel {
         context: this.getContext(),
       }),
       onRemoteConfig: (remoteCfg) => this.applyRemoteConfig(remoteCfg),
+      onSecurityDirective: (directive) => this.handleSecurityDirective(directive),
     });
     this.transport.start();
 
@@ -227,6 +234,13 @@ export class BehaviorTracker implements TrackerKernel {
     if (config.frustration?.enabled !== false) {
       this.frustrationPlugin = new FrustrationPlugin(config.frustration);
       this.use(this.frustrationPlugin);
+    }
+    if (config.security?.enabled !== false) {
+      this.securityPlugin = new SecurityPlugin({
+        interactionRoot: config.lifecycle?.interactionRoot,
+        ...config.security,
+      });
+      this.use(this.securityPlugin);
     }
     if (config.replay?.enabled !== false) {
       this.replayPlugin = new ReplayPlugin(config.replay);
@@ -506,6 +520,38 @@ export class BehaviorTracker implements TrackerKernel {
   }
 
   /**
+   * Emits a custom client-side `$security` telemetry signal (e.g. client-observed anti-abuse or
+   * sensitive UI tamper detection). Tagged `client_advisory` by default.
+   */
+  trackSecurityEvent(input: SecurityEventInput): void {
+    if (this.destroyed) return;
+    this.securityPlugin?.emitSecuritySignal(input);
+  }
+
+  /**
+   * Subscribes to real-time Piggyback `security_directive` verdicts returned by the ingest gateway
+   * (e.g., to present a Turnstile challenge or step-up MFA prompt on risky sessions).
+   */
+  onSecurityDirective(listener: SecurityDirectiveListener): () => void {
+    this.securityDirectiveListeners.add(listener);
+    return () => this.securityDirectiveListeners.delete(listener);
+  }
+
+  private handleSecurityDirective(directive: SecurityDirective): void {
+    if (this.destroyed) return;
+    if (directive.force_replay) {
+      this.replayPlugin?.triggerSecurityReplay();
+    }
+    for (const listener of this.securityDirectiveListeners) {
+      try {
+        listener(directive);
+      } catch {
+        // Isolate business handler errors
+      }
+    }
+  }
+
+  /**
    * Forward caught application exceptions (e.g. React ErrorBoundary) onto the behavior timeline.
    */
   captureException(err: unknown, extraProps?: Record<string, unknown>): void {
@@ -545,7 +591,13 @@ export class BehaviorTracker implements TrackerKernel {
         mode: remoteCfg.replay_mode,
         sampleRate: remoteCfg.replay_sample_rate,
         triggerOnFrustration: remoteCfg.replay_trigger_on_frustration,
+        triggerOnSecurity:
+          remoteCfg.replay_trigger_on_security ?? remoteCfg.security?.replay_on_security,
+        securityTriggerSeverity: remoteCfg.security?.replay_min_severity,
       });
+    }
+    if (this.securityPlugin && remoteCfg.security) {
+      this.securityPlugin.setRemoteConfig(remoteCfg.security);
     }
     if (this.networkPlugin && typeof remoteCfg.network_health_sample_rate === 'number') {
       this.networkPlugin.setRemoteHealthSampleRate(remoteCfg.network_health_sample_rate);
@@ -812,8 +864,10 @@ export class BehaviorTracker implements TrackerKernel {
     this.errorPlugin = null;
     this.vitalsPlugin = null;
     this.frustrationPlugin = null;
+    this.securityPlugin = null;
     this.replayPlugin = null;
     this.eventListeners.clear();
+    this.securityDirectiveListeners.clear();
   }
 }
 

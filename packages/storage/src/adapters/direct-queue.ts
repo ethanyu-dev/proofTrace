@@ -5,6 +5,7 @@ import type {
   IngestQueueBatch,
 } from '../interfaces.js';
 import { extractErrorIssueUpsertsFromEvents } from '../stability-compute.js';
+import { extractSecurityIncidentUpsertsFromEvents } from '../security-compute.js';
 
 /**
  * Direct / Serverless Queue Adapter.
@@ -33,6 +34,14 @@ export class DirectAsyncQueueAdapter implements IngestQueueAdapter {
         tasks.push(
           this.controlPlane.upsertErrorIssues(issueUpserts).catch(() => {
             // Control-plane issue metadata must never fail primary event ingestion
+          })
+        );
+      }
+      const secUpserts = extractSecurityIncidentUpsertsFromEvents(batch.events);
+      if (secUpserts.length > 0) {
+        tasks.push(
+          this.controlPlane.upsertSecurityIncidents(secUpserts).catch(() => {
+            // Control-plane security incident metadata must never fail primary event ingestion
           })
         );
       }

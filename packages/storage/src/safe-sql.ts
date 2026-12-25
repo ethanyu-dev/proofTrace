@@ -4,6 +4,7 @@ const CLICKHOUSE_ALLOWED_TABLES = new Set([
   'replay_chunks_meta',
   'sessions_agg',
   'module_hourly_agg',
+  'security_hourly_agg',
 ]);
 
 const SQLITE_ALLOWED_TABLES = new Set([
@@ -24,6 +25,12 @@ const RESERVED_PHYSICAL_TABLES = new Set([
   'oauth_login_states',
   'event_schema_registry',
   'project_semantic_catalogs',
+  'project_security_configs',
+  'security_risk_rules',
+  'security_incidents',
+  'security_policy_lists',
+  'security_enforcement_logs',
+  'control_plane_audit_logs',
   'sqlite_master',
   'sqlite_schema',
   'sqlite_temp_master',

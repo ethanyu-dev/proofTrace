@@ -7,6 +7,7 @@ import type {
 import type { AnalyticsStore, ControlPlaneStore } from './interfaces.js';
 import type { MetricsRegistry, StructuredLogger } from './observability/index.js';
 import { mergeErrorIssuesList } from './stability-compute.js';
+import { mergeSecurityIncidentsList } from './security-compute.js';
 
 export interface ProjectAlertDeliveryPayload {
   project_id: string;
@@ -309,6 +310,73 @@ export async function evaluateProjectAlertRules(params: {
           threshold_value: `>= ${rule.threshold_latency_ms}ms or Poor >= ${rule.threshold_rate_pct}%`,
           console_url: baseUrl
             ? `${baseUrl}/projects/${encodeURIComponent(project.id)}/stability/vitals`
+            : undefined,
+        };
+      }
+    } else if (
+      rule.rule_type === 'security_incident_critical' ||
+      rule.rule_type === 'supply_chain_anomaly' ||
+      rule.rule_type === 'auth_attack_spike' ||
+      rule.rule_type === 'api_abuse_spike'
+    ) {
+      const categoryFilter =
+        rule.rule_type === 'supply_chain_anomaly'
+          ? undefined
+          : rule.rule_type === 'auth_attack_spike'
+            ? ('auth_account' as const)
+            : rule.rule_type === 'api_abuse_spike'
+              ? ('api_abuse' as const)
+              : undefined;
+      const filter = {
+        projectId: project.id,
+        fromTsMs,
+        toTsMs,
+        status: 'open' as const,
+        category: categoryFilter,
+        sortBy: 'max_risk_score' as const,
+        limit: 20,
+      };
+      const aggs = await analytics.getSecurityIncidentsAggregates(filter);
+      const metas =
+        aggs.length > 0
+          ? await controlPlane.listSecurityIncidentsMeta(
+              project.id,
+              aggs.map((a) => a.fingerprint)
+            )
+          : [];
+      const list = mergeSecurityIncidentsList(filter, aggs, metas);
+      const matchingItems =
+        rule.rule_type === 'security_incident_critical'
+          ? list.items.filter((i) => i.severity === 'critical' || i.severity === 'high')
+          : rule.rule_type === 'supply_chain_anomaly'
+            ? list.items.filter(
+                (i) =>
+                  i.category === 'supply_chain' ||
+                  i.category === 'xss_csp' ||
+                  i.category === 'phishing_clickjack'
+              )
+            : list.items;
+      const totalHits = matchingItems.reduce((acc, it) => acc + it.occurrences, 0);
+      const top = matchingItems[0];
+      const minCount =
+        rule.rule_type === 'security_incident_critical' ? Math.max(1, rule.threshold_count || 1) : Math.max(1, rule.threshold_count);
+      if (top && totalHits >= minCount) {
+        const labelMap: Record<string, string> = {
+          security_incident_critical: '高危网络安全事件告警',
+          supply_chain_anomaly: '前端供应链 / CSP / 钓鱼异常',
+          auth_attack_spike: '账号撞库 / 认证攻击突增',
+          api_abuse_spike: 'API 越权枚举 / 滥用突增',
+        };
+        candidate = {
+          severity:
+            top.severity === 'critical' || totalHits >= minCount * 2 ? 'critical' : 'warning',
+          title: `${labelMap[rule.rule_type]}：${top.title.slice(0, 72)}`,
+          message: `最近 ${rule.window_minutes} 分钟共捕获 ${totalHits} 次匹配安全信号（最高风险分 ${top.max_risk_score}，影响 ${top.affected_actors} 个账号 / ${top.unique_ip_hashes} 个 IP 哈希，可信级 ${top.trust_tier}）。`,
+          fingerprint: top.fingerprint,
+          metric_value: `${totalHits} events / risk ${top.max_risk_score}`,
+          threshold_value: `>= ${minCount}`,
+          console_url: baseUrl
+            ? `${baseUrl}/projects/${encodeURIComponent(project.id)}/security/incidents/${encodeURIComponent(top.fingerprint)}`
             : undefined,
         };
       }

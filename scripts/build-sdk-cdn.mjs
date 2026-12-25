@@ -49,6 +49,7 @@ async function main() {
           `export * from ${JSON.stringify(resolve(REPO_ROOT, 'packages/protocol/src/privacy.ts'))};`,
           `export * from ${JSON.stringify(resolve(REPO_ROOT, 'packages/protocol/src/analytics.ts'))};`,
           `export * from ${JSON.stringify(resolve(REPO_ROOT, 'packages/protocol/src/clock.ts'))};`,
+          `export * from ${JSON.stringify(resolve(REPO_ROOT, 'packages/protocol/src/security.ts'))};`,
         ].join('\n'),
         resolveDir: resolve(REPO_ROOT, 'packages/protocol/src'),
         loader: 'ts',

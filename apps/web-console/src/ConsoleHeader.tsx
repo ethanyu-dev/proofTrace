@@ -14,6 +14,7 @@ import {
   MoreHorizontal,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Video,
 } from 'lucide-react';
@@ -34,6 +35,7 @@ const PROJECT_TAB_ICONS: Record<ProjectTabKey, React.ComponentType<{ size?: numb
   overview: Activity,
   analytics: Clock,
   stability: ShieldAlert,
+  security: ShieldCheck,
   sessions: Video,
   behavior: GitBranch,
   agent: Sparkles,

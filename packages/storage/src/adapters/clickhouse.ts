@@ -26,6 +26,9 @@ import {
   type ReplayChunkMeta,
   type RoutePerfRow,
   type RoutePerfSummaryResult,
+  type SecurityActorRiskProfile,
+  type SecurityPolicyListEntry,
+  type SecurityPostureReport,
   type SessionNarrativeResult,
   type SessionSummary,
   type TimelineEvent,
@@ -64,6 +67,14 @@ import {
   rateWebVital,
   roundVitalMetricValue,
 } from '../stability-compute.js';
+import {
+  computeActorRiskProfileFromRows,
+  computeSecurityIncidentAggregatesFromRows,
+  computeSecurityIncidentDetailFromRows,
+  computeSecurityPostureFromRows,
+  extractSecurityFieldsFromRow,
+  type SecurityEventRow,
+} from '../security-compute.js';
 import { prepareSafeReadonlySql } from '../safe-sql.js';
 import type {
   AnalyticsStore,
@@ -73,6 +84,9 @@ import type {
   ErrorIssueDetailAnalytics,
   ErrorIssueQueryFilter,
   FrustrationQueryFilter,
+  SecurityIncidentAggregateRow,
+  SecurityIncidentDetailAnalytics,
+  SecurityIncidentQueryFilter,
   SessionFilter,
   VitalsQueryFilter,
 } from '../interfaces.js';
@@ -612,6 +626,59 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         AND props_str['metric'] IN ('LCP', 'INP', 'CLS', 'FCP', 'TTFB')
         AND mapContains(props_num, 'value')
       GROUP BY project_id, hour_bucket, brand, runtime_mode, release_version, module_key, device_type, metric_name`,
+
+      `CREATE TABLE IF NOT EXISTS security_hourly_agg (
+        project_id         LowCardinality(String),
+        hour_bucket        DateTime('UTC'),
+        sec_category       LowCardinality(String),
+        event_name         LowCardinality(String),
+        sec_severity       LowCardinality(String),
+        sec_trust_tier     LowCardinality(String),
+        sec_fingerprint    LowCardinality(String),
+        target_host        LowCardinality(String),
+        api_route          LowCardinality(String),
+        occurrences        SimpleAggregateFunction(sum, UInt64),
+        affected_actors    AggregateFunction(uniq, String),
+        affected_sessions  AggregateFunction(uniq, String),
+        unique_ip_hashes   AggregateFunction(uniq, String),
+        max_risk_score     SimpleAggregateFunction(max, Float64),
+        blocked_count      SimpleAggregateFunction(sum, UInt64),
+        challenged_count   SimpleAggregateFunction(sum, UInt64),
+        first_seen         SimpleAggregateFunction(min, DateTime64(3, 'UTC')),
+        last_seen          SimpleAggregateFunction(max, DateTime64(3, 'UTC')),
+        sample_session_id  SimpleAggregateFunction(anyLast, String),
+        sample_event_id    SimpleAggregateFunction(anyLast, String)
+      )
+      ENGINE = AggregatingMergeTree
+      PARTITION BY toYYYYMM(hour_bucket)
+      ORDER BY (project_id, hour_bucket, sec_category, sec_severity, sec_fingerprint, target_host)
+      TTL toDateTime(hour_bucket) + INTERVAL 180 DAY`,
+
+      `CREATE MATERIALIZED VIEW IF NOT EXISTS security_hourly_agg_mv TO security_hourly_agg AS
+      SELECT
+        project_id,
+        toDateTime(toStartOfHour(event_time), 'UTC') AS hour_bucket,
+        toLowCardinality(if(props_str['sec_category'] != '', props_str['sec_category'], 'api_abuse')) AS sec_category,
+        event_name,
+        toLowCardinality(if(props_str['sec_severity'] != '', props_str['sec_severity'], 'medium')) AS sec_severity,
+        toLowCardinality(if(props_str['sec_trust_tier'] != '', props_str['sec_trust_tier'], 'client_advisory')) AS sec_trust_tier,
+        toLowCardinality(props_str['sec_fingerprint']) AS sec_fingerprint,
+        toLowCardinality(if(props_str['sec_target_host'] != '', props_str['sec_target_host'], props_str['blocked_host'])) AS target_host,
+        toLowCardinality(if(props_str['api_route'] != '', props_str['api_route'], toString(url_path))) AS api_route,
+        count() AS occurrences,
+        uniqState(coalesce(nullIf(user_id, ''), nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''), anonymous_id)) AS affected_actors,
+        uniqState(session_id) AS affected_sessions,
+        uniqState(props_str['ip_hash']) AS unique_ip_hashes,
+        max(toFloat64(props_num['risk_score'])) AS max_risk_score,
+        sum(toUInt64(props_str['sec_action'] IN ('block', 'rate_limit'))) AS blocked_count,
+        sum(toUInt64(props_str['sec_action'] IN ('challenge', 'step_up'))) AS challenged_count,
+        min(event_time) AS first_seen,
+        max(event_time) AS last_seen,
+        anyLast(session_id) AS sample_session_id,
+        anyLast(toString(event_id)) AS sample_event_id
+      FROM events
+      WHERE event_type = '$security'
+      GROUP BY project_id, hour_bucket, sec_category, event_name, sec_severity, sec_trust_tier, sec_fingerprint, target_host, api_route`,
     ];
 
     for (const query of ddls) {
@@ -3913,6 +3980,203 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
 
   async close(): Promise<void> {
     await this.client.close();
+  }
+
+  // ==================== Cybersecurity Analytics ====================
+
+  private async querySecurityEventRows(
+    projectId: string,
+    fromTsMs: number,
+    toTsMs: number,
+    extraWhere = '',
+    extraParams: Record<string, unknown> = {}
+  ): Promise<SecurityEventRow[]> {
+    const fromIso = toClickHouseDateTime(new Date(fromTsMs).toISOString());
+    const toIso = toClickHouseDateTime(new Date(toTsMs).toISOString());
+    const rows = await this.queryJsonRows<Record<string, unknown>>(
+      'security_events_rows',
+      projectId,
+      {
+        query: `
+          SELECT
+            toString(event_id) AS event_id,
+            event_time,
+            client_ts,
+            toString(event_type) AS event_type,
+            toString(event_name) AS event_name,
+            session_id,
+            tab_id,
+            coalesce(
+              nullIf(user_id, ''),
+              nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''),
+              anonymous_id
+            ) AS resolved_actor_id,
+            url,
+            toString(url_path) AS url_path,
+            toString(country) AS country,
+            toString(device_type) AS device_type,
+            toString(browser_name) AS browser_name,
+            toString(release_version) AS release_version,
+            http_status,
+            props_str,
+            props_num
+          FROM events
+          PREWHERE project_id = {projectId:String}
+            AND event_type = '$security'
+            AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+            AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
+            AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+            AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+          ${extraWhere}
+          ORDER BY event_time DESC
+          LIMIT 50000
+        `,
+        query_params: { projectId, fromIso, toIso, ...extraParams },
+      }
+    );
+
+    return rows.map((r) => {
+      const iso = parseClickHouseUtcIso(r.event_time);
+      return {
+        event_id: String(r.event_id),
+        event_time: iso,
+        event_time_ms: Date.parse(iso),
+        client_ts: Number(r.client_ts || 0),
+        event_type: String(r.event_type || '$security'),
+        event_name: String(r.event_name || ''),
+        session_id: String(r.session_id || ''),
+        tab_id: String(r.tab_id || 'default'),
+        resolved_actor_id: String(r.resolved_actor_id || ''),
+        url: String(r.url || ''),
+        url_path: String(r.url_path || '/'),
+        country: String(r.country || ''),
+        device_type: String(r.device_type || ''),
+        browser_name: String(r.browser_name || ''),
+        release_version: String(r.release_version || ''),
+        http_status: Number(r.http_status || 0),
+        props_str: (r.props_str as Record<string, string>) ?? {},
+        props_num: (r.props_num as Record<string, number>) ?? {},
+      };
+    });
+  }
+
+  private async fetchReplayStartMapForSecurity(
+    projectId: string,
+    sessionIds: string[]
+  ): Promise<Map<string, number>> {
+    const map = new Map<string, number>();
+    const unique = Array.from(new Set(sessionIds.filter(Boolean))).slice(0, 200);
+    if (unique.length === 0) return map;
+    const rows = await this.queryJsonRows<{ session_id: string; tab_id: string; start_ts: string | number }>(
+      'security_replay_starts',
+      projectId,
+      {
+        query: `
+          SELECT session_id, tab_id, min(start_client_ts) AS start_ts
+          FROM replay_chunks_meta
+          WHERE project_id = {projectId:String} AND session_id IN ({sessionIds:Array(String)})
+          GROUP BY session_id, tab_id
+        `,
+        query_params: { projectId, sessionIds: unique },
+      }
+    );
+    for (const r of rows) {
+      map.set(`${r.session_id}\0${r.tab_id}`, Number(r.start_ts || 0));
+    }
+    return map;
+  }
+
+  async getSecurityPostureReport(
+    projectId: string,
+    fromTsMs: number,
+    toTsMs: number,
+    allowedDomains: string[] = []
+  ): Promise<SecurityPostureReport> {
+    const rows = await this.querySecurityEventRows(projectId, fromTsMs, toTsMs);
+    return computeSecurityPostureFromRows({
+      projectId,
+      fromTsMs,
+      toTsMs,
+      rows,
+      allowedDomains,
+    });
+  }
+
+  async getSecurityIncidentsAggregates(
+    filter: SecurityIncidentQueryFilter
+  ): Promise<SecurityIncidentAggregateRow[]> {
+    const rows = await this.querySecurityEventRows(filter.projectId, filter.fromTsMs, filter.toTsMs);
+    return computeSecurityIncidentAggregatesFromRows(rows);
+  }
+
+  async getSecurityIncidentDetailAnalytics(
+    projectId: string,
+    fingerprint: string,
+    fromTsMs: number,
+    toTsMs: number,
+    sampleLimit = 20
+  ): Promise<SecurityIncidentDetailAnalytics> {
+    const rows = (await this.querySecurityEventRows(projectId, fromTsMs, toTsMs)).filter(
+      (r) => extractSecurityFieldsFromRow(r).fingerprint === fingerprint
+    );
+    const replayMap = await this.fetchReplayStartMapForSecurity(
+      projectId,
+      rows.map((r) => r.session_id)
+    );
+    return computeSecurityIncidentDetailFromRows({
+      rows,
+      replayStartMap: replayMap,
+      sampleLimit,
+    });
+  }
+
+  async getActorRiskProfile(
+    projectId: string,
+    actorId: string,
+    fromTsMs: number,
+    toTsMs: number,
+    policyMatches: SecurityPolicyListEntry[] = []
+  ): Promise<SecurityActorRiskProfile> {
+    const secRows = (await this.querySecurityEventRows(projectId, fromTsMs, toTsMs)).filter(
+      (r) => r.resolved_actor_id === actorId
+    );
+    const fromIso = toClickHouseDateTime(new Date(fromTsMs).toISOString());
+    const toIso = toClickHouseDateTime(new Date(toTsMs).toISOString());
+    const errRows = await this.queryJsonRows<{ cnt: string | number }>(
+      'actor_risk_4xx_count',
+      projectId,
+      {
+        query: `
+          SELECT count() AS cnt
+          FROM events
+          PREWHERE project_id = {projectId:String}
+            AND event_type = '$network'
+            AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+            AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+          WHERE http_status IN (401, 403, 404)
+            AND coalesce(
+              nullIf(user_id, ''),
+              nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''),
+              anonymous_id
+            ) = {actorId:String}
+        `,
+        query_params: { projectId, fromIso, toIso, actorId },
+      }
+    );
+    const replayMap = await this.fetchReplayStartMapForSecurity(
+      projectId,
+      secRows.map((r) => r.session_id)
+    );
+    return computeActorRiskProfileFromRows({
+      projectId,
+      actorId,
+      fromTsMs,
+      toTsMs,
+      securityRows: secRows,
+      api4xx401403Count: Number(errRows[0]?.cnt ?? 0),
+      replayStartMap: replayMap,
+      policyMatches,
+    });
   }
 
   private mapTimelineRow(r: Record<string, unknown>): TimelineEvent {

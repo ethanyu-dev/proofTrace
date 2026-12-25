@@ -4,21 +4,29 @@ import { Hono } from 'hono';
 import {
   BatchEnvelopeSchema,
   calibrateEventTimestamp,
+  classifySecurityCategory,
+  computeSecurityFingerprint,
+  defaultSecuritySeverity,
   extractDomain,
+  isSecuritySeverity,
   maskIpAddress,
   normalizeApiRoute,
+  normalizeSecurityHost,
   MAX_EVENT_BATCH_BYTES,
   MAX_REPLAY_CHUNK_BYTES,
   MAX_REPLAY_DECOMPRESSED_BYTES,
   ReplayChunkHeadersSchema,
   sanitizeProperties,
   sanitizeUrl,
+  SecurityRiskEvaluateRequestSchema,
   truncateString,
   type EventSchemaEntry,
   type IdentityMapping,
   type NormalizedEvent,
   type ProjectConfig,
+  type ProjectSecurityConfig,
   type RemoteSdkConfig,
+  type SecurityTrustTier,
 } from '@prooftrace/protocol';
 import {
   extractOrCreateRequestIds,
@@ -26,8 +34,10 @@ import {
   runWithRequestContext,
   safeGunzipStreamWithLimit,
   sanitizeDependenciesForProbe,
+  SecurityRiskEngine,
   updateRequestContext,
   validateGzipStreamWithLimit,
+  verifyEdgeSecuritySignature,
   type ProjectMetricsSignal,
   type StorageRuntime,
 } from '@prooftrace/storage';
@@ -69,6 +79,8 @@ export interface IngestGatewayOptions {
   maxReplayBytesPerSession?: number;
   /** Max wall-clock span in ms for replay uploads per session+tab (default 4h; 0 disables) */
   maxReplaySessionSpanMs?: number;
+  /** Shared HMAC secret verifying Cloudflare Edge Worker `x-pt-edge-*` security headers */
+  edgeSigningSecret?: string;
 }
 
 const DEFAULT_PROJECT_CACHE_TTL_MS = 300_000;
@@ -165,7 +177,10 @@ async function readRequestBodyWithLimit(req: Request, maxBytes: number): Promise
   return merged;
 }
 
-function buildRemoteSdkConfig(project: ProjectConfig): RemoteSdkConfig {
+function buildRemoteSdkConfig(
+  project: ProjectConfig,
+  secConfig?: ProjectSecurityConfig | null
+): RemoteSdkConfig {
   const rate =
     project.replay_mode === 'always'
       ? 1
@@ -175,6 +190,27 @@ function buildRemoteSdkConfig(project: ProjectConfig): RemoteSdkConfig {
   return {
     replay_mode: project.replay_mode,
     replay_sample_rate: rate,
+    ...(secConfig
+      ? {
+          replay_trigger_on_security: secConfig.replay_on_security,
+          security: {
+            enabled: secConfig.enabled,
+            collect_csp: secConfig.collect_csp,
+            collect_dom_tamper: secConfig.collect_dom_tamper,
+            collect_sri: secConfig.collect_sri,
+            collect_phishing: secConfig.collect_phishing,
+            collect_exfil: secConfig.collect_exfil,
+            collect_bot_signals: secConfig.collect_bot_signals,
+            replay_on_security: secConfig.replay_on_security,
+            replay_min_severity: secConfig.replay_min_severity,
+            allowed_hosts: secConfig.allowed_hosts,
+            allowed_script_domains: secConfig.allowed_script_domains,
+            allowed_connect_domains: secConfig.allowed_connect_domains,
+            allowed_frame_ancestors: secConfig.allowed_frame_ancestors,
+            sensitive_routes: secConfig.sensitive_routes,
+          },
+        }
+      : {}),
   };
 }
 
@@ -227,6 +263,14 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
 
   const metrics = new IngestMetrics(storage.metrics);
   const logger = storage.logger.child('ingest-gateway');
+  const riskEngine = new SecurityRiskEngine({
+    controlPlane: storage.controlPlane,
+    onError: (err, context) => {
+      logger.warn('SecurityRiskEngine control-plane lookup failed (fail-open)', { context, err });
+    },
+  });
+  const edgeSigningSecret =
+    options.edgeSigningSecret ?? process.env.PROOFTRACE_EDGE_SIGNING_SECRET?.trim() ?? '';
   const limiter = new HybridRateLimiter(storage.redisQueue, (err) => {
     logger.warn('Redis distributed rate limiter failed; falling back to local token bucket', {
       err,
@@ -236,8 +280,9 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
   let draining = false;
 
   const projectCache = new Map<string, { project: ProjectConfig; expiresAt: number }>();
-  // Keep negative cache strictly separate so invalid-key floods can never evict valid projects
+  // Keep negative caches strictly separate so invalid-key floods can never evict valid projects
   const negativeKeyCache = new Map<string, number>();
+  const negativeSecretKeyCache = new Map<string, number>();
   const knownEventNamesByProject = new Map<string, Set<string>>();
   // Deduplicates repetitive (project_id, event_name, prop_key) upserts against PostgreSQL
   const seenSchemaAt = new Map<string, number>();
@@ -358,6 +403,28 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
     return project;
   }
 
+  async function resolveProjectBySecretKey(secretKey: string): Promise<ProjectConfig | null> {
+    const trimmed = secretKey.trim();
+    if (!trimmed) return null;
+    const now = Date.now();
+    const negUntil = negativeSecretKeyCache.get(trimmed);
+    if (negUntil !== undefined && negUntil > now) {
+      return null;
+    }
+    if (negUntil !== undefined) {
+      negativeSecretKeyCache.delete(trimmed);
+    }
+    const project = await storage.controlPlane.verifyProjectSecretKey(trimmed);
+    if (!project) {
+      if (negativeSecretKeyCache.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
+        const first = negativeSecretKeyCache.keys().next().value;
+        if (first) negativeSecretKeyCache.delete(first);
+      }
+      negativeSecretKeyCache.set(trimmed, now + NEGATIVE_KEY_CACHE_TTL_MS);
+    }
+    return project;
+  }
+
   async function ensureEventNameSet(projectId: string): Promise<Set<string>> {
     let set = knownEventNamesByProject.get(projectId);
     if (!set) {
@@ -400,7 +467,7 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
     c.header('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
     c.header(
       'Access-Control-Allow-Headers',
-      'Content-Type, Content-Encoding, X-Api-Key, X-Session-Id, X-Tab-Id, X-Chunk-Index, X-Start-Client-Ts, X-End-Client-Ts, X-Has-Full-Snapshot, X-Events-Count, X-Request-Id, traceparent'
+      'Content-Type, Content-Encoding, X-Api-Key, X-Secret-Key, X-Session-Id, X-Tab-Id, X-Chunk-Index, X-Start-Client-Ts, X-End-Client-Ts, X-Has-Full-Snapshot, X-Events-Count, X-Request-Id, traceparent'
     );
     c.header('Access-Control-Max-Age', '86400');
 
@@ -577,10 +644,11 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       // Allow CDN/Edge PoPs to cache per-(api_key, origin) for 30s while keeping browser fresh
       c.header('Cache-Control', 'public, max-age=0, s-maxage=30, stale-while-revalidate=60');
       c.header('Vary', 'Origin, X-Api-Key');
+      const secState = await riskEngine.getProjectSecurityState(project.id);
       return c.json(
         {
           project_id: project.id,
-          config: buildRemoteSdkConfig(project),
+          config: buildRemoteSdkConfig(project, secState.hasPersistedConfig ? secState.config : null),
         },
         200
       );
@@ -744,6 +812,60 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
 
       const uaInfo = parseUserAgent(c.req.header('user-agent') || '');
       const geoInfo = extractGeoFromHeaders(c.req.raw.headers);
+      const rawIp =
+        c.req.header('cf-connecting-ip') ||
+        c.req.header('x-forwarded-for') ||
+        c.req.header('x-real-ip') ||
+        '127.0.0.1';
+      const maskedIp = maskIpAddress(rawIp);
+
+      // Verify optional server-only secret key (`sk_*`) and signed Cloudflare edge headers
+      const headerSecretKey = (c.req.header('x-secret-key') || '').trim();
+      let isServerVerified = false;
+      if (headerSecretKey) {
+        const secretProject = await resolveProjectBySecretKey(headerSecretKey);
+        if (secretProject && secretProject.id === project.id) {
+          isServerVerified = true;
+        } else {
+          statusCode = 401;
+          metrics.recordAuthRejected(project.id, 'invalid_api_key', envelope.events.length);
+          return c.json({ error: 'Invalid X-Secret-Key for project' }, 401);
+        }
+      }
+
+      const edgeSig = verifyEdgeSecuritySignature({
+        getHeader: (n) => c.req.header(n),
+        secret: edgeSigningSecret,
+      });
+      const batchTrustTier: SecurityTrustTier = isServerVerified
+        ? 'server_verified'
+        : edgeSig.verified
+          ? 'edge_observed'
+          : 'client_advisory';
+      const secState = await riskEngine.getProjectSecurityState(project.id);
+      const ipHash = riskEngine.computeProjectIpHash(
+        project.id,
+        rawIp,
+        secState.config.ip_hash_salt_version
+      );
+
+      // Dedicated per-session rate guardrail for `$security` events to prevent alert-fatigue flooding
+      const secEventsInBatch = envelope.events.filter((e) => e.event_type === '$security').length;
+      if (!options.disableRateLimit && secEventsInBatch > 0 && !isServerVerified) {
+        const secAllowed = await limiter.consume(
+          `sec:${project.id}:${envelope.context.session_id}`,
+          secEventsInBatch,
+          10,
+          30
+        );
+        if (!secAllowed) {
+          statusCode = 429;
+          metrics.recordRateLimited(project.id, 'session', secEventsInBatch);
+          c.header('Retry-After', '5');
+          return c.json({ error: 'Security telemetry rate limit exceeded', dimension: 'session' }, 429);
+        }
+      }
+
       const ingestedAtIso = new Date(serverRecvTs).toISOString();
       const referrerDomain = extractDomain(envelope.context.referrer);
       const knownNames = await ensureEventNameSet(project.id);
@@ -786,6 +908,47 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         ) {
           const rawApiTarget = props_str.api_path || props_str.api_url || rawEv.path || cleanPath;
           props_str.api_route = normalizeApiRoute(rawApiTarget);
+        }
+
+        // Security telemetry enrichment & strict Trust-Tier clamping (public pk_* can NEVER spoof server_verified/edge_observed)
+        if (rawEv.event_type === '$security') {
+          const category = props_str.sec_category || classifySecurityCategory(rawEv.event_name);
+          const severity = isSecuritySeverity(props_str.sec_severity)
+            ? props_str.sec_severity
+            : defaultSecuritySeverity(rawEv.event_name);
+          const targetHost = normalizeSecurityHost(
+            props_str.sec_target_host ||
+              props_str.blocked_host ||
+              props_str.target_host ||
+              props_str.resource_host ||
+              props_str.observed_host ||
+              ''
+          );
+          props_str.sec_category = category;
+          props_str.sec_severity = severity;
+          props_str.sec_trust_tier = isServerVerified ? 'server_verified' : 'client_advisory';
+          if (targetHost) props_str.sec_target_host = targetHost;
+          if (!props_str.sec_fingerprint) {
+            props_str.sec_fingerprint = computeSecurityFingerprint({
+              eventName: rawEv.event_name,
+              category,
+              targetHost,
+              directive: props_str.effective_directive || props_str.violated_directive,
+              apiRoute: props_str.api_route,
+              anomalyKind: props_str.anomaly_kind || props_str.tamper_kind || props_str.auth_action,
+              urlPath: rawEv.path ? sanitizeUrl(rawEv.path).path : cleanPath,
+            });
+          }
+          if (ipHash) props_str.ip_hash = ipHash;
+          if (maskedIp) props_str.ip_prefix = maskedIp;
+          if (edgeSig.verified) {
+            if (edgeSig.asn) props_str.asn = edgeSig.asn;
+            if (edgeSig.asOrg) props_str.as_org = truncateString(edgeSig.asOrg, 128);
+            if (edgeSig.ja4) props_str.tls_ja4 = edgeSig.ja4;
+            if (edgeSig.botScore !== null) props_num.edge_bot_score = edgeSig.botScore;
+            if (edgeSig.threatScore !== null) props_num.edge_threat_score = edgeSig.threatScore;
+          }
+          if (!props_str.sec_action) props_str.sec_action = 'observe';
         }
 
         let finalEventName = rawEv.event_name;
@@ -892,6 +1055,65 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         });
       }
 
+      // Real-time risk scoring & Piggyback directive evaluation (non-blocking fail-open)
+      let securityDirective = null;
+      try {
+        const riskObs = await riskEngine.observeIngestedBatch({
+          projectId: project.id,
+          events: normalizedEvents,
+          ipHash,
+          ipPrefix: maskedIp,
+          asn: edgeSig.verified ? edgeSig.asn : '',
+          country: geoInfo.country,
+          trustTier: batchTrustTier,
+          nowMs: serverRecvTs,
+        });
+        securityDirective = riskObs.directive;
+        for (const hit of riskObs.highRiskTriggerEvents) {
+          const triggerEv = normalizedEvents.find((e) => e.event_id === hit.event_id);
+          void (async () => {
+            let webhookDelivered = false;
+            let webhookError = '';
+            if (!hit.dry_run && secState.config.soar_webhook_url) {
+              const res = await riskEngine.deliverSoarWebhook(secState.config.soar_webhook_url, {
+                event: 'security_rule_triggered',
+                project_id: project.id,
+                rule_id: hit.rule_id,
+                rule_type: hit.rule_type,
+                action: hit.action,
+                risk_score: hit.risk_score,
+                reasons: hit.reasons,
+                session_id: triggerEv?.session_id ?? envelope.context.session_id,
+                actor_id: triggerEv?.user_id || triggerEv?.anonymous_id || '',
+                ip_hash: ipHash,
+              });
+              webhookDelivered = res.delivered;
+              webhookError = res.error;
+            }
+            await storage.controlPlane.recordSecurityEnforcementLog({
+              project_id: project.id,
+              event_id: hit.event_id,
+              session_id: triggerEv?.session_id ?? envelope.context.session_id,
+              actor_id: triggerEv?.user_id || triggerEv?.anonymous_id || '',
+              ip_hash: ipHash,
+              rule_id: hit.rule_id,
+              rule_type: hit.rule_type,
+              action: hit.action,
+              dry_run: hit.dry_run,
+              risk_score: hit.risk_score,
+              reasons: hit.reasons,
+              webhook_delivered: webhookDelivered,
+              webhook_error: webhookError,
+            });
+          })().catch(() => {});
+        }
+      } catch (riskErr) {
+        logger.warn('Real-time security risk evaluation failed (fail-open)', {
+          project_id: project.id,
+          err: riskErr,
+        });
+      }
+
       const identities = Array.from(pendingIdentityMap.values());
       const enqueueStart = performance.now();
       const pendingSchemaKeys = Array.from(seenBatchSchemaKeys);
@@ -941,7 +1163,8 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       return c.json(
         {
           accepted: normalizedEvents.length,
-          config: buildRemoteSdkConfig(project),
+          config: buildRemoteSdkConfig(project, secState.hasPersistedConfig ? secState.config : null),
+          ...(securityDirective ? { security_directive: securityDirective } : {}),
         },
         202
       );
@@ -971,6 +1194,230 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
           duration_ms: Number(durMs.toFixed(2)),
         });
       }
+    }
+  });
+
+  // ==================== Real-Time Server Risk Evaluation Endpoint ====================
+  app.post('/v1/risk/evaluate', async (c) => {
+    const reqStart = performance.now();
+    let statusCode = 200;
+    metrics.recordRequestStart('/v1/risk/evaluate');
+
+    try {
+      const callerIp =
+        c.req.header('cf-connecting-ip') ||
+        c.req.header('x-forwarded-for') ||
+        c.req.header('x-real-ip') ||
+        '127.0.0.1';
+      if (!options.disableRateLimit) {
+        const maskedCallerIp = maskIpAddress(callerIp);
+        const ipAllowed = await limiter.consume(`risk_ip:${maskedCallerIp}`, 1, 60, 200);
+        if (!ipAllowed) {
+          statusCode = 429;
+          metrics.recordRateLimited('unknown', 'ip', 1);
+          c.header('Retry-After', '2');
+          return c.json({ error: 'Risk evaluation rate limit exceeded', dimension: 'ip' }, 429);
+        }
+      }
+
+      const secretKey = (c.req.header('x-secret-key') || '').trim();
+      if (!secretKey) {
+        statusCode = 401;
+        metrics.recordAuthRejected('unknown', 'invalid_api_key', 1);
+        return c.json({ error: 'Missing X-Secret-Key header' }, 401);
+      }
+
+      const project = await resolveProjectBySecretKey(secretKey);
+      if (!project) {
+        statusCode = 401;
+        metrics.recordAuthRejected('unknown', 'invalid_api_key', 1);
+        return c.json({ error: 'Invalid X-Secret-Key' }, 401);
+      }
+      updateRequestContext({ projectId: project.id });
+
+      const rawBuf = await readRequestBodyWithLimit(c.req.raw, 64 * 1024);
+      if (!rawBuf || rawBuf.byteLength === 0) {
+        statusCode = 413;
+        return c.json({ error: 'Payload empty or exceeds 64KB limit' }, 413);
+      }
+
+      let bodyJson: unknown;
+      try {
+        bodyJson = JSON.parse(new TextDecoder().decode(rawBuf));
+      } catch {
+        statusCode = 400;
+        return c.json({ error: 'Malformed JSON body' }, 400);
+      }
+
+      const parsed = SecurityRiskEvaluateRequestSchema.safeParse(bodyJson);
+      if (!parsed.success) {
+        statusCode = 400;
+        return c.json(
+          { error: 'Invalid risk evaluation request', details: parsed.error.issues.slice(0, 5) },
+          400
+        );
+      }
+
+      const reqData = parsed.data;
+      const edgeSig = verifyEdgeSecuritySignature({
+        getHeader: (n) => c.req.header(n),
+        secret: edgeSigningSecret,
+      });
+      const remoteIp = reqData.ip || callerIp;
+      const geoInfo = extractGeoFromHeaders(c.req.raw.headers);
+      const reqWithGeo = {
+        ...reqData,
+        country: reqData.country || (geoInfo.country !== 'LOCAL' ? geoInfo.country : ''),
+        asn: reqData.asn || (edgeSig.verified ? edgeSig.asn : ''),
+      };
+
+      const evaluation = await riskEngine.evaluateRiskDecision({
+        projectId: project.id,
+        req: reqWithGeo,
+        remoteIp,
+      });
+
+      const secState = await riskEngine.getProjectSecurityState(project.id);
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const decisionEventId = crypto.randomUUID();
+      const eventName =
+        reqData.action_type === 'login' ||
+        reqData.action_type === 'mfa' ||
+        reqData.action_type === 'password_reset'
+          ? '$sec_auth_event'
+          : '$sec_risk_decision';
+      const category = classifySecurityCategory(eventName);
+      const apiRoute = reqData.api_route ? normalizeApiRoute(reqData.api_route) : '';
+      const fingerprint = computeSecurityFingerprint({
+        eventName,
+        category,
+        apiRoute,
+        anomalyKind: `${reqData.action_type}:${reqData.outcome || 'attempt'}:${evaluation.action}`,
+        urlPath: reqData.url_path || apiRoute || '/',
+      });
+
+      const normalizedDecisionEvent: NormalizedEvent = {
+        project_id: project.id,
+        event_time: nowIso,
+        event_time_ms: nowMs,
+        client_ts: nowMs,
+        ingested_at: nowIso,
+        event_id: decisionEventId,
+        seq_id: 0,
+        event_type: '$security',
+        event_name: eventName,
+        session_id: reqData.session_id || `srv_risk_${decisionEventId.slice(0, 12)}`,
+        tab_id: 'server',
+        anonymous_id: reqData.anonymous_id || reqData.actor_id || `ip_${evaluation.ip_hash.slice(0, 12) || 'anon'}`,
+        user_id: reqData.actor_id || '',
+        url: reqData.url_path || apiRoute || '/',
+        url_path: reqData.url_path || apiRoute || '/',
+        referrer_domain: '',
+        utm_source: '',
+        utm_medium: '',
+        utm_campaign: '',
+        country: reqWithGeo.country || geoInfo.country,
+        region: geoInfo.region,
+        device_type: parseUserAgent(reqData.user_agent || c.req.header('user-agent') || '').device_type,
+        os_name: parseUserAgent(reqData.user_agent || c.req.header('user-agent') || '').os_name,
+        browser_name: parseUserAgent(reqData.user_agent || c.req.header('user-agent') || '').browser_name,
+        release_version: '',
+        active_duration_ms: 0,
+        max_scroll_pct: 0,
+        http_status: 0,
+        net_duration_ms: 0,
+        trace_id: truncateString(reqData.trace_id || '', 128),
+        error_fingerprint: '',
+        error_message: '',
+        props_str: {
+          sec_category: category,
+          sec_severity: evaluation.risk_level,
+          sec_trust_tier: 'server_verified',
+          sec_fingerprint: fingerprint,
+          sec_action: evaluation.action,
+          sec_title: truncateString(
+            `${reqData.action_type} (${reqData.outcome || 'attempt'}) -> ${evaluation.action} [score ${evaluation.risk_score}]`,
+            256
+          ),
+          auth_action: reqData.action_type,
+          outcome: reqData.outcome || 'attempt',
+          ...(apiRoute ? { api_route: apiRoute } : {}),
+          ...(evaluation.ip_hash ? { ip_hash: evaluation.ip_hash } : {}),
+          ...(evaluation.ip_prefix ? { ip_prefix: evaluation.ip_prefix } : {}),
+          ...(reqData.asn ? { asn: reqData.asn } : {}),
+          ...(evaluation.matched_rules.length > 0
+            ? { matched_rules: evaluation.matched_rules.map((r) => r.rule_type).join(',') }
+            : {}),
+        },
+        props_num: {
+          risk_score: evaluation.risk_score,
+        },
+      };
+
+      // Persist decision event + enforcement audit asynchronously without adding latency to risk verdict
+      const persistDecision = async () => {
+        if (evaluation.risk_score > 0 || evaluation.matched_rules.length > 0 || reqData.outcome === 'fail') {
+          await storage.queue.enqueue({
+            events: [normalizedDecisionEvent],
+            identities: [],
+            schemas: [],
+          });
+        }
+        if (evaluation.matched_rules.length > 0 || evaluation.policy_match) {
+          let webhookDelivered = false;
+          let webhookError = '';
+          const shouldWebhook =
+            secState.config.soar_webhook_url &&
+            (evaluation.action === 'block' || evaluation.action === 'step_up' || evaluation.action === 'challenge');
+          if (shouldWebhook) {
+            const res = await riskEngine.deliverSoarWebhook(secState.config.soar_webhook_url, {
+              event: 'risk_decision',
+              project_id: project.id,
+              action_type: reqData.action_type,
+              action: evaluation.action,
+              risk_score: evaluation.risk_score,
+              actor_id: reqData.actor_id || '',
+              ip_hash: evaluation.ip_hash,
+              matched_rules: evaluation.matched_rules,
+            });
+            webhookDelivered = res.delivered;
+            webhookError = res.error;
+          }
+          await storage.controlPlane.recordSecurityEnforcementLog({
+            project_id: project.id,
+            event_id: decisionEventId,
+            session_id: reqData.session_id || '',
+            actor_id: reqData.actor_id || reqData.anonymous_id || '',
+            ip_hash: evaluation.ip_hash,
+            rule_id: evaluation.matched_rules[0]?.rule_id ?? 'policy_list',
+            rule_type: evaluation.matched_rules[0]?.rule_type ?? (evaluation.policy_match?.list_type || 'policy'),
+            action: evaluation.action,
+            dry_run:
+              evaluation.matched_rules.length > 0 &&
+              evaluation.matched_rules.every((r) => r.mode === 'dry_run') &&
+              !evaluation.policy_match,
+            risk_score: evaluation.risk_score,
+            reasons: evaluation.matched_rules.map((r) => r.reason),
+            webhook_delivered: webhookDelivered,
+            webhook_error: webhookError,
+          });
+        }
+      };
+
+      void persistDecision().catch((err) => {
+        logger.warn('Failed to persist risk evaluation audit', { project_id: project.id, err });
+      });
+
+      const { ip_hash: _ih, ip_prefix: _ip, ...responseBody } = evaluation;
+      return c.json(responseBody, 200);
+    } catch (err) {
+      statusCode = 500;
+      metrics.recordAsyncError('/v1/risk/evaluate');
+      logger.error('Failed to evaluate /v1/risk/evaluate', { err });
+      return c.json({ error: 'Internal risk evaluation error' }, 500);
+    } finally {
+      metrics.recordRequestEnd('/v1/risk/evaluate', statusCode, performance.now() - reqStart);
     }
   });
 
@@ -1289,13 +1736,17 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
     }
   });
 
-  function invalidateProjectCache(apiKey?: string): void {
+  function invalidateProjectCache(apiKey?: string, projectId?: string): void {
     if (apiKey) {
       projectCache.delete(apiKey);
       negativeKeyCache.delete(apiKey);
     } else {
       projectCache.clear();
       negativeKeyCache.clear();
+    }
+    negativeSecretKeyCache.clear();
+    if (projectId) {
+      riskEngine.invalidateProject(projectId);
     }
   }
 
@@ -1315,6 +1766,7 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
   return {
     app,
     metrics,
+    riskEngine,
     invalidateProjectCache,
     setDraining,
     getProjectAlertSignals,

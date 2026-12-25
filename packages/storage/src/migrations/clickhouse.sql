@@ -308,3 +308,56 @@ WHERE event_type = '$vital'
   AND props_str['metric'] IN ('LCP', 'INP', 'CLS', 'FCP', 'TTFB')
   AND mapContains(props_num, 'value')
 GROUP BY project_id, hour_bucket, brand, runtime_mode, release_version, module_key, device_type, metric_name;
+
+CREATE TABLE IF NOT EXISTS security_hourly_agg (
+    project_id         LowCardinality(String),
+    hour_bucket        DateTime('UTC'),
+    sec_category       LowCardinality(String),
+    event_name         LowCardinality(String),
+    sec_severity       LowCardinality(String),
+    sec_trust_tier     LowCardinality(String),
+    sec_fingerprint    LowCardinality(String),
+    target_host        LowCardinality(String),
+    api_route          LowCardinality(String),
+    occurrences        SimpleAggregateFunction(sum, UInt64),
+    affected_actors    AggregateFunction(uniq, String),
+    affected_sessions  AggregateFunction(uniq, String),
+    unique_ip_hashes   AggregateFunction(uniq, String),
+    max_risk_score     SimpleAggregateFunction(max, Float64),
+    blocked_count      SimpleAggregateFunction(sum, UInt64),
+    challenged_count   SimpleAggregateFunction(sum, UInt64),
+    first_seen         SimpleAggregateFunction(min, DateTime64(3, 'UTC')),
+    last_seen          SimpleAggregateFunction(max, DateTime64(3, 'UTC')),
+    sample_session_id  SimpleAggregateFunction(anyLast, String),
+    sample_event_id    SimpleAggregateFunction(anyLast, String)
+)
+ENGINE = AggregatingMergeTree
+PARTITION BY toYYYYMM(hour_bucket)
+ORDER BY (project_id, hour_bucket, sec_category, sec_severity, sec_fingerprint, target_host)
+TTL toDateTime(hour_bucket) + INTERVAL 180 DAY;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS security_hourly_agg_mv TO security_hourly_agg AS
+SELECT
+    project_id,
+    toDateTime(toStartOfHour(event_time), 'UTC') AS hour_bucket,
+    toLowCardinality(if(props_str['sec_category'] != '', props_str['sec_category'], 'api_abuse')) AS sec_category,
+    event_name,
+    toLowCardinality(if(props_str['sec_severity'] != '', props_str['sec_severity'], 'medium')) AS sec_severity,
+    toLowCardinality(if(props_str['sec_trust_tier'] != '', props_str['sec_trust_tier'], 'client_advisory')) AS sec_trust_tier,
+    toLowCardinality(props_str['sec_fingerprint']) AS sec_fingerprint,
+    toLowCardinality(if(props_str['sec_target_host'] != '', props_str['sec_target_host'], props_str['blocked_host'])) AS target_host,
+    toLowCardinality(if(props_str['api_route'] != '', props_str['api_route'], toString(url_path))) AS api_route,
+    count() AS occurrences,
+    uniqState(coalesce(nullIf(user_id, ''), nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''), anonymous_id)) AS affected_actors,
+    uniqState(session_id) AS affected_sessions,
+    uniqState(props_str['ip_hash']) AS unique_ip_hashes,
+    max(toFloat64(props_num['risk_score'])) AS max_risk_score,
+    sum(toUInt64(props_str['sec_action'] IN ('block', 'rate_limit'))) AS blocked_count,
+    sum(toUInt64(props_str['sec_action'] IN ('challenge', 'step_up'))) AS challenged_count,
+    min(event_time) AS first_seen,
+    max(event_time) AS last_seen,
+    anyLast(session_id) AS sample_session_id,
+    anyLast(toString(event_id)) AS sample_event_id
+FROM events
+WHERE event_type = '$security'
+GROUP BY project_id, hour_bucket, sec_category, event_name, sec_severity, sec_trust_tier, sec_fingerprint, target_host, api_route;

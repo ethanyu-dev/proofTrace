@@ -19,7 +19,8 @@
 - **RUM 性能监控（Web Vitals / LoAF / 软路由）与挫败信号**：内置 `VitalsPlugin` 实现 **RUM**（Real User Monitoring，真实用户体验监控），自动采集 Google 核心体验指标 `LCP / INP / CLS / FCP / TTFB`、主线程长动画帧阻塞（**LoAF**，Long Animation Frames）及 SPA / Wujie 软路由耗时（支持 `markRouteReady()`）；内置 `FrustrationPlugin` 自动识别用户交互受阻的**挫败信号**——连点挫败（`$rage_click`，短时间同区域反复点击）与无响应点击（`$dead_click`，点击交互控件后页面无反馈），默认触发 `on_error` 录屏回溯现场。
 - **`rrweb` 视觉级会话回放与时间轴联动**：结构化事件入 ClickHouse、Gzip 压缩录像切片入 S3/R2/MinIO；支持全量/比例录制与省 85%+ 成本的 **`on_error` 60 秒环形缓冲（Ring Buffer，固定时间窗循环覆盖的内存队列）回溯录制**；点击时间轴任意事件自动跳至事故发生前 2 秒回放；支持 Wujie / qiankun 微前端 ShadowRoot 零改动宿主录制与可选 Host Bridge。
 - **[转化漏斗与用户旅程](./docs/behavior-analysis.md)**　从总览的「分析入门」开始，按三步引导选用 8 个业务模板之一、核对项目事件、追踪流失（含 ClickHouse / SQLite 关联异常线索）和用户旅程。
-- **项目级稳定性告警（飞书 / Webhook）与 AI Agent MCP**：支持按项目配置 `error_regression`、`error_spike`、`api_degradation`、`vitals_regression` 四类告警规则，内置每 60 秒自动巡检调度器（`PROJECT_ALERT_SCHEDULER_ENABLED`，基于数据库原子冷却防抖实现多副本安全）推送带深链的飞书卡片；内置 **MCP**（Model Context Protocol，AI 模型上下文工具协议）Server（Streamable HTTP `/mcp` 与 Stdio）暴露 9 个工具（含 `triage_error_issues`、`get_api_health_report`、`get_web_vitals_report`、`run_readonly_sql` 等）供 Cursor / Claude / Antigravity / 内置 Agent Workbench 排查定位。
+- **网络安全采集、分级可信风控与取证回放（v0.5.0）**：新增第 11 类事件 `$security` 与 11 个标准 `$sec_*` 信号，内置 `SecurityPlugin` 自动采集前端 CSP 违规、DOM 脚本/表单劫持（防 Magecart）、SRI 完整性失败、反向代理钓鱼域名/点击劫持、敏感路由异常外联与复制突增；支持 `client_advisory` / `edge_observed`（Cloudflare Edge HMAC 验签） / `server_verified`（`sk_*` 密钥）三层可信分级，提供 `POST /v1/risk/evaluate` 实时风控决策（撞库、单账号爆破、异地瞬移、IDOR 枚举、绕过 UI 写操作、供应链群聚确认，`dry_run` 灰度与 `enforce` 强阻断、SOAR Webhook 联动）、高危风险自动触发 `rrweb` 录屏取证，以及控制台「安全风控」四视图与 3 个带提示注入隔离的 MCP 安全工具。
+- **项目级稳定性与安全告警（飞书 / Webhook）与 AI Agent MCP**：支持按项目配置稳定性（`error_regression`、`error_spike`、`api_degradation`、`vitals_regression`）与安全（`security_incident_critical`、`supply_chain_anomaly`、`auth_attack_spike`、`api_abuse_spike`）八类告警规则，内置每 60 秒自动巡检调度器（`PROJECT_ALERT_SCHEDULER_ENABLED`，基于数据库原子冷却防抖实现多副本安全）推送带深链的飞书卡片；内置 **MCP**（Model Context Protocol，AI 模型上下文工具协议）Server（Streamable HTTP `/mcp` 与 Stdio）暴露 12 个工具（含 `triage_error_issues`、`get_api_health_report`、`get_web_vitals_report`、`get_security_posture_report`、`triage_security_incidents`、`get_actor_risk_profile`、`run_readonly_sql` 等）供 Cursor / Claude / Antigravity / 内置 Agent Workbench 排查定位。
 - **企业飞书 SSO、多环境 Project 与团队协作**：支持接入企业飞书 OAuth 登录（租户隔离 + 单次 State 防重放 + HttpOnly Cookie + CSRF 校验）；任何成员均可自助创建 `dev / test / staging / prod` 多环境 Project 与上报 API Key（支持一键轮换并即时失效网关缓存）、通过成员管理或可过期飞书邀请链接协作，以及签发个人 MCP/API Bearer Token（`pt_pat_*`）供 AI Agent 安全调用。
 - **Geist 控制台主题**　默认跟随设备明暗模式。右上角可手动选择浅色或深色，点显示器恢复跟随。[Design Tokens 开发指南](./packages/design-tokens/README.md)列出主题变量、状态色、字体、圆角、焦点和共用控件。
 
@@ -65,7 +66,7 @@ pnpm dev
 
 在演示站走一次「查看定价套餐 → 选择套餐 → 模拟支付」，回到控制台的「漏斗与用户旅程」，选择「下单与支付」运行分析。参见[操作示例、指标口径与交互优化建议](./docs/behavior-analysis.md)。
 
-## Web SDK 与 SourceMap CLI 快速接入（v0.4.0）
+## Web SDK 与 SourceMap CLI 快速接入（v0.5.0）
 
 - 静态 HTML / 通用前端：`@prooftrace/sdk-web`
 - React 18/19 SPA：`@prooftrace/sdk-react`（内置 StrictMode/HMR 单例、`ProofTraceErrorBoundary`、React 19 `createReactErrorHandlers`）

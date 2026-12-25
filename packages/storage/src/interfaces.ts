@@ -6,6 +6,7 @@ import type {
   CohortCompareRequest,
   CohortCompareResult,
   ConsoleUser,
+  ControlPlaneAuditLogRecord,
   ErrorIssueDetail,
   ErrorIssueLevel,
   ErrorIssueRecord,
@@ -33,6 +34,8 @@ import type {
   ProjectInviteRecord,
   ProjectMemberRecord,
   ProjectMemberRole,
+  ProjectSecurityConfig,
+  ProjectSecurityConfigInput,
   ProjectSemanticCatalog,
   ProjectVisibility,
   ReadonlyQueryResult,
@@ -40,6 +43,23 @@ import type {
   ReplayChunkMeta,
   ReplayMode,
   RoutePerfSummaryResult,
+  SecurityActorRiskProfile,
+  SecurityCategory,
+  SecurityEnforcementLogRecord,
+  SecurityIncidentDetail,
+  SecurityIncidentRecord,
+  SecurityIncidentSortBy,
+  SecurityIncidentStatus,
+  SecurityIncidentUpdateInput,
+  SecurityPolicyEntityType,
+  SecurityPolicyListEntry,
+  SecurityPolicyListInput,
+  SecurityPostureReport,
+  SecurityRiskAction,
+  SecurityRiskRuleInput,
+  SecurityRiskRuleRecord,
+  SecuritySeverity,
+  SecurityTrustTier,
   SessionNarrativeResult,
   SessionSortBy,
   SessionSummary,
@@ -259,6 +279,98 @@ export interface FrustrationQueryFilter {
   limit?: number;
 }
 
+export interface SecurityIncidentUpsertInput {
+  project_id: string;
+  fingerprint: string;
+  title: string;
+  category: SecurityCategory;
+  event_name: string;
+  severity: SecuritySeverity;
+  trust_tier: SecurityTrustTier;
+  max_risk_score: number;
+  target_host: string;
+  api_route: string;
+  event_time: string;
+  session_id: string;
+  event_id: string;
+}
+
+export interface SecurityIncidentQueryFilter {
+  projectId: string;
+  fromTsMs: number;
+  toTsMs: number;
+  status?: SecurityIncidentStatus | 'all';
+  severity?: SecuritySeverity;
+  category?: SecurityCategory;
+  trustTier?: SecurityTrustTier;
+  query?: string;
+  sortBy?: SecurityIncidentSortBy;
+  limit?: number;
+  offset?: number;
+}
+
+export interface SecurityIncidentAggregateRow {
+  fingerprint: string;
+  category: SecurityCategory;
+  event_name: string;
+  severity: SecuritySeverity;
+  trust_tier: SecurityTrustTier;
+  max_risk_score: number;
+  target_host: string;
+  api_route: string;
+  occurrences: number;
+  affected_actors: number;
+  affected_sessions: number;
+  unique_ip_hashes: number;
+  blocked_count: number;
+  challenged_count: number;
+  first_seen_at: string;
+  last_seen_at: string;
+  sample_title: string;
+  sample_session_id: string;
+  sample_event_id: string;
+  top_countries: string[];
+  top_routes: string[];
+  sparkline: ErrorIssueSparklinePoint[];
+}
+
+export interface SecurityIncidentDetailAnalytics {
+  aggregate: SecurityIncidentAggregateRow | null;
+  timeseries: SecurityIncidentDetail['timeseries'];
+  breakdowns: SecurityIncidentDetail['breakdowns'];
+  samples: SecurityIncidentDetail['samples'];
+}
+
+export interface CreateSecurityEnforcementLogInput {
+  id?: string;
+  project_id: string;
+  event_id?: string;
+  session_id?: string;
+  actor_id?: string;
+  ip_hash?: string;
+  rule_id?: string;
+  rule_type?: string;
+  action: SecurityRiskAction;
+  dry_run: boolean;
+  risk_score: number;
+  reasons: string[];
+  webhook_delivered?: boolean;
+  webhook_error?: string;
+  created_at?: string;
+}
+
+export interface CreateControlPlaneAuditLogInput {
+  id?: string;
+  project_id?: string;
+  actor_user_id: string;
+  actor_name: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  detail_json?: Record<string, unknown>;
+  created_at?: string;
+}
+
 export interface UpsertUserInput {
   provider: string;
   subject: string;
@@ -373,6 +485,31 @@ export interface AnalyticsStore {
   getWebVitalsSummary(filter: VitalsQueryFilter): Promise<WebVitalsSummaryResult>;
   getRoutePerfSummary(filter: VitalsQueryFilter): Promise<RoutePerfSummaryResult>;
   getFrustrationSummary(filter: FrustrationQueryFilter): Promise<FrustrationSummaryResult>;
+
+  // Cybersecurity Telemetry & Risk Control Analytics
+  getSecurityPostureReport(
+    projectId: string,
+    fromTsMs: number,
+    toTsMs: number,
+    allowedDomains?: string[]
+  ): Promise<SecurityPostureReport>;
+  getSecurityIncidentsAggregates(
+    filter: SecurityIncidentQueryFilter
+  ): Promise<SecurityIncidentAggregateRow[]>;
+  getSecurityIncidentDetailAnalytics(
+    projectId: string,
+    fingerprint: string,
+    fromTsMs: number,
+    toTsMs: number,
+    sampleLimit?: number
+  ): Promise<SecurityIncidentDetailAnalytics>;
+  getActorRiskProfile(
+    projectId: string,
+    actorId: string,
+    fromTsMs: number,
+    toTsMs: number,
+    policyMatches?: SecurityPolicyListEntry[]
+  ): Promise<SecurityActorRiskProfile>;
 
   /** GDPR / PIPL Right-to-be-Forgotten deletion; returns object keys to purge from blob storage. */
   deleteActorData(projectId: string, actorId: string): Promise<{ deletedObjectKeys: string[] }>;
@@ -521,6 +658,73 @@ export interface ControlPlaneStore {
   ): Promise<boolean>;
   recordProjectAlertEvent(input: CreateProjectAlertEventInput): Promise<ProjectAlertEventRecord>;
   listProjectAlertEvents(projectId: string, limit?: number): Promise<ProjectAlertEventRecord[]>;
+
+  // Cybersecurity Control Plane (Configs, Secret Keys, Risk Rules, Incidents, Policy Lists, Audit)
+  getProjectSecurityConfig(projectId: string): Promise<ProjectSecurityConfig | null>;
+  upsertProjectSecurityConfig(
+    projectId: string,
+    patch: ProjectSecurityConfigInput
+  ): Promise<ProjectSecurityConfig>;
+  rotateProjectSecretKey(
+    projectId: string
+  ): Promise<{ secret_key: string; prefix: string; config: ProjectSecurityConfig } | null>;
+  verifyProjectSecretKey(secretKey: string): Promise<ProjectConfig | null>;
+
+  listSecurityRiskRules(projectId: string): Promise<SecurityRiskRuleRecord[]>;
+  createSecurityRiskRule(
+    projectId: string,
+    input: SecurityRiskRuleInput
+  ): Promise<SecurityRiskRuleRecord>;
+  updateSecurityRiskRule(
+    projectId: string,
+    ruleId: string,
+    patch: Partial<SecurityRiskRuleInput>
+  ): Promise<SecurityRiskRuleRecord | null>;
+  deleteSecurityRiskRule(projectId: string, ruleId: string): Promise<boolean>;
+
+  upsertSecurityIncidents(items: SecurityIncidentUpsertInput[]): Promise<void>;
+  listSecurityIncidentsMeta(
+    projectId: string,
+    fingerprints?: string[]
+  ): Promise<SecurityIncidentRecord[]>;
+  getSecurityIncidentMeta(
+    projectId: string,
+    fingerprint: string
+  ): Promise<SecurityIncidentRecord | null>;
+  updateSecurityIncident(
+    projectId: string,
+    fingerprint: string,
+    patch: SecurityIncidentUpdateInput
+  ): Promise<SecurityIncidentRecord | null>;
+
+  listSecurityPolicyList(projectId: string): Promise<SecurityPolicyListEntry[]>;
+  addSecurityPolicyEntry(
+    projectId: string,
+    input: SecurityPolicyListInput,
+    createdBy: string
+  ): Promise<SecurityPolicyListEntry>;
+  deleteSecurityPolicyEntry(projectId: string, entryId: string): Promise<boolean>;
+  matchSecurityPolicyEntries(
+    projectId: string,
+    entityType: SecurityPolicyEntityType,
+    entityValue: string
+  ): Promise<SecurityPolicyListEntry[]>;
+
+  recordSecurityEnforcementLog(
+    input: CreateSecurityEnforcementLogInput
+  ): Promise<SecurityEnforcementLogRecord>;
+  listSecurityEnforcementLogs(
+    projectId: string,
+    limit?: number
+  ): Promise<SecurityEnforcementLogRecord[]>;
+
+  recordControlPlaneAuditLog(
+    input: CreateControlPlaneAuditLogInput
+  ): Promise<ControlPlaneAuditLogRecord>;
+  listControlPlaneAuditLogs(
+    projectId?: string,
+    limit?: number
+  ): Promise<ControlPlaneAuditLogRecord[]>;
 
   ping?(): Promise<DependencyHealth>;
   getPoolStats?(): PgPoolStats;

@@ -8,7 +8,8 @@ export type EventType =
   | '$network'
   | '$identify'
   | '$vital'
-  | '$frustration';
+  | '$frustration'
+  | '$security';
 
 export type ReplayMode = 'off' | 'sample' | 'on_error' | 'always';
 
@@ -160,13 +161,43 @@ export interface ProjectConfig {
   effective_role?: EffectiveProjectRole;
 }
 
+export interface RemoteSecuritySdkConfig {
+  enabled: boolean;
+  collect_csp?: boolean;
+  collect_dom_tamper?: boolean;
+  collect_sri?: boolean;
+  collect_phishing?: boolean;
+  collect_exfil?: boolean;
+  collect_bot_signals?: boolean;
+  replay_on_security?: boolean;
+  replay_min_severity?: SecuritySeverity;
+  allowed_hosts?: string[];
+  allowed_script_domains?: string[];
+  allowed_connect_domains?: string[];
+  allowed_frame_ancestors?: string[];
+  sensitive_routes?: string[];
+}
+
+export interface SecurityDirective {
+  risk_score: number;
+  risk_level: SecuritySeverity;
+  action: SecurityRiskAction;
+  force_replay?: boolean;
+  challenge_required?: boolean;
+  step_up_required?: boolean;
+  reasons?: string[];
+  ttl_sec?: number;
+}
+
 export interface RemoteSdkConfig {
   replay_mode: ReplayMode;
   replay_sample_rate: number;
   network_health_sample_rate?: number;
   replay_trigger_on_frustration?: boolean;
+  replay_trigger_on_security?: boolean;
   vitals_sample_rate?: number;
   error_ignore_patterns?: string[];
+  security?: RemoteSecuritySdkConfig;
 }
 
 export interface RemoteConfigResponse {
@@ -896,7 +927,11 @@ export type ProjectAlertRuleType =
   | 'error_regression'
   | 'error_spike'
   | 'api_degradation'
-  | 'vitals_regression';
+  | 'vitals_regression'
+  | 'security_incident_critical'
+  | 'supply_chain_anomaly'
+  | 'auth_attack_spike'
+  | 'api_abuse_spike';
 
 export type ProjectAlertChannel = 'feishu' | 'webhook';
 
@@ -1054,4 +1089,412 @@ export interface FrustrationSummaryResult {
   total_dead_clicks: number;
   affected_sessions: number;
   hotspots: FrustrationHotspotRow[];
+}
+
+// ==================== Cybersecurity Telemetry & Risk Control ====================
+
+export type SecurityEventName =
+  | '$sec_csp_violation'
+  | '$sec_sri_failure'
+  | '$sec_dom_tamper'
+  | '$sec_runtime_hook'
+  | '$sec_phishing_host'
+  | '$sec_exfil_suspect'
+  | '$sec_bot_signal'
+  | '$sec_auth_event'
+  | '$sec_access_anomaly'
+  | '$sec_risk_decision'
+  | '$sec_ingest_abuse';
+
+export type SecurityCategory =
+  | 'supply_chain'
+  | 'xss_csp'
+  | 'phishing_clickjack'
+  | 'data_exfil'
+  | 'bot_automation'
+  | 'auth_account'
+  | 'api_abuse'
+  | 'ingest_abuse';
+
+export type SecuritySeverity = 'low' | 'medium' | 'high' | 'critical';
+export type SecurityTrustTier = 'client_advisory' | 'edge_observed' | 'server_verified';
+export type SecurityRiskAction = 'allow' | 'observe' | 'challenge' | 'step_up' | 'rate_limit' | 'block';
+export type SecurityIncidentStatus =
+  | 'open'
+  | 'investigating'
+  | 'confirmed'
+  | 'false_positive'
+  | 'mitigated';
+export type SecurityIncidentSortBy =
+  | 'last_seen'
+  | 'occurrences'
+  | 'max_risk_score'
+  | 'affected_actors';
+export type SecurityRuleType =
+  | 'credential_stuffing'
+  | 'account_brute_force'
+  | 'impossible_travel'
+  | 'idor_api_enumeration'
+  | 'headless_bypass_ui'
+  | 'data_exfil_burst'
+  | 'supply_chain_tamper'
+  | 'phishing_clone_detect';
+export type SecurityRuleMode = 'dry_run' | 'enforce';
+export type SecurityPolicyListType = 'allow' | 'watch' | 'challenge' | 'block';
+export type SecurityPolicyEntityType = 'ip_hash' | 'ip_prefix' | 'asn' | 'actor_id' | 'domain';
+
+export interface RiskThresholds {
+  observe: number;
+  challenge: number;
+  block: number;
+}
+
+export interface ProjectSecurityConfig {
+  project_id: string;
+  enabled: boolean;
+  collect_csp: boolean;
+  collect_dom_tamper: boolean;
+  collect_sri: boolean;
+  collect_phishing: boolean;
+  collect_exfil: boolean;
+  collect_bot_signals: boolean;
+  replay_on_security: boolean;
+  replay_min_severity: SecuritySeverity;
+  allowed_hosts: string[];
+  allowed_script_domains: string[];
+  allowed_connect_domains: string[];
+  allowed_frame_ancestors: string[];
+  sensitive_routes: string[];
+  risk_thresholds: RiskThresholds;
+  soar_webhook_url: string;
+  ip_hash_salt_version: number;
+  has_server_secret_key: boolean;
+  server_secret_key_prefix: string;
+  updated_at: string;
+}
+
+export interface ProjectSecurityConfigInput {
+  enabled?: boolean;
+  collect_csp?: boolean;
+  collect_dom_tamper?: boolean;
+  collect_sri?: boolean;
+  collect_phishing?: boolean;
+  collect_exfil?: boolean;
+  collect_bot_signals?: boolean;
+  replay_on_security?: boolean;
+  replay_min_severity?: SecuritySeverity;
+  allowed_hosts?: string[];
+  allowed_script_domains?: string[];
+  allowed_connect_domains?: string[];
+  allowed_frame_ancestors?: string[];
+  sensitive_routes?: string[];
+  risk_thresholds?: Partial<RiskThresholds>;
+  soar_webhook_url?: string;
+}
+
+export interface SecurityRiskRuleRecord {
+  id: string;
+  project_id: string;
+  name: string;
+  rule_type: SecurityRuleType;
+  enabled: boolean;
+  mode: SecurityRuleMode;
+  window_seconds: number;
+  threshold_count: number;
+  distinct_threshold: number;
+  score_weight: number;
+  action: SecurityRiskAction;
+  cooldown_minutes: number;
+  filter_json: Record<string, string>;
+  last_triggered_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SecurityRiskRuleInput {
+  name: string;
+  rule_type: SecurityRuleType;
+  enabled?: boolean;
+  mode?: SecurityRuleMode;
+  window_seconds?: number;
+  threshold_count?: number;
+  distinct_threshold?: number;
+  score_weight?: number;
+  action?: SecurityRiskAction;
+  cooldown_minutes?: number;
+  filter_json?: Record<string, string>;
+}
+
+export interface SecurityIncidentRecord {
+  project_id: string;
+  fingerprint: string;
+  title: string;
+  category: SecurityCategory;
+  event_name: string;
+  severity: SecuritySeverity;
+  trust_tier: SecurityTrustTier;
+  status: SecurityIncidentStatus;
+  max_risk_score: number;
+  target_host: string;
+  api_route: string;
+  assignee_user_id: string;
+  assignee_name?: string;
+  first_seen_at: string;
+  last_seen_at: string;
+  sample_session_id: string;
+  sample_event_id: string;
+  note: string;
+  updated_at: string;
+}
+
+export interface SecurityIncidentSummary extends SecurityIncidentRecord {
+  occurrences: number;
+  affected_actors: number;
+  affected_sessions: number;
+  unique_ip_hashes: number;
+  blocked_count: number;
+  challenged_count: number;
+  top_countries: string[];
+  top_routes: string[];
+  sparkline: ErrorIssueSparklinePoint[];
+}
+
+export interface SecurityIncidentListResult {
+  project_id: string;
+  from_ts_ms: number;
+  to_ts_ms: number;
+  items: SecurityIncidentSummary[];
+  total: number;
+  counts_by_status: Record<SecurityIncidentStatus, number>;
+  counts_by_severity: Record<SecuritySeverity, number>;
+  has_more: boolean;
+}
+
+export interface SecurityIncidentSampleEvent {
+  event_id: string;
+  event_time: string;
+  event_name: string;
+  category: SecurityCategory;
+  severity: SecuritySeverity;
+  trust_tier: SecurityTrustTier;
+  risk_score: number;
+  action: SecurityRiskAction;
+  session_id: string;
+  tab_id: string;
+  resolved_actor_id: string;
+  url: string;
+  url_path: string;
+  target_host: string;
+  api_route: string;
+  country: string;
+  ip_hash: string;
+  ip_prefix: string;
+  asn: string;
+  device_type: string;
+  browser_name: string;
+  release_version: string;
+  detail_props: Record<string, string>;
+  seek_replay_offset_ms: number;
+  has_replay: boolean;
+}
+
+export interface SecurityIncidentDetail {
+  project_id: string;
+  from_ts_ms: number;
+  to_ts_ms: number;
+  incident: SecurityIncidentSummary;
+  timeseries: Array<{
+    bucket: string;
+    count: number;
+    affected_actors: number;
+    max_risk_score: number;
+  }>;
+  breakdowns: {
+    country: StabilityBreakdownItem[];
+    trust_tier: StabilityBreakdownItem[];
+    target_host: StabilityBreakdownItem[];
+    api_route: StabilityBreakdownItem[];
+    action: StabilityBreakdownItem[];
+  };
+  samples: SecurityIncidentSampleEvent[];
+}
+
+export interface SecurityIncidentUpdateInput {
+  status?: SecurityIncidentStatus;
+  severity?: SecuritySeverity;
+  assignee_user_id?: string | null;
+  note?: string;
+}
+
+export interface SecurityPolicyListEntry {
+  id: string;
+  project_id: string;
+  list_type: SecurityPolicyListType;
+  entity_type: SecurityPolicyEntityType;
+  entity_value: string;
+  reason: string;
+  source: string;
+  expires_at: string | null;
+  created_by: string;
+  created_at: string;
+}
+
+export interface SecurityPolicyListInput {
+  list_type: SecurityPolicyListType;
+  entity_type: SecurityPolicyEntityType;
+  entity_value: string;
+  reason?: string;
+  source?: string;
+  expires_at?: string | null;
+}
+
+export interface SecurityEnforcementLogRecord {
+  id: string;
+  project_id: string;
+  event_id: string;
+  session_id: string;
+  actor_id: string;
+  ip_hash: string;
+  rule_id: string;
+  rule_type: string;
+  action: SecurityRiskAction;
+  dry_run: boolean;
+  risk_score: number;
+  reasons: string[];
+  webhook_delivered: boolean;
+  webhook_error: string;
+  created_at: string;
+}
+
+export interface ControlPlaneAuditLogRecord {
+  id: string;
+  project_id: string;
+  actor_user_id: string;
+  actor_name: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  detail_json: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface SecurityObservedHostRow {
+  host: string;
+  channels: string[];
+  occurrences: number;
+  affected_sessions: number;
+  affected_actors: number;
+  is_allowed: boolean;
+  last_seen_at: string;
+}
+
+export interface SecurityRiskyEntityRow {
+  entity_id: string;
+  entity_type: 'actor' | 'ip_hash';
+  occurrences: number;
+  high_severity_count: number;
+  max_risk_score: number;
+  categories: string[];
+  countries: string[];
+  last_seen_at: string;
+  sample_session_id: string;
+}
+
+export interface SecurityPostureReport {
+  project_id: string;
+  from_ts_ms: number;
+  to_ts_ms: number;
+  total_events: number;
+  critical_count: number;
+  high_count: number;
+  medium_count: number;
+  low_count: number;
+  blocked_count: number;
+  challenged_count: number;
+  unique_actors: number;
+  unique_ip_hashes: number;
+  timeseries: Array<{
+    bucket: string;
+    total: number;
+    high_or_critical: number;
+    blocked_or_challenged: number;
+  }>;
+  by_category: Array<{
+    category: SecurityCategory;
+    count: number;
+    high_or_critical: number;
+    affected_actors: number;
+  }>;
+  by_trust_tier: StabilityBreakdownItem[];
+  observed_hosts: SecurityObservedHostRow[];
+  top_risky_actors: SecurityRiskyEntityRow[];
+  top_risky_ips: SecurityRiskyEntityRow[];
+}
+
+export interface SecurityActorRiskProfile {
+  project_id: string;
+  actor_id: string;
+  from_ts_ms: number;
+  to_ts_ms: number;
+  current_risk_score: number;
+  risk_level: SecuritySeverity;
+  total_security_events: number;
+  auth_failures: number;
+  api_4xx_401_403_count: number;
+  distinct_ip_hashes: number;
+  countries: string[];
+  categories: string[];
+  policy_matches: SecurityPolicyListEntry[];
+  recent_events: SecurityIncidentSampleEvent[];
+  replay_sessions: string[];
+}
+
+export interface SecurityRiskEvaluateRequest {
+  action_type: 'login' | 'mfa' | 'password_reset' | 'payment' | 'export' | 'permission_change' | 'api_write' | 'custom';
+  actor_id?: string;
+  anonymous_id?: string;
+  session_id?: string;
+  target_account?: string;
+  api_route?: string;
+  url_path?: string;
+  ip?: string;
+  country?: string;
+  asn?: string;
+  user_agent?: string;
+  outcome?: 'attempt' | 'success' | 'fail';
+  trace_id?: string;
+  metadata?: Record<string, string | number | boolean>;
+}
+
+export interface SecurityRiskEvaluateResponse {
+  project_id: string;
+  risk_score: number;
+  risk_level: SecuritySeverity;
+  action: SecurityRiskAction;
+  dry_run_actions: SecurityRiskAction[];
+  matched_rules: Array<{
+    rule_id: string;
+    rule_type: string;
+    name: string;
+    mode: SecurityRuleMode;
+    action: SecurityRiskAction;
+    score_contribution: number;
+    reason: string;
+  }>;
+  policy_match?: {
+    list_type: SecurityPolicyListType;
+    entity_type: SecurityPolicyEntityType;
+    reason: string;
+  };
+  directive: SecurityDirective;
+  evaluated_at: string;
+  degraded?: boolean;
+}
+
+export interface CspSuggestionResult {
+  report_only_header: string;
+  enforced_header: string;
+  script_sources: string[];
+  connect_sources: string[];
+  frame_ancestors: string[];
 }
