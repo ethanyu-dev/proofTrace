@@ -94,6 +94,7 @@ export async function createStorageFromEnv(
     cooldownMs: parseOptionalInt(env.ALERT_COOLDOWN_MS, 5 * 60_000, 0),
     minConsecutiveByCode: {
       EVENT_LOOP_LAG_HIGH: parseOptionalInt(env.ALERT_EVENTLOOP_CONSECUTIVE, 2, 1),
+      DEPENDENCY_UNHEALTHY: parseOptionalInt(env.ALERT_DEPENDENCY_CONSECUTIVE, 2, 1),
     },
   });
 
@@ -172,9 +173,11 @@ export async function createStorageFromEnv(
       accessKeyId: env.S3_ACCESS_KEY_ID,
       secretAccessKey: env.S3_SECRET_ACCESS_KEY,
       forcePathStyle: env.S3_FORCE_PATH_STYLE !== '0',
-      timeoutMs: Number(env.S3_TIMEOUT_MS ?? 15_000),
+      timeoutMs: parseOptionalInt(env.S3_TIMEOUT_MS, 15_000, 100),
+      pingTimeoutMs: parseOptionalInt(env.S3_PING_TIMEOUT_MS, 4_000, 100),
+      pingMaxRetries: parseOptionalInt(env.S3_PING_MAX_RETRIES, 1, 0),
       maxRetries: parseOptionalInt(env.S3_MAX_RETRIES, 2, 0),
-      deleteConcurrency: Number(env.S3_DELETE_CONCURRENCY ?? 8),
+      deleteConcurrency: parseOptionalInt(env.S3_DELETE_CONCURRENCY, 8, 1),
       metrics,
       logger: logger.child('s3'),
     });

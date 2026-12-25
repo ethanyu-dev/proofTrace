@@ -696,6 +696,7 @@ export function buildFeishuAlertCard(
 
 export const DEFAULT_ALERT_MIN_CONSECUTIVE_BY_CODE: Readonly<Record<string, number>> = {
   EVENT_LOOP_LAG_HIGH: 2,
+  DEPENDENCY_UNHEALTHY: 2,
 };
 
 export interface AlertCooldownLock {
@@ -727,7 +728,7 @@ export interface AlertDispatcherOptions {
   /**
    * Minimum consecutive notify() evaluations a fingerprint must remain active before
    * firing (analogous to Prometheus `for:` duration). Defaults to requiring 2 consecutive
-   * hits for jitter-prone `EVENT_LOOP_LAG_HIGH`.
+   * hits for jitter-prone `EVENT_LOOP_LAG_HIGH` and `DEPENDENCY_UNHEALTHY`.
    */
   minConsecutiveByCode?: Record<string, number>;
   /** Optional distributed lock (e.g. Redis SET PX NX) to deduplicate cluster-wide alerts across replicas */
@@ -828,7 +829,7 @@ export class AlertDispatcher {
       const alreadyActive = this.activeFingerprints.has(fp);
       const requiredHits = this.getRequiredConsecutiveHits(alert);
       if (!alreadyActive && hits < requiredHits) {
-        this.logger.debug(`ALERT_PENDING: ${alert.title} (${hits}/${requiredHits})`, {
+        const pendingLogFields = {
           alert_code: alert.code,
           alert_fingerprint: fp,
           alert_severity: alert.severity,
@@ -837,7 +838,18 @@ export class AlertDispatcher {
           threshold: alert.threshold,
           consecutive_hits: hits,
           required_hits: requiredHits,
-        });
+        };
+        if (alert.code === 'DEPENDENCY_UNHEALTHY') {
+          this.logger.warn(
+            `ALERT_PENDING: ${alert.title} (${hits}/${requiredHits}) — ${alert.message}`,
+            pendingLogFields
+          );
+        } else {
+          this.logger.debug(
+            `ALERT_PENDING: ${alert.title} (${hits}/${requiredHits})`,
+            pendingLogFields
+          );
+        }
         continue;
       }
 

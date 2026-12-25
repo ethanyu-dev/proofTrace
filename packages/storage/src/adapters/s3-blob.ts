@@ -16,6 +16,10 @@ export interface S3BlobConfig {
   secretAccessKey: string;
   forcePathStyle?: boolean;
   timeoutMs?: number;
+  /** Per-attempt timeout in ms for health probe HEAD requests (default 4000ms) */
+  pingTimeoutMs?: number;
+  /** Number of retries on transient S3 408/429/5xx or network/timeout errors during ping() (default 1 -> 2 total attempts) */
+  pingMaxRetries?: number;
   /** Number of retries on transient S3 408/429/5xx or network failures (default 2 -> 3 total attempts) */
   maxRetries?: number;
   /** Base delay in ms for exponential backoff between retries (default 150ms) */
@@ -38,6 +42,8 @@ export class S3ReplayBlobStore implements ReplayBlobStore {
   private readonly bucket: string;
   private readonly forcePathStyle: boolean;
   private readonly timeoutMs: number;
+  private readonly pingTimeoutMs: number;
+  private readonly pingMaxRetries: number;
   private readonly maxRetries: number;
   private readonly retryBaseDelayMs: number;
   private readonly deleteConcurrency: number;
@@ -50,6 +56,16 @@ export class S3ReplayBlobStore implements ReplayBlobStore {
     this.bucket = config.bucket;
     this.forcePathStyle = config.forcePathStyle ?? true;
     this.timeoutMs = config.timeoutMs ?? 15_000;
+    const pingTimeout =
+      config.pingTimeoutMs !== undefined && Number.isFinite(config.pingTimeoutMs)
+        ? config.pingTimeoutMs
+        : 4_000;
+    this.pingTimeoutMs = Math.max(10, Math.min(30_000, Math.floor(pingTimeout)));
+    const pingRetries =
+      config.pingMaxRetries !== undefined && Number.isFinite(config.pingMaxRetries)
+        ? config.pingMaxRetries
+        : 1;
+    this.pingMaxRetries = Math.max(0, Math.min(3, Math.floor(pingRetries)));
     this.maxRetries = Math.max(0, Math.min(5, config.maxRetries ?? 2));
     this.retryBaseDelayMs = Math.max(0, Math.min(5_000, config.retryBaseDelayMs ?? 150));
     this.deleteConcurrency = Math.max(1, Math.min(32, config.deleteConcurrency ?? 8));
@@ -317,21 +333,48 @@ export class S3ReplayBlobStore implements ReplayBlobStore {
 
   async ping(): Promise<DependencyHealth> {
     const start = performance.now();
-    try {
-      const signed = await this.aws.sign(this.buildBucketUrl(), { method: 'HEAD' });
-      const res = await this.fetchWithTimeout(signed, 5_000);
-      const latency_ms = Number((performance.now() - start).toFixed(2));
-      if (res.ok || res.status === 403) {
-        // 403 on bucket HEAD is expected for object-scoped R2/S3 credentials while endpoint is healthy
-        return { ok: true, latency_ms };
+    const totalAttempts = this.pingMaxRetries + 1;
+    let lastError = 'unreachable';
+
+    for (let attempt = 1; attempt <= totalAttempts; attempt++) {
+      try {
+        const signed = await this.aws.sign(this.buildBucketUrl(), { method: 'HEAD' });
+        const res = await this.fetchWithTimeout(signed, this.pingTimeoutMs);
+        await res.body?.cancel().catch(() => {});
+        const latency_ms = Number((performance.now() - start).toFixed(2));
+        if (res.ok || res.status === 403) {
+          // 403 on bucket HEAD is expected for object-scoped R2/S3 credentials while endpoint is healthy
+          return { ok: true, latency_ms };
+        }
+        lastError = `HTTP ${res.status}`;
+        if (RETRYABLE_S3_STATUSES.has(res.status) && attempt < totalAttempts) {
+          this.logger?.warn('S3 ping transient error; retrying', {
+            status: res.status,
+            attempt,
+            max_attempts: totalAttempts,
+          });
+          await this.sleepBackoff(attempt);
+          continue;
+        }
+        return { ok: false, latency_ms, error: lastError };
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+        if (attempt < totalAttempts) {
+          this.logger?.warn('S3 ping network error; retrying', {
+            attempt,
+            max_attempts: totalAttempts,
+            err,
+          });
+          await this.sleepBackoff(attempt);
+          continue;
+        }
       }
-      return { ok: false, latency_ms, error: `HTTP ${res.status}` };
-    } catch (err) {
-      return {
-        ok: false,
-        latency_ms: Number((performance.now() - start).toFixed(2)),
-        error: err instanceof Error ? err.message : String(err),
-      };
     }
+
+    return {
+      ok: false,
+      latency_ms: Number((performance.now() - start).toFixed(2)),
+      error: lastError,
+    };
   }
 }
