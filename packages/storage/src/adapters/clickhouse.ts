@@ -79,6 +79,7 @@ import type {
 import {
   DEFAULT_QUERY_BUCKETS_SEC,
   getRequestContext,
+  isClickHouseDictionaryHealthy,
   type DependencyHealth,
   type EngineDiagnostics,
   type MetricsRegistry,
@@ -3713,14 +3714,15 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         'Current count of failed ClickHouse mutations'
       )
       .set(ch.failed_mutations);
-    if (ch.identity_dict_status) {
-      const dictHealthy =
-        ch.identity_dict_status === 'LOADED' ||
-        (ch.identity_dict_status === 'NOT_LOADED' && !ch.identity_dict_last_exception);
+    if (ch.identity_dict_status || ch.identity_dict_last_exception) {
+      const dictHealthy = isClickHouseDictionaryHealthy(
+        ch.identity_dict_status,
+        ch.identity_dict_last_exception
+      );
       this.metrics
         .gauge(
           'prooftrace_clickhouse_identity_dict_healthy',
-          'Whether ClickHouse identity_dict is healthy (1=LOADED or clean lazy NOT_LOADED, 0=unhealthy)'
+          'Whether ClickHouse identity_dict is healthy (1=LOADED/LOADED_AND_RELOADING/LOADING/clean lazy NOT_LOADED, 0=unhealthy)'
         )
         .set(dictHealthy ? 1 : 0);
     }
