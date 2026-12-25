@@ -470,7 +470,7 @@ export class SecurityPlugin implements TrackerPlugin {
 
     // 3. Lightweight DOM mutation monitoring for unauthorized script/iframe/form injection
     if (this.collectDomTamper && typeof MutationObserver !== 'undefined') {
-      const inspectElement = (el: Element): void => {
+      const inspectElement = (el: Element, isAttrMutation = false): void => {
         const tag = el.tagName?.toLowerCase();
         if (!tag) return;
         if (tag === 'script') {
@@ -499,11 +499,13 @@ export class SecurityPlugin implements TrackerPlugin {
           } else {
             const inlineCode = (el.textContent || '').trim();
             if (inlineCode.length > 0 && /(?:document\.cookie|localStorage|sessionStorage|eval\(|Function\()/i.test(inlineCode)) {
+              const isHighRiskInline = /(?:document\.cookie|eval\(|Function\()/i.test(inlineCode);
               const scriptHash = fnv1aHex(inlineCode.slice(0, 2048));
               this.emitSecuritySignal({
                 eventName: '$sec_dom_tamper',
                 category: 'supply_chain',
-                severity: 'high',
+                severity: isHighRiskInline ? 'high' : 'medium',
+                targetHost: '',
                 anomalyKind: 'inline_script_inject',
                 title: `Suspicious inline <script> accessing sensitive storage/eval (${scriptHash})`,
                 props: {
@@ -545,13 +547,17 @@ export class SecurityPlugin implements TrackerPlugin {
           if (action) {
             const { host, path } = resolveHostFromAttr(action);
             if (host && !this.isConnectHostAllowed(host)) {
+              const hasAllowlist = this.allowedConnectDomains.length > 0;
+              const isCritical = hasAllowlist || isAttrMutation;
               this.emitSecuritySignal({
                 eventName: '$sec_dom_tamper',
                 category: 'supply_chain',
-                severity: 'critical',
+                severity: isCritical ? 'critical' : 'low',
                 targetHost: host,
                 anomalyKind: 'form_action_hijack',
-                title: `Form action hijacked to external host ${host}`,
+                title: isCritical
+                  ? `Form action hijacked to external host ${host}`
+                  : `Observed cross-origin <form action> targeting ${host} (baseline discovery)`,
                 props: {
                   tamper_kind: 'form_action_hijack',
                   target_host: host,
@@ -568,16 +574,16 @@ export class SecurityPlugin implements TrackerPlugin {
         try {
           for (const rec of records) {
             if (rec.type === 'attributes' && rec.target && rec.target.nodeType === 1) {
-              inspectElement(rec.target as Element);
+              inspectElement(rec.target as Element, true);
             } else if (rec.type === 'childList') {
               for (const node of Array.from(rec.addedNodes)) {
                 if (node.nodeType !== 1) continue;
                 const el = node as Element;
-                inspectElement(el);
-                if (typeof el.querySelectorAll === 'function') {
+                inspectElement(el, false);
+                if (el.childElementCount > 0 && typeof el.querySelectorAll === 'function') {
                   const nested = el.querySelectorAll('script,iframe,object,embed,form[action]');
                   for (let i = 0; i < Math.min(nested.length, 16); i++) {
-                    inspectElement(nested[i]);
+                    inspectElement(nested[i], false);
                   }
                 }
               }
@@ -740,13 +746,16 @@ export class SecurityPlugin implements TrackerPlugin {
           ancestorHost &&
           isHostAllowed(ancestorHost, this.allowedFrameAncestors);
         if (!allowed && (this.allowedFrameAncestors.length > 0 || (ancestorHost && ancestorHost !== currentHost))) {
+          const hasAllowlist = this.allowedFrameAncestors.length > 0;
           this.emitSecuritySignal({
             eventName: '$sec_phishing_host',
             category: 'phishing_clickjack',
-            severity: 'high',
+            severity: hasAllowlist ? 'high' : 'low',
             targetHost: ancestorHost || 'cross_origin_frame',
             anomalyKind: 'unauthorized_frame',
-            title: `Page embedded in unauthorized iframe (${ancestorHost || 'cross-origin'})`,
+            title: hasAllowlist
+              ? `Page embedded in unauthorized iframe (${ancestorHost || 'cross-origin'})`
+              : `Observed cross-origin iframe embedding (${ancestorHost || 'cross-origin'})`,
             props: {
               anomaly_kind: 'unauthorized_frame',
               ancestor_origin: ancestorHost || 'unknown',

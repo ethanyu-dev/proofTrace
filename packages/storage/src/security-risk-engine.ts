@@ -54,6 +54,14 @@ export interface SecurityRiskEngineOptions {
   configCacheTtlMs?: number;
   ipHashSaltSecret?: string;
   fetchFn?: typeof fetch;
+  onError?: (err: unknown, context: string) => void;
+}
+
+export interface ProjectSecurityState {
+  config: ProjectSecurityConfig;
+  hasPersistedConfig: boolean;
+  rules: SecurityRiskRuleRecord[];
+  lists: SecurityPolicyListEntry[];
 }
 
 export interface BatchRiskObservation {
@@ -83,33 +91,31 @@ export class SecurityRiskEngine {
   private readonly configCacheTtlMs: number;
   private readonly ipHashSaltSecret: string;
   private readonly fetchFn: typeof fetch;
+  private readonly onError?: (err: unknown, context: string) => void;
 
   private readonly configCache = new Map<
     string,
-    {
-      config: ProjectSecurityConfig;
-      hasPersistedConfig: boolean;
-      rules: SecurityRiskRuleRecord[];
-      lists: SecurityPolicyListEntry[];
-      expiresAt: number;
-    }
+    ProjectSecurityState & { expiresAt: number }
   >();
+  private readonly inFlightState = new Map<string, Promise<ProjectSecurityState>>();
   private readonly windows = new Map<string, TimedEntry[]>();
   private readonly actorLastGeo = new Map<string, ActorGeoState>();
   private readonly sessionHasUi = new Map<string, number>();
 
   constructor(options: SecurityRiskEngineOptions) {
     this.controlPlane = options.controlPlane;
-    this.configCacheTtlMs = options.configCacheTtlMs ?? 15_000;
+    this.configCacheTtlMs = options.configCacheTtlMs ?? 60_000;
     this.ipHashSaltSecret =
       options.ipHashSaltSecret ||
       process.env.PROOFTRACE_IP_HASH_SECRET?.trim() ||
       'prooftrace-ephemeral-ip-salt-v1';
     this.fetchFn = options.fetchFn ?? fetch;
+    this.onError = options.onError;
   }
 
   invalidateProject(projectId: string): void {
     this.configCache.delete(projectId);
+    this.inFlightState.delete(projectId);
   }
 
   deriveProjectIpSalt(projectId: string, saltVersion = 1): string {
@@ -120,33 +126,67 @@ export class SecurityRiskEngine {
     return computeSaltedIpHash(rawIp, this.deriveProjectIpSalt(projectId, saltVersion));
   }
 
-  async getProjectSecurityState(projectId: string): Promise<{
-    config: ProjectSecurityConfig;
-    hasPersistedConfig: boolean;
-    rules: SecurityRiskRuleRecord[];
-    lists: SecurityPolicyListEntry[];
-  }> {
+  async getProjectSecurityState(projectId: string): Promise<ProjectSecurityState> {
     const now = Date.now();
     const cached = this.configCache.get(projectId);
     if (cached && cached.expiresAt > now) {
       return cached;
     }
-    const [rawCfg, rules, lists] = await Promise.all([
-      this.controlPlane.getProjectSecurityConfig(projectId),
-      this.controlPlane.listSecurityRiskRules(projectId),
-      this.controlPlane.listSecurityPolicyList(projectId),
-    ]);
-    const config = rawCfg ?? buildDefaultProjectSecurityConfig(projectId);
-    const activeLists = lists.filter((e) => !e.expires_at || Date.parse(e.expires_at) > now);
-    const entry = {
-      config,
-      hasPersistedConfig: rawCfg !== null,
-      rules,
-      lists: activeLists,
-      expiresAt: now + this.configCacheTtlMs,
-    };
-    this.configCache.set(projectId, entry);
-    return entry;
+
+    // Singleflight deduplication prevents cache-expiry thundering herds against PostgreSQL
+    const inFlight = this.inFlightState.get(projectId);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const loadPromise = (async (): Promise<ProjectSecurityState> => {
+      try {
+        const [rawCfg, rules, lists] = await Promise.all([
+          this.controlPlane.getProjectSecurityConfig(projectId),
+          this.controlPlane.listSecurityRiskRules(projectId),
+          this.controlPlane.listSecurityPolicyList(projectId),
+        ]);
+        const fetchNow = Date.now();
+        const config = rawCfg ?? buildDefaultProjectSecurityConfig(projectId);
+        const activeLists = lists.filter((e) => !e.expires_at || Date.parse(e.expires_at) > fetchNow);
+        const entry: ProjectSecurityState & { expiresAt: number } = {
+          config,
+          hasPersistedConfig: rawCfg !== null,
+          rules,
+          lists: activeLists,
+          expiresAt: fetchNow + this.configCacheTtlMs,
+        };
+        this.configCache.set(projectId, entry);
+        return entry;
+      } catch (err) {
+        this.onError?.(err, 'getProjectSecurityState');
+        // Fail-open stale-while-error fallback: security control-plane blips must NEVER break /v1/e or /v1/config
+        const backoffMs = Math.min(15_000, Math.max(1_000, this.configCacheTtlMs));
+        const fallbackNow = Date.now();
+        if (cached) {
+          const staleEntry = { ...cached, expiresAt: fallbackNow + backoffMs };
+          this.configCache.set(projectId, staleEntry);
+          return staleEntry;
+        }
+        const defaultEntry: ProjectSecurityState & { expiresAt: number } = {
+          config: buildDefaultProjectSecurityConfig(projectId),
+          hasPersistedConfig: false,
+          rules: [],
+          lists: [],
+          expiresAt: fallbackNow + backoffMs,
+        };
+        this.configCache.set(projectId, defaultEntry);
+        return defaultEntry;
+      }
+    })();
+
+    this.inFlightState.set(projectId, loadPromise);
+    void loadPromise.finally(() => {
+      if (this.inFlightState.get(projectId) === loadPromise) {
+        this.inFlightState.delete(projectId);
+      }
+    });
+    return loadPromise;
   }
 
   private recordActorGeo(geoKey: string, state: ActorGeoState): void {
@@ -252,8 +292,17 @@ export class SecurityRiskEngine {
     }
 
     const enabledRules = rules.filter((r) => r.enabled);
+    const hasSecurityEvents = params.events.some((e) => e.event_type === '$security');
+    // Fast zero-allocation path for projects with no active security rules, policy lists, or $security events
+    if (enabledRules.length === 0 && lists.length === 0 && !hasSecurityEvents) {
+      return { directive: null, highRiskTriggerEvents: [] };
+    }
+
+    const trackUiBypass = enabledRules.some((r) => r.rule_type === 'headless_bypass_ui');
+    const idorRule = enabledRules.find((r) => r.rule_type === 'idor_api_enumeration');
+
     let maxScore = 0;
-    let hasTrustedEvidence = params.trustTier !== 'client_advisory';
+    let hasTrustedEvidence = params.trustTier === 'server_verified';
     let highestEnforcedAction: SecurityRiskAction = 'allow';
     let forceReplay = false;
     const reasons: string[] = [];
@@ -294,46 +343,48 @@ export class SecurityRiskEngine {
       const sessKey = `${params.projectId}:${ev.session_id}`;
 
       if (ev.event_type === '$pageview') {
-        this.sessionHasUi.set(sessKey, now);
-        if (this.sessionHasUi.size > MAX_WINDOW_BUCKETS) {
-          for (const [k, ts] of this.sessionHasUi.entries()) {
-            if (now - ts > SESSION_UI_TTL_MS) this.sessionHasUi.delete(k);
-            if (this.sessionHasUi.size <= MAX_WINDOW_BUCKETS * 0.8) break;
+        if (trackUiBypass) {
+          this.sessionHasUi.set(sessKey, now);
+          if (this.sessionHasUi.size > MAX_WINDOW_BUCKETS) {
+            for (const [k, ts] of this.sessionHasUi.entries()) {
+              if (now - ts > SESSION_UI_TTL_MS) this.sessionHasUi.delete(k);
+              if (this.sessionHasUi.size <= MAX_WINDOW_BUCKETS * 0.8) break;
+            }
           }
         }
         continue;
       }
 
-      // Track 401/403/404 API enumeration velocity on $network events
+      // Track 401/403/404 API enumeration velocity on $network events (only when IDOR rule is enabled)
       if (
         ev.event_type === '$network' &&
         (ev.http_status === 401 || ev.http_status === 403 || ev.http_status === 404)
       ) {
+        if (!idorRule) continue;
         const route = ev.props_str.api_route || normalizeApiRoute(ev.url_path);
-        const rule = enabledRules.find((r) => r.rule_type === 'idor_api_enumeration');
-        const winMs = (rule?.window_seconds ?? 300) * 1000;
+        const winMs = idorRule.window_seconds * 1000;
         const stats = this.pruneAndCount(
           `idor:${params.projectId}:${actor || ev.session_id}:${route}`,
           winMs,
           now,
           { ts: now, distinctKey: ev.url_path }
         );
-        if (rule && stats.count >= rule.threshold_count) {
-          const contribution = Math.round(rule.score_weight * SECURITY_TRUST_MULTIPLIER.edge_observed);
+        if (stats.count >= idorRule.threshold_count) {
+          const contribution = Math.round(idorRule.score_weight * SECURITY_TRUST_MULTIPLIER.edge_observed);
           maxScore = Math.max(maxScore, contribution);
           hasTrustedEvidence = true;
-          const reason = `IDOR/API 枚举: ${route} 在 ${rule.window_seconds}s 内返回 ${stats.count} 次 ${ev.http_status}`;
+          const reason = `IDOR/API 枚举: ${route} 在 ${idorRule.window_seconds}s 内返回 ${stats.count} 次 ${ev.http_status}`;
           reasons.push(reason);
-          if (rule.mode === 'enforce' && ACTION_PRECEDENCE[rule.action] > ACTION_PRECEDENCE[highestEnforcedAction]) {
-            highestEnforcedAction = rule.action;
+          if (idorRule.mode === 'enforce' && ACTION_PRECEDENCE[idorRule.action] > ACTION_PRECEDENCE[highestEnforcedAction]) {
+            highestEnforcedAction = idorRule.action;
           }
           if (config.replay_on_security) forceReplay = true;
           highRiskTriggerEvents.push({
             event_id: ev.event_id,
-            rule_id: rule.id,
-            rule_type: rule.rule_type,
-            action: rule.action,
-            dry_run: rule.mode === 'dry_run',
+            rule_id: idorRule.id,
+            rule_type: idorRule.rule_type,
+            action: idorRule.action,
+            dry_run: idorRule.mode === 'dry_run',
             risk_score: contribution,
             reasons: [reason],
           });

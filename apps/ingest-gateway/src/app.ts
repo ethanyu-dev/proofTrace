@@ -263,7 +263,12 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
 
   const metrics = new IngestMetrics(storage.metrics);
   const logger = storage.logger.child('ingest-gateway');
-  const riskEngine = new SecurityRiskEngine({ controlPlane: storage.controlPlane });
+  const riskEngine = new SecurityRiskEngine({
+    controlPlane: storage.controlPlane,
+    onError: (err, context) => {
+      logger.warn('SecurityRiskEngine control-plane lookup failed (fail-open)', { context, err });
+    },
+  });
   const edgeSigningSecret =
     options.edgeSigningSecret ?? process.env.PROOFTRACE_EDGE_SIGNING_SECRET?.trim() ?? '';
   const limiter = new HybridRateLimiter(storage.redisQueue, (err) => {

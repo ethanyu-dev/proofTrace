@@ -213,13 +213,27 @@ CREATE TABLE IF NOT EXISTS project_alert_events (
 CREATE INDEX IF NOT EXISTS idx_project_alert_events_project_time
     ON project_alert_events (project_id, triggered_at DESC);
 
-ALTER TABLE project_alert_rules DROP CONSTRAINT IF EXISTS project_alert_rules_rule_type_check;
-ALTER TABLE project_alert_rules
-    ADD CONSTRAINT project_alert_rules_rule_type_check
-    CHECK (rule_type IN (
-        'error_regression', 'error_spike', 'api_degradation', 'vitals_regression',
-        'security_incident_critical', 'supply_chain_anomaly', 'auth_attack_spike', 'api_abuse_spike'
-    ));
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        WHERE t.relname = 'project_alert_rules'
+          AND c.conname = 'project_alert_rules_rule_type_check'
+          AND pg_get_constraintdef(c.oid) LIKE '%security_incident_critical%'
+    ) THEN
+        ALTER TABLE project_alert_rules DROP CONSTRAINT IF EXISTS project_alert_rules_rule_type_check;
+        ALTER TABLE project_alert_rules
+            ADD CONSTRAINT project_alert_rules_rule_type_check
+            CHECK (rule_type IN (
+                'error_regression', 'error_spike', 'api_degradation', 'vitals_regression',
+                'security_incident_critical', 'supply_chain_anomaly', 'auth_attack_spike', 'api_abuse_spike'
+            ));
+    END IF;
+EXCEPTION
+    WHEN duplicate_object THEN NULL;
+END $$;
 
 -- ==================== Cybersecurity Control Plane Schema ====================
 

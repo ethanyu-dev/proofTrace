@@ -343,4 +343,76 @@ describe('@prooftrace/storage cybersecurity risk engine, store & SafeSQL', () =>
     expect(outcome.triggered_events[0].rule_type).toBe('security_incident_critical');
     expect(deliveredPayloads).toHaveLength(1);
   });
+
+  it('deduplicates concurrent state loads (singleflight), fails open on DB outage, and enforces client_advisory cap under edge_observed transport', async () => {
+    let configCalls = 0;
+    let shouldFail = false;
+    const errors: string[] = [];
+
+    const wrappedControlPlane = new Proxy(store, {
+      get(target, prop, receiver) {
+        if (prop === 'getProjectSecurityConfig') {
+          return async (pid: string) => {
+            configCalls += 1;
+            if (shouldFail) throw new Error('simulated PG connection blip');
+            await new Promise((r) => setTimeout(r, 15));
+            return target.getProjectSecurityConfig(pid);
+          };
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+
+    const resilientEngine = new SecurityRiskEngine({
+      controlPlane: wrappedControlPlane,
+      configCacheTtlMs: 50,
+      onError: (_err, ctx) => errors.push(ctx),
+    });
+
+    // 1. 10 concurrent lookups collapse into 1 DB call (singleflight)
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () => resilientEngine.getProjectSecurityState(DEFAULT_DEMO_PROJECT_ID))
+    );
+    expect(configCalls).toBe(1);
+    expect(results.every((r) => r.hasPersistedConfig === false)).toBe(true);
+
+    // 2. When DB fails after cache expiry, fail-open serves fallback state instead of throwing
+    await new Promise((r) => setTimeout(r, 60));
+    shouldFail = true;
+    const degraded = await resilientEngine.getProjectSecurityState(DEFAULT_DEMO_PROJECT_ID);
+    expect(degraded.config.project_id).toBe(DEFAULT_DEMO_PROJECT_ID);
+    expect(errors).toContain('getProjectSecurityState');
+
+    // 3. Single browser client_advisory event arriving over edge_observed transport can never trigger auto-block
+    await store.upsertProjectSecurityConfig(DEFAULT_DEMO_PROJECT_ID, {
+      risk_thresholds: { observe: 20, challenge: 30, block: 38 },
+    });
+    engine.invalidateProject(DEFAULT_DEMO_PROJECT_ID);
+    const obs = await engine.observeIngestedBatch({
+      projectId: DEFAULT_DEMO_PROJECT_ID,
+      events: [
+        makeSecEvent({
+          props_str: {
+            sec_category: 'xss_csp',
+            sec_severity: 'critical',
+            sec_trust_tier: 'client_advisory',
+            sec_fingerprint: 'sec_spoof_test',
+            sec_target_host: 'spoof.tld',
+            sec_action: 'observe',
+          },
+          props_num: { risk_score: 0 },
+        }),
+      ],
+      ipHash: 'ip_spoof',
+      ipPrefix: '1.2.3.0',
+      asn: '13335',
+      country: 'US',
+      trustTier: 'edge_observed',
+    });
+    // Score is round(90 * 0.45) = 41 >= block threshold 38, yet stays capped at challenge (never block)
+    expect(obs.directive?.risk_score).toBe(41);
+    expect(obs.directive?.action).toBe('challenge');
+    expect(obs.directive?.action).not.toBe('block');
+  });
 });
