@@ -15,6 +15,7 @@ import {
   StructuredLogger,
   buildFeishuAlertCard,
   computeModuleUsageReport,
+  createStorageFromEnv,
   evaluateOperationalAlerts,
   isClickHouseDictionaryHealthy,
   isClusterWideAlertFingerprint,
@@ -1874,5 +1875,233 @@ describe('@prooftrace/storage observability & resilience', () => {
       blob.putChunk('replays/forbidden.json.gz', new Uint8Array([1]))
     ).rejects.toThrow('S3 putChunk failed (403)');
     expect(forbiddenAttempts).toBe(1);
+  });
+
+  it('retries transient timeouts and 5xx responses in S3ReplayBlobStore.ping() without retrying 404', async () => {
+    // 1. First attempt hangs until AbortSignal.timeout fires; second attempt succeeds
+    let timeoutAttempts = 0;
+    const timeoutRetryWarnings: string[] = [];
+    const timeoutBlob = new S3ReplayBlobStore({
+      endpoint: 'https://t3.storageapi.dev',
+      bucket: 'prooftrace-replays',
+      region: 'auto',
+      accessKeyId: 'test_ak',
+      secretAccessKey: 'test_sk',
+      pingTimeoutMs: 40,
+      pingMaxRetries: 1,
+      retryBaseDelayMs: 5,
+      logger: new StructuredLogger({
+        service: 'test-s3-ping',
+        level: 'warn',
+        sink: (line) => timeoutRetryWarnings.push(line),
+      }),
+      fetcher: async (input) => {
+        const req = input as Request;
+        timeoutAttempts++;
+        if (timeoutAttempts === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            req.signal.addEventListener('abort', () => {
+              reject(req.signal.reason ?? new Error('The operation was aborted due to timeout'));
+            });
+          });
+        }
+        return new Response(null, { status: 200 });
+      },
+    });
+
+    const recovered = await timeoutBlob.ping();
+    expect(recovered.ok).toBe(true);
+    expect(timeoutAttempts).toBe(2);
+    expect(timeoutRetryWarnings.some((l) => l.includes('S3 ping network error; retrying'))).toBe(
+      true
+    );
+
+    // 2. First attempt returns transient 502, second returns 403 (valid object-scoped credentials)
+    let statusAttempts = 0;
+    const transient502Blob = new S3ReplayBlobStore({
+      endpoint: 'https://t3.storageapi.dev',
+      bucket: 'prooftrace-replays',
+      region: 'auto',
+      accessKeyId: 'test_ak',
+      secretAccessKey: 'test_sk',
+      pingMaxRetries: 1,
+      retryBaseDelayMs: 5,
+      fetcher: async () => {
+        statusAttempts++;
+        if (statusAttempts === 1) return new Response('Bad Gateway', { status: 502 });
+        return new Response('Forbidden', { status: 403 });
+      },
+    });
+    expect((await transient502Blob.ping()).ok).toBe(true);
+    expect(statusAttempts).toBe(2);
+
+    // 3. Persistent 503 exhausts retries and returns ok=false with HTTP 503
+    let persistentAttempts = 0;
+    const failingBlob = new S3ReplayBlobStore({
+      endpoint: 'https://t3.storageapi.dev',
+      bucket: 'prooftrace-replays',
+      region: 'auto',
+      accessKeyId: 'test_ak',
+      secretAccessKey: 'test_sk',
+      pingMaxRetries: 1,
+      retryBaseDelayMs: 5,
+      fetcher: async () => {
+        persistentAttempts++;
+        return new Response('Service Unavailable', { status: 503 });
+      },
+    });
+    const failed = await failingBlob.ping();
+    expect(failed.ok).toBe(false);
+    expect(failed.error).toBe('HTTP 503');
+    expect(persistentAttempts).toBe(2);
+
+    // 4. Deterministic 404 (missing bucket) fails immediately without retrying
+    let notFoundAttempts = 0;
+    const missingBucketBlob = new S3ReplayBlobStore({
+      endpoint: 'https://t3.storageapi.dev',
+      bucket: 'nonexistent-bucket',
+      region: 'auto',
+      accessKeyId: 'test_ak',
+      secretAccessKey: 'test_sk',
+      pingMaxRetries: 1,
+      retryBaseDelayMs: 5,
+      fetcher: async () => {
+        notFoundAttempts++;
+        return new Response('Not Found', { status: 404 });
+      },
+    });
+    const missing = await missingBucketBlob.ping();
+    expect(missing.ok).toBe(false);
+    expect(missing.error).toBe('HTTP 404');
+    expect(notFoundAttempts).toBe(1);
+  });
+
+  it('requires 2 consecutive hits for DEPENDENCY_UNHEALTHY by default and logs pending failures at warn level', async () => {
+    const depAlerts = evaluateOperationalAlerts({
+      service: 'ingest-gateway',
+      runtime: {
+        rssBytes: 120 * 1024 * 1024,
+        heapUsedBytes: 50 * 1024 * 1024,
+        heapTotalBytes: 80 * 1024 * 1024,
+        externalBytes: 0,
+        uptimeSeconds: 300,
+        eventLoopLagP99Ms: 5,
+        eventLoopLagMaxMs: 12,
+      },
+      dependencies: {
+        blobs_s3: {
+          ok: false,
+          latency_ms: 4012.5,
+          error: 'The operation was aborted due to timeout',
+        },
+      },
+      env: {},
+    });
+    expect(depAlerts).toHaveLength(1);
+    expect(depAlerts[0].code).toBe('DEPENDENCY_UNHEALTHY');
+
+    let nowMs = 1_700_000_000_000;
+    const logLines: string[] = [];
+    const claimedKeys: string[] = [];
+    const webhookPayloads: Array<Record<string, unknown>> = [];
+
+    const dispatcher = new AlertDispatcher({
+      logger: new StructuredLogger({
+        service: 'test-dep-debounce',
+        level: 'info',
+        sink: (line) => logLines.push(line),
+      }),
+      feishuWebhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/dep-test',
+      cooldownMs: 300_000,
+      distributedLock: {
+        async claimAlertCooldown(key: string) {
+          claimedKeys.push(key);
+          return true;
+        },
+      },
+      now: () => nowMs,
+      fetcher: async (_url, init) => {
+        webhookPayloads.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ code: 0 }), { status: 200 });
+      },
+    });
+
+    // 1. Single transient blip -> logged as warn ALERT_PENDING, no webhook, no distributed lock claim
+    expect(await dispatcher.notify(depAlerts)).toEqual({ sent: 0, resolved: 0 });
+    expect(claimedKeys).toHaveLength(0);
+    expect(webhookPayloads).toHaveLength(0);
+    expect(
+      logLines.some(
+        (line) =>
+          line.includes('"level":"warn"') &&
+          line.includes('ALERT_PENDING: 依赖组件异常: blobs_s3 (1/2)')
+      )
+    ).toBe(true);
+
+    // Recovers on next tick -> no orphan RESOLVED notification
+    nowMs += 60_000;
+    expect(await dispatcher.notify([])).toEqual({ sent: 0, resolved: 0 });
+    expect(webhookPayloads).toHaveLength(0);
+
+    // 2. Sustained 2 consecutive failures -> fires on 2nd tick, then resolves cleanly
+    nowMs += 60_000;
+    expect(await dispatcher.notify(depAlerts)).toEqual({ sent: 0, resolved: 0 });
+    nowMs += 60_000;
+    expect(await dispatcher.notify(depAlerts)).toEqual({ sent: 1, resolved: 0 });
+    expect(claimedKeys).toEqual(['fire:DEPENDENCY_UNHEALTHY:blobs_s3:critical']);
+    expect(webhookPayloads).toHaveLength(1);
+
+    nowMs += 60_000;
+    expect(await dispatcher.notify([])).toEqual({ sent: 0, resolved: 1 });
+    expect(claimedKeys).toEqual([
+      'fire:DEPENDENCY_UNHEALTHY:blobs_s3:critical',
+      'resolve:DEPENDENCY_UNHEALTHY:blobs_s3',
+    ]);
+    expect(webhookPayloads).toHaveLength(2);
+  });
+
+  it('wires ALERT_DEPENDENCY_CONSECUTIVE default (2) and override (1) in createStorageFromEnv', async () => {
+    const depAlert = {
+      code: 'DEPENDENCY_UNHEALTHY',
+      fingerprint: 'DEPENDENCY_UNHEALTHY:blobs_s3',
+      severity: 'critical' as const,
+      service: 'ingest-gateway',
+      title: '依赖组件异常: blobs_s3',
+      message: 'blobs_s3 探活失败',
+      metric_value: 4000,
+      threshold: 'healthy',
+      hint: 'check s3',
+      detected_at: new Date().toISOString(),
+    };
+
+    const defaultStorage = await createStorageFromEnv({
+      STORAGE_DRIVER: 'sqlite',
+      SQLITE_PATH: ':memory:',
+      QUEUE_DRIVER: 'direct',
+      BLOB_DRIVER: 'none',
+      SEED_DEMO_PROJECT: '0',
+      LOG_LEVEL: 'silent',
+    });
+    try {
+      expect((await defaultStorage.alerts.notify([depAlert])).sent).toBe(0);
+      expect((await defaultStorage.alerts.notify([depAlert])).sent).toBe(1);
+    } finally {
+      await defaultStorage.close();
+    }
+
+    const immediateStorage = await createStorageFromEnv({
+      STORAGE_DRIVER: 'sqlite',
+      SQLITE_PATH: ':memory:',
+      QUEUE_DRIVER: 'direct',
+      BLOB_DRIVER: 'none',
+      SEED_DEMO_PROJECT: '0',
+      LOG_LEVEL: 'silent',
+      ALERT_DEPENDENCY_CONSECUTIVE: '1',
+    });
+    try {
+      expect((await immediateStorage.alerts.notify([depAlert])).sent).toBe(1);
+    } finally {
+      await immediateStorage.close();
+    }
   });
 });
