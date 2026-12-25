@@ -102,6 +102,23 @@ createRoot(document.getElementById('root')!, {
 
 Use [`@prooftrace/cli`](https://www.npmjs.com/package/@prooftrace/cli) (`@prooftrace/cli/vite` or `npx @prooftrace/cli sourcemaps upload`) with a matching `release` string to symbolicate minified stacks in ProofTrace Stability Issues. Add `data-pt-no-frustration` to controls that intentionally receive rapid clicks to exclude them from `$rage_click` / `$dead_click` detection.
 
+## Cybersecurity Telemetry & Directives (v0.5.0)
+
+`<ProofTraceProvider>` automatically activates `SecurityPlugin` via `@prooftrace/sdk-web` (CSP violations, DOM script/form tampering, SRI failures, phishing host / clickjacking detection, sensitive-route exfil bursts, and `replay.triggerOnSecurity` forensic capture). You can customize allowlists via `config.security` (or remotely in the ProofTrace Security Console) and subscribe to real-time gateway directives through `useProofTrace()`:
+
+```tsx
+const { tracker } = useProofTrace();
+
+useEffect(() => {
+  if (!tracker) return;
+  return tracker.onSecurityDirective((directive) => {
+    if (directive.challenge_required) {
+      // Trigger Turnstile / CAPTCHA / MFA verification modal
+    }
+  });
+}, [tracker]);
+```
+
 ## License
 
 MIT

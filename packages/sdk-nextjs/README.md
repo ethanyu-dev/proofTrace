@@ -125,6 +125,48 @@ export const onRequestError = createNextRequestErrorHandler();
 - Core Web Vitals (`LCP`, `INP`, `CLS`, `FCP`, `TTFB`), LoAF long tasks, and frustration signals (`$rage_click`, `$dead_click`) are enabled automatically in `v0.4.0` and link directly to `on_error` session replays (`replay.triggerOnFrustration`).
 - To symbolicate minified production stacks without exposing `.map` files publicly, enable `productionBrowserSourceMaps: true` in `next.config.ts` and upload `.next/static` during CI with [`@prooftrace/cli`](https://www.npmjs.com/package/@prooftrace/cli) using `--delete-after-upload` and the same `release` SHA injected by `withProofTrace()`.
 
+## 5. Server-Verified Security Telemetry & Real-Time Risk Control (v0.5.0)
+
+Generate a project-scoped server secret key (`sk_live_*` / `sk_test_*`) in the ProofTrace **Security → Policies** console and set `PROOFTRACE_SECRET_KEY` on your server (never expose `sk_*` in `NEXT_PUBLIC_*`).
+
+`ServerTracker` adds two fail-open server methods backed by the `server_verified` trust tier:
+
+```ts
+import { headers } from 'next/headers';
+import { createServerTracker } from '@prooftrace/sdk-nextjs/server';
+
+const serverTracker = createServerTracker(); // reads PROOFTRACE_API_KEY & PROOFTRACE_SECRET_KEY
+
+export async function loginAction(email: string, passwordOk: boolean) {
+  'use server';
+  const reqHeaders = await headers();
+
+  // 1. Synchronous real-time risk evaluation (fail-open -> returns 'allow' on timeout)
+  const risk = await serverTracker.evaluateRisk({
+    action_type: 'login',
+    target_account: email,
+    outcome: passwordOk ? 'success' : 'fail',
+    headers: reqHeaders,
+  });
+
+  if (risk?.action === 'block') {
+    throw new Error('Request blocked by security policy');
+  }
+  if (risk?.action === 'challenge' || risk?.action === 'step_up') {
+    return { requireMfa: true };
+  }
+
+  // 2. Report trusted server-verified security telemetry ($sec_auth_event / $sec_access_anomaly)
+  await serverTracker.trackSecurityEvent({
+    eventName: '$sec_auth_event',
+    severity: passwordOk ? 'low' : 'medium',
+    outcome: passwordOk ? 'success' : 'fail',
+    apiRoute: '/api/auth/login',
+    headers: reqHeaders,
+  });
+}
+```
+
 ## License
 
 MIT

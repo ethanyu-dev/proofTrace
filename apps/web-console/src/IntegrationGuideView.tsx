@@ -25,6 +25,8 @@ import type { ProjectConfig, ReplayMode } from '@prooftrace/protocol';
 import { HighlightedCode, type CodeLanguage } from './codeHighlight';
 import { ENV_META } from './projectMeta';
 import {
+  buildProjectSecurityPoliciesPath,
+  buildProjectSecurityPosturePath,
   buildProjectSettingsPath,
   buildProjectStabilityVitalsPath,
   ROUTES,
@@ -37,6 +39,7 @@ type GuideSection =
   | 'nextjs'
   | 'custom-events'
   | 'stability'
+  | 'security'
   | 'verify';
 type PkgManager = 'pnpm' | 'npm' | 'yarn';
 type ReactCustomDemoTab = 'checkout' | 'exposure' | 'mutation';
@@ -59,6 +62,7 @@ const VALID_SECTIONS: readonly GuideSection[] = [
   'nextjs',
   'custom-events',
   'stability',
+  'security',
   'verify',
 ];
 
@@ -78,6 +82,12 @@ const NAV_ITEMS: Array<{
     label: '稳定性与 SourceMap',
     shortDesc: 'SourceMap 源码还原、API 健康度、Web Vitals 与告警',
     icon: Activity,
+  },
+  {
+    key: 'security',
+    label: '安全采集与风控',
+    shortDesc: 'SecurityPlugin、sk_* 实时决策、取证回放与 MCP',
+    icon: Lock,
   },
   { key: 'verify', label: '脱敏与联调验收', shortDesc: '隐私屏蔽、白名单与上线检查清单', icon: ShieldCheck },
 ];
@@ -129,6 +139,12 @@ const BUILTIN_EVENTS_TABLE = [
     trigger: '自动检测连点挫败与无响应点击',
     detail:
       '1s 内同区域 ≥ 3 次连点，或点击可交互元素 1.5s 无 DOM/路由/网络反馈时自动上报，并默认触发 on_error 回溯录屏（支持 data-pt-no-frustration 豁免）。',
+  },
+  {
+    name: '$sec_csp_violation / $sec_dom_tamper / $sec_sri_failure / $sec_phishing_host / $sec_exfil_suspect',
+    trigger: 'SecurityPlugin 自动监控（v0.5.0）',
+    detail:
+      '自动采集前端 CSP 违规、脚本/表单劫持（防 Magecart）、SRI 失败、反向代理钓鱼域名/点击劫持与敏感页外联/复制突增（不读剪贴板明文），高危事件联动 on_error 录屏取证。',
   },
   {
     name: '$identify / $subview / $api_action',
@@ -1235,6 +1251,91 @@ const SECRET_PATTERNS = [
     "notes": "核心转化路径：/pricing -> select_plan -> submit_order -> payment_succeeded"
   }'`;
 
+  const securityClientSnippet = `import { createTracker } from '@prooftrace/sdk-web';
+
+const tracker = createTracker({
+  apiKey: '${snippetApiKey}',
+  endpoint: '${ingestEndpoint.replace(/\/+$/, '')}',
+  release: '${snippetRelease}',
+  // v0.5.0 默认内置 SecurityPlugin（未配置白名单前以低危基线发现运行，零误报录屏风暴）
+  // 域名白名单也可直接在控制台「安全风控 → 策略与名单」配置，SDK 自动通过 /v1/config 同步
+  security: {
+    enabled: true,
+    allowedHosts: ['app.example.com'],
+    allowedScriptDomains: ['cdn.example.com'],
+    allowedConnectDomains: ['api.example.com'],
+    sensitiveRoutes: ['/checkout', '/billing', '/settings', '/admin'],
+  },
+  replay: {
+    mode: '${snippetReplayMode}',
+    triggerOnSecurity: true, // 高危安全事件或网关 force_replay 指令自动回溯录屏
+    securityTriggerSeverity: 'high',
+    maskAllInputs: true,
+  },
+});
+
+// 订阅采集网关随 /v1/e 返回的实时风控指令（Piggyback SecurityDirective）
+const offDirective = tracker.onSecurityDirective((directive) => {
+  if (directive.challenge_required || directive.step_up_required) {
+    // 弹出 Turnstile / 短信 / MFA 二次验证
+    console.info('[ProofTrace Security Directive]', directive.action, directive.reasons);
+  }
+});`;
+
+  const securityServerSnippet = `// 服务端环境变量（切勿暴露到 NEXT_PUBLIC_* 前端代码）
+// PROOFTRACE_API_KEY=${snippetApiKey}
+// PROOFTRACE_SECRET_KEY=sk_live_xxxxxxxxxxxxxxxx  (在「安全风控 → 策略与名单」签发)
+
+import { headers } from 'next/headers';
+import { createServerTracker } from '@prooftrace/sdk-nextjs/server';
+
+const serverTracker = createServerTracker({
+  endpoint: '${ingestEndpoint.replace(/\/+$/, '')}',
+});
+
+export async function handleLogin(email: string, passwordOk: boolean) {
+  const reqHeaders = await headers();
+
+  // 1. 实时同步风控决策（Fail-Open：超时或网关不可达默认放行 allow，不阻断主流程）
+  const risk = await serverTracker.evaluateRisk({
+    action_type: 'login',
+    target_account: email,
+    outcome: passwordOk ? 'success' : 'fail',
+    api_route: '/api/auth/login',
+    headers: reqHeaders,
+  });
+
+  if (risk?.action === 'block') {
+    throw new Error('Blocked by ProofTrace security policy');
+  }
+  if (risk?.action === 'challenge' || risk?.action === 'step_up') {
+    return { requireStepUp: true, reasons: risk.matched_rules.map((r) => r.reason) };
+  }
+
+  // 2. 上报 server_verified 强可信安全事件（供撞库/爆破/异地登录关联分析）
+  await serverTracker.trackSecurityEvent({
+    eventName: '$sec_auth_event',
+    severity: passwordOk ? 'low' : 'medium',
+    outcome: passwordOk ? 'success' : 'fail',
+    apiRoute: '/api/auth/login',
+    headers: reqHeaders,
+  });
+}`;
+
+  const securityHttpEvaluateSnippet = `# 非 JS 后端（Go / Python / Java / Rust）可直接带 X-Secret-Key 调用实时风控接口
+curl -X POST '${ingestEndpoint.replace(/\/+$/, '')}/v1/risk/evaluate' \\
+  -H 'Content-Type: application/json' \\
+  -H 'X-Secret-Key: sk_live_YOUR_PROJECT_SECRET_KEY' \\
+  -d '{
+    "action_type": "login",
+    "actor_id": "user_8848",
+    "target_account": "alice@example.com",
+    "outcome": "fail",
+    "api_route": "/api/v1/auth/login",
+    "ip": "203.0.113.42",
+    "country": "US"
+  }'`;
+
   const currentIdx = NAV_ITEMS.findIndex((item) => item.key === activeSection);
   const prevNav = currentIdx > 0 ? NAV_ITEMS[currentIdx - 1] : null;
   const nextNav = currentIdx >= 0 && currentIdx < NAV_ITEMS.length - 1 ? NAV_ITEMS[currentIdx + 1] : null;
@@ -1491,6 +1592,13 @@ const SECRET_PATTERNS = [
                       onClick={() => setSection('stability')}
                     >
                       <Activity size={13} /> 稳定性与 SourceMap <ArrowRight size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="g-btn"
+                      onClick={() => setSection('security')}
+                    >
+                      <Lock size={13} /> 安全采集与风控 <ArrowRight size={12} />
                     </button>
                   </div>
                 </div>
@@ -2469,6 +2577,100 @@ const SECRET_PATTERNS = [
                       copiedId={copiedId}
                       onCopy={copyText}
                     />
+                  </div>
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* ==================== 5.5 Cybersecurity Telemetry & Risk Control ==================== */}
+          {activeSection === 'security' && (
+            <>
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">1. 前端安全采集（SecurityPlugin）与取证回放联动</span>
+                  <span className="g-badge g-badge-green geist-mono">v0.5.0 内置</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    升级至 <code className="geist-mono">@prooftrace/sdk-web@0.5.0+</code>（或{' '}
+                    <code className="geist-mono">sdk-react</code> / <code className="geist-mono">sdk-nextjs</code>）后，
+                    <code className="geist-mono">SecurityPlugin</code> 默认开箱运行：自动采集 CSP 违规、DOM 脚本/表单劫持、SRI 失败、钓鱼域名/点击劫持及敏感页外联/复制突增（绝不读取剪贴板明文）。
+                    未配置白名单时仅以低危基线发现上报，建议上线后在
+                    {selectedProject ? (
+                      <>
+                        {' '}
+                        <Link
+                          to={buildProjectSecurityPosturePath(selectedProject.id)}
+                          className="v-inline-link"
+                        >
+                          安全风控 → 安全态势
+                        </Link>{' '}
+                      </>
+                    ) : (
+                      '「安全风控 → 安全态势」'
+                    )}
+                    点击「一键导入当前域名基线」收口白名单，SDK 会通过 <code className="geist-mono">/v1/config</code> 自动热更新。
+                  </p>
+                  <CodeBlock
+                    id="security-client"
+                    title="security-telemetry.ts"
+                    lang="ts"
+                    code={securityClientSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                </div>
+              </section>
+
+              <section className="g-card">
+                <div className="v-card-head">
+                  <span className="v-card-title">2. 服务端强可信打点（sk_*）与实时风控决策</span>
+                  <span className="g-badge g-badge-blue geist-mono">POST /v1/risk/evaluate</span>
+                </div>
+                <div className="v-card-body v-guide-stack">
+                  <p className="v-guide-text">
+                    前端信号统一标记为 <code className="geist-mono">client_advisory</code>（可信上限为挑战/观察，绝不会因单条伪造浏览器事件自动封禁）。
+                    若需对登录、MFA、密码重置、支付、批量导出或权限变更启用<strong>强可信实时拦截</strong>，请前往
+                    {selectedProject ? (
+                      <>
+                        {' '}
+                        <Link
+                          to={buildProjectSecurityPoliciesPath(selectedProject.id)}
+                          className="v-inline-link"
+                        >
+                          安全风控 → 策略与名单
+                        </Link>{' '}
+                      </>
+                    ) : (
+                      '「安全风控 → 策略与名单」'
+                    )}
+                    签发项目专属 <code className="geist-mono">sk_*</code> 服务端密钥，并先用 <code className="geist-mono">dry_run</code> 模式灰度观察再切换 <code className="geist-mono">enforce</code>。
+                  </p>
+                  <CodeBlock
+                    id="security-server"
+                    title="server-risk-control.ts"
+                    lang="ts"
+                    code={securityServerSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                  <CodeBlock
+                    id="security-http-eval"
+                    title="risk-evaluate-curl.sh"
+                    lang="bash"
+                    code={securityHttpEvaluateSnippet}
+                    copiedId={copiedId}
+                    onCopy={copyText}
+                  />
+                  <div className="v-callout">
+                    <span>
+                      <strong>三层可信与 AI 排查：</strong>在控制台「安全风控」可直接跳转异常发生前 2 秒的{' '}
+                      <code className="geist-mono">rrweb</code> 录屏取证；同时 MCP 新增{' '}
+                      <code className="geist-mono">get_security_posture_report</code>、
+                      <code className="geist-mono">triage_security_incidents</code>、
+                      <code className="geist-mono">get_actor_risk_profile</code> 三个安全排查工具（所有非可信遥测文本均经提示注入隔离）。
+                    </span>
                   </div>
                 </div>
               </section>

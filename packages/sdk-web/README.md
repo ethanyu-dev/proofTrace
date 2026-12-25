@@ -77,6 +77,30 @@ await tracker.reset();
 - **Frustration Signals & Replay Linkage**: `FrustrationPlugin` automatically reports `$rage_click` and `$dead_click`, and triggers retroactive replay upload in `on_error` mode (`replay.triggerOnFrustration`, default `true`). Add `data-pt-no-frustration` to high-frequency interactive controls (such as steppers or canvas buttons) to opt out.
 - **Hidden SourceMaps**: Pair your build with [`@prooftrace/cli`](https://www.npmjs.com/package/@prooftrace/cli) (`@prooftrace/cli/vite` or `prooftrace sourcemaps upload`) using the same `release` value to symbolicate minified production stacks without serving `.map` files publicly.
 
+## Cybersecurity Telemetry & Forensic Replay (v0.5.0)
+
+`SecurityPlugin` is built in and enabled with zero false-positive baseline discovery by default:
+
+- **Client-Side Supply-Chain, XSS & Phishing Detection**: Automatically reports CSP violations (`$sec_csp_violation`), unauthorized `<script>` / `<iframe>` / `<form action>` DOM tampering (`$sec_dom_tamper`), SRI integrity failures (`$sec_sri_failure`), reverse-proxy phishing hosts / unauthorized clickjacking frames (`$sec_phishing_host`), sensitive-route outbound exfil / copy bursts (`$sec_exfil_suspect`, zero clipboard plaintext access), and non-invasive automation flags (`$sec_bot_signal`).
+- **Forensic Replay & Real-Time Directives**: High-severity security events and gateway Piggyback `security_directive.force_replay` signals automatically trigger retroactive `on_error` `rrweb` uploads (`replay.triggerOnSecurity`, default `true`). Subscribe to real-time risk directives with `tracker.onSecurityDirective(...)`:
+
+```ts
+const unsubscribe = tracker.onSecurityDirective((directive) => {
+  if (directive.challenge_required || directive.step_up_required) {
+    // Present Turnstile / MFA step-up challenge in your UI
+  }
+});
+
+// Emit custom client-side security signals (tagged client_advisory)
+tracker.trackSecurityEvent({
+  eventName: '$sec_access_anomaly',
+  severity: 'medium',
+  title: 'Client detected unexpected privilege toggle',
+});
+```
+
+- **Remote Allowlist Sync**: Configure `allowed_hosts`, `allowed_script_domains`, `allowed_connect_domains`, `allowed_frame_ancestors`, and `sensitive_routes` once in the ProofTrace Security Console — the SDK picks them up automatically via `/v1/config` without redeploying frontend code.
+
 ## Micro-Frontend Session Replay (Wujie / qiankun / iframe)
 
 `@prooftrace/sdk-web` handles micro-frontend replay out of the box:
