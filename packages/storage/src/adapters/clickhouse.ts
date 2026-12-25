@@ -651,7 +651,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       )
       ENGINE = AggregatingMergeTree
       PARTITION BY toYYYYMM(hour_bucket)
-      ORDER BY (project_id, hour_bucket, sec_category, sec_severity, sec_fingerprint, target_host)
+      ORDER BY (project_id, hour_bucket, sec_category, event_name, sec_severity, sec_trust_tier, sec_fingerprint, target_host, api_route)
       TTL toDateTime(hour_bucket) + INTERVAL 180 DAY`,
 
       `CREATE MATERIALIZED VIEW IF NOT EXISTS security_hourly_agg_mv TO security_hourly_agg AS
