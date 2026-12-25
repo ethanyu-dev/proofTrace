@@ -108,6 +108,29 @@ function parseEnvNumber(raw: string | undefined, fallback: number, min?: number)
   return min !== undefined ? Math.max(min, parsed) : parsed;
 }
 
+const HEALTHY_CLICKHOUSE_DICT_STATUSES = new Set([
+  'LOADED',
+  'LOADED_AND_RELOADING',
+  'LOADING',
+  'NOT_LOADED',
+]);
+
+/**
+ * Returns true when ClickHouse's `system.dictionaries` status represents a healthy or benign
+ * transient state (`LOADED`, background `LOADED_AND_RELOADING`, initial `LOADING`, or lazy-boot
+ * `NOT_LOADED`) with no `last_exception`. Any error status (`FAILED`, `FAILED_AND_RELOADING`,
+ * `NOT_EXIST`, etc.) or non-empty `last_exception` returns false.
+ */
+export function isClickHouseDictionaryHealthy(
+  status: string | undefined,
+  lastException?: string
+): boolean {
+  if ((lastException?.trim().length ?? 0) > 0) return false;
+  const normalizedStatus = status?.trim().toUpperCase() || '';
+  if (!normalizedStatus) return true;
+  return HEALTHY_CLICKHOUSE_DICT_STATUSES.has(normalizedStatus);
+}
+
 export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert[] {
   const env = input.env ?? process.env;
   const nowIso = new Date().toISOString();
@@ -398,25 +421,25 @@ export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert
       });
     }
 
-    if (ch.identity_dict_status && ch.identity_dict_status !== 'LOADED') {
+    const dictUnhealthy =
+      Boolean(ch.identity_dict_status || ch.identity_dict_last_exception?.trim()) &&
+      !isClickHouseDictionaryHealthy(ch.identity_dict_status, ch.identity_dict_last_exception);
+    if (dictUnhealthy) {
+      const statusLabel = ch.identity_dict_status?.trim() || 'UNKNOWN';
       const lastException = ch.identity_dict_last_exception?.trim() || '';
-      const isBenignLazyColdStart =
-        ch.identity_dict_status === 'NOT_LOADED' && lastException.length === 0;
-      if (!isBenignLazyColdStart) {
-        const excSuffix = lastException ? ` (${compactText(lastException, 140)})` : '';
-        alerts.push({
-          code: 'CLICKHOUSE_DICT_ERROR',
-          fingerprint: 'CLICKHOUSE_DICT_ERROR:identity_dict',
-          severity: 'critical',
-          service: input.service,
-          title: 'ClickHouse identity_dict 字典状态异常',
-          message: `identity_dict 当前状态为 ${ch.identity_dict_status}${excSuffix}`,
-          metric_value: ch.identity_dict_status,
-          threshold: 'LOADED',
-          hint: '检查 ClickHouse system.dictionaries last_exception，用户匿名转实名归并可能失效',
-          detected_at: nowIso,
-        });
-      }
+      const excSuffix = lastException ? ` (${compactText(lastException, 140)})` : '';
+      alerts.push({
+        code: 'CLICKHOUSE_DICT_ERROR',
+        fingerprint: 'CLICKHOUSE_DICT_ERROR:identity_dict',
+        severity: 'critical',
+        service: input.service,
+        title: 'ClickHouse identity_dict 字典状态异常',
+        message: `identity_dict 当前状态为 ${statusLabel}${excSuffix}`,
+        metric_value: statusLabel,
+        threshold: 'LOADED',
+        hint: '检查 ClickHouse system.dictionaries last_exception，用户匿名转实名归并可能失效',
+        detected_at: nowIso,
+      });
     } else if (ch.identity_dict_bytes && ch.identity_dict_bytes / (1024 * 1024) >= chDictWarnMb) {
       const dictMb = Math.round(ch.identity_dict_bytes / (1024 * 1024));
       alerts.push({

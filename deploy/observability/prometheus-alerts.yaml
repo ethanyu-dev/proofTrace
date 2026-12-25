@@ -240,8 +240,8 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "ClickHouse identity_dict is not LOADED"
-          description: "Anonymous-to-identified user stitching is degraded. Check system.dictionaries.last_exception."
+          summary: "ClickHouse identity_dict is unhealthy"
+          description: "Anonymous-to-identified user stitching is degraded. Check system.dictionaries.status and last_exception."
 
       - alert: ProofTraceAnalyticsQueryTruncated
         expr: |

@@ -16,6 +16,7 @@ import {
   buildFeishuAlertCard,
   computeModuleUsageReport,
   evaluateOperationalAlerts,
+  isClickHouseDictionaryHealthy,
   isClusterWideAlertFingerprint,
   isMetricsAuthorized,
   runWithRequestContext,
@@ -1616,6 +1617,138 @@ describe('@prooftrace/storage observability & resilience', () => {
     expect(diag.clickhouse?.identity_dict_status).toBe('NOT_LOADED');
     expect(diag.clickhouse?.identity_dict_last_exception).toBeUndefined();
     expect(executedQueries.some((q) => q.includes("dictHas('identity_dict'"))).toBe(true);
+    await chStore.close();
+  });
+
+  it('treats transient LOADED_AND_RELOADING and LOADING identity_dict states as healthy unless last_exception is set', async () => {
+    expect(isClickHouseDictionaryHealthy('LOADED')).toBe(true);
+    expect(isClickHouseDictionaryHealthy('LOADED_AND_RELOADING', '')).toBe(true);
+    expect(isClickHouseDictionaryHealthy('LOADING', '   ')).toBe(true);
+    expect(isClickHouseDictionaryHealthy('NOT_LOADED')).toBe(true);
+    expect(isClickHouseDictionaryHealthy('FAILED')).toBe(false);
+    expect(isClickHouseDictionaryHealthy('FAILED_AND_RELOADING')).toBe(false);
+    expect(isClickHouseDictionaryHealthy('NOT_EXIST')).toBe(false);
+    expect(isClickHouseDictionaryHealthy('LOADED_AND_RELOADING', 'Code: 159. Timeout')).toBe(false);
+    expect(isClickHouseDictionaryHealthy('LOADED', 'Code: 516. Auth failed')).toBe(false);
+
+    const baseRuntime = {
+      rssBytes: 100 * 1024 * 1024,
+      heapUsedBytes: 50 * 1024 * 1024,
+      heapTotalBytes: 80 * 1024 * 1024,
+      externalBytes: 1024,
+      uptimeSeconds: 120,
+      eventLoopLagP99Ms: 5,
+      eventLoopLagMaxMs: 10,
+    };
+
+    const makeEvalInput = (
+      status: string,
+      opts: { lastException?: string; bytes?: number; elements?: number } = {}
+    ) => ({
+      service: 'console-api',
+      runtime: baseRuntime,
+      dependencies: { clickhouse: { ok: true, latency_ms: 5 } },
+      engine: {
+        engine: 'clickhouse' as const,
+        top_projects_24h: [],
+        clickhouse: {
+          max_parts_per_partition: 10,
+          total_active_parts: 20,
+          unfinished_mutations: 0,
+          failed_mutations: 0,
+          identity_dict_status: status,
+          ...(opts.lastException !== undefined
+            ? { identity_dict_last_exception: opts.lastException }
+            : {}),
+          ...(opts.bytes !== undefined ? { identity_dict_bytes: opts.bytes } : {}),
+          ...(opts.elements !== undefined ? { identity_dict_elements: opts.elements } : {}),
+          slow_queries_1h: [],
+        },
+      },
+    });
+
+    // Clean background LIFETIME reload (LOADED_AND_RELOADING) must NOT fire CLICKHOUSE_DICT_ERROR,
+    // and must keep evaluating memory thresholds without flapping.
+    const reloadingAlerts = evaluateOperationalAlerts(
+      makeEvalInput('LOADED_AND_RELOADING', {
+        bytes: 600 * 1024 * 1024,
+        elements: 120_000,
+      })
+    );
+    expect(reloadingAlerts.some((a) => a.code === 'CLICKHOUSE_DICT_ERROR')).toBe(false);
+    expect(reloadingAlerts.some((a) => a.code === 'CLICKHOUSE_DICT_MEMORY_HIGH')).toBe(true);
+
+    // Clean initial LOADING must NOT fire CLICKHOUSE_DICT_ERROR
+    const loadingAlerts = evaluateOperationalAlerts(makeEvalInput('LOADING'));
+    expect(loadingAlerts.some((a) => a.code === 'CLICKHOUSE_DICT_ERROR')).toBe(false);
+
+    // LOADED_AND_RELOADING or LOADED with a non-empty last_exception MUST fire CLICKHOUSE_DICT_ERROR
+    const reloadingExc = evaluateOperationalAlerts(
+      makeEvalInput('LOADED_AND_RELOADING', {
+        lastException: 'Code: 159. Timeout exceeded while reading from identity_mappings',
+      })
+    ).find((a) => a.code === 'CLICKHOUSE_DICT_ERROR');
+    expect(reloadingExc).toBeDefined();
+    expect(reloadingExc?.message).toContain('LOADED_AND_RELOADING');
+    expect(reloadingExc?.message).toContain('Timeout exceeded');
+
+    const loadedExc = evaluateOperationalAlerts(
+      makeEvalInput('LOADED', {
+        lastException: 'Code: 516. Authentication failed for dictionary source',
+      })
+    ).find((a) => a.code === 'CLICKHOUSE_DICT_ERROR');
+    expect(loadedExc).toBeDefined();
+    expect(loadedExc?.message).toContain('Authentication failed');
+
+    // FAILED_AND_RELOADING MUST fire CLICKHOUSE_DICT_ERROR even without last_exception
+    const failedReloading = evaluateOperationalAlerts(makeEvalInput('FAILED_AND_RELOADING')).find(
+      (a) => a.code === 'CLICKHOUSE_DICT_ERROR'
+    );
+    expect(failedReloading).toBeDefined();
+
+    // Verify Prometheus prooftrace_clickhouse_identity_dict_healthy gauge and no warmup query on LOADED_AND_RELOADING
+    let dictRow = {
+      status: 'LOADED_AND_RELOADING',
+      bytes_allocated: 2048,
+      element_count: 10,
+      last_exception: '',
+    };
+    const executedQueries: string[] = [];
+    const mockClient = {
+      async query(args: { query: string }) {
+        executedQueries.push(args.query);
+        return {
+          async json() {
+            if (args.query.includes('system.dictionaries')) {
+              return [dictRow];
+            }
+            return [];
+          },
+        };
+      },
+      async close() {},
+    };
+    const reg = new MetricsRegistry();
+    const chStore = new ClickHouseAnalyticsStore({
+      url: 'http://127.0.0.1:8123',
+      client: mockClient as never,
+      metrics: reg,
+      diagnosticsCacheTtlMs: 0,
+    });
+
+    await chStore.getEngineDiagnostics();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(reg.renderPrometheus()).toContain('prooftrace_clickhouse_identity_dict_healthy 1');
+    expect(executedQueries.some((q) => q.includes("dictHas('identity_dict'"))).toBe(false);
+
+    dictRow = {
+      status: 'LOADED_AND_RELOADING',
+      bytes_allocated: 2048,
+      element_count: 10,
+      last_exception: 'Code: 159. Timeout exceeded',
+    };
+    await chStore.getEngineDiagnostics();
+    expect(reg.renderPrometheus()).toContain('prooftrace_clickhouse_identity_dict_healthy 0');
     await chStore.close();
   });
 
