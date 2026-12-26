@@ -44,6 +44,8 @@ import type {
   ReplayMode,
   RoutePerfSummaryResult,
   SecurityActorRiskProfile,
+  SecurityAgentInvestigationRecord,
+  SecurityAgentRuntimeStatus,
   SecurityAutomationClustersReport,
   SecurityCategory,
   SecurityEnforcementLogRecord,
@@ -794,6 +796,26 @@ export const consoleApi = {
   getSecurityAutomationClusters: (projectId: string, hours = 24 * 7, limit = 20) =>
     requestJson<SecurityAutomationClustersReport>(
       `/api/projects/${encodeURIComponent(projectId)}/security/automation-clusters?hours=${hours}&limit=${limit}`
+    ),
+
+  investigateSecurityAutomationCluster: (
+    projectId: string,
+    clusterId: string,
+    options?: { force?: boolean; hours?: number }
+  ) =>
+    requestJson<{
+      investigation: SecurityAgentInvestigationRecord;
+      cached: boolean;
+      agent_status: SecurityAgentRuntimeStatus;
+    }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/automation-clusters/${encodeURIComponent(clusterId)}/investigate`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          force: Boolean(options?.force),
+          hours: options?.hours ?? 24 * 7,
+        }),
+      }
     ),
 
   getSecurityCspSuggestion: (projectId: string) =>

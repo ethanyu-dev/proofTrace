@@ -44,6 +44,8 @@ import type {
   ReplayMode,
   RoutePerfSummaryResult,
   SecurityActorRiskProfile,
+  SecurityAgentInvestigationInput,
+  SecurityAgentInvestigationRecord,
   SecurityAutomationClustersReport,
   SecurityCategory,
   SecurityEnforcementLogRecord,
@@ -724,6 +726,21 @@ export interface ControlPlaneStore {
     projectId: string,
     limit?: number
   ): Promise<SecurityEnforcementLogRecord[]>;
+
+  upsertSecurityAgentInvestigation(
+    projectId: string,
+    clusterId: string,
+    input: SecurityAgentInvestigationInput & { id?: string }
+  ): Promise<SecurityAgentInvestigationRecord>;
+  getLatestSecurityAgentInvestigation(
+    projectId: string,
+    clusterId: string
+  ): Promise<SecurityAgentInvestigationRecord | null>;
+  listSecurityAgentInvestigations(
+    projectId: string,
+    options?: { clusterIds?: string[]; limit?: number }
+  ): Promise<SecurityAgentInvestigationRecord[]>;
+  countRecentAutoInvestigations(projectId: string, sinceIso: string): Promise<number>;
 
   recordControlPlaneAuditLog(
     input: CreateControlPlaneAuditLogInput

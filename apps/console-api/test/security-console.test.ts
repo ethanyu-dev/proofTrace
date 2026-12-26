@@ -10,6 +10,11 @@ import {
   type StorageRuntime,
 } from '@prooftrace/storage';
 import { createConsoleApiApp } from '../src/app.js';
+import {
+  resolveSecurityAgentConfigFromEnv,
+  SecurityInvestigationAgent,
+  startSecurityAgentScheduler,
+} from '../src/security-agent.js';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -281,6 +286,13 @@ describe('@prooftrace/console-api cybersecurity REST APIs, RBAC, audit logs & MC
       name: 'Editor',
       initial_role: 'member',
     });
+    const viewer = await storage.controlPlane.upsertUser({
+      provider: 'feishu:cli_test',
+      subject: 'viewer_sub',
+      tenant_key: 'tenant_1',
+      name: 'Viewer',
+      initial_role: 'member',
+    });
 
     const proj = await storage.controlPlane.createProject({
       name: 'RBAC Sec Project',
@@ -293,6 +305,12 @@ describe('@prooftrace/console-api cybersecurity REST APIs, RBAC, audit logs & MC
       project_id: proj.id,
       user_id: editor.id,
       role: 'editor',
+      added_by: owner.id,
+    });
+    await storage.controlPlane.upsertProjectMember({
+      project_id: proj.id,
+      user_id: viewer.id,
+      role: 'viewer',
       added_by: owner.id,
     });
 
@@ -311,8 +329,10 @@ describe('@prooftrace/console-api cybersecurity REST APIs, RBAC, audit logs & MC
 
     const ownerTok = 'pt_pat_owner_token_123456';
     const editorTok = 'pt_pat_editor_token_123456';
+    const viewerTok = 'pt_pat_viewer_token_123456';
     await makePat(owner.id, ownerTok);
     await makePat(editor.id, editorTok);
+    await makePat(viewer.id, viewerTok);
 
     // Owner creates an active enforce rule
     const createEnforce = await authedApp.request(`/api/projects/${proj.id}/security/rules`, {
@@ -363,10 +383,48 @@ describe('@prooftrace/console-api cybersecurity REST APIs, RBAC, audit logs & MC
       headers: { Authorization: `Bearer ${ownerTok}` },
     });
     expect(ownerAudit.status).toBe(200);
+
+    // Viewer CANNOT trigger manual Agent investigation or save external MCP investigations
+    const viewerInv = await authedApp.request(
+      `/api/projects/${proj.id}/security/automation-clusters/cls_test_1/investigate`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${viewerTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      }
+    );
+    expect(viewerInv.status).toBe(403);
+
+    const viewerMcpSave = await authedApp.request('/mcp', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${viewerTok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'tools/call',
+        params: {
+          name: 'save_security_agent_investigation',
+          arguments: {
+            project_id: proj.id,
+            cluster_id: 'cls_test_1',
+            verdict: 'malicious_automation',
+            threat_label: 'Unauthorized write test',
+            confidence: 90,
+            what_script_is_doing: 'Should be rejected for viewer role.',
+          },
+        },
+      }),
+    });
+    expect(viewerMcpSave.status).toBe(200);
+    const viewerMcpJson = await viewerMcpSave.json();
+    expect(viewerMcpJson.result?.isError || Boolean(viewerMcpJson.error)).toBe(true);
   });
 
-  it('serves GET /security/automation-clusters and MCP get_automation_script_clusters with sanitized summaries', async () => {
-    const app = createConsoleApiApp({ storage });
+  it('serves GET /security/automation-clusters and MCP get_automation_script_clusters with sanitized summaries + bidirectional MCP writeback', async () => {
+    const app = createConsoleApiApp({
+      storage,
+      securityAgentConfig: resolveSecurityAgentConfigFromEnv({}),
+    });
     const now = Date.now();
     await storage.analytics.insertEvents([
       {
@@ -421,15 +479,58 @@ describe('@prooftrace/console-api cybersecurity REST APIs, RBAC, audit logs & MC
     expect(apiRes.status).toBe(200);
     const apiJson = await apiRes.json();
     expect(apiJson.clusters).toHaveLength(1);
-    expect(apiJson.clusters[0].intent).toBe('browser_use_agent');
+    expect(apiJson.clusters[0].cluster_kind).toBe('browser_use_som');
     expect(apiJson.clusters[0].som_overlay_sessions).toBe(1);
+    expect(apiJson.agent_status.configured).toBe(false);
+    const clusterId = apiJson.clusters[0].cluster_id as string;
 
-    const mcpRes = await app.request('/mcp', {
+    // Unconfigured server returns actionable 503 when manual investigate is clicked
+    const uncfgRes = await app.request(
+      `/api/projects/${DEFAULT_DEMO_PROJECT_ID}/security/automation-clusters/${encodeURIComponent(clusterId)}/investigate`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) }
+    );
+    expect(uncfgRes.status).toBe(503);
+    const uncfgJson = await uncfgRes.json();
+    expect(uncfgJson.code).toBe('SECURITY_AGENT_NOT_CONFIGURED');
+
+    // External MCP Agent writes back investigation verdict via save_security_agent_investigation
+    const saveMcpRes = await app.request('/mcp', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'save_security_agent_investigation',
+          arguments: {
+            project_id: DEFAULT_DEMO_PROJECT_ID,
+            cluster_id: clusterId,
+            verdict: 'malicious_automation',
+            threat_label: 'AI Browser-Use 视觉代理注册页操控',
+            confidence: 94,
+            what_script_is_doing: '外部视觉代理脚本注入了编号高亮框并操作注册发码接口。',
+            evidence_chain: ['命中 browser_use_som_overlay', '关联接口 /v1/user/sms/*'],
+            ruled_out_hypotheses: ['排除普通浏览器插件，覆盖层具备 SoM 交互编号特征'],
+            recommended_actions: ['在注册页启用 browser_use_automation 挑战策略'],
+            model_name: 'external:gemini-2.5-pro',
+          },
+        },
+      }),
+    });
+    expect(saveMcpRes.status).toBe(200);
+    const saveMcpJson = await saveMcpRes.json();
+    const saveParsed = JSON.parse(saveMcpJson.result.content[0].text);
+    expect(saveParsed.investigation.trigger_source).toBe('external_mcp');
+    expect(saveParsed.investigation.verdict).toBe('malicious_automation');
+
+    // Subsequent MCP get_automation_script_clusters hydrates persisted latest_investigation
+    const mcpRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
         method: 'tools/call',
         params: {
           name: 'get_automation_script_clusters',
@@ -443,5 +544,365 @@ describe('@prooftrace/console-api cybersecurity REST APIs, RBAC, audit logs & MC
     expect(parsedPayload.security_notice).toBeTruthy();
     expect(parsedPayload.clusters).toHaveLength(1);
     expect(parsedPayload.clusters[0].sample_session_ids).toContain('sess_som_console_1');
+    expect(parsedPayload.clusters[0].latest_investigation.threat_label).toBe(
+      'AI Browser-Use 视觉代理注册页操控'
+    );
+  });
+
+  it('runs built-in Gemini native multi-turn tool-calling forensic agent with 24h cache reuse', async () => {
+    const now = Date.now();
+    await storage.analytics.insertEvents([
+      {
+        project_id: DEFAULT_DEMO_PROJECT_ID,
+        event_time: new Date(now - 20_000).toISOString(),
+        event_time_ms: now - 20_000,
+        client_ts: now - 20_000,
+        ingested_at: new Date(now - 20_000).toISOString(),
+        event_id: 'ev_gem_1',
+        seq_id: 1,
+        event_type: '$pageview',
+        event_name: '$pageview',
+        session_id: 'sess_gem_som_1',
+        tab_id: 't1',
+        anonymous_id: 'anon_gem_1',
+        user_id: '',
+        url: 'https://app.example.com/user/register',
+        url_path: '/user/register',
+        referrer_domain: '',
+        utm_source: '',
+        utm_medium: '',
+        utm_campaign: '',
+        country: 'CN',
+        region: 'SH',
+        device_type: 'desktop',
+        os_name: 'Windows',
+        browser_name: 'Chrome',
+        release_version: '0.5.1',
+        active_duration_ms: 0,
+        max_scroll_pct: 0,
+        http_status: 0,
+        net_duration_ms: 0,
+        trace_id: '',
+        error_fingerprint: '',
+        error_message: '',
+        props_str: {},
+        props_num: {},
+      },
+      {
+        project_id: DEFAULT_DEMO_PROJECT_ID,
+        event_time: new Date(now - 10_000).toISOString(),
+        event_time_ms: now - 10_000,
+        client_ts: now - 10_000,
+        ingested_at: new Date(now - 10_000).toISOString(),
+        event_id: 'ev_gem_2',
+        seq_id: 2,
+        event_type: '$security',
+        event_name: '$sec_bot_signal',
+        session_id: 'sess_gem_som_1',
+        tab_id: 't1',
+        anonymous_id: 'anon_gem_1',
+        user_id: '',
+        url: 'https://app.example.com/user/register',
+        url_path: '/user/register',
+        referrer_domain: '',
+        utm_source: '',
+        utm_medium: '',
+        utm_campaign: '',
+        country: 'CN',
+        region: 'SH',
+        device_type: 'desktop',
+        os_name: 'Windows',
+        browser_name: 'Chrome',
+        release_version: '0.5.1',
+        active_duration_ms: 0,
+        max_scroll_pct: 0,
+        http_status: 0,
+        net_duration_ms: 0,
+        trace_id: '',
+        error_fingerprint: '',
+        error_message: '',
+        props_str: {
+          sec_category: 'bot_automation',
+          sec_severity: 'high',
+          sec_trust_tier: 'client_advisory',
+          anomaly_kind: 'browser_use_som_overlay',
+          som_overlay_detected: 'true',
+          signal_flags: 'browser_use_som_overlay',
+          api_route: '/v1/user/sms/*',
+        },
+        props_num: { bot_kinematics_score: 82, page_depth: 1 },
+      },
+    ]);
+
+    let callCount = 0;
+    const recordedBodies: Array<Record<string, unknown>> = [];
+    const mockGeminiFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      callCount += 1;
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      expect(url).toContain('/models/gemini-2.5-flash:generateContent');
+      expect(url).not.toContain('key=');
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      expect(headers['x-goog-api-key']).toBe('test-gemini-secret');
+      const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      recordedBodies.push(body);
+
+      if (callCount === 1) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [
+                    { text: 'checking session timeline', thought: true, thoughtSignature: 'sig_abc123' },
+                    {
+                      functionCall: {
+                        name: 'get_session_narrative',
+                        args: { session_id: 'sess_gem_som_1', max_steps: 30 },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { promptTokenCount: 500, candidatesTokenCount: 60 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      // Verify round 2 preserved thoughtSignature and sent functionResponse back
+      const contents = body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+      expect(contents.some((c) => c.role === 'model' && c.parts.some((p) => p.thoughtSignature === 'sig_abc123'))).toBe(true);
+      expect(contents.some((c) => c.role === 'user' && c.parts.some((p) => Boolean(p.functionResponse)))).toBe(true);
+
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      verdict: 'malicious_automation',
+                      threat_label: 'AI Browser-Use 短信接口自动化脚本',
+                      confidence: 96,
+                      what_script_is_doing: '通过视觉代理覆盖层定位注册页并高频调用短信发送接口。',
+                      evidence_chain: [
+                        '会话 sess_gem_som_1 命中 SoM 覆盖层且运动学异常分 82',
+                        '时间线确认单页直达 /user/register 调用 /v1/user/sms/*',
+                      ],
+                      ruled_out_hypotheses: ['排除人工误操作，DOM 注入了 AI 编号覆盖层'],
+                      recommended_actions: [
+                        '在发码后端校验 Turnstile action/cdata 单次消费',
+                        '对触发 browser_use_som_overlay 的会话升级交互挑战',
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+          usageMetadata: { promptTokenCount: 900, candidatesTokenCount: 220 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const geminiConfig = resolveSecurityAgentConfigFromEnv({
+      GEMINI_API_KEY: 'test-gemini-secret',
+      GEMINI_MODEL: 'gemini-2.5-flash',
+    });
+    const app = createConsoleApiApp({
+      storage,
+      securityAgentConfig: geminiConfig,
+      agentFetchFn: mockGeminiFetch,
+    });
+
+    const listRes = await app.request(
+      `/api/projects/${DEFAULT_DEMO_PROJECT_ID}/security/automation-clusters?hours=24`
+    );
+    const listJson = await listRes.json();
+    expect(listJson.agent_status).toMatchObject({
+      configured: true,
+      provider: 'gemini',
+      model: 'gemini-2.5-flash',
+    });
+    const clusterId = listJson.clusters[0].cluster_id as string;
+
+    // First manual trigger executes 2-turn Gemini tool-calling loop
+    const invRes1 = await app.request(
+      `/api/projects/${DEFAULT_DEMO_PROJECT_ID}/security/automation-clusters/${encodeURIComponent(clusterId)}/investigate`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hours: 24 }) }
+    );
+    expect(invRes1.status).toBe(200);
+    const invJson1 = await invRes1.json();
+    expect(invJson1.cached).toBe(false);
+    expect(invJson1.investigation).toMatchObject({
+      status: 'completed',
+      verdict: 'malicious_automation',
+      threat_label: 'AI Browser-Use 短信接口自动化脚本',
+      confidence: 96,
+      model_name: 'gemini:gemini-2.5-flash',
+      prompt_tokens: 1400,
+      completion_tokens: 280,
+    });
+    expect(invJson1.investigation.tool_trace).toHaveLength(1);
+    expect(invJson1.investigation.tool_trace[0].tool).toBe('get_session_narrative');
+    expect(callCount).toBe(2);
+
+    // Second trigger without force=true reuses 24h cache with 0 extra LLM calls
+    const invRes2 = await app.request(
+      `/api/projects/${DEFAULT_DEMO_PROJECT_ID}/security/automation-clusters/${encodeURIComponent(clusterId)}/investigate`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hours: 24 }) }
+    );
+    expect(invRes2.status).toBe(200);
+    const invJson2 = await invRes2.json();
+    expect(invJson2.cached).toBe(true);
+    expect(callCount).toBe(2);
+
+    // Hydrated GET clusters returns the persisted investigation
+    const listAfter = await (
+      await app.request(`/api/projects/${DEFAULT_DEMO_PROJECT_ID}/security/automation-clusters?hours=24`)
+    ).json();
+    expect(listAfter.clusters[0].latest_investigation.id).toBe(invJson1.investigation.id);
+  });
+
+  it('runs OpenAI-compatible auto-scheduler once per newly discovered high-risk cluster and avoids duplicate runs', async () => {
+    const now = Date.now();
+    await storage.analytics.insertEvents([
+      {
+        project_id: DEFAULT_DEMO_PROJECT_ID,
+        event_time: new Date(now - 5_000).toISOString(),
+        event_time_ms: now - 5_000,
+        client_ts: now - 5_000,
+        ingested_at: new Date(now - 5_000).toISOString(),
+        event_id: 'ev_oai_som_1',
+        seq_id: 1,
+        event_type: '$security',
+        event_name: '$sec_bot_signal',
+        session_id: 'sess_oai_som_1',
+        tab_id: 't1',
+        anonymous_id: 'anon_oai_1',
+        user_id: '',
+        url: 'https://app.example.com/pricing',
+        url_path: '/pricing',
+        referrer_domain: '',
+        utm_source: '',
+        utm_medium: '',
+        utm_campaign: '',
+        country: 'US',
+        region: 'CA',
+        device_type: 'desktop',
+        os_name: 'Linux',
+        browser_name: 'Chrome',
+        release_version: '0.5.1',
+        active_duration_ms: 0,
+        max_scroll_pct: 0,
+        http_status: 0,
+        net_duration_ms: 0,
+        trace_id: '',
+        error_fingerprint: '',
+        error_message: '',
+        props_str: {
+          sec_category: 'bot_automation',
+          sec_severity: 'high',
+          sec_trust_tier: 'client_advisory',
+          anomaly_kind: 'browser_use_som_overlay',
+          som_overlay_detected: 'true',
+          signal_flags: 'browser_use_som_overlay',
+          api_route: '/v1/product/batch-price',
+        },
+        props_num: { bot_kinematics_score: 78, page_depth: 1 },
+      },
+    ]);
+
+    let oaiCalls = 0;
+    const mockOpenAiFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      oaiCalls += 1;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      expect(headers.Authorization).toBe('Bearer oai-test-key');
+      if (oaiCalls === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'tc_1',
+                      type: 'function',
+                      function: {
+                        name: 'get_security_posture_summary',
+                        arguments: JSON.stringify({ hours: 24 }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 300, completion_tokens: 40 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: JSON.stringify({
+                  verdict: 'grey_scraping',
+                  threat_label: '竞品价格页 AI 代理采集脚本',
+                  confidence: 88,
+                  what_script_is_doing: 'AI 代理打开价格页后批量拉取批量报价接口并退出。',
+                  evidence_chain: ['命中 SoM 覆盖层', '调用 /v1/product/batch-price'],
+                  ruled_out_hypotheses: ['非产品故障'],
+                  recommended_actions: ['对价格批量查询接口增加阶梯频控'],
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 450, completion_tokens: 150 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const cfg = resolveSecurityAgentConfigFromEnv({
+      SECURITY_AGENT_LLM_BASE_URL: 'https://llm.example.test/v1',
+      SECURITY_AGENT_LLM_API_KEY: 'oai-test-key',
+      SECURITY_AGENT_LLM_MODEL: 'qwen-plus',
+    });
+    const agent = new SecurityInvestigationAgent(storage, cfg, mockOpenAiFetch);
+    const scheduler = startSecurityAgentScheduler({
+      storage,
+      agent,
+      initialDelayMs: 60_000,
+    });
+    try {
+      const firstRun = await scheduler.runCycleNow();
+      expect(firstRun).toBe(1);
+      expect(oaiCalls).toBe(2);
+
+      // Second cycle skips already-investigated cluster (0 extra LLM calls!)
+      const secondRun = await scheduler.runCycleNow();
+      expect(secondRun).toBe(0);
+      expect(oaiCalls).toBe(2);
+
+      const list = await storage.controlPlane.listSecurityAgentInvestigations(DEFAULT_DEMO_PROJECT_ID);
+      expect(list[0]).toMatchObject({
+        trigger_source: 'auto_scheduler',
+        verdict: 'grey_scraping',
+        threat_label: '竞品价格页 AI 代理采集脚本',
+        model_name: 'openai_compatible:qwen-plus',
+      });
+    } finally {
+      scheduler.stop();
+    }
   });
 });

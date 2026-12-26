@@ -17,6 +17,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sliders,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import type {
@@ -25,6 +26,7 @@ import type {
   CspSuggestionResult,
   ProjectConfig,
   ProjectSecurityConfig,
+  SecurityAgentVerdict,
   SecurityAutomationClustersReport,
   SecurityEnforcementLogRecord,
   SecurityIncidentDetail,
@@ -88,6 +90,20 @@ const CATEGORY_LABEL: Record<string, string> = {
   ingest_abuse: '采集防刷',
 };
 
+const AGENT_VERDICT_META: Record<SecurityAgentVerdict, { label: string; badgeClass: string }> = {
+  malicious_automation: { label: '恶意自动化 / 黑产', badgeClass: 'v-sec-pill v-sec-verdict-malicious' },
+  grey_scraping: { label: '灰产采集 / 爬虫', badgeClass: 'v-sec-pill v-sec-verdict-grey' },
+  benign_bot: { label: '正常探针 / 爬虫', badgeClass: 'v-sec-pill v-sec-verdict-benign' },
+  product_bug: { label: '产品 / 代码异常', badgeClass: 'v-sec-pill v-sec-verdict-bug' },
+  inconclusive: { label: '待进一步确认', badgeClass: 'v-sec-pill v-sec-verdict-inconclusive' },
+};
+
+const TRIGGER_SOURCE_LABEL: Record<string, string> = {
+  manual: '手动触发',
+  auto_scheduler: '自动巡检',
+  external_mcp: '外部 MCP Agent',
+};
+
 function severityBadgeClass(sev: SecuritySeverity): string {
   return `v-sec-pill v-sec-badge-${sev}`;
 }
@@ -123,6 +139,7 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
   const [posture, setPosture] = useState<SecurityPostureReport | null>(null);
   const [automationReport, setAutomationReport] =
     useState<SecurityAutomationClustersReport | null>(null);
+  const [investigatingClusterIds, setInvestigatingClusterIds] = useState<Record<string, boolean>>({});
   const [cspSuggestion, setCspSuggestion] = useState<CspSuggestionResult | null>(null);
   const [showCsp, setShowCsp] = useState(false);
 
@@ -265,6 +282,55 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
       setShowCsp(true);
     } catch (err) {
       onAuthExpired(err);
+    }
+  };
+
+  const handleInvestigateCluster = async (clusterId: string, force = false) => {
+    if (!canEdit) return;
+    setInvestigatingClusterIds((prev) => ({ ...prev, [clusterId]: true }));
+    setNotice(null);
+    try {
+      const res = await consoleApi.investigateSecurityAutomationCluster(project.id, clusterId, {
+        force,
+        hours,
+      });
+      setAutomationReport((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          agent_status: res.agent_status ?? prev.agent_status,
+          clusters: prev.clusters.map((cls) =>
+            cls.cluster_id === clusterId
+              ? { ...cls, latest_investigation: res.investigation }
+              : cls
+          ),
+        };
+      });
+      if (res.investigation.status === 'failed') {
+        setNotice({
+          kind: 'err',
+          text: `Agent 研判失败：${res.investigation.error_message || '未知错误'}`,
+        });
+      } else {
+        setNotice({
+          kind: 'ok',
+          text: res.cached
+            ? `已复用 24h 内缓存的 Agent 研判结论（${res.investigation.threat_label}）。`
+            : `Agent 已完成取证研判：${res.investigation.threat_label}（置信度 ${res.investigation.confidence}%）。`,
+        });
+      }
+    } catch (err) {
+      onAuthExpired(err);
+      setNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : '触发 Agent 研判失败',
+      });
+    } finally {
+      setInvestigatingClusterIds((prev) => {
+        const next = { ...prev };
+        delete next[clusterId];
+        return next;
+      });
     }
   };
 
@@ -546,116 +612,297 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
             <div className="v-sec-card-head">
               <div className="v-sec-card-title">
                 <Bot size={15} />
-                自动化 / Browser-Use 脚本主动探测
+                自动化 / Browser-Use 异常聚类与 Agent 研判
               </div>
-              <span style={{ fontSize: 12, color: 'var(--ds-gray-700)' }}>
-                {automationReport && automationReport.clusters.length > 0
-                  ? `发现 ${automationReport.clusters.length} 个异常脚本簇 · 共 ${automationReport.total_suspect_sessions} 个疑似会话`
-                  : '实时聚类监测中'}
-              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {automationReport?.agent_status && (
+                  <span
+                    className={
+                      automationReport.agent_status.configured
+                        ? 'v-sec-pill v-sec-verdict-benign'
+                        : 'v-sec-pill v-sec-badge-low'
+                    }
+                  >
+                    <Sparkles size={11} />
+                    {automationReport.agent_status.configured
+                      ? `Agent 已就绪 (${automationReport.agent_status.model})`
+                      : '未配置内置模型（可配 GEMINI_API_KEY 或经 MCP 写回）'}
+                  </span>
+                )}
+                <span style={{ fontSize: 12, color: 'var(--ds-gray-700)' }}>
+                  {automationReport && automationReport.clusters.length > 0
+                    ? `发现 ${automationReport.clusters.length} 个客观异常簇 · 共 ${automationReport.total_suspect_sessions} 个待核查会话`
+                    : '全站无预设规则聚类监测中'}
+                </span>
+              </div>
             </div>
             <div className="v-sec-card-body">
               {!automationReport || automationReport.clusters.length === 0 ? (
                 <div className="v-empty">
-                  近 {Math.max(1, Math.round(hours / 24))} 天暂未检测到高置信度的自动化短信轰炸、SoM 覆盖层或低熵克隆脚本簇
+                  近 {Math.max(1, Math.round(hours / 24))} 天暂未检测到全站低熵克隆写操作簇、AI Browser-Use 覆盖层或自动化交互信号簇
                 </div>
               ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  {automationReport.clusters.map((cls) => (
-                    <div
-                      key={cls.cluster_id}
-                      style={{
-                        border: '1px solid var(--ds-gray-200)',
-                        borderRadius: 8,
-                        padding: 12,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 8,
-                      }}
-                    >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                  {automationReport.clusters.map((cls) => {
+                    const inv = cls.latest_investigation ?? null;
+                    const isRunning = Boolean(investigatingClusterIds[cls.cluster_id]);
+                    const verdictMeta = inv ? AGENT_VERDICT_META[inv.verdict] : null;
+                    return (
                       <div
+                        key={cls.cluster_id}
                         style={{
+                          border: '1px solid var(--ds-gray-200)',
+                          borderRadius: 8,
+                          padding: 12,
                           display: 'flex',
-                          flexWrap: 'wrap',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 8,
+                          flexDirection: 'column',
+                          gap: 10,
                         }}
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                          <span className={severityBadgeClass(cls.severity)}>
-                            {SEVERITY_LABEL[cls.severity]}
-                          </span>
-                          <strong style={{ fontSize: 13 }}>{cls.intent_label}</strong>
-                          <span className="v-sec-pill">置信度 {cls.confidence}%</span>
-                          <span className="v-sec-pill geist-mono">{cls.browser_os}</span>
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexWrap: 'wrap',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <span className={severityBadgeClass(cls.severity)}>
+                              {SEVERITY_LABEL[cls.severity]}
+                            </span>
+                            <strong style={{ fontSize: 13 }}>{cls.cluster_label}</strong>
+                            <span className="v-sec-pill">异常分 {cls.anomaly_score}</span>
+                            <span className="v-sec-pill geist-mono">{cls.browser_os}</span>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: 12, color: 'var(--ds-gray-700)' }}>
+                              {cls.session_count} 会话 · {cls.unique_anons} 独立访客 · 最近{' '}
+                              {formatDateTime(cls.last_seen_at)}
+                            </span>
+                            {canEdit && (
+                              <button
+                                type="button"
+                                className="g-btn g-btn-sm"
+                                data-testid={`investigate-cluster-${cls.cluster_id}`}
+                                disabled={isRunning}
+                                onClick={() =>
+                                  void handleInvestigateCluster(
+                                    cls.cluster_id,
+                                    Boolean(inv && inv.status === 'completed')
+                                  )
+                                }
+                              >
+                                <Sparkles size={12} />
+                                {isRunning
+                                  ? 'Agent 取证中…'
+                                  : inv && inv.status === 'completed'
+                                    ? '重新研判'
+                                    : 'Agent 深度研判'}
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        <span style={{ fontSize: 12, color: 'var(--ds-gray-700)' }}>
-                          {cls.session_count} 会话 · {cls.unique_anons} 独立访客 · 最近 {formatDateTime(cls.last_seen_at)}
-                        </span>
-                      </div>
 
-                      <div style={{ fontSize: 13, lineHeight: 1.5 }}>{cls.summary}</div>
+                        <div style={{ fontSize: 13, lineHeight: 1.5 }}>{cls.objective_summary}</div>
 
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: 12 }}>
-                        <span className="v-sec-pill geist-mono">入口 {cls.entry_path}</span>
-                        {cls.target_api_route && (
-                          <span className="v-sec-pill geist-mono">目标 {cls.target_api_route}</span>
-                        )}
-                        <span className="v-sec-pill">
-                          单页直达 {Math.round(cls.single_page_ratio * 100)}%
-                        </span>
-                        {cls.submit_conversion_rate !== null && (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: 12 }}>
+                          <span className="v-sec-pill geist-mono">入口 {cls.entry_path}</span>
+                          {cls.target_api_route && (
+                            <span className="v-sec-pill geist-mono">目标 {cls.target_api_route}</span>
+                          )}
                           <span className="v-sec-pill">
-                            提交转化 {Math.round(cls.submit_conversion_rate * 100)}%
+                            单页直达 {Math.round(cls.single_page_ratio * 100)}%
                           </span>
-                        )}
-                        {cls.p50_post_action_exit_s !== null && (
-                          <span className="v-sec-pill">
-                            触发后离页 P50: {cls.p50_post_action_exit_s}s
-                          </span>
-                        )}
-                        {cls.som_overlay_sessions > 0 && (
-                          <span className="v-sec-pill v-sec-badge-high">
-                            SoM 覆盖层 {cls.som_overlay_sessions} 会话
-                          </span>
-                        )}
-                        {cls.avg_kinematics_score !== null && (
-                          <span className="v-sec-pill">
-                            运动学异常分 {cls.avg_kinematics_score}
-                          </span>
-                        )}
-                        {cls.co_occurring_error && (
-                          <span className="v-sec-pill geist-mono">
-                            共生报错 {cls.co_occurring_error}
-                          </span>
-                        )}
-                      </div>
+                          {cls.identify_rate !== null && (
+                            <span className="v-sec-pill">
+                              实名/登录率 {Math.round(cls.identify_rate * 100)}%
+                            </span>
+                          )}
+                          {cls.p50_post_action_exit_s !== null && (
+                            <span className="v-sec-pill">
+                              触发后离页 P50: {cls.p50_post_action_exit_s}s
+                            </span>
+                          )}
+                          {cls.som_overlay_sessions > 0 && (
+                            <span className="v-sec-pill v-sec-badge-high">
+                              SoM 覆盖层 {cls.som_overlay_sessions} 会话
+                            </span>
+                          )}
+                          {cls.avg_kinematics_score !== null && (
+                            <span className="v-sec-pill">
+                              运动学异常分 {cls.avg_kinematics_score}
+                            </span>
+                          )}
+                          {cls.co_occurring_error && (
+                            <span className="v-sec-pill geist-mono">
+                              共生报错 {cls.co_occurring_error}
+                            </span>
+                          )}
+                        </div>
 
-                      <div style={{ fontSize: 12, color: 'var(--ds-gray-700)' }}>
-                        <strong>治理建议：</strong>
-                        {cls.recommended_action}
-                      </div>
+                        {cls.baseline_comparison && cls.baseline_comparison.peer_sessions > 0 && (
+                          <div
+                            style={{
+                              fontSize: 12,
+                              color: 'var(--ds-gray-700)',
+                              display: 'flex',
+                              flexWrap: 'wrap',
+                              gap: 8,
+                              alignItems: 'center',
+                            }}
+                          >
+                            <strong>同入口对照基线：</strong>
+                            <span>{cls.baseline_comparison.peer_sessions} 个非异常会话</span>
+                            <span>
+                              单页率 {Math.round(cls.baseline_comparison.peer_single_page_ratio * 100)}%
+                            </span>
+                            <span>
+                              实名率 {Math.round(cls.baseline_comparison.peer_identify_rate * 100)}%
+                            </span>
+                            {cls.baseline_comparison.peer_p50_exit_s !== null && (
+                              <span>离页 P50 {cls.baseline_comparison.peer_p50_exit_s}s</span>
+                            )}
+                            <span>
+                              报错率 {Math.round(cls.baseline_comparison.peer_error_rate * 100)}%
+                            </span>
+                          </div>
+                        )}
 
-                      {cls.sample_session_ids.length > 0 && (
-                        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-                          <span style={{ fontSize: 12, color: 'var(--ds-gray-700)' }}>
-                            代表回放样本：
-                          </span>
-                          {cls.sample_session_ids.slice(0, 4).map((sid) => (
-                            <Link
-                              key={sid}
-                              to={buildProjectSessionDetailPath(project.id, sid)}
-                              className="g-btn g-btn-sm geist-mono"
+                        {inv && inv.status === 'completed' && verdictMeta && (
+                          <div
+                            className="v-sec-agent-panel"
+                            data-testid={`agent-verdict-${cls.cluster_id}`}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                flexWrap: 'wrap',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 8,
+                              }}
                             >
-                              <Play size={11} />
-                              {sid.slice(0, 12)}…
-                            </Link>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ))}
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                <span className={verdictMeta.badgeClass}>{verdictMeta.label}</span>
+                                <strong style={{ fontSize: 13 }}>{inv.threat_label}</strong>
+                                <span className="v-sec-pill">Agent 置信度 {inv.confidence}%</span>
+                                {inv.model_name && (
+                                  <span className="v-sec-pill geist-mono">{inv.model_name}</span>
+                                )}
+                              </div>
+                              <span style={{ fontSize: 11, color: 'var(--ds-gray-700)' }}>
+                                {TRIGGER_SOURCE_LABEL[inv.trigger_source] ?? inv.trigger_source} ·{' '}
+                                {formatDateTime(inv.updated_at)}
+                              </span>
+                            </div>
+
+                            <div style={{ fontSize: 13, lineHeight: 1.55 }}>
+                              <strong>行为还原：</strong>
+                              {inv.what_script_is_doing}
+                            </div>
+
+                            {inv.evidence_chain.length > 0 && (
+                              <div style={{ fontSize: 12, lineHeight: 1.5 }}>
+                                <strong>取证证据链：</strong>
+                                <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+                                  {inv.evidence_chain.map((item, idx) => (
+                                    <li key={idx}>{item}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {inv.ruled_out_hypotheses.length > 0 && (
+                              <div
+                                style={{
+                                  fontSize: 12,
+                                  lineHeight: 1.5,
+                                  color: 'var(--ds-gray-800)',
+                                }}
+                              >
+                                <strong>已排除误判假设：</strong>
+                                {inv.ruled_out_hypotheses.join('；')}
+                              </div>
+                            )}
+
+                            {inv.recommended_actions.length > 0 && (
+                              <div style={{ fontSize: 12, lineHeight: 1.5 }}>
+                                <strong>Agent 治理建议：</strong>
+                                <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+                                  {inv.recommended_actions.map((act, idx) => (
+                                    <li key={idx}>{act}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {inv.tool_trace.length > 0 && (
+                              <details style={{ fontSize: 11, color: 'var(--ds-gray-700)' }}>
+                                <summary style={{ cursor: 'pointer' }}>
+                                  查看 Agent 取证工具调用链路（共 {inv.tool_trace.length} 步
+                                  {inv.prompt_tokens > 0
+                                    ? ` · ${inv.prompt_tokens + inv.completion_tokens} tokens`
+                                    : ''}
+                                  ）
+                                </summary>
+                                <div
+                                  style={{
+                                    marginTop: 6,
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                    gap: 4,
+                                  }}
+                                >
+                                  {inv.tool_trace.map((step, idx) => (
+                                    <div key={idx} className="geist-mono">
+                                      {idx + 1}. {step.tool}({step.args_summary}) →{' '}
+                                      {step.ok ? 'OK' : 'ERR'} [{step.duration_ms}ms]{' '}
+                                      {step.result_summary}
+                                    </div>
+                                  ))}
+                                </div>
+                              </details>
+                            )}
+                          </div>
+                        )}
+
+                        {inv && inv.status === 'failed' && (
+                          <div
+                            className="v-sec-agent-panel"
+                            style={{ fontSize: 12, color: 'var(--ds-red-900, #e5484d)' }}
+                          >
+                            上次 Agent 研判未完成：{inv.error_message || '模型调用失败'}
+                          </div>
+                        )}
+
+                        {!inv && (
+                          <div style={{ fontSize: 12, color: 'var(--ds-gray-700)' }}>
+                            底层聚类仅展示客观遥测事实，不做硬编码定性。点击右上角「Agent 深度研判」由模型调取会话回放与基线数据完成取证定性。
+                          </div>
+                        )}
+
+                        {cls.sample_session_ids.length > 0 && (
+                          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                            <span style={{ fontSize: 12, color: 'var(--ds-gray-700)' }}>
+                              代表回放样本：
+                            </span>
+                            {cls.sample_session_ids.slice(0, 4).map((sid) => (
+                              <Link
+                                key={sid}
+                                to={buildProjectSessionDetailPath(project.id, sid)}
+                                className="g-btn g-btn-sm geist-mono"
+                              >
+                                <Play size={11} />
+                                {sid.slice(0, 12)}…
+                              </Link>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>

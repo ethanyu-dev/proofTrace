@@ -331,6 +331,53 @@ export const SecurityRiskEvaluateRequestSchema = z.object({
   metadata: z.record(z.string().max(64), z.union([z.string().max(512), z.number().finite(), z.boolean()])).optional(),
 });
 
+export const SecurityAgentVerdictSchema = z.enum([
+  'malicious_automation',
+  'grey_scraping',
+  'benign_bot',
+  'product_bug',
+  'inconclusive',
+]);
+
+export const SecurityAgentInvestigationStatusSchema = z.enum([
+  'running',
+  'completed',
+  'failed',
+]);
+
+export const SecurityAgentTriggerSourceSchema = z.enum([
+  'manual',
+  'auto_scheduler',
+  'external_mcp',
+]);
+
+export const SecurityAgentToolTraceStepSchema = z.object({
+  tool: z.string().min(1).max(64),
+  args_summary: z.string().max(400).default(''),
+  duration_ms: z.number().min(0).max(600_000).default(0),
+  ok: z.boolean().default(true),
+  result_summary: z.string().max(500).default(''),
+});
+
+export const SecurityAgentInvestigationInputSchema = z.object({
+  cluster_fingerprint: z.string().max(128).optional(),
+  trigger_source: SecurityAgentTriggerSourceSchema.optional(),
+  status: SecurityAgentInvestigationStatusSchema.optional(),
+  verdict: SecurityAgentVerdictSchema,
+  threat_label: z.string().min(1).max(160),
+  confidence: z.number().min(0).max(100),
+  what_script_is_doing: z.string().min(1).max(2000),
+  evidence_chain: z.array(z.string().min(1).max(500)).max(20).optional(),
+  ruled_out_hypotheses: z.array(z.string().min(1).max(500)).max(15).optional(),
+  recommended_actions: z.array(z.string().min(1).max(500)).max(15).optional(),
+  tool_trace: z.array(SecurityAgentToolTraceStepSchema).max(30).optional(),
+  model_name: z.string().max(128).optional(),
+  prompt_tokens: z.number().int().min(0).max(10_000_000).optional(),
+  completion_tokens: z.number().int().min(0).max(10_000_000).optional(),
+  error_message: z.string().max(500).optional(),
+  created_by: z.string().max(128).optional(),
+});
+
 export const MAX_SOURCEMAP_COMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB gzipped
 export const MAX_SOURCEMAP_DECOMPRESSED_BYTES = 80 * 1024 * 1024; // 80 MB unzipped guard
 

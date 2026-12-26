@@ -1328,36 +1328,114 @@ export interface SecurityIncidentUpdateInput {
   note?: string;
 }
 
-export type AutomationClusterIntent =
-  | 'sms_bombing_suspect'
-  | 'browser_use_agent'
-  | 'credential_abuse_script'
-  | 'automated_scraping_or_probe';
+export type SecurityAutomationClusterKind =
+  | 'low_entropy_clone'
+  | 'browser_use_som'
+  | 'bot_kinematics'
+  | 'automation_env_signal';
+
+export type SecurityAgentVerdict =
+  | 'malicious_automation'
+  | 'grey_scraping'
+  | 'benign_bot'
+  | 'product_bug'
+  | 'inconclusive';
+
+export type SecurityAgentInvestigationStatus = 'running' | 'completed' | 'failed';
+
+export type SecurityAgentTriggerSource = 'manual' | 'auto_scheduler' | 'external_mcp';
+
+export interface SecurityClusterBaselineComparison {
+  peer_sessions: number;
+  peer_single_page_ratio: number;
+  peer_identify_rate: number;
+  peer_p50_exit_s: number | null;
+  peer_error_rate: number;
+}
+
+export interface SecurityAgentToolTraceStep {
+  tool: string;
+  args_summary: string;
+  duration_ms: number;
+  ok: boolean;
+  result_summary: string;
+}
+
+export interface SecurityAgentInvestigationRecord {
+  id: string;
+  project_id: string;
+  cluster_id: string;
+  cluster_fingerprint: string;
+  trigger_source: SecurityAgentTriggerSource;
+  status: SecurityAgentInvestigationStatus;
+  verdict: SecurityAgentVerdict;
+  threat_label: string;
+  confidence: number;
+  what_script_is_doing: string;
+  evidence_chain: string[];
+  ruled_out_hypotheses: string[];
+  recommended_actions: string[];
+  tool_trace: SecurityAgentToolTraceStep[];
+  model_name: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  error_message: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SecurityAgentInvestigationInput {
+  cluster_fingerprint?: string;
+  trigger_source?: SecurityAgentTriggerSource;
+  status?: SecurityAgentInvestigationStatus;
+  verdict: SecurityAgentVerdict;
+  threat_label: string;
+  confidence: number;
+  what_script_is_doing: string;
+  evidence_chain?: string[];
+  ruled_out_hypotheses?: string[];
+  recommended_actions?: string[];
+  tool_trace?: SecurityAgentToolTraceStep[];
+  model_name?: string;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  error_message?: string;
+  created_by?: string;
+}
+
+export interface SecurityAgentRuntimeStatus {
+  configured: boolean;
+  provider: 'gemini' | 'openai_compatible' | 'none';
+  model: string;
+  auto_investigate_enabled: boolean;
+}
 
 export interface SecurityAutomationCluster {
   cluster_id: string;
-  intent: AutomationClusterIntent;
-  intent_label: string;
+  cluster_kind: SecurityAutomationClusterKind;
+  cluster_label: string;
   severity: SecuritySeverity;
-  confidence: number;
-  summary: string;
-  recommended_action: string;
+  anomaly_score: number;
+  objective_summary: string;
   entry_path: string;
   target_api_route: string;
   browser_os: string;
   session_count: number;
   unique_anons: number;
   single_page_ratio: number;
-  submit_conversion_rate: number | null;
+  identify_rate: number | null;
   p50_post_action_exit_s: number | null;
   p50_time_to_action_s: number | null;
   avg_kinematics_score: number | null;
   som_overlay_sessions: number;
   co_occurring_error: string;
   signal_flags: string[];
+  baseline_comparison: SecurityClusterBaselineComparison | null;
   first_seen_at: string;
   last_seen_at: string;
   sample_session_ids: string[];
+  latest_investigation?: SecurityAgentInvestigationRecord | null;
 }
 
 export interface SecurityAutomationClustersReport {
@@ -1366,6 +1444,7 @@ export interface SecurityAutomationClustersReport {
   to_ts_ms: number;
   total_suspect_sessions: number;
   clusters: SecurityAutomationCluster[];
+  agent_status?: SecurityAgentRuntimeStatus;
 }
 
 export interface SecurityPolicyListEntry {

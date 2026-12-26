@@ -22,6 +22,7 @@ import {
   ProjectSecurityConfigInputSchema,
   ProjectSemanticCatalogInputSchema,
   ProjectVisibilitySchema,
+  SecurityAgentInvestigationInputSchema,
   SecurityIncidentStatusSchema,
   SecurityPolicyListInputSchema,
   SecurityRiskRuleInputSchema,
@@ -81,6 +82,11 @@ import {
   type JsonRpcRequest,
   type McpAccessContext,
 } from './mcp.js';
+import {
+  resolveSecurityAgentConfigFromEnv,
+  SecurityInvestigationAgent,
+  type SecurityAgentConfig,
+} from './security-agent.js';
 
 export interface ConsoleApiOptions {
   storage: StorageRuntime;
@@ -98,6 +104,12 @@ export interface ConsoleApiOptions {
   slowQueryMs?: number;
   /** Optional fetch implementation for outbound project alert webhook delivery (useful for tests) */
   alertFetchFn?: typeof fetch;
+  /** Optional pre-built SecurityInvestigationAgent shared with background scheduler (or tests) */
+  securityAgent?: SecurityInvestigationAgent;
+  /** Optional explicit SecurityAgentConfig override (useful for tests) */
+  securityAgentConfig?: SecurityAgentConfig;
+  /** Optional fetch implementation for Security Agent LLM calls (useful for tests) */
+  agentFetchFn?: typeof fetch;
   /** Optional extra operator-configured trusted origins allowed for external replay CSS */
   trustedReplayStyleOrigins?: string[];
 }
@@ -365,6 +377,13 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
   const { storage, onProjectMutated, getGatewayAlertSignals, isDraining } = options;
   const auth = new AuthService(storage, options.auth);
   const symbolicator = new SourceMapSymbolicator(storage.controlPlane, storage.blobs);
+  const securityAgent =
+    options.securityAgent ??
+    new SecurityInvestigationAgent(
+      storage,
+      options.securityAgentConfig ?? resolveSecurityAgentConfigFromEnv(process.env),
+      options.agentFetchFn ?? fetch
+    );
   const logger = storage.logger.child('console-api');
   const slowQueryMs = options.slowQueryMs ?? Number(process.env.SLOW_QUERY_MS ?? 1000);
   const extraTrustedReplayStyleOrigins =
@@ -1585,7 +1604,150 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       now + 60_000,
       limit
     );
-    return c.json(report);
+    const investigations =
+      report.clusters.length > 0
+        ? await storage.controlPlane.listSecurityAgentInvestigations(projectId, {
+            clusterIds: report.clusters.map((cls) => cls.cluster_id),
+          })
+        : [];
+    const invByCluster = new Map(investigations.map((inv) => [inv.cluster_id, inv]));
+    return c.json({
+      ...report,
+      clusters: report.clusters.map((cls) => ({
+        ...cls,
+        latest_investigation: invByCluster.get(cls.cluster_id) ?? null,
+      })),
+      agent_status: securityAgent.getRuntimeStatus(),
+    });
+  });
+
+  app.post('/api/projects/:projectId/security/automation-clusters/:clusterId/investigate', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const clusterId = safeDecodeParam(c.req.param('clusterId'));
+    await auth.assertProjectAccess(principal, projectId, 'edit');
+
+    const body = (await c.req.json().catch(() => ({}))) as { force?: boolean; hours?: number } | null;
+    const force = Boolean(body?.force);
+    const hours = parseBoundedInt(
+      body?.hours !== undefined ? String(body.hours) : c.req.query('hours'),
+      24 * 7,
+      1,
+      24 * 90
+    );
+    const now = Date.now();
+    const fromTsMs = now - hours * 3_600_000;
+    const toTsMs = now + 60_000;
+
+    const report = await storage.analytics.getSecurityAutomationClusters(
+      projectId,
+      fromTsMs,
+      toTsMs,
+      50
+    );
+    const cluster = report.clusters.find((cls) => cls.cluster_id === clusterId);
+    if (!cluster) {
+      return c.json({ error: `Automation cluster not found in last ${hours}h: ${clusterId}` }, 404);
+    }
+
+    const agentStatus = securityAgent.getRuntimeStatus();
+    if (!agentStatus.configured) {
+      const cached = !force
+        ? await storage.controlPlane.getLatestSecurityAgentInvestigation(projectId, clusterId)
+        : null;
+      if (cached && cached.status === 'completed') {
+        return c.json({ investigation: cached, cached: true, agent_status: agentStatus });
+      }
+      return c.json(
+        {
+          error:
+            '未配置安全研判模型。请在服务端设置 GEMINI_API_KEY（推荐，默认 gemini-2.5-flash）或 SECURITY_AGENT_LLM_BASE_URL + SECURITY_AGENT_LLM_API_KEY，或通过 MCP save_security_agent_investigation 写回外部 Agent 结论。',
+          code: 'SECURITY_AGENT_NOT_CONFIGURED',
+          agent_status: agentStatus,
+        },
+        503
+      );
+    }
+
+    const proj = await storage.controlPlane.getProjectById(projectId);
+    const res = await securityAgent.investigateCluster({
+      projectId,
+      projectName: proj?.name || projectId,
+      cluster,
+      fromTsMs,
+      toTsMs,
+      triggerSource: 'manual',
+      createdBy: getPrincipalDisplayName(principal),
+      force,
+    });
+    recordAudit(
+      principal,
+      projectId,
+      'security.agent_investigation.run',
+      'security_agent_investigation',
+      res.investigation.id,
+      {
+        cluster_id: clusterId,
+        cached: res.cached,
+        force,
+        verdict: res.investigation.verdict,
+        confidence: res.investigation.confidence,
+        status: res.investigation.status,
+      }
+    );
+    return c.json({
+      investigation: res.investigation,
+      cached: res.cached,
+      agent_status: agentStatus,
+    });
+  });
+
+  app.put('/api/projects/:projectId/security/automation-clusters/:clusterId/investigation', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    const clusterId = safeDecodeParam(c.req.param('clusterId'));
+    await auth.assertProjectAccess(principal, projectId, 'edit');
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = SecurityAgentInvestigationInputSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: 'Invalid security agent investigation payload', details: parsed.error.issues },
+        400
+      );
+    }
+    const saved = await storage.controlPlane.upsertSecurityAgentInvestigation(
+      projectId,
+      clusterId,
+      {
+        ...parsed.data,
+        trigger_source: parsed.data.trigger_source ?? 'external_mcp',
+        status: parsed.data.status ?? 'completed',
+        created_by: parsed.data.created_by || getPrincipalDisplayName(principal),
+      }
+    );
+    recordAudit(
+      principal,
+      projectId,
+      'security.agent_investigation.saved',
+      'security_agent_investigation',
+      saved.id,
+      {
+        cluster_id: clusterId,
+        verdict: saved.verdict,
+        confidence: saved.confidence,
+      }
+    );
+    return c.json({ investigation: saved });
+  });
+
+  app.get('/api/projects/:projectId/security/investigations', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const limit = parseBoundedInt(c.req.query('limit'), 50, 1, 200);
+    const items = await storage.controlPlane.listSecurityAgentInvestigations(projectId, { limit });
+    return c.json({ items, agent_status: securityAgent.getRuntimeStatus() });
   });
 
   app.get('/api/projects/:projectId/security/csp-suggestion', async (c) => {
@@ -2733,6 +2895,10 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       assertProjectRead: async (projectId: string) => {
         await auth.assertProjectAccess(principal, projectId, 'read');
       },
+      assertProjectWrite: async (projectId: string) => {
+        await auth.assertProjectAccess(principal, projectId, 'edit');
+      },
+      actorName: getPrincipalDisplayName(principal),
       listAccessibleProjects: () => auth.listAccessibleProjects(principal),
     };
 

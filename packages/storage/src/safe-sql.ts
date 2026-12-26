@@ -30,6 +30,7 @@ const RESERVED_PHYSICAL_TABLES = new Set([
   'security_incidents',
   'security_policy_lists',
   'security_enforcement_logs',
+  'security_agent_investigations',
   'control_plane_audit_logs',
   'sqlite_master',
   'sqlite_schema',

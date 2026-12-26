@@ -27,6 +27,12 @@ import {
   type ProjectVisibility,
   type ReleaseSourceMapRecord,
   type ReplayMode,
+  type SecurityAgentInvestigationInput,
+  type SecurityAgentInvestigationRecord,
+  type SecurityAgentInvestigationStatus,
+  type SecurityAgentToolTraceStep,
+  type SecurityAgentTriggerSource,
+  type SecurityAgentVerdict,
   type SecurityCategory,
   type SecurityEnforcementLogRecord,
   type SecurityIncidentRecord,
@@ -636,6 +642,38 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     `);
     await this.pool.query(
       `CREATE INDEX IF NOT EXISTS idx_control_plane_audit_project_time ON control_plane_audit_logs (project_id, created_at DESC);`
+    );
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS security_agent_investigations (
+        id                   VARCHAR(64) PRIMARY KEY,
+        project_id           VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        cluster_id           VARCHAR(128) NOT NULL,
+        cluster_fingerprint  VARCHAR(128) NOT NULL DEFAULT '',
+        trigger_source       VARCHAR(32) NOT NULL DEFAULT 'manual' CHECK (trigger_source IN ('manual', 'auto_scheduler', 'external_mcp')),
+        status               VARCHAR(24) NOT NULL DEFAULT 'completed' CHECK (status IN ('running', 'completed', 'failed')),
+        verdict              VARCHAR(32) NOT NULL DEFAULT 'inconclusive' CHECK (verdict IN ('malicious_automation', 'grey_scraping', 'benign_bot', 'product_bug', 'inconclusive')),
+        threat_label         VARCHAR(160) NOT NULL DEFAULT '',
+        confidence           DOUBLE PRECISION NOT NULL DEFAULT 0,
+        what_script_is_doing TEXT NOT NULL DEFAULT '',
+        evidence_chain_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
+        ruled_out_json       JSONB NOT NULL DEFAULT '[]'::jsonb,
+        actions_json         JSONB NOT NULL DEFAULT '[]'::jsonb,
+        tool_trace_json      JSONB NOT NULL DEFAULT '[]'::jsonb,
+        model_name           VARCHAR(128) NOT NULL DEFAULT '',
+        prompt_tokens        INTEGER NOT NULL DEFAULT 0,
+        completion_tokens    INTEGER NOT NULL DEFAULT 0,
+        error_message        TEXT NOT NULL DEFAULT '',
+        created_by           VARCHAR(128) NOT NULL DEFAULT '',
+        created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+    `);
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_sec_agent_inv_project_cluster ON security_agent_investigations (project_id, cluster_id, created_at DESC);`
+    );
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_sec_agent_inv_project_trigger_time ON security_agent_investigations (project_id, trigger_source, created_at DESC);`
     );
 
     if (this.seedDemoProject) {
@@ -2811,5 +2849,178 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
           : ((r.detail_json ?? {}) as Record<string, unknown>),
       created_at: new Date(String(r.created_at)).toISOString(),
     }));
+  }
+
+  private mapSecurityAgentInvestigation(
+    row: Record<string, unknown>
+  ): SecurityAgentInvestigationRecord {
+    const parseStrArr = (raw: unknown): string[] => {
+      if (Array.isArray(raw)) return raw.map(String);
+      if (typeof raw === 'string') {
+        try {
+          const parsed = JSON.parse(raw);
+          return Array.isArray(parsed) ? parsed.map(String) : [];
+        } catch {
+          return [];
+        }
+      }
+      return [];
+    };
+    const parseTrace = (raw: unknown): SecurityAgentToolTraceStep[] => {
+      let arr: unknown[] = [];
+      if (Array.isArray(raw)) arr = raw;
+      else if (typeof raw === 'string') {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) arr = parsed;
+        } catch {
+          arr = [];
+        }
+      }
+      return arr
+        .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+        .map((x) => ({
+          tool: String(x.tool ?? ''),
+          args_summary: String(x.args_summary ?? ''),
+          duration_ms: Number(x.duration_ms ?? 0),
+          ok: Boolean(x.ok),
+          result_summary: String(x.result_summary ?? ''),
+        }));
+    };
+    return {
+      id: String(row.id),
+      project_id: String(row.project_id),
+      cluster_id: String(row.cluster_id),
+      cluster_fingerprint: String(row.cluster_fingerprint ?? ''),
+      trigger_source: String(row.trigger_source || 'manual') as SecurityAgentTriggerSource,
+      status: String(row.status || 'completed') as SecurityAgentInvestigationStatus,
+      verdict: String(row.verdict || 'inconclusive') as SecurityAgentVerdict,
+      threat_label: String(row.threat_label ?? ''),
+      confidence: Number(row.confidence ?? 0),
+      what_script_is_doing: String(row.what_script_is_doing ?? ''),
+      evidence_chain: parseStrArr(row.evidence_chain_json),
+      ruled_out_hypotheses: parseStrArr(row.ruled_out_json),
+      recommended_actions: parseStrArr(row.actions_json),
+      tool_trace: parseTrace(row.tool_trace_json),
+      model_name: String(row.model_name ?? ''),
+      prompt_tokens: Number(row.prompt_tokens ?? 0),
+      completion_tokens: Number(row.completion_tokens ?? 0),
+      error_message: String(row.error_message ?? ''),
+      created_by: String(row.created_by ?? ''),
+      created_at: new Date(String(row.created_at)).toISOString(),
+      updated_at: new Date(String(row.updated_at)).toISOString(),
+    };
+  }
+
+  async upsertSecurityAgentInvestigation(
+    projectId: string,
+    clusterId: string,
+    input: SecurityAgentInvestigationInput & { id?: string }
+  ): Promise<SecurityAgentInvestigationRecord> {
+    const id = input.id ?? `sinv_${crypto.randomBytes(8).toString('hex')}`;
+    const res = await this.queryObserved(
+      'upsert_security_agent_investigation',
+      `INSERT INTO security_agent_investigations (
+        id, project_id, cluster_id, cluster_fingerprint, trigger_source, status,
+        verdict, threat_label, confidence, what_script_is_doing,
+        evidence_chain_json, ruled_out_json, actions_json, tool_trace_json,
+        model_name, prompt_tokens, completion_tokens, error_message, created_by,
+        created_at, updated_at
+      ) VALUES (
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb,$15,$16,$17,$18,$19,now(),now()
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        cluster_fingerprint = EXCLUDED.cluster_fingerprint,
+        status = EXCLUDED.status,
+        verdict = EXCLUDED.verdict,
+        threat_label = EXCLUDED.threat_label,
+        confidence = EXCLUDED.confidence,
+        what_script_is_doing = EXCLUDED.what_script_is_doing,
+        evidence_chain_json = EXCLUDED.evidence_chain_json,
+        ruled_out_json = EXCLUDED.ruled_out_json,
+        actions_json = EXCLUDED.actions_json,
+        tool_trace_json = EXCLUDED.tool_trace_json,
+        model_name = EXCLUDED.model_name,
+        prompt_tokens = EXCLUDED.prompt_tokens,
+        completion_tokens = EXCLUDED.completion_tokens,
+        error_message = EXCLUDED.error_message,
+        updated_at = now()
+      RETURNING *`,
+      [
+        id,
+        projectId,
+        clusterId.slice(0, 128),
+        (input.cluster_fingerprint ?? '').slice(0, 128),
+        input.trigger_source ?? 'manual',
+        input.status ?? 'completed',
+        input.verdict,
+        (input.threat_label ?? '').slice(0, 160),
+        Math.max(0, Math.min(100, Number(input.confidence ?? 0))),
+        (input.what_script_is_doing ?? '').slice(0, 4000),
+        JSON.stringify((input.evidence_chain ?? []).slice(0, 20)),
+        JSON.stringify((input.ruled_out_hypotheses ?? []).slice(0, 15)),
+        JSON.stringify((input.recommended_actions ?? []).slice(0, 15)),
+        JSON.stringify((input.tool_trace ?? []).slice(0, 30)),
+        (input.model_name ?? '').slice(0, 128),
+        Math.max(0, Math.trunc(Number(input.prompt_tokens ?? 0))),
+        Math.max(0, Math.trunc(Number(input.completion_tokens ?? 0))),
+        (input.error_message ?? '').slice(0, 1000),
+        (input.created_by ?? '').slice(0, 128),
+      ]
+    );
+    return this.mapSecurityAgentInvestigation(res.rows[0]);
+  }
+
+  async getLatestSecurityAgentInvestigation(
+    projectId: string,
+    clusterId: string
+  ): Promise<SecurityAgentInvestigationRecord | null> {
+    const res = await this.queryObserved(
+      'get_latest_security_agent_investigation',
+      `SELECT * FROM security_agent_investigations
+       WHERE project_id = $1 AND cluster_id = $2
+       ORDER BY created_at DESC LIMIT 1`,
+      [projectId, clusterId]
+    );
+    return res.rows[0] ? this.mapSecurityAgentInvestigation(res.rows[0]) : null;
+  }
+
+  async listSecurityAgentInvestigations(
+    projectId: string,
+    options?: { clusterIds?: string[]; limit?: number }
+  ): Promise<SecurityAgentInvestigationRecord[]> {
+    const clusterIds = (options?.clusterIds ?? []).filter(Boolean);
+    if (clusterIds.length > 0) {
+      const res = await this.queryObserved(
+        'list_latest_security_agent_investigations_by_clusters',
+        `SELECT DISTINCT ON (cluster_id) *
+         FROM security_agent_investigations
+         WHERE project_id = $1 AND cluster_id = ANY($2::varchar[])
+         ORDER BY cluster_id, created_at DESC`,
+        [projectId, clusterIds]
+      );
+      return res.rows.map((r) => this.mapSecurityAgentInvestigation(r));
+    }
+    const safeLimit = Math.max(1, Math.min(200, options?.limit ?? 50));
+    const res = await this.queryObserved(
+      'list_security_agent_investigations',
+      `SELECT * FROM security_agent_investigations
+       WHERE project_id = $1
+       ORDER BY created_at DESC
+       LIMIT $2`,
+      [projectId, safeLimit]
+    );
+    return res.rows.map((r) => this.mapSecurityAgentInvestigation(r));
+  }
+
+  async countRecentAutoInvestigations(projectId: string, sinceIso: string): Promise<number> {
+    const res = await this.queryObserved(
+      'count_recent_auto_investigations',
+      `SELECT COUNT(*)::int AS cnt
+       FROM security_agent_investigations
+       WHERE project_id = $1 AND trigger_source = 'auto_scheduler' AND created_at >= $2`,
+      [projectId, sinceIso]
+    );
+    return Number(res.rows[0]?.cnt ?? 0);
   }
 }

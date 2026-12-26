@@ -11,14 +11,15 @@ import {
   isSecurityTrustTier,
   normalizeSecurityHost,
   truncateString,
-  type AutomationClusterIntent,
   type ErrorIssueSparklinePoint,
   type NormalizedEvent,
   type ProjectSecurityConfig,
   type SecurityActorRiskProfile,
   type SecurityAutomationCluster,
+  type SecurityAutomationClusterKind,
   type SecurityAutomationClustersReport,
   type SecurityCategory,
+  type SecurityClusterBaselineComparison,
   type SecurityIncidentDetail,
   type SecurityIncidentListResult,
   type SecurityIncidentRecord,
@@ -1026,18 +1027,20 @@ export function computeActorRiskProfileFromRows(params: {
   };
 }
 
-export interface SensitiveEndpointSessionRow {
+export interface WriteActionSessionRow {
   session_id: string;
   anonymous_id: string;
   entry_path: string;
   target_api_route: string;
+  target_api_method?: string;
   browser_name: string;
   os_name: string;
   uniq_paths: number;
-  submitted: boolean;
+  identified: boolean;
   pv_to_action_s: number | null;
   post_action_exit_s: number | null;
   co_occurring_error: string;
+  has_error: boolean;
   first_seen_ms: number;
   last_seen_ms: number;
 }
@@ -1065,44 +1068,73 @@ function medianOf(nums: number[]): number | null {
   return Number(val.toFixed(2));
 }
 
+function computeBaselineComparison(
+  peerRows: WriteActionSessionRow[]
+): SecurityClusterBaselineComparison | null {
+  if (peerRows.length === 0) return null;
+  const total = peerRows.length;
+  const singlePageCount = peerRows.filter((s) => s.uniq_paths <= 1).length;
+  const identifiedCount = peerRows.filter((s) => s.identified).length;
+  const errorCount = peerRows.filter((s) => s.has_error || Boolean(s.co_occurring_error)).length;
+  const exitVals = peerRows
+    .map((s) => s.post_action_exit_s)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+
+  return {
+    peer_sessions: total,
+    peer_single_page_ratio: Number((singlePageCount / total).toFixed(3)),
+    peer_identify_rate: Number((identifiedCount / total).toFixed(3)),
+    peer_p50_exit_s: medianOf(exitVals),
+    peer_error_rate: Number((errorCount / total).toFixed(3)),
+  };
+}
+
 /**
- * Synthesizes actionable automation / browser-use script clusters with plain-language intent
- * classification from both sensitive-endpoint behavioral drop-off rows (works even on legacy SDKs)
- * and `$sec_bot_signal` telemetry rows (SoM overlays, interaction kinematics, webdriver signals).
+ * Synthesizes purely objective site-wide automation / low-entropy mechanical clusters from:
+ * 1) Any write/error API session rollups across the entire site (no hardcoded business route keywords),
+ *    paired with same-entry-path baseline control groups so an AI Agent can scientifically determine
+ *    whether a cluster is malicious automation, grey scraping, a benign bot, or a frontend product bug.
+ * 2) Explicit `$sec_bot_signal` telemetry rows (SoM overlays, bot kinematics, automation env signals).
  */
 export function computeAutomationClustersFromData(params: {
   projectId: string;
   fromTsMs: number;
   toTsMs: number;
-  endpointSessions: SensitiveEndpointSessionRow[];
+  actionSessions: WriteActionSessionRow[];
   botSignalRows: BotSignalSessionRow[];
   limit?: number;
 }): SecurityAutomationClustersReport {
-  const { projectId, fromTsMs, toTsMs, endpointSessions, botSignalRows, limit = 20 } = params;
+  const { projectId, fromTsMs, toTsMs, actionSessions, botSignalRows, limit = 20 } = params;
   const clusters: SecurityAutomationCluster[] = [];
   const suspectSessionSet = new Set<string>();
 
-  // 1. Group sensitive-endpoint (SMS / OTP / auth-code) sessions to catch stealth hit-and-run scripts
-  const epGroups = new Map<
-    string,
-    {
-      entryPath: string;
-      apiRoute: string;
-      browserOs: string;
-      coError: string;
-      sessions: SensitiveEndpointSessionRow[];
-    }
-  >();
+  // 1. Group site-wide write/error API sessions by (entry_path, target_api_route, browser_os, co_error)
+  interface EpGroup {
+    key: string;
+    entryPath: string;
+    apiRoute: string;
+    targetMethod: string;
+    browserOs: string;
+    coError: string;
+    sessions: WriteActionSessionRow[];
+  }
+  const epGroups = new Map<string, EpGroup>();
+  const sessionsByEntryPath = new Map<string, Array<{ key: string; row: WriteActionSessionRow }>>();
 
-  for (const row of endpointSessions) {
+  for (const row of actionSessions) {
+    const entryPath = row.entry_path || '/';
+    const apiRoute = row.target_api_route || '';
+    if (!apiRoute) continue;
     const browserOs = `${row.browser_name || 'Unknown'} / ${row.os_name || 'Unknown'}`;
     const coError = (row.co_occurring_error || '').trim();
-    const key = `${row.entry_path}|${row.target_api_route}|${browserOs}|${coError}`;
+    const key = `${entryPath}|${apiRoute}|${browserOs}|${coError}`;
     let g = epGroups.get(key);
     if (!g) {
       g = {
-        entryPath: row.entry_path || '/',
-        apiRoute: row.target_api_route || '',
+        key,
+        entryPath,
+        apiRoute,
+        targetMethod: (row.target_api_method || '').toUpperCase(),
         browserOs,
         coError,
         sessions: [],
@@ -1110,17 +1142,35 @@ export function computeAutomationClustersFromData(params: {
       epGroups.set(key, g);
     }
     g.sessions.push(row);
+
+    const list = sessionsByEntryPath.get(entryPath) ?? [];
+    list.push({ key, row });
+    sessionsByEntryPath.set(entryPath, list);
   }
 
-  for (const [key, g] of epGroups.entries()) {
+  // Pass 1a: identify anomalous low-entropy mechanical groups first so they do not pollute baselines
+  interface AnomalousCandidate {
+    group: EpGroup;
+    anonsCount: number;
+    singlePageRatio: number;
+    identifyRate: number;
+    p50Exit: number;
+    p50ToAction: number | null;
+  }
+  const anomalousCandidates: AnomalousCandidate[] = [];
+  const anomalousKeysByPath = new Map<string, Set<string>>();
+
+  for (const g of epGroups.values()) {
     const total = g.sessions.length;
-    if (total < 3) continue;
+    if (total < 5) continue;
 
     const anons = new Set(g.sessions.map((s) => s.anonymous_id).filter(Boolean));
+    if (anons.size < 5) continue;
+
     const singlePageCount = g.sessions.filter((s) => s.uniq_paths <= 1).length;
-    const submittedCount = g.sessions.filter((s) => s.submitted).length;
+    const identifiedCount = g.sessions.filter((s) => s.identified).length;
     const singlePageRatio = singlePageCount / total;
-    const conversionRate = submittedCount / total;
+    const identifyRate = identifiedCount / total;
 
     const exitVals = g.sessions
       .map((s) => s.post_action_exit_s)
@@ -1131,29 +1181,58 @@ export function computeAutomationClustersFromData(params: {
     const p50Exit = medianOf(exitVals);
     const p50ToAction = medianOf(toActionVals);
 
-    const isFastExit = p50Exit !== null && p50Exit <= 10;
-    const isLowConv = conversionRate <= 0.25;
-    const isHomogeneousSinglePage = singlePageRatio >= 0.75;
+    if (p50Exit === null || p50Exit > 10) continue;
+    if (identifyRate > 0.25) continue;
+    if (singlePageRatio < 0.75 && p50Exit > 3) continue;
 
-    // Require strong behavioral corroboration to avoid flagging normal user drop-offs
-    const isSmsRoute = /(?:sms|otp|send[-_]?code|verify[-_]?code)/i.test(g.apiRoute);
-    if (!isLowConv || (!isFastExit && !isHomogeneousSinglePage)) continue;
-    if (total < 5 && !(isFastExit && isHomogeneousSinglePage && conversionRate === 0)) continue;
+    anomalousCandidates.push({
+      group: g,
+      anonsCount: anons.size,
+      singlePageRatio,
+      identifyRate,
+      p50Exit,
+      p50ToAction,
+    });
+    const set = anomalousKeysByPath.get(g.entryPath) ?? new Set<string>();
+    set.add(g.key);
+    anomalousKeysByPath.set(g.entryPath, set);
+  }
 
-    let confidence = 60;
-    if (isFastExit) confidence += p50Exit! <= 3 ? 20 : 12;
-    if (isHomogeneousSinglePage) confidence += 10;
-    if (conversionRate === 0) confidence += 6;
-    if (g.coError) confidence += 4;
-    if (total >= 20) confidence += 4;
-    confidence = Math.min(99, confidence);
+  // Pass 1b: materialize objective clusters paired with clean same-entry-path baseline control groups
+  for (const cand of anomalousCandidates) {
+    const { group: g, anonsCount, singlePageRatio, identifyRate, p50Exit, p50ToAction } = cand;
+    const total = g.sessions.length;
 
-    const intent: AutomationClusterIntent = isSmsRoute
-      ? 'sms_bombing_suspect'
-      : 'credential_abuse_script';
-    const intentLabel = isSmsRoute ? '疑似短信轰炸 / 呼死你脚本' : '疑似自动化接口滥用脚本';
+    const allOnPath = sessionsByEntryPath.get(g.entryPath) ?? [];
+    const flaggedSet = anomalousKeysByPath.get(g.entryPath) ?? new Set<string>();
+    // Prefer non-anomalous peer sessions on the same entry_path; if none exist, fall back to other groups
+    // on the same entry_path so the Agent can spot cross-browser product bugs where every cohort fails.
+    const cleanPeers = allOnPath.filter((x) => !flaggedSet.has(x.key)).map((x) => x.row);
+    const fallbackPeers =
+      cleanPeers.length > 0
+        ? cleanPeers
+        : allOnPath.filter((x) => x.key !== g.key).map((x) => x.row);
+    const baseline = computeBaselineComparison(fallbackPeers);
+
+    let anomalyScore = 55;
+    anomalyScore += p50Exit <= 3 ? 20 : 12;
+    if (singlePageRatio >= 0.75) anomalyScore += 10;
+    if (identifyRate === 0) anomalyScore += 6;
+    if (g.coError) anomalyScore += 4;
+    if (total >= 20) anomalyScore += 4;
+    if (
+      baseline &&
+      baseline.peer_sessions >= 5 &&
+      ((baseline.peer_p50_exit_s !== null &&
+        baseline.peer_p50_exit_s >= Math.max(15, p50Exit * 4)) ||
+        baseline.peer_identify_rate >= identifyRate + 0.2)
+    ) {
+      anomalyScore += 5;
+    }
+    anomalyScore = Math.min(99, anomalyScore);
+
     const severity: SecuritySeverity =
-      total >= 20 && confidence >= 85 ? 'critical' : confidence >= 75 ? 'high' : 'medium';
+      total >= 20 && anomalyScore >= 85 ? 'critical' : anomalyScore >= 75 ? 'high' : 'medium';
 
     const firstMs = Math.min(...g.sessions.map((s) => s.first_seen_ms));
     const lastMs = Math.max(...g.sessions.map((s) => s.last_seen_ms));
@@ -1164,44 +1243,56 @@ export function computeAutomationClustersFromData(params: {
     for (const s of g.sessions) suspectSessionSet.add(s.session_id);
 
     const flags: string[] = [];
-    if (isHomogeneousSinglePage) flags.push('single_page_direct');
-    if (isFastExit) flags.push(`fast_exit_${p50Exit}s`);
-    if (conversionRate === 0) flags.push('zero_submit_conversion');
+    if (singlePageRatio >= 0.75) flags.push('single_page_direct');
+    flags.push(`fast_exit_${p50Exit}s`);
+    if (identifyRate === 0) flags.push('zero_identify_rate');
     if (g.coError) flags.push('shared_js_error');
+    if (
+      baseline &&
+      baseline.peer_sessions >= 5 &&
+      baseline.peer_p50_exit_s !== null &&
+      baseline.peer_p50_exit_s >= Math.max(15, p50Exit * 4)
+    ) {
+      flags.push('diverges_from_page_baseline');
+    }
 
-    const exitDesc = p50Exit !== null ? `触发后中位数 ${p50Exit}s 即离页` : '触发后迅速离页';
+    const methodPrefix = g.targetMethod ? `${g.targetMethod} ` : '';
     const errDesc = g.coError ? `，共生异常 ${truncateString(g.coError, 80)}` : '';
-    const summary =
-      `${total} 个独立会话（${g.browserOs}）${Math.round(singlePageRatio * 100)}% 单页直达 ${g.entryPath} ` +
-      `调用 ${g.apiRoute}，${exitDesc}且后续提交转化率仅 ${Math.round(conversionRate * 100)}%${errDesc}。`;
-    const recommendedAction = isSmsRoute
-      ? '建议在发码后端校验 Turnstile hostname/action/cdata 单次消费，收紧单号与 /24 网段限频，对高危流量降级为上行短信/微信扫码或返回假 200 静默吞噬。'
-      : '建议对该接口接入 POST /v1/risk/evaluate 前置风控，并收紧 IP / 设备指纹频控与人机挑战。';
+    const baselineDesc =
+      baseline && baseline.peer_sessions > 0
+        ? `；同入口对照基线（${baseline.peer_sessions} 会话）离页 P50 ${
+            baseline.peer_p50_exit_s !== null ? `${baseline.peer_p50_exit_s}s` : 'N/A'
+          }、实名率 ${Math.round(baseline.peer_identify_rate * 100)}%`
+        : '';
+    const objectiveSummary =
+      `${total} 个独立会话（${g.browserOs}）${Math.round(singlePageRatio * 100)}% 单页进入 ${g.entryPath} ` +
+      `并调用 ${methodPrefix}${g.apiRoute}，操作后中位数 ${p50Exit}s 离页，实名/登录率 ${Math.round(identifyRate * 100)}%${errDesc}${baselineDesc}。`;
 
     clusters.push({
-      cluster_id: `cls_ep_${crypto.createHash('sha1').update(key).digest('hex').slice(0, 12)}`,
-      intent,
-      intent_label: intentLabel,
+      cluster_id: `cls_ep_${crypto.createHash('sha1').update(g.key).digest('hex').slice(0, 12)}`,
+      cluster_kind: 'low_entropy_clone',
+      cluster_label: '低熵克隆写操作簇',
       severity,
-      confidence,
-      summary,
-      recommended_action: recommendedAction,
+      anomaly_score: anomalyScore,
+      objective_summary: objectiveSummary,
       entry_path: g.entryPath,
       target_api_route: g.apiRoute,
       browser_os: g.browserOs,
       session_count: total,
-      unique_anons: anons.size,
+      unique_anons: anonsCount,
       single_page_ratio: Number(singlePageRatio.toFixed(3)),
-      submit_conversion_rate: Number(conversionRate.toFixed(3)),
+      identify_rate: Number(identifyRate.toFixed(3)),
       p50_post_action_exit_s: p50Exit,
       p50_time_to_action_s: p50ToAction,
       avg_kinematics_score: null,
       som_overlay_sessions: 0,
       co_occurring_error: g.coError,
       signal_flags: flags,
+      baseline_comparison: baseline,
       first_seen_at: new Date(firstMs).toISOString(),
       last_seen_at: new Date(lastMs).toISOString(),
       sample_session_ids: samples,
+      latest_investigation: null,
     });
   }
 
@@ -1260,25 +1351,25 @@ export function computeAutomationClustersFromData(params: {
     const singlePageRatio = sessions.filter((s) => s.page_depth <= 1).length / Math.max(1, total);
     const topApi =
       Array.from(apiCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
-    const isBrowserUse =
-      somSessions > 0 ||
-      flagSet.has('browser_use_som_overlay') ||
-      flagSet.has('playwright') ||
-      flagSet.has('bot_kinematics');
-    const intent: AutomationClusterIntent = isBrowserUse
-      ? 'browser_use_agent'
-      : 'automated_scraping_or_probe';
-    const intentLabel =
-      somSessions > 0
-        ? 'AI Browser-Use / 视觉代理脚本（命中 SoM 覆盖层）'
-        : isBrowserUse
-          ? '疑似自动化浏览器 / RPA 脚本'
-          : '疑似自动化采集 / 探测脚本';
 
-    let confidence = somSessions > 0 ? 92 : 70;
-    if (avgScore !== null && avgScore >= 70) confidence = Math.max(confidence, 85);
-    if (total >= 10) confidence += 5;
-    confidence = Math.min(99, confidence);
+    const hasSom = somSessions > 0 || flagSet.has('browser_use_som_overlay');
+    const hasKinematics = flagSet.has('bot_kinematics') || (avgScore !== null && avgScore >= 50);
+    const clusterKind: SecurityAutomationClusterKind = hasSom
+      ? 'browser_use_som'
+      : hasKinematics
+        ? 'bot_kinematics'
+        : 'automation_env_signal';
+    const clusterLabel =
+      clusterKind === 'browser_use_som'
+        ? 'AI Browser-Use 覆盖层信号簇'
+        : clusterKind === 'bot_kinematics'
+          ? '自动化交互运动学信号簇'
+          : '自动化环境特征信号簇';
+
+    let anomalyScore = somSessions > 0 ? 92 : 70;
+    if (avgScore !== null && avgScore >= 70) anomalyScore = Math.max(anomalyScore, 85);
+    if (total >= 10) anomalyScore += 5;
+    anomalyScore = Math.min(99, anomalyScore);
 
     const severity: SecuritySeverity =
       somSessions > 0 || (avgScore !== null && avgScore >= 70 && total >= 3)
@@ -1293,40 +1384,44 @@ export function computeAutomationClustersFromData(params: {
       .map((s) => s.session_id);
     for (const s of sessions) suspectSessionSet.add(s.session_id);
 
+    const peerRows = (sessionsByEntryPath.get(g.urlPath) ?? [])
+      .filter((x) => !bySession.has(x.row.session_id))
+      .map((x) => x.row);
+    const baseline = computeBaselineComparison(peerRows);
+
     const flagList = Array.from(flagSet).slice(0, 8);
-    const summary =
+    const objectiveSummary =
       somSessions > 0
-        ? `在 ${g.urlPath} 检测到 ${somSessions} 个会话注入了 AI 代理编号高亮覆盖层（SoM）` +
-          `${topApi ? `，主要调用接口 ${topApi}` : ''}（${g.browserOs}）。`
-        : `在 ${g.urlPath} 检测到 ${total} 个会话触发自动化交互/环境指纹（${flagList.join(', ') || g.anomalyKind}）` +
-          `${avgScore !== null ? `，平均运动学异常分 ${avgScore}` : ''}${topApi ? `，涉及接口 ${topApi}` : ''}。`;
-    const recommendedAction =
-      '建议点击代表会话查看 rrweb 录屏确认脚本操作意图，并在 Console 启用 browser_use_automation 规则或对相关路径提升人机验证强度。';
+        ? `在 ${g.urlPath} 观测到 ${somSessions} 个会话注入了 Set-of-Mark（SoM）编号覆盖层` +
+          `${topApi ? `，关联接口 ${topApi}` : ''}（${g.browserOs}）。`
+        : `在 ${g.urlPath} 观测到 ${total} 个会话触发前端自动化信号（${flagList.join(', ') || g.anomalyKind}）` +
+          `${avgScore !== null ? `，平均运动学异常分 ${avgScore}` : ''}${topApi ? `，关联接口 ${topApi}` : ''}（${g.browserOs}）。`;
 
     clusters.push({
       cluster_id: `cls_bot_${crypto.createHash('sha1').update(key).digest('hex').slice(0, 12)}`,
-      intent,
-      intent_label: intentLabel,
+      cluster_kind: clusterKind,
+      cluster_label: clusterLabel,
       severity,
-      confidence,
-      summary,
-      recommended_action: recommendedAction,
+      anomaly_score: anomalyScore,
+      objective_summary: objectiveSummary,
       entry_path: g.urlPath,
       target_api_route: topApi,
       browser_os: g.browserOs,
       session_count: total,
       unique_anons: anons.size,
       single_page_ratio: Number(singlePageRatio.toFixed(3)),
-      submit_conversion_rate: null,
+      identify_rate: null,
       p50_post_action_exit_s: null,
       p50_time_to_action_s: null,
       avg_kinematics_score: avgScore,
       som_overlay_sessions: somSessions,
       co_occurring_error: '',
       signal_flags: flagList,
+      baseline_comparison: baseline,
       first_seen_at: new Date(firstMs).toISOString(),
       last_seen_at: new Date(lastMs).toISOString(),
       sample_session_ids: samples,
+      latest_investigation: null,
     });
   }
 
@@ -1334,7 +1429,7 @@ export function computeAutomationClustersFromData(params: {
     (a, b) =>
       SECURITY_SEVERITY_RANK[b.severity] - SECURITY_SEVERITY_RANK[a.severity] ||
       b.session_count - a.session_count ||
-      b.confidence - a.confidence
+      b.anomaly_score - a.anomaly_score
   );
 
   return {

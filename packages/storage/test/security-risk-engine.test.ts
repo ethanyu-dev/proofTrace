@@ -522,10 +522,10 @@ describe('@prooftrace/storage cybersecurity risk engine, store & SafeSQL', () =>
     expect(somObs.highRiskTriggerEvents.some((h) => h.rule_type === 'browser_use_automation')).toBe(true);
     expect(somObs.directive?.force_replay).toBe(true);
 
-    // 4. Analytics getSecurityAutomationClusters classifies SMS bombing cluster & browser-use cluster while ignoring normal users
-    const baseMs = Date.now() - 60_000;
+    // 4. Analytics getSecurityAutomationClusters discovers site-wide objective clusters (ANY write route) + baseline control group
+    const baseMs = Date.now() - 120_000;
     const bulkEvents: NormalizedEvent[] = [];
-    // 6 SMS-bombing sessions (single-page /user/register -> ScriptError -> SMS 200 -> 0.8s exit, 0 submit)
+    // 6 low-entropy sessions on /user/register -> POST /v1/user/sms/* (0.8s exit, 0% identify)
     for (let i = 0; i < 6; i++) {
       const t0 = baseMs + i * 5000;
       const sid = `sess_bomb_${i}`;
@@ -580,6 +580,93 @@ describe('@prooftrace/storage cybersecurity risk engine, store & SafeSQL', () =>
         })
       );
     }
+    // 3 normal human peer sessions on /user/register (identified + stayed 45s -> clean baseline, NOT flagged)
+    for (let i = 0; i < 3; i++) {
+      const t0 = baseMs + i * 4000;
+      const sid = `sess_human_${i}`;
+      const aid = `anon_human_${i}`;
+      bulkEvents.push(
+        makeSecEvent({
+          event_type: '$pageview',
+          event_name: '$pageview',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/user/register',
+          browser_name: 'Safari',
+          os_name: 'macOS',
+          event_time: new Date(t0).toISOString(),
+          event_time_ms: t0,
+        }),
+        makeSecEvent({
+          event_type: '$network',
+          event_name: '$api_request',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/user/register',
+          browser_name: 'Safari',
+          os_name: 'macOS',
+          http_status: 200,
+          props_str: { method: 'POST', api_route: '/v1/user/sms/*' },
+          event_time: new Date(t0 + 10_000).toISOString(),
+          event_time_ms: t0 + 10_000,
+        }),
+        makeSecEvent({
+          event_type: '$identify',
+          event_name: '$identify',
+          session_id: sid,
+          anonymous_id: aid,
+          user_id: `u_human_${i}`,
+          url_path: '/dashboard',
+          browser_name: 'Safari',
+          os_name: 'macOS',
+          event_time: new Date(t0 + 55_000).toISOString(),
+          event_time_ms: t0 + 55_000,
+        })
+      );
+    }
+    // 5 non-SMS low-entropy sessions on /ai-computing/llm-api -> POST /v1/product/batch-price (proves zero SMS hardcoding!)
+    for (let i = 0; i < 5; i++) {
+      const t0 = baseMs + i * 3000;
+      const sid = `sess_scrape_${i}`;
+      const aid = `anon_scrape_${i}`;
+      bulkEvents.push(
+        makeSecEvent({
+          event_type: '$pageview',
+          event_name: '$pageview',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/ai-computing/llm-api',
+          browser_name: 'Chrome',
+          os_name: 'Windows',
+          event_time: new Date(t0).toISOString(),
+          event_time_ms: t0,
+        }),
+        makeSecEvent({
+          event_type: '$network',
+          event_name: '$api_request',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/ai-computing/llm-api',
+          browser_name: 'Chrome',
+          os_name: 'Windows',
+          http_status: 200,
+          props_str: { method: 'POST', api_route: '/v1/product/batch-price' },
+          event_time: new Date(t0 + 1_000).toISOString(),
+          event_time_ms: t0 + 1_000,
+        }),
+        makeSecEvent({
+          event_type: '$pageleave',
+          event_name: '$pageleave',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/ai-computing/llm-api',
+          browser_name: 'Chrome',
+          os_name: 'Windows',
+          event_time: new Date(t0 + 3_000).toISOString(),
+          event_time_ms: t0 + 3_000,
+        })
+      );
+    }
     // 1 AI browser-use SoM overlay session
     bulkEvents.push(
       makeSecEvent({
@@ -608,20 +695,85 @@ describe('@prooftrace/storage cybersecurity risk engine, store & SafeSQL', () =>
       baseMs - 60_000,
       Date.now() + 60_000
     );
-    expect(clustersReport.total_suspect_sessions).toBe(7);
-    const smsCluster = clustersReport.clusters.find((c) => c.intent === 'sms_bombing_suspect');
-    expect(smsCluster).toBeDefined();
-    expect(smsCluster).toMatchObject({
+    expect(clustersReport.total_suspect_sessions).toBe(12);
+
+    const regCluster = clustersReport.clusters.find(
+      (c) => c.cluster_kind === 'low_entropy_clone' && c.entry_path === '/user/register'
+    );
+    expect(regCluster).toBeDefined();
+    expect(regCluster).toMatchObject({
       entry_path: '/user/register',
       target_api_route: '/v1/user/sms/*',
       session_count: 6,
-      submit_conversion_rate: 0,
+      identify_rate: 0,
       co_occurring_error: 'ScriptError at script:0:0',
     });
-    expect(smsCluster!.p50_post_action_exit_s).toBeLessThanOrEqual(1);
+    expect(regCluster!.p50_post_action_exit_s).toBeLessThanOrEqual(1);
+    // Purely objective — zero hardcoded black-market text in underlying cluster layer
+    expect(regCluster!.objective_summary).not.toContain('呼死你');
+    expect(regCluster!.objective_summary).not.toContain('短信轰炸');
+    // Same-entry-path baseline control group captures the 3 healthy Safari/macOS peer sessions
+    expect(regCluster!.baseline_comparison).toMatchObject({
+      peer_sessions: 3,
+      peer_identify_rate: 1,
+    });
+    expect(regCluster!.baseline_comparison!.peer_p50_exit_s).toBeGreaterThanOrEqual(40);
 
-    const agentCluster = clustersReport.clusters.find((c) => c.intent === 'browser_use_agent');
+    // Non-SMS write API cluster discovered automatically with zero route hardcoding
+    const priceCluster = clustersReport.clusters.find(
+      (c) => c.cluster_kind === 'low_entropy_clone' && c.entry_path === '/ai-computing/llm-api'
+    );
+    expect(priceCluster).toBeDefined();
+    expect(priceCluster).toMatchObject({
+      target_api_route: '/v1/product/batch-price',
+      session_count: 5,
+      identify_rate: 0,
+    });
+
+    const agentCluster = clustersReport.clusters.find((c) => c.cluster_kind === 'browser_use_som');
     expect(agentCluster).toBeDefined();
     expect(agentCluster?.som_overlay_sessions).toBe(1);
+
+    // 5. Security Agent investigation persistence + SafeSQL isolation
+    const savedInv = await store.upsertSecurityAgentInvestigation(
+      DEFAULT_DEMO_PROJECT_ID,
+      regCluster!.cluster_id,
+      {
+        trigger_source: 'auto_scheduler',
+        status: 'completed',
+        verdict: 'malicious_automation',
+        threat_label: '疑似黑产短信轰炸脚本',
+        confidence: 95,
+        what_script_is_doing: '单页进入注册页调用发码接口后 0.8s 内离页，未完成注册。',
+        evidence_chain: ['6 个独立访客全部 0% 实名转化', '同入口 Safari 基线实名率 100%'],
+        ruled_out_hypotheses: ['排除前端全站故障，因同页面 Safari 正常转化'],
+        recommended_actions: ['在发码后端校验 Turnstile action 并对单号限频'],
+        model_name: 'gemini:gemini-2.5-flash',
+        prompt_tokens: 1200,
+        completion_tokens: 340,
+        created_by: 'system:security-agent',
+      }
+    );
+    expect(savedInv.id).toMatch(/^sinv_/);
+    const fetchedLatest = await store.getLatestSecurityAgentInvestigation(
+      DEFAULT_DEMO_PROJECT_ID,
+      regCluster!.cluster_id
+    );
+    expect(fetchedLatest?.verdict).toBe('malicious_automation');
+    expect(fetchedLatest?.evidence_chain).toHaveLength(2);
+    const batchLatest = await store.listSecurityAgentInvestigations(DEFAULT_DEMO_PROJECT_ID, {
+      clusterIds: [regCluster!.cluster_id, priceCluster!.cluster_id],
+    });
+    expect(batchLatest).toHaveLength(1);
+    const autoCount = await store.countRecentAutoInvestigations(
+      DEFAULT_DEMO_PROJECT_ID,
+      new Date(Date.now() - 3_600_000).toISOString()
+    );
+    expect(autoCount).toBe(1);
+
+    // SafeSQL must block reading security_agent_investigations control-plane table
+    await expect(
+      store.runReadonlySql(DEFAULT_DEMO_PROJECT_ID, 'SELECT * FROM security_agent_investigations LIMIT 5')
+    ).rejects.toThrow();
   });
 });
