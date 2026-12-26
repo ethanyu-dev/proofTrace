@@ -1037,6 +1037,7 @@ export interface WriteActionSessionRow {
   os_name: string;
   uniq_paths: number;
   identified: boolean;
+  has_pageleave?: boolean;
   pv_to_action_s: number | null;
   post_action_exit_s: number | null;
   co_occurring_error: string;
@@ -1169,8 +1170,10 @@ export function computeAutomationClustersFromData(params: {
 
     const singlePageCount = g.sessions.filter((s) => s.uniq_paths <= 1).length;
     const identifiedCount = g.sessions.filter((s) => s.identified).length;
+    const pageleaveCount = g.sessions.filter((s) => s.has_pageleave !== false).length;
     const singlePageRatio = singlePageCount / total;
     const identifyRate = identifiedCount / total;
+    const pageleaveRatio = pageleaveCount / total;
 
     const exitVals = g.sessions
       .map((s) => s.post_action_exit_s)
@@ -1184,6 +1187,24 @@ export function computeAutomationClustersFromData(params: {
     if (p50Exit === null || p50Exit > 10) continue;
     if (identifyRate > 0.25) continue;
     if (singlePageRatio < 0.75 && p50Exit > 3) continue;
+
+    // Require confirmed `$pageleave` observation on at least half of sessions so missing
+    // mobile/tab-close unload beacons (`last_ms == action_ms` => fake 0s exit) are never misread as hit-and-run bots.
+    if (pageleaveRatio < 0.5) continue;
+
+    // Filter out routine SPA page-mount RPC/GraphQL POST fetches (firing automatically <=1.5s after pageview)
+    // unless corroborated by a shared JS error or overwhelming high-volume hit-and-run scraping scale.
+    const isMountBootstrapAction = p50ToAction !== null && p50ToAction <= 1.5;
+    if (isMountBootstrapAction && !g.coError) {
+      const isHighVolumeHitAndRun =
+        total >= 50 &&
+        anons.size >= 50 &&
+        singlePageRatio >= 0.9 &&
+        identifyRate <= 0.05 &&
+        pageleaveRatio >= 0.7 &&
+        p50Exit <= 2.0;
+      if (!isHighVolumeHitAndRun) continue;
+    }
 
     anomalousCandidates.push({
       group: g,
@@ -1213,6 +1234,18 @@ export function computeAutomationClustersFromData(params: {
         ? cleanPeers
         : allOnPath.filter((x) => x.key !== g.key).map((x) => x.row);
     const baseline = computeBaselineComparison(fallbackPeers);
+
+    // Skip uncorroborated cohorts whose login/identify conversion rate is essentially indistinguishable
+    // from healthy peer users on the same entry page.
+    if (
+      !g.coError &&
+      baseline &&
+      baseline.peer_sessions >= 10 &&
+      identifyRate >= 0.15 &&
+      identifyRate >= baseline.peer_identify_rate * 0.6
+    ) {
+      continue;
+    }
 
     let anomalyScore = 55;
     anomalyScore += p50Exit <= 3 ? 20 : 12;

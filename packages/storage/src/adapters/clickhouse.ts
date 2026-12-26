@@ -4238,6 +4238,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
               any(os_name) AS os_name,
               uniq(url_path) AS uniq_paths,
               countIf(event_type = '$identify' OR user_id != '') AS identified_cnt,
+              countIf(event_type = '$pageleave') AS pageleave_cnt,
               minIf(
                 toUnixTimestamp64Milli(event_time),
                 event_type = '$pageview'
@@ -4311,6 +4312,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         os_name: String(r.os_name ?? ''),
         uniq_paths: Number(r.uniq_paths ?? 1),
         identified: Number(r.identified_cnt ?? 0) > 0,
+        has_pageleave: Number(r.pageleave_cnt ?? 0) > 0,
         pv_to_action_s:
           pvMs > 0 && actionMs >= pvMs ? Number(((actionMs - pvMs) / 1000).toFixed(2)) : null,
         post_action_exit_s:
