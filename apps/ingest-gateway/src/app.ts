@@ -285,6 +285,56 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
   });
   const edgeSigningSecret =
     options.edgeSigningSecret ?? process.env.PROOFTRACE_EDGE_SIGNING_SECRET?.trim() ?? '';
+  const edgeSigWarnAt = new Map<string, number>();
+
+  function maybeLogEdgeSigFailure(
+    route: string,
+    projectId: string,
+    getHeader: (name: string) => string | undefined,
+    edgeSig: ReturnType<typeof verifyEdgeSecuritySignature>
+  ): void {
+    if (edgeSig.verified) return;
+    const rawProvider = (getHeader('x-prooftrace-edge-provider') || '').trim();
+    const hasSig = Boolean((getHeader('x-prooftrace-edge-sig') || '').trim());
+    if (!rawProvider && !hasSig) return;
+
+    const provider = (rawProvider || 'unknown').slice(0, 32);
+    const reason = edgeSig.failureReason || 'unknown';
+    const warnKey = `${provider}:${reason}`;
+    const now = Date.now();
+    const lastWarn = edgeSigWarnAt.get(warnKey) ?? 0;
+    if (now - lastWarn < 30_000) return;
+    if (edgeSigWarnAt.size >= 64) edgeSigWarnAt.clear();
+    edgeSigWarnAt.set(warnKey, now);
+
+    const tsStr = (getHeader('x-prooftrace-edge-ts') || '').trim();
+    const tsSec = tsStr ? Number(tsStr) : Number.NaN;
+    const tsSkewSec = Number.isFinite(tsSec) ? Math.round(now / 1000 - tsSec) : undefined;
+    const ptClientIp = (getHeader('x-pt-edge-client-ip') || '').split(',')[0].trim();
+    const eoIp = (getHeader('eo-connecting-ip') || '').split(',')[0].trim();
+    const cfIp = (getHeader('cf-connecting-ip') || '').split(',')[0].trim();
+    const realIp = (getHeader('x-real-ip') || '').split(',')[0].trim();
+
+    logger.warn('Edge security signature verification failed', {
+      route,
+      project_id: projectId,
+      provider,
+      reason,
+      has_secret: Boolean(edgeSigningSecret),
+      has_sig: hasSig,
+      has_ts: Boolean(tsStr),
+      ...(tsSkewSec !== undefined ? { ts_skew_sec: tsSkewSec } : {}),
+      has_asn: Boolean((getHeader('x-pt-edge-asn') || '').trim()),
+      has_as_org: Boolean((getHeader('x-pt-edge-as-org') || '').trim()),
+      has_pt_client_ip: Boolean(ptClientIp),
+      has_eo_ip: Boolean(eoIp),
+      has_cf_ip: Boolean(cfIp),
+      has_real_ip: Boolean(realIp),
+      ...(eoIp && realIp ? { eo_matches_real_ip: eoIp === realIp } : {}),
+      ...(cfIp && realIp ? { cf_matches_real_ip: cfIp === realIp } : {}),
+      colo: (getHeader('x-prooftrace-edge-colo') || '').trim().slice(0, 32),
+    });
+  }
   const limiter = new HybridRateLimiter(storage.redisQueue, (err) => {
     logger.warn('Redis distributed rate limiter failed; falling back to local token bucket', {
       err,
@@ -837,6 +887,7 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         getHeader: (n) => c.req.header(n),
         secret: edgeSigningSecret,
       });
+      maybeLogEdgeSigFailure('/v1/e', project.id, (n) => c.req.header(n), edgeSig);
       const rawIp = extractRequestClientIp(
         (n) => c.req.header(n),
         edgeSig.verified ? edgeSig.clientIp : undefined
@@ -1265,6 +1316,7 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         getHeader: (n) => c.req.header(n),
         secret: edgeSigningSecret,
       });
+      maybeLogEdgeSigFailure('/v1/risk/evaluate', project.id, (n) => c.req.header(n), edgeSig);
       const remoteIp = reqData.ip || callerIp;
       const geoInfo = extractGeoFromHeaders(c.req.raw.headers);
       const reqWithGeo = {
