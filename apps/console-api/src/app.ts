@@ -1661,7 +1661,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       return c.json(
         {
           error:
-            '未配置安全研判模型。请在服务端设置 GEMINI_API_KEY（推荐，默认 gemini-2.5-flash）或 SECURITY_AGENT_LLM_BASE_URL + SECURITY_AGENT_LLM_API_KEY，或通过 MCP save_security_agent_investigation 写回外部 Agent 结论。',
+            '未配置安全研判模型。请在服务端设置 GEMINI_API_KEY（推荐，默认 gemini-helium，可配 GEMINI_MODEL=gemini-4-neon 或 gemini-3.8-flash）或 SECURITY_AGENT_LLM_BASE_URL + SECURITY_AGENT_LLM_API_KEY，或通过 MCP save_security_agent_investigation 写回外部 Agent 结论。',
           code: 'SECURITY_AGENT_NOT_CONFIGURED',
           agent_status: agentStatus,
         },

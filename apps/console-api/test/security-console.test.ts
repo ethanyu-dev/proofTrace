@@ -639,11 +639,12 @@ describe('@prooftrace/console-api cybersecurity REST APIs, RBAC, audit logs & MC
     const mockGeminiFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       callCount += 1;
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      expect(url).toContain('/models/gemini-2.5-flash:generateContent');
+      expect(url).toContain('/models/gemini-helium:generateContent');
       expect(url).not.toContain('key=');
       const headers = (init?.headers ?? {}) as Record<string, string>;
       expect(headers['x-goog-api-key']).toBe('test-gemini-secret');
       const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      expect((body.generationConfig as { maxOutputTokens?: number })?.maxOutputTokens).toBe(8192);
       recordedBodies.push(body);
 
       if (callCount === 1) {
@@ -712,7 +713,6 @@ describe('@prooftrace/console-api cybersecurity REST APIs, RBAC, audit logs & MC
 
     const geminiConfig = resolveSecurityAgentConfigFromEnv({
       GEMINI_API_KEY: 'test-gemini-secret',
-      GEMINI_MODEL: 'gemini-2.5-flash',
     });
     const app = createConsoleApiApp({
       storage,
@@ -727,7 +727,7 @@ describe('@prooftrace/console-api cybersecurity REST APIs, RBAC, audit logs & MC
     expect(listJson.agent_status).toMatchObject({
       configured: true,
       provider: 'gemini',
-      model: 'gemini-2.5-flash',
+      model: 'gemini-helium',
     });
     const clusterId = listJson.clusters[0].cluster_id as string;
 
@@ -744,7 +744,7 @@ describe('@prooftrace/console-api cybersecurity REST APIs, RBAC, audit logs & MC
       verdict: 'malicious_automation',
       threat_label: 'AI Browser-Use 短信接口自动化脚本',
       confidence: 96,
-      model_name: 'gemini:gemini-2.5-flash',
+      model_name: 'gemini:gemini-helium',
       prompt_tokens: 1400,
       completion_tokens: 280,
     });

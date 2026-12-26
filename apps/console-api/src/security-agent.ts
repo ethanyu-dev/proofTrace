@@ -38,7 +38,7 @@ export interface SecurityAgentSchedulerHandle {
 }
 
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
-const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+const DEFAULT_GEMINI_MODEL = 'gemini-helium';
 const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
 
 const MAX_TOOL_OUTPUT_CHARS = 12_000;
@@ -661,7 +661,9 @@ async function runGeminiInvestigationLoop(params: {
       },
       generationConfig: {
         temperature: 0.15,
-        maxOutputTokens: 2048,
+        // Thinking models (gemini-helium / gemini-4-neon / gemini-3.8-flash) share maxOutputTokens
+        // between internal thoughts and visible JSON output; 8192 prevents mid-JSON truncation.
+        maxOutputTokens: 8192,
       },
     };
     return fetchJsonWithTimeout<GeminiGenerateResponse>(
@@ -845,7 +847,7 @@ async function runOpenAiCompatibleInvestigationLoop(params: {
       tools,
       tool_choice: withTools ? 'auto' : 'none',
       temperature: 0.15,
-      max_tokens: 2048,
+      max_tokens: 4096,
     };
     return fetchJsonWithTimeout<OpenAiChatResponse>(
       fetchFn,
