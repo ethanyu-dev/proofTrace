@@ -11,10 +11,13 @@ import {
   isSecurityTrustTier,
   normalizeSecurityHost,
   truncateString,
+  type AutomationClusterIntent,
   type ErrorIssueSparklinePoint,
   type NormalizedEvent,
   type ProjectSecurityConfig,
   type SecurityActorRiskProfile,
+  type SecurityAutomationCluster,
+  type SecurityAutomationClustersReport,
   type SecurityCategory,
   type SecurityIncidentDetail,
   type SecurityIncidentListResult,
@@ -96,21 +99,25 @@ export function verifyEdgeSecuritySignature(params: {
   nowMs?: number;
 }): {
   verified: boolean;
+  clientIp: string;
   asn: string;
   asOrg: string;
   botScore: number | null;
   threatScore: number | null;
   ja4: string;
   colo: string;
+  provider: string;
 } {
   const empty = {
     verified: false,
+    clientIp: '',
     asn: '',
     asOrg: '',
     botScore: null,
     threatScore: null,
     ja4: '',
     colo: '',
+    provider: '',
   };
   const secret = (params.secret || '').trim();
   if (!secret) return empty;
@@ -132,11 +139,15 @@ export function verifyEdgeSecuritySignature(params: {
   const threatScoreRaw = (params.getHeader('x-pt-edge-threat-score') || '').trim();
   const ja4 = (params.getHeader('x-pt-edge-ja4') || '').trim();
   const colo = (params.getHeader('x-prooftrace-edge-colo') || '').trim();
+  const provider = (params.getHeader('x-prooftrace-edge-provider') || '').trim();
   const clientIp = (
     params.getHeader('x-real-ip') ||
     params.getHeader('cf-connecting-ip') ||
+    params.getHeader('eo-connecting-ip') ||
     ''
-  ).trim();
+  )
+    .split(',')[0]
+    .trim();
 
   const payload = [tsStr, clientIp, asn, asOrg, botScoreRaw, threatScoreRaw, ja4, colo].join('|');
   const expected = crypto.createHmac('sha256', secret).update(payload).digest('hex');
@@ -153,12 +164,14 @@ export function verifyEdgeSecuritySignature(params: {
 
   return {
     verified: true,
+    clientIp,
     asn,
     asOrg,
     botScore,
     threatScore,
     ja4,
     colo,
+    provider,
   };
 }
 
@@ -1010,5 +1023,325 @@ export function computeActorRiskProfileFromRows(params: {
     policy_matches: policyMatches,
     recent_events: recentEvents,
     replay_sessions: Array.from(replaySessions).slice(0, 15),
+  };
+}
+
+export interface SensitiveEndpointSessionRow {
+  session_id: string;
+  anonymous_id: string;
+  entry_path: string;
+  target_api_route: string;
+  browser_name: string;
+  os_name: string;
+  uniq_paths: number;
+  submitted: boolean;
+  pv_to_action_s: number | null;
+  post_action_exit_s: number | null;
+  co_occurring_error: string;
+  first_seen_ms: number;
+  last_seen_ms: number;
+}
+
+export interface BotSignalSessionRow {
+  session_id: string;
+  anonymous_id: string;
+  url_path: string;
+  api_route: string;
+  anomaly_kind: string;
+  browser_name: string;
+  os_name: string;
+  signal_flags: string[];
+  kinematics_score: number;
+  som_overlay_detected: boolean;
+  page_depth: number;
+  event_time_ms: number;
+}
+
+function medianOf(nums: number[]): number | null {
+  if (nums.length === 0) return null;
+  const sorted = [...nums].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const val = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  return Number(val.toFixed(2));
+}
+
+/**
+ * Synthesizes actionable automation / browser-use script clusters with plain-language intent
+ * classification from both sensitive-endpoint behavioral drop-off rows (works even on legacy SDKs)
+ * and `$sec_bot_signal` telemetry rows (SoM overlays, interaction kinematics, webdriver signals).
+ */
+export function computeAutomationClustersFromData(params: {
+  projectId: string;
+  fromTsMs: number;
+  toTsMs: number;
+  endpointSessions: SensitiveEndpointSessionRow[];
+  botSignalRows: BotSignalSessionRow[];
+  limit?: number;
+}): SecurityAutomationClustersReport {
+  const { projectId, fromTsMs, toTsMs, endpointSessions, botSignalRows, limit = 20 } = params;
+  const clusters: SecurityAutomationCluster[] = [];
+  const suspectSessionSet = new Set<string>();
+
+  // 1. Group sensitive-endpoint (SMS / OTP / auth-code) sessions to catch stealth hit-and-run scripts
+  const epGroups = new Map<
+    string,
+    {
+      entryPath: string;
+      apiRoute: string;
+      browserOs: string;
+      coError: string;
+      sessions: SensitiveEndpointSessionRow[];
+    }
+  >();
+
+  for (const row of endpointSessions) {
+    const browserOs = `${row.browser_name || 'Unknown'} / ${row.os_name || 'Unknown'}`;
+    const coError = (row.co_occurring_error || '').trim();
+    const key = `${row.entry_path}|${row.target_api_route}|${browserOs}|${coError}`;
+    let g = epGroups.get(key);
+    if (!g) {
+      g = {
+        entryPath: row.entry_path || '/',
+        apiRoute: row.target_api_route || '',
+        browserOs,
+        coError,
+        sessions: [],
+      };
+      epGroups.set(key, g);
+    }
+    g.sessions.push(row);
+  }
+
+  for (const [key, g] of epGroups.entries()) {
+    const total = g.sessions.length;
+    if (total < 3) continue;
+
+    const anons = new Set(g.sessions.map((s) => s.anonymous_id).filter(Boolean));
+    const singlePageCount = g.sessions.filter((s) => s.uniq_paths <= 1).length;
+    const submittedCount = g.sessions.filter((s) => s.submitted).length;
+    const singlePageRatio = singlePageCount / total;
+    const conversionRate = submittedCount / total;
+
+    const exitVals = g.sessions
+      .map((s) => s.post_action_exit_s)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+    const toActionVals = g.sessions
+      .map((s) => s.pv_to_action_s)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+    const p50Exit = medianOf(exitVals);
+    const p50ToAction = medianOf(toActionVals);
+
+    const isFastExit = p50Exit !== null && p50Exit <= 10;
+    const isLowConv = conversionRate <= 0.25;
+    const isHomogeneousSinglePage = singlePageRatio >= 0.75;
+
+    // Require strong behavioral corroboration to avoid flagging normal user drop-offs
+    const isSmsRoute = /(?:sms|otp|send[-_]?code|verify[-_]?code)/i.test(g.apiRoute);
+    if (!isLowConv || (!isFastExit && !isHomogeneousSinglePage)) continue;
+    if (total < 5 && !(isFastExit && isHomogeneousSinglePage && conversionRate === 0)) continue;
+
+    let confidence = 60;
+    if (isFastExit) confidence += p50Exit! <= 3 ? 20 : 12;
+    if (isHomogeneousSinglePage) confidence += 10;
+    if (conversionRate === 0) confidence += 6;
+    if (g.coError) confidence += 4;
+    if (total >= 20) confidence += 4;
+    confidence = Math.min(99, confidence);
+
+    const intent: AutomationClusterIntent = isSmsRoute
+      ? 'sms_bombing_suspect'
+      : 'credential_abuse_script';
+    const intentLabel = isSmsRoute ? '疑似短信轰炸 / 呼死你脚本' : '疑似自动化接口滥用脚本';
+    const severity: SecuritySeverity =
+      total >= 20 && confidence >= 85 ? 'critical' : confidence >= 75 ? 'high' : 'medium';
+
+    const firstMs = Math.min(...g.sessions.map((s) => s.first_seen_ms));
+    const lastMs = Math.max(...g.sessions.map((s) => s.last_seen_ms));
+    const samples = [...g.sessions]
+      .sort((a, b) => b.last_seen_ms - a.last_seen_ms)
+      .slice(0, 6)
+      .map((s) => s.session_id);
+    for (const s of g.sessions) suspectSessionSet.add(s.session_id);
+
+    const flags: string[] = [];
+    if (isHomogeneousSinglePage) flags.push('single_page_direct');
+    if (isFastExit) flags.push(`fast_exit_${p50Exit}s`);
+    if (conversionRate === 0) flags.push('zero_submit_conversion');
+    if (g.coError) flags.push('shared_js_error');
+
+    const exitDesc = p50Exit !== null ? `触发后中位数 ${p50Exit}s 即离页` : '触发后迅速离页';
+    const errDesc = g.coError ? `，共生异常 ${truncateString(g.coError, 80)}` : '';
+    const summary =
+      `${total} 个独立会话（${g.browserOs}）${Math.round(singlePageRatio * 100)}% 单页直达 ${g.entryPath} ` +
+      `调用 ${g.apiRoute}，${exitDesc}且后续提交转化率仅 ${Math.round(conversionRate * 100)}%${errDesc}。`;
+    const recommendedAction = isSmsRoute
+      ? '建议在发码后端校验 Turnstile hostname/action/cdata 单次消费，收紧单号与 /24 网段限频，对高危流量降级为上行短信/微信扫码或返回假 200 静默吞噬。'
+      : '建议对该接口接入 POST /v1/risk/evaluate 前置风控，并收紧 IP / 设备指纹频控与人机挑战。';
+
+    clusters.push({
+      cluster_id: `cls_ep_${crypto.createHash('sha1').update(key).digest('hex').slice(0, 12)}`,
+      intent,
+      intent_label: intentLabel,
+      severity,
+      confidence,
+      summary,
+      recommended_action: recommendedAction,
+      entry_path: g.entryPath,
+      target_api_route: g.apiRoute,
+      browser_os: g.browserOs,
+      session_count: total,
+      unique_anons: anons.size,
+      single_page_ratio: Number(singlePageRatio.toFixed(3)),
+      submit_conversion_rate: Number(conversionRate.toFixed(3)),
+      p50_post_action_exit_s: p50Exit,
+      p50_time_to_action_s: p50ToAction,
+      avg_kinematics_score: null,
+      som_overlay_sessions: 0,
+      co_occurring_error: g.coError,
+      signal_flags: flags,
+      first_seen_at: new Date(firstMs).toISOString(),
+      last_seen_at: new Date(lastMs).toISOString(),
+      sample_session_ids: samples,
+    });
+  }
+
+  // 2. Group explicit `$sec_bot_signal` sessions (AI browser-use SoM overlays, kinematics, webdriver)
+  const botGroups = new Map<
+    string,
+    {
+      urlPath: string;
+      anomalyKind: string;
+      browserOs: string;
+      rows: BotSignalSessionRow[];
+    }
+  >();
+
+  for (const row of botSignalRows) {
+    const browserOs = `${row.browser_name || 'Unknown'} / ${row.os_name || 'Unknown'}`;
+    const kind = row.som_overlay_detected ? 'browser_use_som_overlay' : row.anomaly_kind || 'bot_signal';
+    const key = `${row.url_path || '/'}|${kind}|${browserOs}`;
+    let g = botGroups.get(key);
+    if (!g) {
+      g = { urlPath: row.url_path || '/', anomalyKind: kind, browserOs, rows: [] };
+      botGroups.set(key, g);
+    }
+    g.rows.push(row);
+  }
+
+  for (const [key, g] of botGroups.entries()) {
+    const bySession = new Map<string, BotSignalSessionRow>();
+    const flagSet = new Set<string>();
+    const apiCounts = new Map<string, number>();
+    let somSessions = 0;
+
+    for (const r of g.rows) {
+      for (const f of r.signal_flags) if (f) flagSet.add(f);
+      if (r.api_route) apiCounts.set(r.api_route, (apiCounts.get(r.api_route) ?? 0) + 1);
+      const prev = bySession.get(r.session_id);
+      if (!prev || r.kinematics_score > prev.kinematics_score || r.som_overlay_detected) {
+        bySession.set(r.session_id, r);
+      }
+    }
+
+    const sessions = Array.from(bySession.values());
+    for (const s of sessions) {
+      if (s.som_overlay_detected) somSessions += 1;
+    }
+
+    const total = sessions.length;
+    const scores = sessions.map((s) => s.kinematics_score).filter((n) => n > 0);
+    const avgScore =
+      scores.length > 0 ? Number((scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(1)) : null;
+
+    // Emit cluster for any SoM overlay detection (even 1 session!) or >= 2 corroborated bot sessions
+    if (somSessions === 0 && total < 2 && (avgScore === null || avgScore < 65)) continue;
+
+    const anons = new Set(sessions.map((s) => s.anonymous_id).filter(Boolean));
+    const singlePageRatio = sessions.filter((s) => s.page_depth <= 1).length / Math.max(1, total);
+    const topApi =
+      Array.from(apiCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+    const isBrowserUse =
+      somSessions > 0 ||
+      flagSet.has('browser_use_som_overlay') ||
+      flagSet.has('playwright') ||
+      flagSet.has('bot_kinematics');
+    const intent: AutomationClusterIntent = isBrowserUse
+      ? 'browser_use_agent'
+      : 'automated_scraping_or_probe';
+    const intentLabel =
+      somSessions > 0
+        ? 'AI Browser-Use / 视觉代理脚本（命中 SoM 覆盖层）'
+        : isBrowserUse
+          ? '疑似自动化浏览器 / RPA 脚本'
+          : '疑似自动化采集 / 探测脚本';
+
+    let confidence = somSessions > 0 ? 92 : 70;
+    if (avgScore !== null && avgScore >= 70) confidence = Math.max(confidence, 85);
+    if (total >= 10) confidence += 5;
+    confidence = Math.min(99, confidence);
+
+    const severity: SecuritySeverity =
+      somSessions > 0 || (avgScore !== null && avgScore >= 70 && total >= 3)
+        ? 'high'
+        : 'medium';
+
+    const firstMs = Math.min(...sessions.map((s) => s.event_time_ms));
+    const lastMs = Math.max(...sessions.map((s) => s.event_time_ms));
+    const samples = [...sessions]
+      .sort((a, b) => b.event_time_ms - a.event_time_ms)
+      .slice(0, 6)
+      .map((s) => s.session_id);
+    for (const s of sessions) suspectSessionSet.add(s.session_id);
+
+    const flagList = Array.from(flagSet).slice(0, 8);
+    const summary =
+      somSessions > 0
+        ? `在 ${g.urlPath} 检测到 ${somSessions} 个会话注入了 AI 代理编号高亮覆盖层（SoM）` +
+          `${topApi ? `，主要调用接口 ${topApi}` : ''}（${g.browserOs}）。`
+        : `在 ${g.urlPath} 检测到 ${total} 个会话触发自动化交互/环境指纹（${flagList.join(', ') || g.anomalyKind}）` +
+          `${avgScore !== null ? `，平均运动学异常分 ${avgScore}` : ''}${topApi ? `，涉及接口 ${topApi}` : ''}。`;
+    const recommendedAction =
+      '建议点击代表会话查看 rrweb 录屏确认脚本操作意图，并在 Console 启用 browser_use_automation 规则或对相关路径提升人机验证强度。';
+
+    clusters.push({
+      cluster_id: `cls_bot_${crypto.createHash('sha1').update(key).digest('hex').slice(0, 12)}`,
+      intent,
+      intent_label: intentLabel,
+      severity,
+      confidence,
+      summary,
+      recommended_action: recommendedAction,
+      entry_path: g.urlPath,
+      target_api_route: topApi,
+      browser_os: g.browserOs,
+      session_count: total,
+      unique_anons: anons.size,
+      single_page_ratio: Number(singlePageRatio.toFixed(3)),
+      submit_conversion_rate: null,
+      p50_post_action_exit_s: null,
+      p50_time_to_action_s: null,
+      avg_kinematics_score: avgScore,
+      som_overlay_sessions: somSessions,
+      co_occurring_error: '',
+      signal_flags: flagList,
+      first_seen_at: new Date(firstMs).toISOString(),
+      last_seen_at: new Date(lastMs).toISOString(),
+      sample_session_ids: samples,
+    });
+  }
+
+  clusters.sort(
+    (a, b) =>
+      SECURITY_SEVERITY_RANK[b.severity] - SECURITY_SEVERITY_RANK[a.severity] ||
+      b.session_count - a.session_count ||
+      b.confidence - a.confidence
+  );
+
+  return {
+    project_id: projectId,
+    from_ts_ms: fromTsMs,
+    to_ts_ms: toTsMs,
+    total_suspect_sessions: suspectSessionSet.size,
+    clusters: clusters.slice(0, Math.max(1, Math.min(50, limit))),
   };
 }

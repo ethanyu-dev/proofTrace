@@ -48,6 +48,58 @@ interface ActorGeoState {
 const MAX_WINDOW_BUCKETS = 25_000;
 const MAX_ENTRIES_PER_KEY = 2_000;
 const SESSION_UI_TTL_MS = 60 * 60_000;
+const DEFAULT_SENSITIVE_ABUSE_PATTERNS = [
+  '/v1/user/sms*',
+  '/api/*/sms*',
+  '/v1/auth/otp*',
+  '/v1/auth/send-code*',
+  '/v1/auth/send_code*',
+];
+
+/**
+ * Linear-time O(N+M) wildcard glob matcher (`*` matches any sequence).
+ * Avoids per-event RegExp compilation and catastrophic backtracking (ReDoS).
+ */
+function wildcardMatch(pattern: string, text: string): boolean {
+  let pi = 0;
+  let ti = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (ti < text.length) {
+    if (pi < pattern.length && pattern[pi] === text[ti]) {
+      pi += 1;
+      ti += 1;
+    } else if (pi < pattern.length && pattern[pi] === '*') {
+      starIdx = pi;
+      matchIdx = ti;
+      pi += 1;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx += 1;
+      ti = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === '*') {
+    pi += 1;
+  }
+  return pi === pattern.length;
+}
+
+function matchesEndpointPattern(rawRoute: string, patternsCsv?: string): boolean {
+  const route = (rawRoute || '').split('?')[0].trim().toLowerCase();
+  if (!route) return false;
+  const patterns = (patternsCsv || '')
+    .split(',')
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  const effective = patterns.length > 0 ? patterns : DEFAULT_SENSITIVE_ABUSE_PATTERNS;
+  for (const pat of effective) {
+    if (pat === '*' || wildcardMatch(pat, route)) return true;
+  }
+  return false;
+}
 
 export interface SecurityRiskEngineOptions {
   controlPlane: ControlPlaneStore;
@@ -300,6 +352,8 @@ export class SecurityRiskEngine {
 
     const trackUiBypass = enabledRules.some((r) => r.rule_type === 'headless_bypass_ui');
     const idorRule = enabledRules.find((r) => r.rule_type === 'idor_api_enumeration');
+    const sensitiveAbuseRule = enabledRules.find((r) => r.rule_type === 'sensitive_endpoint_abuse');
+    const browserUseRule = enabledRules.find((r) => r.rule_type === 'browser_use_automation');
 
     let maxScore = 0;
     let hasTrustedEvidence = params.trustTier === 'server_verified';
@@ -353,6 +407,59 @@ export class SecurityRiskEngine {
           }
         }
         continue;
+      }
+
+      // Track sensitive write/SMS endpoint abuse velocity (including HTTP 200) on $network / $api_action
+      if (
+        sensitiveAbuseRule &&
+        (ev.event_type === '$network' || (ev.event_type === 'custom' && ev.event_name === '$api_action'))
+      ) {
+        const route = ev.props_str.api_route || ev.props_str.api_path || normalizeApiRoute(ev.url_path);
+        const method = (ev.props_str.method || 'POST').toUpperCase();
+        if (
+          (method === 'POST' || method === 'PUT' || method === 'PATCH') &&
+          matchesEndpointPattern(route, sensitiveAbuseRule.filter_json?.endpoint_patterns)
+        ) {
+          const winMs = sensitiveAbuseRule.window_seconds * 1000;
+          const bucketId = params.ipHash || params.ipPrefix || params.asn || actor || ev.session_id;
+          const distinctSrc = actor || ev.session_id;
+          const stats = this.pruneAndCount(
+            `sens_abuse:${params.projectId}:${bucketId}:${route}`,
+            winMs,
+            now,
+            { ts: now, distinctKey: distinctSrc }
+          );
+          if (
+            stats.count >= sensitiveAbuseRule.threshold_count &&
+            stats.distinctCount >= sensitiveAbuseRule.distinct_threshold
+          ) {
+            const trustedEdge = params.trustTier !== 'client_advisory' || Boolean(params.ipHash);
+            const contribution = Math.round(
+              sensitiveAbuseRule.score_weight *
+                (trustedEdge ? SECURITY_TRUST_MULTIPLIER.edge_observed : 0.7)
+            );
+            maxScore = Math.max(maxScore, contribution);
+            if (params.trustTier !== 'client_advisory') hasTrustedEvidence = true;
+            const reason = `敏感写接口高频滥用: ${route} 在 ${sensitiveAbuseRule.window_seconds}s 内触发 ${stats.count} 次（涉及 ${stats.distinctCount} 个会话/访客）`;
+            reasons.push(reason);
+            if (
+              sensitiveAbuseRule.mode === 'enforce' &&
+              ACTION_PRECEDENCE[sensitiveAbuseRule.action] > ACTION_PRECEDENCE[highestEnforcedAction]
+            ) {
+              highestEnforcedAction = sensitiveAbuseRule.action;
+            }
+            if (config.replay_on_security) forceReplay = true;
+            highRiskTriggerEvents.push({
+              event_id: ev.event_id,
+              rule_id: sensitiveAbuseRule.id,
+              rule_type: sensitiveAbuseRule.rule_type,
+              action: sensitiveAbuseRule.action,
+              dry_run: sensitiveAbuseRule.mode === 'dry_run',
+              risk_score: contribution,
+              reasons: [reason],
+            });
+          }
+        }
       }
 
       // Track 401/403/404 API enumeration velocity on $network events (only when IDOR rule is enabled)
@@ -451,6 +558,57 @@ export class SecurityRiskEngine {
             rule_type: rule.rule_type,
             action: rule.action,
             dry_run: rule.mode === 'dry_run',
+            risk_score: eventScore,
+            reasons: [reason],
+          });
+        }
+      }
+
+      // Browser-Use / automated browser script detection ($sec_bot_signal)
+      if (ev.event_name === '$sec_bot_signal' && browserUseRule) {
+        const somDetected = ev.props_str.som_overlay_detected === 'true';
+        const kinScore = Number(ev.props_num.bot_kinematics_score ?? 0);
+        const winMs = browserUseRule.window_seconds * 1000;
+        const clusterKey = `${params.projectId}:${ev.url_path}:${ev.props_str.anomaly_kind || 'bot'}`;
+        const distinctActor = actor || params.ipHash || ev.session_id;
+        const stats = this.pruneAndCount(`bot_cluster:${clusterKey}`, winMs, now, {
+          ts: now,
+          distinctKey: distinctActor,
+        });
+        const directAgentHit = somDetected || kinScore >= 70;
+        const crowdHit =
+          stats.count >= browserUseRule.threshold_count &&
+          stats.distinctCount >= browserUseRule.distinct_threshold;
+        if (directAgentHit || crowdHit) {
+          const weight = Math.max(browserUseRule.score_weight, Math.min(90, Math.round(kinScore)));
+          eventScore = Math.max(
+            eventScore,
+            Math.round(weight * (crowdHit ? SECURITY_TRUST_MULTIPLIER.edge_observed : Math.max(trustMult, 0.75)))
+          );
+          if (crowdHit) {
+            hasTrustedEvidence = true;
+            ev.props_str.sec_crowd_verified = 'true';
+          }
+          const reason = somDetected
+            ? `检测到 AI Browser-Use 高亮覆盖层 (${ev.url_path})`
+            : crowdHit
+              ? `自动化脚本群体活跃: ${ev.url_path} 在 ${browserUseRule.window_seconds}s 内出现 ${stats.count} 次信号（${stats.distinctCount} 个独立来源）`
+              : `检测到高置信度自动化交互运动学特征 (score=${Math.round(kinScore)}, ${ev.url_path})`;
+          reasons.push(reason);
+          if (
+            browserUseRule.mode === 'enforce' &&
+            ACTION_PRECEDENCE[browserUseRule.action] > ACTION_PRECEDENCE[highestEnforcedAction]
+          ) {
+            highestEnforcedAction = browserUseRule.action;
+            eventAction = browserUseRule.action;
+          }
+          if (config.replay_on_security) forceReplay = true;
+          highRiskTriggerEvents.push({
+            event_id: ev.event_id,
+            rule_id: browserUseRule.id,
+            rule_type: browserUseRule.rule_type,
+            action: browserUseRule.action,
+            dry_run: browserUseRule.mode === 'dry_run',
             risk_score: eventScore,
             reasons: [reason],
           });
@@ -768,8 +926,9 @@ export class SecurityRiskEngine {
       }
     }
 
-    // 3. Headless UI bypass on high-value write actions
+    // 3. Headless UI bypass on high-value write actions (including SMS send)
     if (
+      params.req.action_type === 'sms_send' ||
       params.req.action_type === 'payment' ||
       params.req.action_type === 'export' ||
       params.req.action_type === 'permission_change' ||
@@ -808,6 +967,46 @@ export class SecurityRiskEngine {
           recordHit(
             exfilRule,
             `批量导出频率异常: ${stats.count} 次 / ${exfilRule.window_seconds}s`
+          );
+        }
+      }
+    }
+
+    // 5. Sensitive endpoint / SMS bombing abuse check (supports HTTP 200 pre-send evaluation)
+    const smsRule = enabledRules.find((r) => r.rule_type === 'sensitive_endpoint_abuse');
+    if (
+      smsRule &&
+      (params.req.action_type === 'sms_send' ||
+        (params.req.api_route &&
+          matchesEndpointPattern(params.req.api_route, smsRule.filter_json?.endpoint_patterns)))
+    ) {
+      const route = params.req.api_route || '/v1/user/sms';
+      const winMs = smsRule.window_seconds * 1000;
+      const sourceKey = ipHash || ipPrefix || asn || actor || 'anon';
+      const distinctTarget = targetAcctHash || actor || params.req.session_id || `${now}`;
+      const stats = this.pruneAndCount(
+        `eval_sms:${params.projectId}:${sourceKey}:${route}`,
+        winMs,
+        now,
+        { ts: now, distinctKey: distinctTarget }
+      );
+      if (stats.count >= smsRule.threshold_count && stats.distinctCount >= smsRule.distinct_threshold) {
+        recordHit(
+          smsRule,
+          `来源 ${sourceKey.slice(0, 12)} 在 ${smsRule.window_seconds}s 内调用 ${route} 达 ${stats.count} 次（涉及 ${stats.distinctCount} 个不同目标）`
+        );
+      }
+      if (targetAcctHash) {
+        const targetStats = this.pruneAndCount(
+          `eval_sms_target:${params.projectId}:${targetAcctHash}`,
+          winMs,
+          now,
+          { ts: now, distinctKey: sourceKey }
+        );
+        if (targetStats.count >= Math.max(3, smsRule.threshold_count)) {
+          recordHit(
+            smsRule,
+            `同一目标手机号/账号在 ${smsRule.window_seconds}s 内被高频触发发码 ${targetStats.count} 次（疑似短信轰炸）`
           );
         }
       }

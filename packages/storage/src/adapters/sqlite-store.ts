@@ -64,6 +64,7 @@ import {
   type RoutePerfRow,
   type RoutePerfSummaryResult,
   type SecurityActorRiskProfile,
+  type SecurityAutomationClustersReport,
   type SecurityCategory,
   type SecurityEnforcementLogRecord,
   type SecurityIncidentRecord,
@@ -119,11 +120,14 @@ import {
 import {
   buildDefaultProjectSecurityConfig,
   computeActorRiskProfileFromRows,
+  computeAutomationClustersFromData,
   computeSecurityIncidentAggregatesFromRows,
   computeSecurityIncidentDetailFromRows,
   computeSecurityPostureFromRows,
   extractSecurityFieldsFromRow,
+  type BotSignalSessionRow,
   type SecurityEventRow,
+  type SensitiveEndpointSessionRow,
 } from '../security-compute.js';
 import type {
   AnalyticsStore,
@@ -4619,6 +4623,219 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       api4xx401403Count: Number(errRow?.cnt ?? 0),
       replayStartMap: replayMap,
       policyMatches,
+    });
+  }
+
+  async getSecurityAutomationClusters(
+    projectId: string,
+    fromTsMs: number,
+    toTsMs: number,
+    limit = 20
+  ): Promise<SecurityAutomationClustersReport> {
+    // Stage 1: narrow to recent sessions that actually called SMS/OTP endpoints or emitted $sec_bot_signal
+    const targetSessionRows = this.db
+      .prepare(
+        `SELECT session_id
+         FROM events
+         WHERE project_id = ? AND event_time_ms >= ? AND event_time_ms <= ?
+           AND (event_type = '$network' OR (event_type = 'custom' AND event_name = '$api_action'))
+           AND (
+             LOWER(props_str) LIKE '%sms%'
+             OR LOWER(props_str) LIKE '%otp%'
+             OR LOWER(props_str) LIKE '%send-code%'
+             OR LOWER(props_str) LIKE '%send_code%'
+           )
+         GROUP BY session_id
+         ORDER BY MAX(event_time_ms) DESC
+         LIMIT 2000`
+      )
+      .all(projectId, fromTsMs, toTsMs) as Array<{ session_id: string }>;
+
+    const targetIds = targetSessionRows.map((r) => String(r.session_id || '')).filter(Boolean);
+    const epRawEvents: Array<Record<string, unknown>> = [];
+    if (targetIds.length > 0) {
+      // Chunk IN clause to stay well under SQLite variable limit
+      for (let i = 0; i < targetIds.length; i += 400) {
+        const chunk = targetIds.slice(i, i + 400);
+        const placeholders = chunk.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(
+            `SELECT
+              session_id, anonymous_id, event_type, event_name, url_path,
+              browser_name, os_name, error_message, event_time_ms, props_str, props_num
+             FROM events
+             WHERE project_id = ? AND event_time_ms >= ? AND event_time_ms <= ?
+               AND session_id IN (${placeholders})
+             ORDER BY event_time_ms ASC`
+          )
+          .all(projectId, fromTsMs, toTsMs, ...chunk) as Array<Record<string, unknown>>;
+        epRawEvents.push(...rows);
+      }
+    }
+
+    const botRawEvents = this.db
+      .prepare(
+        `SELECT
+          session_id, anonymous_id, event_type, event_name, url_path,
+          browser_name, os_name, error_message, event_time_ms, props_str, props_num
+         FROM events
+         WHERE project_id = ? AND event_time_ms >= ? AND event_time_ms <= ?
+           AND event_type = '$security' AND event_name = '$sec_bot_signal'
+         ORDER BY event_time_ms DESC
+         LIMIT 2000`
+      )
+      .all(projectId, fromTsMs, toTsMs) as Array<Record<string, unknown>>;
+
+    const isSmsRoute = (route: string) =>
+      /(?:sms|otp|send[-_]?code)/i.test(route);
+    const isSubmitRoute = (route: string) =>
+      /(?:\/mobile|verify|confirm)/i.test(route);
+
+    interface EpAccum {
+      session_id: string;
+      anonymous_id: string;
+      entry_path: string;
+      target_api_route: string;
+      browser_name: string;
+      os_name: string;
+      paths: Set<string>;
+      submitted: boolean;
+      pv_ms: number;
+      action_ms: number;
+      first_ms: number;
+      last_ms: number;
+      co_error: string;
+    }
+
+    const bySession = new Map<string, EpAccum>();
+    const botSignalRows: BotSignalSessionRow[] = [];
+
+    for (const r of botRawEvents) {
+      const sid = String(r.session_id ?? '');
+      const anon = String(r.anonymous_id ?? '');
+      const urlPath = String(r.url_path ?? '/');
+      const browser = String(r.browser_name ?? '');
+      const os = String(r.os_name ?? '');
+      const tsMs = Number(r.event_time_ms ?? 0);
+      let propsStr: Record<string, string> = {};
+      let propsNum: Record<string, number> = {};
+      try {
+        propsStr = JSON.parse(String(r.props_str || '{}')) as Record<string, string>;
+      } catch {
+        propsStr = {};
+      }
+      try {
+        propsNum = JSON.parse(String(r.props_num || '{}')) as Record<string, number>;
+      } catch {
+        propsNum = {};
+      }
+      botSignalRows.push({
+        session_id: sid,
+        anonymous_id: anon,
+        url_path: urlPath,
+        api_route: String(propsStr.api_route || ''),
+        anomaly_kind: String(propsStr.anomaly_kind || ''),
+        browser_name: browser,
+        os_name: os,
+        signal_flags: String(propsStr.signal_flags || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        kinematics_score: Number(propsNum.bot_kinematics_score ?? 0),
+        som_overlay_detected: propsStr.som_overlay_detected === 'true',
+        page_depth: Number(propsNum.page_depth ?? 1),
+        event_time_ms: tsMs,
+      });
+    }
+
+    for (const r of epRawEvents) {
+      const sid = String(r.session_id ?? '');
+      const anon = String(r.anonymous_id ?? '');
+      const evType = String(r.event_type ?? '');
+      const evName = String(r.event_name ?? '');
+      const urlPath = String(r.url_path ?? '/');
+      const browser = String(r.browser_name ?? '');
+      const os = String(r.os_name ?? '');
+      const errMsg = String(r.error_message ?? '');
+      const tsMs = Number(r.event_time_ms ?? 0);
+
+      let propsStr: Record<string, string> = {};
+      try {
+        propsStr = JSON.parse(String(r.props_str || '{}')) as Record<string, string>;
+      } catch {
+        propsStr = {};
+      }
+
+      let acc = bySession.get(sid);
+      if (!acc) {
+        acc = {
+          session_id: sid,
+          anonymous_id: anon,
+          entry_path: urlPath,
+          target_api_route: '',
+          browser_name: browser,
+          os_name: os,
+          paths: new Set<string>(),
+          submitted: false,
+          pv_ms: 0,
+          action_ms: 0,
+          first_ms: tsMs,
+          last_ms: tsMs,
+          co_error: '',
+        };
+        bySession.set(sid, acc);
+      }
+      acc.paths.add(urlPath);
+      if (tsMs < acc.first_ms) acc.first_ms = tsMs;
+      if (tsMs > acc.last_ms) acc.last_ms = tsMs;
+      if (evType === '$pageview' && acc.pv_ms === 0) acc.pv_ms = tsMs;
+      if (evType === '$identify') acc.submitted = true;
+      if (evType === '$error' && errMsg && !acc.co_error) acc.co_error = errMsg;
+
+      if (evType === '$network' || (evType === 'custom' && evName === '$api_action')) {
+        const route = propsStr.api_route || propsStr.api_path || '';
+        if (route && isSmsRoute(route)) {
+          if (!acc.target_api_route) acc.target_api_route = route;
+          if (acc.action_ms === 0) acc.action_ms = tsMs;
+        } else if (route && isSubmitRoute(route)) {
+          acc.submitted = true;
+        }
+      }
+    }
+
+    const endpointSessions: SensitiveEndpointSessionRow[] = [];
+    for (const acc of bySession.values()) {
+      if (!acc.target_api_route) continue;
+      endpointSessions.push({
+        session_id: acc.session_id,
+        anonymous_id: acc.anonymous_id,
+        entry_path: acc.entry_path,
+        target_api_route: acc.target_api_route,
+        browser_name: acc.browser_name,
+        os_name: acc.os_name,
+        uniq_paths: acc.paths.size,
+        submitted: acc.submitted,
+        pv_to_action_s:
+          acc.pv_ms > 0 && acc.action_ms >= acc.pv_ms
+            ? Number(((acc.action_ms - acc.pv_ms) / 1000).toFixed(2))
+            : null,
+        post_action_exit_s:
+          acc.action_ms > 0 && acc.last_ms >= acc.action_ms
+            ? Number(((acc.last_ms - acc.action_ms) / 1000).toFixed(2))
+            : null,
+        co_occurring_error: acc.co_error,
+        first_seen_ms: acc.first_ms,
+        last_seen_ms: acc.last_ms,
+      });
+    }
+
+    return computeAutomationClustersFromData({
+      projectId,
+      fromTsMs,
+      toTsMs,
+      endpointSessions,
+      botSignalRows,
+      limit,
     });
   }
 

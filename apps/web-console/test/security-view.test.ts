@@ -96,6 +96,39 @@ describe('Web Console Security Center routes & view', () => {
       top_risky_actors: [],
       top_risky_ips: [],
     });
+    vi.spyOn(consoleApi, 'getSecurityAutomationClusters').mockResolvedValue({
+      project_id: 'proj_sec',
+      from_ts_ms: 0,
+      to_ts_ms: 1,
+      total_suspect_sessions: 42,
+      clusters: [
+        {
+          cluster_id: 'cls_ep_demo',
+          intent: 'sms_bombing_suspect',
+          intent_label: '疑似短信轰炸 / 呼死你脚本',
+          severity: 'critical',
+          confidence: 96,
+          summary: '42 个独立会话（Chrome / Windows）100% 单页直达 /user/register 调用 /v1/user/sms/*，触发后中位数 0.83s 即离页且后续提交转化率仅 0%。',
+          recommended_action: '建议校验 Turnstile action/cdata 并在发码前接入风控。',
+          entry_path: '/user/register',
+          target_api_route: '/v1/user/sms/*',
+          browser_os: 'Chrome / Windows',
+          session_count: 42,
+          unique_anons: 42,
+          single_page_ratio: 1,
+          submit_conversion_rate: 0,
+          p50_post_action_exit_s: 0.83,
+          p50_time_to_action_s: 16,
+          avg_kinematics_score: null,
+          som_overlay_sessions: 0,
+          co_occurring_error: 'ScriptError at script:0:0',
+          signal_flags: ['single_page_direct', 'fast_exit_0.83s', 'zero_submit_conversion'],
+          first_seen_at: '2026-12-25T00:00:00.000Z',
+          last_seen_at: '2026-12-25T10:38:00.000Z',
+          sample_session_ids: ['sess_bomber_001'],
+        },
+      ],
+    });
     vi.spyOn(consoleApi, 'getSecurityConfig').mockResolvedValue({
       config: {
         project_id: 'proj_sec',
@@ -167,6 +200,9 @@ describe('Web Console Security Center routes & view', () => {
     });
 
     expect(host.querySelector('[data-testid="security-view"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="security-automation-clusters"]')).not.toBeNull();
+    expect(host.textContent).toContain('疑似短信轰炸 / 呼死你脚本');
+    expect(host.textContent).toContain('ScriptError at script:0:0');
     expect(host.textContent).toContain('unknown-widget.tld');
     expect(host.textContent).toContain('一键纳管基线');
 

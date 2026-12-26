@@ -364,4 +364,84 @@ describe('@prooftrace/console-api cybersecurity REST APIs, RBAC, audit logs & MC
     });
     expect(ownerAudit.status).toBe(200);
   });
+
+  it('serves GET /security/automation-clusters and MCP get_automation_script_clusters with sanitized summaries', async () => {
+    const app = createConsoleApiApp({ storage });
+    const now = Date.now();
+    await storage.analytics.insertEvents([
+      {
+        project_id: DEFAULT_DEMO_PROJECT_ID,
+        event_time: new Date(now).toISOString(),
+        event_time_ms: now,
+        client_ts: now,
+        ingested_at: new Date(now).toISOString(),
+        event_id: 'ev_som_console_1',
+        seq_id: 1,
+        event_type: '$security',
+        event_name: '$sec_bot_signal',
+        session_id: 'sess_som_console_1',
+        tab_id: 't1',
+        anonymous_id: 'anon_som_console_1',
+        user_id: '',
+        url: 'https://app.example.com/user/register',
+        url_path: '/user/register',
+        referrer_domain: '',
+        utm_source: '',
+        utm_medium: '',
+        utm_campaign: '',
+        country: 'CN',
+        region: 'SH',
+        device_type: 'desktop',
+        os_name: 'Windows',
+        browser_name: 'Chrome',
+        release_version: '0.5.1',
+        active_duration_ms: 0,
+        max_scroll_pct: 0,
+        http_status: 0,
+        net_duration_ms: 0,
+        trace_id: '',
+        error_fingerprint: '',
+        error_message: '',
+        props_str: {
+          sec_category: 'bot_automation',
+          sec_severity: 'medium',
+          sec_trust_tier: 'client_advisory',
+          anomaly_kind: 'browser_use_som_overlay',
+          som_overlay_detected: 'true',
+          signal_flags: 'browser_use_som_overlay',
+          api_route: '/v1/user/sms/*',
+        },
+        props_num: { bot_kinematics_score: 75, page_depth: 1 },
+      },
+    ]);
+
+    const apiRes = await app.request(
+      `/api/projects/${DEFAULT_DEMO_PROJECT_ID}/security/automation-clusters?hours=24`
+    );
+    expect(apiRes.status).toBe(200);
+    const apiJson = await apiRes.json();
+    expect(apiJson.clusters).toHaveLength(1);
+    expect(apiJson.clusters[0].intent).toBe('browser_use_agent');
+    expect(apiJson.clusters[0].som_overlay_sessions).toBe(1);
+
+    const mcpRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'get_automation_script_clusters',
+          arguments: { project_id: DEFAULT_DEMO_PROJECT_ID, hours: 24 },
+        },
+      }),
+    });
+    expect(mcpRes.status).toBe(200);
+    const mcpJson = await mcpRes.json();
+    const parsedPayload = JSON.parse(mcpJson.result.content[0].text);
+    expect(parsedPayload.security_notice).toBeTruthy();
+    expect(parsedPayload.clusters).toHaveLength(1);
+    expect(parsedPayload.clusters[0].sample_session_ids).toContain('sess_som_console_1');
+  });
 });

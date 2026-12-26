@@ -433,4 +433,37 @@ export const BUILTIN_SECURITY_RULE_TEMPLATES: BuiltinSecurityRuleTemplate[] = [
     action: 'observe',
     cooldown_minutes: 10,
   },
+  {
+    template_id: 'sensitive_endpoint_abuse',
+    name: '短信 / 敏感写接口滥用防护（含 HTTP 200）',
+    description:
+      '监控 POST /v1/user/sms*、OTP 发码等敏感写接口（包含 HTTP 200 成功响应）按脱敏 IP / /24 网段 / ASN 的高频调用与跨会话群刷（反呼死你 / 短信轰炸）',
+    rule_type: 'sensitive_endpoint_abuse',
+    enabled: true,
+    mode: 'dry_run',
+    window_seconds: 600,
+    threshold_count: 5,
+    distinct_threshold: 2,
+    score_weight: 75,
+    action: 'challenge',
+    cooldown_minutes: 15,
+    filter_json: {
+      endpoint_patterns: '/v1/user/sms*,/api/*/sms*,/v1/auth/otp*,/v1/auth/send-code*',
+    },
+  },
+  {
+    template_id: 'browser_use_automation',
+    name: 'Browser-Use / 自动化脚本群体识别',
+    description:
+      '识别 AI browser-use 编号高亮覆盖层（SoM）、零鼠标轨迹中心点点击、无按键直接填充等自动化交互信号并触发强制录屏与人机挑战',
+    rule_type: 'browser_use_automation',
+    enabled: true,
+    mode: 'dry_run',
+    window_seconds: 600,
+    threshold_count: 3,
+    distinct_threshold: 2,
+    score_weight: 70,
+    action: 'challenge',
+    cooldown_minutes: 15,
+  },
 ];
