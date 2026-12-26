@@ -2995,7 +2995,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         'list_latest_security_agent_investigations_by_clusters',
         `SELECT DISTINCT ON (cluster_id) *
          FROM security_agent_investigations
-         WHERE project_id = $1 AND cluster_id = ANY($2::varchar[])
+         WHERE project_id = $1 AND cluster_id = ANY($2::text[])
          ORDER BY cluster_id, created_at DESC`,
         [projectId, clusterIds]
       );
