@@ -4682,7 +4682,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
                )
              )
            )
-           AND COALESCE(NULLIF(json_extract(props_str, '$.api_route'), ''), json_extract(props_str, '$.api_path'), '') != ''
+           AND COALESCE(NULLIF(json_extract(props_str, '$.api_route'), ''), json_extract(props_str, '$.api_path'), '') NOT IN ('', '/:other')
          GROUP BY session_id
          ORDER BY MAX(event_time_ms) DESC
          LIMIT 2000`
@@ -4844,8 +4844,8 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         (evType === 'custom' && evName === '$api_action') ||
         (evType === '$network' && (WRITE_METHODS.has(method) || httpStatus >= 400));
       if (isWriteOrErrApi) {
-        const route = propsStr.api_route || propsStr.api_path || '';
-        if (route && !acc.target_api_route) {
+        const route = (propsStr.api_route || propsStr.api_path || '').trim();
+        if (route && route !== '/:other' && !acc.target_api_route) {
           acc.target_api_route = route;
           acc.target_api_method = method;
           acc.action_ms = tsMs;

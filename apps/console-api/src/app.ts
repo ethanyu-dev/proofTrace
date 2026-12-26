@@ -54,6 +54,7 @@ import {
   evaluateOperationalAlerts,
   evaluateProjectAlertRules,
   extractOrCreateRequestIds,
+  hydrateAutomationClustersWithInvestigations,
   isMetricsAuthorized,
   mergeErrorIssuesList,
   mergeSecurityIncidentsList,
@@ -1610,13 +1611,9 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
             clusterIds: report.clusters.map((cls) => cls.cluster_id),
           })
         : [];
-    const invByCluster = new Map(investigations.map((inv) => [inv.cluster_id, inv]));
+    const hydrated = hydrateAutomationClustersWithInvestigations(report, investigations);
     return c.json({
-      ...report,
-      clusters: report.clusters.map((cls) => ({
-        ...cls,
-        latest_investigation: invByCluster.get(cls.cluster_id) ?? null,
-      })),
+      ...hydrated,
       agent_status: securityAgent.getRuntimeStatus(),
     });
   });

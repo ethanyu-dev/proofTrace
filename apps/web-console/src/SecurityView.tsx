@@ -26,6 +26,7 @@ import type {
   CspSuggestionResult,
   ProjectConfig,
   ProjectSecurityConfig,
+  SecurityAgentInvestigationRecord,
   SecurityAgentVerdict,
   SecurityAutomationClustersReport,
   SecurityEnforcementLogRecord,
@@ -103,6 +104,44 @@ const TRIGGER_SOURCE_LABEL: Record<string, string> = {
   auto_scheduler: '自动巡检',
   external_mcp: '外部 MCP Agent',
 };
+
+function resolveClusterRiskBadge(inv: SecurityAgentInvestigationRecord | null | undefined): {
+  label: string;
+  badgeClass: string;
+  muted: boolean;
+} {
+  if (!inv || inv.status !== 'completed') {
+    return {
+      label: '待研判',
+      badgeClass: 'v-sec-pill v-sec-verdict-pending',
+      muted: false,
+    };
+  }
+  switch (inv.verdict) {
+    case 'malicious_automation':
+      return inv.confidence >= 85
+        ? { label: '严重 · 恶意自动化', badgeClass: 'v-sec-pill v-sec-badge-critical', muted: false }
+        : { label: '高危 · 恶意自动化', badgeClass: 'v-sec-pill v-sec-badge-high', muted: false };
+    case 'grey_scraping':
+      return { label: '中危 · 灰产采集', badgeClass: 'v-sec-pill v-sec-verdict-grey', muted: false };
+    case 'product_bug':
+      return { label: '非安全风险 · 产品异常', badgeClass: 'v-sec-pill v-sec-verdict-bug', muted: true };
+    case 'benign_bot':
+      return { label: '低危 · 已排除（正常探针）', badgeClass: 'v-sec-pill v-sec-verdict-benign', muted: true };
+    case 'inconclusive':
+    default:
+      return { label: '待人工确认', badgeClass: 'v-sec-pill v-sec-verdict-inconclusive', muted: false };
+  }
+}
+
+function getVerdictPriority(inv: SecurityAgentInvestigationRecord | null | undefined): number {
+  if (!inv || inv.status !== 'completed') return 2;
+  if (inv.verdict === 'malicious_automation') return 4;
+  if (inv.verdict === 'grey_scraping') return 3;
+  if (inv.verdict === 'inconclusive') return 2;
+  if (inv.verdict === 'product_bug') return 1;
+  return 0;
+}
 
 function severityBadgeClass(sev: SecuritySeverity): string {
   return `v-sec-pill v-sec-badge-${sev}`;
@@ -296,14 +335,45 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
       });
       setAutomationReport((prev) => {
         if (!prev) return prev;
+        const nextClusters = prev.clusters
+          .map((cls) =>
+            cls.cluster_id === clusterId
+              ? {
+                  ...cls,
+                  severity:
+                    res.investigation.status === 'completed'
+                      ? res.investigation.verdict === 'malicious_automation'
+                        ? res.investigation.confidence >= 85
+                          ? ('critical' as const)
+                          : ('high' as const)
+                        : res.investigation.verdict === 'grey_scraping' ||
+                            res.investigation.verdict === 'inconclusive'
+                          ? ('medium' as const)
+                          : ('low' as const)
+                      : cls.severity,
+                  latest_investigation: res.investigation,
+                }
+              : cls
+          )
+          .sort((a, b) => {
+            const pDiff =
+              getVerdictPriority(b.latest_investigation) -
+              getVerdictPriority(a.latest_investigation);
+            if (pDiff !== 0) return pDiff;
+            return b.session_count - a.session_count || b.anomaly_score - a.anomaly_score;
+          });
+        const activeSessions = nextClusters.reduce((sum, cls) => {
+          const v = cls.latest_investigation;
+          if (v && v.status === 'completed' && (v.verdict === 'benign_bot' || v.verdict === 'product_bug')) {
+            return sum;
+          }
+          return sum + cls.session_count;
+        }, 0);
         return {
           ...prev,
+          total_suspect_sessions: Math.min(prev.total_suspect_sessions, activeSessions),
           agent_status: res.agent_status ?? prev.agent_status,
-          clusters: prev.clusters.map((cls) =>
-            cls.cluster_id === clusterId
-              ? { ...cls, latest_investigation: res.investigation }
-              : cls
-          ),
+          clusters: nextClusters,
         };
       });
       if (res.investigation.status === 'failed') {
@@ -630,9 +700,32 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
                   </span>
                 )}
                 <span style={{ fontSize: 12, color: 'var(--ds-gray-700)' }}>
-                  {automationReport && automationReport.clusters.length > 0
-                    ? `发现 ${automationReport.clusters.length} 个客观异常簇 · 共 ${automationReport.total_suspect_sessions} 个待核查会话`
-                    : '全站无预设规则聚类监测中'}
+                  {(() => {
+                    if (!automationReport || automationReport.clusters.length === 0) {
+                      return '全站无预设规则聚类监测中';
+                    }
+                    let threats = 0;
+                    let pending = 0;
+                    let excluded = 0;
+                    for (const cls of automationReport.clusters) {
+                      const v = cls.latest_investigation;
+                      if (!v || v.status !== 'completed' || v.verdict === 'inconclusive') {
+                        pending += 1;
+                      } else if (v.verdict === 'malicious_automation' || v.verdict === 'grey_scraping') {
+                        threats += 1;
+                      } else {
+                        excluded += 1;
+                      }
+                    }
+                    const parts: string[] = [];
+                    if (threats > 0) parts.push(`确认威胁 ${threats}`);
+                    if (pending > 0) parts.push(`待研判 ${pending}`);
+                    if (excluded > 0) parts.push(`已排除 ${excluded}`);
+                    if (automationReport.total_suspect_sessions > 0) {
+                      parts.push(`待处理会话 ${automationReport.total_suspect_sessions}`);
+                    }
+                    return parts.join(' · ');
+                  })()}
                 </span>
               </div>
             </div>
@@ -647,9 +740,11 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
                     const inv = cls.latest_investigation ?? null;
                     const isRunning = Boolean(investigatingClusterIds[cls.cluster_id]);
                     const verdictMeta = inv ? AGENT_VERDICT_META[inv.verdict] : null;
+                    const headerBadge = resolveClusterRiskBadge(inv);
                     return (
                       <div
                         key={cls.cluster_id}
+                        data-testid={`cluster-card-${cls.cluster_id}`}
                         style={{
                           border: '1px solid var(--ds-gray-200)',
                           borderRadius: 8,
@@ -657,6 +752,7 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
                           display: 'flex',
                           flexDirection: 'column',
                           gap: 10,
+                          opacity: headerBadge.muted ? 0.78 : 1,
                         }}
                       >
                         <div
@@ -669,11 +765,19 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
                           }}
                         >
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                            <span className={severityBadgeClass(cls.severity)}>
-                              {SEVERITY_LABEL[cls.severity]}
+                            <span
+                              className={headerBadge.badgeClass}
+                              data-testid={`cluster-badge-${cls.cluster_id}`}
+                            >
+                              {headerBadge.label}
                             </span>
                             <strong style={{ fontSize: 13 }}>{cls.cluster_label}</strong>
-                            <span className="v-sec-pill">异常分 {cls.anomaly_score}</span>
+                            <span
+                              className="v-sec-pill"
+                              title="底层统计学行为机械度 / 偏离同页正常基线的程度（非 Agent 恶意评分）"
+                            >
+                              机械偏离度 {cls.anomaly_score}
+                            </span>
                             <span className="v-sec-pill geist-mono">{cls.browser_os}</span>
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>

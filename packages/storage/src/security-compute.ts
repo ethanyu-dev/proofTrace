@@ -15,6 +15,7 @@ import {
   type NormalizedEvent,
   type ProjectSecurityConfig,
   type SecurityActorRiskProfile,
+  type SecurityAgentInvestigationRecord,
   type SecurityAutomationCluster,
   type SecurityAutomationClusterKind,
   type SecurityAutomationClustersReport,
@@ -1124,8 +1125,9 @@ export function computeAutomationClustersFromData(params: {
 
   for (const row of actionSessions) {
     const entryPath = row.entry_path || '/';
-    const apiRoute = row.target_api_route || '';
-    if (!apiRoute) continue;
+    const apiRoute = (row.target_api_route || '').trim();
+    // Skip catch-all non-business telemetry/beacon route bucket `/:other`
+    if (!apiRoute || apiRoute === '/:other') continue;
     const browserOs = `${row.browser_name || 'Unknown'} / ${row.os_name || 'Unknown'}`;
     const coError = (row.co_occurring_error || '').trim();
     const key = `${entryPath}|${apiRoute}|${browserOs}|${coError}`;
@@ -1471,5 +1473,93 @@ export function computeAutomationClustersFromData(params: {
     to_ts_ms: toTsMs,
     total_suspect_sessions: suspectSessionSet.size,
     clusters: clusters.slice(0, Math.max(1, Math.min(50, limit))),
+  };
+}
+
+function resolveVerdictSortRank(inv: SecurityAgentInvestigationRecord | null | undefined): number {
+  if (!inv || inv.status !== 'completed') return 2; // Uninvestigated sits below confirmed threats, above ruled-out items
+  switch (inv.verdict) {
+    case 'malicious_automation':
+      return 4;
+    case 'grey_scraping':
+      return 3;
+    case 'inconclusive':
+      return 2;
+    case 'product_bug':
+      return 1;
+    case 'benign_bot':
+      return 0;
+    default:
+      return 2;
+  }
+}
+
+export function resolveEffectiveClusterSeverity(
+  statisticalSeverity: SecuritySeverity,
+  inv: SecurityAgentInvestigationRecord | null | undefined
+): SecuritySeverity {
+  if (!inv || inv.status !== 'completed') return statisticalSeverity;
+  switch (inv.verdict) {
+    case 'malicious_automation':
+      return inv.confidence >= 85 ? 'critical' : 'high';
+    case 'grey_scraping':
+      return 'medium';
+    case 'inconclusive':
+      return 'medium';
+    case 'product_bug':
+    case 'benign_bot':
+      return 'low';
+    default:
+      return statisticalSeverity;
+  }
+}
+
+/**
+ * Hydrates objective automation clusters with persisted AI Agent investigations:
+ * - Overrides statistical `severity` once an Agent completes a forensic verdict (`benign_bot` / `product_bug` -> `low`).
+ * - Sorts confirmed threats first, pending clusters middle, and Agent-ruled-out benign probes to the bottom.
+ * - Excludes Agent-ruled-out (`benign_bot` / `product_bug`) clusters from `total_suspect_sessions`.
+ */
+export function hydrateAutomationClustersWithInvestigations(
+  report: SecurityAutomationClustersReport,
+  investigations: SecurityAgentInvestigationRecord[]
+): SecurityAutomationClustersReport {
+  const invByCluster = new Map(investigations.map((inv) => [inv.cluster_id, inv]));
+
+  const hydrated = report.clusters.map((cls) => {
+    const inv = invByCluster.get(cls.cluster_id) ?? cls.latest_investigation ?? null;
+    return {
+      ...cls,
+      severity: resolveEffectiveClusterSeverity(cls.severity, inv),
+      latest_investigation: inv,
+    };
+  });
+
+  hydrated.sort((a, b) => {
+    const rankDiff =
+      resolveVerdictSortRank(b.latest_investigation) -
+      resolveVerdictSortRank(a.latest_investigation);
+    if (rankDiff !== 0) return rankDiff;
+    const sevDiff = SECURITY_SEVERITY_RANK[b.severity] - SECURITY_SEVERITY_RANK[a.severity];
+    if (sevDiff !== 0) return sevDiff;
+    return b.session_count - a.session_count || b.anomaly_score - a.anomaly_score;
+  });
+
+  const activeSessionSum = hydrated.reduce((sum, cls) => {
+    const inv = cls.latest_investigation;
+    if (
+      inv &&
+      inv.status === 'completed' &&
+      (inv.verdict === 'benign_bot' || inv.verdict === 'product_bug')
+    ) {
+      return sum;
+    }
+    return sum + cls.session_count;
+  }, 0);
+
+  return {
+    ...report,
+    total_suspect_sessions: Math.min(report.total_suspect_sessions, activeSessionSum),
+    clusters: hydrated,
   };
 }

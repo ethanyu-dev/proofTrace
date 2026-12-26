@@ -4,6 +4,7 @@ import {
   SqlGuardError,
   buildMergedErrorIssueSummary,
   buildMergedSecurityIncidentSummary,
+  hydrateAutomationClustersWithInvestigations,
   mergeErrorIssuesList,
   mergeSecurityIncidentsList,
   updateRequestContext,
@@ -822,18 +823,17 @@ export async function executeMcpTool(
                 clusterIds: report.clusters.map((c) => c.cluster_id),
               })
             : [];
-        const invByCluster = new Map(investigations.map((i) => [i.cluster_id, i]));
+        const hydrated = hydrateAutomationClustersWithInvestigations(report, investigations);
         return finish('ok', {
           data: {
             security_notice: UNTRUSTED_TELEMETRY_NOTICE,
-            ...report,
-            clusters: report.clusters.map((cls) => ({
+            ...hydrated,
+            clusters: hydrated.clusters.map((cls) => ({
               ...cls,
               entry_path: sanitizeUntrustedTelemetryText(cls.entry_path, 200),
               target_api_route: sanitizeUntrustedTelemetryText(cls.target_api_route, 200),
               co_occurring_error: sanitizeUntrustedTelemetryText(cls.co_occurring_error, 200),
               objective_summary: sanitizeUntrustedTelemetryText(cls.objective_summary, 600),
-              latest_investigation: invByCluster.get(cls.cluster_id) ?? null,
             })),
           },
         });

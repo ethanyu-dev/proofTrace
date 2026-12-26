@@ -7,6 +7,7 @@ import {
   SqlGuardError,
   StructuredLogger,
   evaluateProjectAlertRules,
+  hydrateAutomationClustersWithInvestigations,
   prepareSafeReadonlySql,
   verifyEdgeSecuritySignature,
 } from '../src/index.js';
@@ -744,6 +745,49 @@ describe('@prooftrace/storage cybersecurity risk engine, store & SafeSQL', () =>
         })
       );
     }
+    // 10 catch-all third-party beacon sessions on /en -> POST /:other (must NOT be flagged!)
+    for (let i = 0; i < 10; i++) {
+      const t0 = baseMs + i * 2000;
+      const sid = `sess_other_beacon_${i}`;
+      const aid = `anon_other_beacon_${i}`;
+      bulkEvents.push(
+        makeSecEvent({
+          event_type: '$pageview',
+          event_name: '$pageview',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/en',
+          browser_name: 'Chrome',
+          os_name: 'Linux',
+          event_time: new Date(t0).toISOString(),
+          event_time_ms: t0,
+        }),
+        makeSecEvent({
+          event_type: '$network',
+          event_name: '$api_request',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/en',
+          browser_name: 'Chrome',
+          os_name: 'Linux',
+          http_status: 204,
+          props_str: { method: 'POST', api_route: '/:other' },
+          event_time: new Date(t0 + 2_200).toISOString(),
+          event_time_ms: t0 + 2_200,
+        }),
+        makeSecEvent({
+          event_type: '$pageleave',
+          event_name: '$pageleave',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/en',
+          browser_name: 'Chrome',
+          os_name: 'Linux',
+          event_time: new Date(t0 + 3_100).toISOString(),
+          event_time_ms: t0 + 3_100,
+        })
+      );
+    }
     // 1 AI browser-use SoM overlay session
     bulkEvents.push(
       makeSecEvent({
@@ -807,12 +851,45 @@ describe('@prooftrace/storage cybersecurity risk engine, store & SafeSQL', () =>
       identify_rate: 0,
     });
 
-    // Routine page-mount POST (/pricing) and missing-$pageleave iOS bounces (/ai-computing/llm-api) are filtered out
+    // Routine page-mount POST (/pricing), missing-$pageleave iOS bounces, and catch-all /:other beacons are filtered out
     expect(
       clustersReport.clusters.find(
-        (c) => c.cluster_kind === 'low_entropy_clone' && c.target_api_route === '/v1/product/batch-price'
+        (c) =>
+          c.cluster_kind === 'low_entropy_clone' &&
+          (c.target_api_route === '/v1/product/batch-price' || c.target_api_route === '/:other')
       )
     ).toBeUndefined();
+
+    // Hydrating with Agent benign_bot verdict downgrades severity to 'low', sinks cluster to bottom, and subtracts from suspect count
+    const hydrated = hydrateAutomationClustersWithInvestigations(clustersReport, [
+      {
+        id: 'sinv_benign_test',
+        project_id: DEFAULT_DEMO_PROJECT_ID,
+        cluster_id: priceCluster!.cluster_id,
+        cluster_fingerprint: 'fp_benign',
+        trigger_source: 'auto_scheduler',
+        status: 'completed',
+        verdict: 'benign_bot',
+        threat_label: '多地域可用性拨测探针',
+        confidence: 88,
+        what_script_is_doing: '每 15 分钟定时检查站点可用性。',
+        evidence_chain: ['每小时固定 4 次拨测'],
+        ruled_out_hypotheses: ['非恶意刷接口'],
+        recommended_actions: ['无需拦截'],
+        tool_trace: [],
+        model_name: 'gemini:gemini-helium',
+        prompt_tokens: 100,
+        completion_tokens: 50,
+        error_message: '',
+        created_by: 'system:security-agent',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ]);
+    const downgraded = hydrated.clusters.find((c) => c.cluster_id === priceCluster!.cluster_id);
+    expect(downgraded?.severity).toBe('low');
+    expect(hydrated.clusters[hydrated.clusters.length - 1].cluster_id).toBe(priceCluster!.cluster_id);
+    expect(hydrated.total_suspect_sessions).toBe(7);
 
     // 6. AlertDispatcher.sendOneShotAlert dispatches once without spurious ALERT_RESOLVED on periodic notify([])
     const sentPayloads: string[] = [];
