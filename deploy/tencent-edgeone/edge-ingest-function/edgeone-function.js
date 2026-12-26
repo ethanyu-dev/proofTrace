@@ -14,6 +14,7 @@ const ALLOWED_CORS_HEADERS =
   'Content-Type, Content-Encoding, X-Api-Key, X-Secret-Key, X-Session-Id, X-Tab-Id, X-Chunk-Index, X-Start-Client-Ts, X-End-Client-Ts, X-Has-Full-Snapshot, X-Events-Count, X-Request-Id, traceparent';
 
 const STRIP_SPOOFABLE_HEADERS = [
+  'x-pt-edge-client-ip',
   'x-pt-edge-asn',
   'x-pt-edge-as-org',
   'x-pt-edge-bot-score',
@@ -77,6 +78,12 @@ function parseEdgeOneBotScore(rawTag) {
   return '';
 }
 
+function sanitizeHeaderAscii(raw) {
+  return String(raw == null ? '' : raw)
+    .replace(/[^\x20-\x7e]+/g, ' ')
+    .trim();
+}
+
 function readEnv(key) {
   try {
     // Tencent Cloud EdgeOne Edge Functions inject secrets/variables on the global `env` object
@@ -97,6 +104,16 @@ function readEnv(key) {
     }
   } catch {
     // ignore
+  }
+  try {
+    if (key === 'EDGE_SIGNING_SECRET' && typeof EDGE_SIGNING_SECRET === 'string') {
+      return EDGE_SIGNING_SECRET;
+    }
+    if (key === 'ORIGIN_BASE_URL' && typeof ORIGIN_BASE_URL === 'string') {
+      return ORIGIN_BASE_URL;
+    }
+  } catch {
+    // ignore ReferenceError when bare lexical globals are not defined
   }
   return '';
 }
@@ -126,17 +143,18 @@ async function handleRequest(request) {
     headers.delete(name);
   }
 
-  const clientIp = String(eo.clientIp || request.headers.get('eo-connecting-ip') || '')
+  const clientIp = sanitizeHeaderAscii(eo.clientIp || request.headers.get('eo-connecting-ip') || '')
     .split(',')[0]
     .trim();
-  const country = String(geo.countryCodeAlpha2 || '').trim().toUpperCase();
-  const region = String(geo.regionCode || geo.regionName || geo.cityName || '').trim();
-  const asn = geo.asn !== undefined && geo.asn !== null ? String(geo.asn).trim() : '';
-  const asOrg = String(geo.cisp || '').trim();
+  const country = sanitizeHeaderAscii(geo.countryCodeAlpha2 || '').toUpperCase();
+  const region = sanitizeHeaderAscii(geo.regionCode || geo.regionName || geo.cityName || '');
+  const asn = geo.asn !== undefined && geo.asn !== null ? sanitizeHeaderAscii(geo.asn) : '';
+  const asOrg = sanitizeHeaderAscii(geo.cisp || '');
   const threatScore = '';
   const colo = country ? `eo-${country.toLowerCase()}` : 'eo-edge';
 
   if (clientIp) {
+    headers.set('x-pt-edge-client-ip', clientIp);
     headers.set('x-real-ip', clientIp);
     headers.set('eo-connecting-ip', clientIp);
   }

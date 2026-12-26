@@ -275,10 +275,62 @@ describe('@prooftrace/storage cybersecurity risk engine, store & SafeSQL', () =>
     expect(verified.asn).toBe('13335');
     expect(verified.botScore).toBe(25);
 
-    // Tampered ASN invalidates HMAC
+    // Tampered ASN invalidates HMAC and reports failureReason
     headers['x-pt-edge-asn'] = '99999';
     const tampered = verifyEdgeSecuritySignature({ getHeader: (k) => headers[k], secret });
     expect(tampered.verified).toBe(false);
+    expect(tampered.failureReason).toBe('sig_mismatch');
+
+    // Tencent EdgeOne verification succeeds even when an intermediate proxy overwrites x-real-ip
+    // with a hop IP, as long as eo-connecting-ip (or x-pt-edge-client-ip) preserves the signed IP.
+    const eoPayload = [ts, '183.192.15.42', '9808', 'China Mobile', '', '', '', 'eo-cn'].join('|');
+    const eoSig = crypto.createHmac('sha256', secret).update(eoPayload).digest('hex');
+    const eoHeaders: Record<string, string> = {
+      'x-prooftrace-edge-provider': 'tencent-edgeone',
+      'x-prooftrace-edge-ts': ts,
+      'x-prooftrace-edge-sig': eoSig,
+      'x-prooftrace-edge-colo': 'eo-cn',
+      'x-pt-edge-asn': '9808',
+      'x-pt-edge-as-org': 'China Mobile',
+      'x-real-ip': '43.174.12.9', // Overwritten by origin-pull / Railway proxy hop
+      'eo-connecting-ip': '183.192.15.42',
+    };
+    const eoVerified = verifyEdgeSecuritySignature({ getHeader: (k) => eoHeaders[k], secret });
+    expect(eoVerified.verified).toBe(true);
+    expect(eoVerified.clientIp).toBe('183.192.15.42');
+    expect(eoVerified.asn).toBe('9808');
+    expect(eoVerified.provider).toBe('tencent-edgeone');
+
+    // UTF-8 ISP names decoded as latin1 by Node HTTP still verify cleanly
+    const utf8Org = '中国移动';
+    const latin1Org = Buffer.from(utf8Org, 'utf8').toString('latin1');
+    const utf8Payload = [ts, '183.192.15.42', '9808', utf8Org, '', '', '', 'eo-cn'].join('|');
+    const utf8Sig = crypto.createHmac('sha256', secret).update(utf8Payload).digest('hex');
+    const utf8Verified = verifyEdgeSecuritySignature({
+      getHeader: (k) =>
+        ({
+          ...eoHeaders,
+          'x-pt-edge-as-org': latin1Org,
+          'x-prooftrace-edge-sig': utf8Sig,
+        })[k],
+      secret,
+    });
+    expect(utf8Verified.verified).toBe(true);
+    expect(utf8Verified.asOrg).toBe(utf8Org);
+
+    // Explicit failure reasons for missing secret / sig / timestamp skew
+    expect(
+      verifyEdgeSecuritySignature({ getHeader: (k) => eoHeaders[k], secret: '' }).failureReason
+    ).toBe('missing_secret');
+    expect(
+      verifyEdgeSecuritySignature({ getHeader: () => undefined, secret }).failureReason
+    ).toBe('missing_sig_or_ts');
+    expect(
+      verifyEdgeSecuritySignature({
+        getHeader: (k) => ({ ...eoHeaders, 'x-prooftrace-edge-ts': '1000' })[k],
+        secret,
+      }).failureReason
+    ).toBe('ts_skew');
   });
 
   it('enforces SafeSQL table guards on new security control-plane tables and evaluates security alerts', async () => {

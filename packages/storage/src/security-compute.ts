@@ -90,9 +90,25 @@ export function hashTargetAccount(rawAccount: string, salt: string): string {
     .slice(0, 24);
 }
 
+export type EdgeSignatureFailureReason =
+  | 'missing_secret'
+  | 'missing_sig_or_ts'
+  | 'ts_skew'
+  | 'sig_mismatch';
+
+function extractFirstIpHeader(raw: string | undefined | null): string {
+  return (raw || '').split(',')[0].trim();
+}
+
 /**
- * Verifies an HMAC-SHA256 edge header signature emitted by Cloudflare Edge Worker so
- * spoofed `x-pt-edge-*` headers sent directly to origin are rejected.
+ * Verifies an HMAC-SHA256 edge header signature emitted by Cloudflare Edge Worker or
+ * Tencent Cloud EdgeOne Edge Function so spoofed `x-pt-edge-*` headers sent directly
+ * to origin are rejected.
+ *
+ * Intermediate CDN/origin proxies (e.g. EdgeOne origin-pull or Railway edge) can overwrite
+ * `x-real-ip` with a hop IP while preserving `x-pt-edge-client-ip` or `eo-connecting-ip` /
+ * `cf-connecting-ip`. We check candidate client IP headers in provider-aware priority order
+ * using constant-time HMAC verification and return the exact IP authenticated by the signature.
  */
 export function verifyEdgeSecuritySignature(params: {
   getHeader: (name: string) => string | undefined | null;
@@ -109,8 +125,9 @@ export function verifyEdgeSecuritySignature(params: {
   ja4: string;
   colo: string;
   provider: string;
+  failureReason?: EdgeSignatureFailureReason;
 } {
-  const empty = {
+  const fail = (failureReason: EdgeSignatureFailureReason) => ({
     verified: false,
     clientIp: '',
     asn: '',
@@ -120,19 +137,20 @@ export function verifyEdgeSecuritySignature(params: {
     ja4: '',
     colo: '',
     provider: '',
-  };
+    failureReason,
+  });
   const secret = (params.secret || '').trim();
-  if (!secret) return empty;
+  if (!secret) return fail('missing_secret');
 
   const sig = (params.getHeader('x-prooftrace-edge-sig') || '').trim();
   const tsStr = (params.getHeader('x-prooftrace-edge-ts') || '').trim();
-  if (!sig || !tsStr) return empty;
+  if (!sig || !tsStr) return fail('missing_sig_or_ts');
 
   const tsSec = Number(tsStr);
   const nowSec = Math.floor((params.nowMs ?? Date.now()) / 1000);
   const maxSkew = params.maxSkewSec ?? 300;
   if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > maxSkew) {
-    return empty;
+    return fail('ts_skew');
   }
 
   const asn = (params.getHeader('x-pt-edge-asn') || '').trim();
@@ -142,22 +160,73 @@ export function verifyEdgeSecuritySignature(params: {
   const ja4 = (params.getHeader('x-pt-edge-ja4') || '').trim();
   const colo = (params.getHeader('x-prooftrace-edge-colo') || '').trim();
   const provider = (params.getHeader('x-prooftrace-edge-provider') || '').trim();
-  const clientIp = (
-    params.getHeader('x-real-ip') ||
-    params.getHeader('cf-connecting-ip') ||
-    params.getHeader('eo-connecting-ip') ||
-    ''
-  )
-    .split(',')[0]
-    .trim();
 
-  const payload = [tsStr, clientIp, asn, asOrg, botScoreRaw, threatScoreRaw, ja4, colo].join('|');
-  const expected = crypto.createHmac('sha256', secret).update(payload).digest('hex');
+  const rawIpCandidates =
+    provider === 'tencent-edgeone'
+      ? [
+          params.getHeader('x-pt-edge-client-ip'),
+          params.getHeader('eo-connecting-ip'),
+          params.getHeader('x-real-ip'),
+          params.getHeader('cf-connecting-ip'),
+          params.getHeader('x-forwarded-for'),
+        ]
+      : [
+          params.getHeader('x-pt-edge-client-ip'),
+          params.getHeader('cf-connecting-ip'),
+          params.getHeader('x-real-ip'),
+          params.getHeader('eo-connecting-ip'),
+          params.getHeader('x-forwarded-for'),
+        ];
 
-  const a = Buffer.from(sig, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return empty;
+  const candidateIps: string[] = [];
+  for (const raw of rawIpCandidates) {
+    const ip = extractFirstIpHeader(raw);
+    if (ip && !candidateIps.includes(ip)) {
+      candidateIps.push(ip);
+    }
+  }
+  if (candidateIps.length === 0) {
+    candidateIps.push('');
+  }
+
+  // Node HTTP/Undici decodes raw UTF-8 header bytes as latin1; if an edge runtime emitted
+  // localized UTF-8 ISP names in `x-pt-edge-as-org`, also test the UTF-8 decoded variant.
+  const candidateAsOrgs: string[] = [asOrg];
+  if (asOrg && /[\u0080-\u00ff]/.test(asOrg) && !/[^\u0000-\u00ff]/.test(asOrg)) {
+    const utf8Decoded = Buffer.from(asOrg, 'latin1').toString('utf8').trim();
+    if (utf8Decoded && utf8Decoded !== asOrg) {
+      candidateAsOrgs.push(utf8Decoded);
+    }
+  }
+
+  const sigBuf = Buffer.from(sig, 'utf8');
+  let matchedIp: string | null = null;
+  let matchedAsOrg = asOrg;
+
+  outer: for (const candidateIp of candidateIps) {
+    for (const candidateAsOrg of candidateAsOrgs) {
+      const payload = [
+        tsStr,
+        candidateIp,
+        asn,
+        candidateAsOrg,
+        botScoreRaw,
+        threatScoreRaw,
+        ja4,
+        colo,
+      ].join('|');
+      const expected = crypto.createHmac('sha256', secret).update(payload).digest('hex');
+      const expectedBuf = Buffer.from(expected, 'utf8');
+      if (sigBuf.length === expectedBuf.length && crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+        matchedIp = candidateIp;
+        matchedAsOrg = candidateAsOrg;
+        break outer;
+      }
+    }
+  }
+
+  if (matchedIp === null) {
+    return fail('sig_mismatch');
   }
 
   const botScore = botScoreRaw !== '' && Number.isFinite(Number(botScoreRaw)) ? Number(botScoreRaw) : null;
@@ -166,9 +235,9 @@ export function verifyEdgeSecuritySignature(params: {
 
   return {
     verified: true,
-    clientIp,
+    clientIp: matchedIp,
     asn,
-    asOrg,
+    asOrg: matchedAsOrg,
     botScore,
     threatScore,
     ja4,

@@ -356,5 +356,57 @@ describe('@prooftrace/ingest-gateway cybersecurity trust tiers & risk evaluation
     expect(fbTimeline[0].country).toBe('CN');
     expect(fbTimeline[0].region).toBe('BJ');
     expect(fbTimeline[0].props_str.ip_prefix).toBe('198.51.100.0');
+
+    // 4. Intermediate origin-pull proxy overwriting x-real-ip & localized Chinese cisp still passes HMAC verification
+    const proxyHopReq = new Request('https://ingest-cn.prooftrace.dev/v1/e', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Api-Key': DEFAULT_DEMO_API_KEY,
+      },
+      body: JSON.stringify({
+        api_key: DEFAULT_DEMO_API_KEY,
+        sent_at: Date.now(),
+        context: { anonymous_id: 'anon_eo_3', session_id: 'sess_eo_3', tab_id: 't1' },
+        events: [
+          {
+            event_id: crypto.randomUUID(),
+            seq_id: 1,
+            event_type: '$security',
+            event_name: '$sec_bot_signal',
+            client_ts: Date.now(),
+            url: 'https://ppio.com/user/register',
+          },
+        ],
+      }),
+    }) as EdgeOneRequest;
+    proxyHopReq.eo = {
+      clientIp: '183.192.15.88',
+      geo: {
+        asn: 9808,
+        countryCodeAlpha2: 'CN',
+        regionCode: 'CN-SH',
+        cisp: '中国移动 China Mobile',
+      },
+    };
+    const proxyHopRes = await handleEdgeOneRequest(
+      proxyHopReq,
+      { EDGE_SIGNING_SECRET: sharedSecret },
+      (url, init) => {
+        // Simulate Railway / EdgeOne origin proxy overwriting x-real-ip with hop IP
+        const h = new Headers(init?.headers);
+        h.set('x-real-ip', '43.174.10.5');
+        return gw.app.request(String(url), { ...init, headers: h });
+      }
+    );
+    expect(proxyHopRes.status).toBe(202);
+    const hopTimeline = await storage.analytics.getSessionTimeline(DEFAULT_DEMO_PROJECT_ID, 'sess_eo_3');
+    expect(hopTimeline).toHaveLength(1);
+    expect(hopTimeline[0].country).toBe('CN');
+    expect(hopTimeline[0].region).toBe('CN-SH');
+    expect(hopTimeline[0].props_str.ip_prefix).toBe('183.192.15.0');
+    expect(hopTimeline[0].props_str.asn).toBe('9808');
+    expect(hopTimeline[0].props_str.as_org).toBe('China Mobile');
+    expect(hopTimeline[0].props_str.edge_provider).toBe('tencent-edgeone');
   });
 });
