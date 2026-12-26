@@ -64,6 +64,12 @@ import {
   type RoutePerfRow,
   type RoutePerfSummaryResult,
   type SecurityActorRiskProfile,
+  type SecurityAgentInvestigationInput,
+  type SecurityAgentInvestigationRecord,
+  type SecurityAgentInvestigationStatus,
+  type SecurityAgentToolTraceStep,
+  type SecurityAgentTriggerSource,
+  type SecurityAgentVerdict,
   type SecurityAutomationClustersReport,
   type SecurityCategory,
   type SecurityEnforcementLogRecord,
@@ -127,7 +133,7 @@ import {
   extractSecurityFieldsFromRow,
   type BotSignalSessionRow,
   type SecurityEventRow,
-  type SensitiveEndpointSessionRow,
+  type WriteActionSessionRow,
 } from '../security-compute.js';
 import type {
   AnalyticsStore,
@@ -567,6 +573,34 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_cp_audit_project_time ON control_plane_audit_logs (project_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS security_agent_investigations (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        cluster_id TEXT NOT NULL,
+        cluster_fingerprint TEXT NOT NULL DEFAULT '',
+        trigger_source TEXT NOT NULL DEFAULT 'manual',
+        status TEXT NOT NULL DEFAULT 'completed',
+        verdict TEXT NOT NULL DEFAULT 'inconclusive',
+        threat_label TEXT NOT NULL DEFAULT '',
+        confidence REAL NOT NULL DEFAULT 0,
+        what_script_is_doing TEXT NOT NULL DEFAULT '',
+        evidence_chain_json TEXT NOT NULL DEFAULT '[]',
+        ruled_out_json TEXT NOT NULL DEFAULT '[]',
+        actions_json TEXT NOT NULL DEFAULT '[]',
+        tool_trace_json TEXT NOT NULL DEFAULT '[]',
+        model_name TEXT NOT NULL DEFAULT '',
+        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        error_message TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sec_agent_inv_project_cluster
+        ON security_agent_investigations (project_id, cluster_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_sec_agent_inv_project_trigger_time
+        ON security_agent_investigations (project_id, trigger_source, created_at DESC);
     `);
 
     // Backward-compatible schema upgrade for pre-existing local SQLite databases
@@ -4632,19 +4666,23 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     toTsMs: number,
     limit = 20
   ): Promise<SecurityAutomationClustersReport> {
-    // Stage 1: narrow to recent sessions that actually called SMS/OTP endpoints or emitted $sec_bot_signal
+    // Stage 1: site-wide write/error API sessions (zero hardcoded business route keywords)
     const targetSessionRows = this.db
       .prepare(
         `SELECT session_id
          FROM events
          WHERE project_id = ? AND event_time_ms >= ? AND event_time_ms <= ?
-           AND (event_type = '$network' OR (event_type = 'custom' AND event_name = '$api_action'))
            AND (
-             LOWER(props_str) LIKE '%sms%'
-             OR LOWER(props_str) LIKE '%otp%'
-             OR LOWER(props_str) LIKE '%send-code%'
-             OR LOWER(props_str) LIKE '%send_code%'
+             (event_type = 'custom' AND event_name = '$api_action')
+             OR (
+               event_type = '$network'
+               AND (
+                 UPPER(COALESCE(json_extract(props_str, '$.method'), '')) IN ('POST', 'PUT', 'PATCH', 'DELETE')
+                 OR http_status >= 400
+               )
+             )
            )
+           AND COALESCE(NULLIF(json_extract(props_str, '$.api_route'), ''), json_extract(props_str, '$.api_path'), '') != ''
          GROUP BY session_id
          ORDER BY MAX(event_time_ms) DESC
          LIMIT 2000`
@@ -4661,8 +4699,8 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         const rows = this.db
           .prepare(
             `SELECT
-              session_id, anonymous_id, event_type, event_name, url_path,
-              browser_name, os_name, error_message, event_time_ms, props_str, props_num
+              session_id, anonymous_id, user_id, event_type, event_name, url_path,
+              browser_name, os_name, http_status, error_message, event_time_ms, props_str, props_num
              FROM events
              WHERE project_id = ? AND event_time_ms >= ? AND event_time_ms <= ?
                AND session_id IN (${placeholders})
@@ -4686,25 +4724,24 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       )
       .all(projectId, fromTsMs, toTsMs) as Array<Record<string, unknown>>;
 
-    const isSmsRoute = (route: string) =>
-      /(?:sms|otp|send[-_]?code)/i.test(route);
-    const isSubmitRoute = (route: string) =>
-      /(?:\/mobile|verify|confirm)/i.test(route);
+    const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
     interface EpAccum {
       session_id: string;
       anonymous_id: string;
       entry_path: string;
       target_api_route: string;
+      target_api_method: string;
       browser_name: string;
       os_name: string;
       paths: Set<string>;
-      submitted: boolean;
+      identified: boolean;
       pv_ms: number;
       action_ms: number;
       first_ms: number;
       last_ms: number;
       co_error: string;
+      has_error: boolean;
     }
 
     const bySession = new Map<string, EpAccum>();
@@ -4751,11 +4788,13 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     for (const r of epRawEvents) {
       const sid = String(r.session_id ?? '');
       const anon = String(r.anonymous_id ?? '');
+      const userId = String(r.user_id ?? '');
       const evType = String(r.event_type ?? '');
       const evName = String(r.event_name ?? '');
       const urlPath = String(r.url_path ?? '/');
       const browser = String(r.browser_name ?? '');
       const os = String(r.os_name ?? '');
+      const httpStatus = Number(r.http_status ?? 0);
       const errMsg = String(r.error_message ?? '');
       const tsMs = Number(r.event_time_ms ?? 0);
 
@@ -4773,15 +4812,17 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
           anonymous_id: anon,
           entry_path: urlPath,
           target_api_route: '',
+          target_api_method: '',
           browser_name: browser,
           os_name: os,
           paths: new Set<string>(),
-          submitted: false,
+          identified: false,
           pv_ms: 0,
           action_ms: 0,
           first_ms: tsMs,
           last_ms: tsMs,
           co_error: '',
+          has_error: false,
         };
         bySession.set(sid, acc);
       }
@@ -4789,32 +4830,39 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       if (tsMs < acc.first_ms) acc.first_ms = tsMs;
       if (tsMs > acc.last_ms) acc.last_ms = tsMs;
       if (evType === '$pageview' && acc.pv_ms === 0) acc.pv_ms = tsMs;
-      if (evType === '$identify') acc.submitted = true;
-      if (evType === '$error' && errMsg && !acc.co_error) acc.co_error = errMsg;
+      if (evType === '$identify' || userId.length > 0) acc.identified = true;
+      if (evType === '$error') {
+        acc.has_error = true;
+        if (errMsg && !acc.co_error) acc.co_error = errMsg;
+      }
 
-      if (evType === '$network' || (evType === 'custom' && evName === '$api_action')) {
+      const method = String(propsStr.method || '').toUpperCase();
+      const isWriteOrErrApi =
+        (evType === 'custom' && evName === '$api_action') ||
+        (evType === '$network' && (WRITE_METHODS.has(method) || httpStatus >= 400));
+      if (isWriteOrErrApi) {
         const route = propsStr.api_route || propsStr.api_path || '';
-        if (route && isSmsRoute(route)) {
-          if (!acc.target_api_route) acc.target_api_route = route;
-          if (acc.action_ms === 0) acc.action_ms = tsMs;
-        } else if (route && isSubmitRoute(route)) {
-          acc.submitted = true;
+        if (route && !acc.target_api_route) {
+          acc.target_api_route = route;
+          acc.target_api_method = method;
+          acc.action_ms = tsMs;
         }
       }
     }
 
-    const endpointSessions: SensitiveEndpointSessionRow[] = [];
+    const actionSessions: WriteActionSessionRow[] = [];
     for (const acc of bySession.values()) {
       if (!acc.target_api_route) continue;
-      endpointSessions.push({
+      actionSessions.push({
         session_id: acc.session_id,
         anonymous_id: acc.anonymous_id,
         entry_path: acc.entry_path,
         target_api_route: acc.target_api_route,
+        target_api_method: acc.target_api_method,
         browser_name: acc.browser_name,
         os_name: acc.os_name,
         uniq_paths: acc.paths.size,
-        submitted: acc.submitted,
+        identified: acc.identified,
         pv_to_action_s:
           acc.pv_ms > 0 && acc.action_ms >= acc.pv_ms
             ? Number(((acc.action_ms - acc.pv_ms) / 1000).toFixed(2))
@@ -4824,6 +4872,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
             ? Number(((acc.last_ms - acc.action_ms) / 1000).toFixed(2))
             : null,
         co_occurring_error: acc.co_error,
+        has_error: acc.has_error,
         first_seen_ms: acc.first_ms,
         last_seen_ms: acc.last_ms,
       });
@@ -4833,7 +4882,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       projectId,
       fromTsMs,
       toTsMs,
-      endpointSessions,
+      actionSessions,
       botSignalRows,
       limit,
     });
@@ -5567,5 +5616,201 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         created_at: String(r.created_at),
       };
     });
+  }
+
+  private mapSecurityAgentInvestigation(
+    row: Record<string, unknown>
+  ): SecurityAgentInvestigationRecord {
+    const parseStrArr = (raw: unknown): string[] => {
+      try {
+        const parsed = JSON.parse(String(raw || '[]'));
+        return Array.isArray(parsed) ? parsed.map(String) : [];
+      } catch {
+        return [];
+      }
+    };
+    const parseTrace = (raw: unknown): SecurityAgentToolTraceStep[] => {
+      try {
+        const parsed = JSON.parse(String(raw || '[]'));
+        if (!Array.isArray(parsed)) return [];
+        return parsed
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+          .map((x) => ({
+            tool: String(x.tool ?? ''),
+            args_summary: String(x.args_summary ?? ''),
+            duration_ms: Number(x.duration_ms ?? 0),
+            ok: Boolean(x.ok),
+            result_summary: String(x.result_summary ?? ''),
+          }));
+      } catch {
+        return [];
+      }
+    };
+    return {
+      id: String(row.id),
+      project_id: String(row.project_id),
+      cluster_id: String(row.cluster_id),
+      cluster_fingerprint: String(row.cluster_fingerprint ?? ''),
+      trigger_source: String(row.trigger_source || 'manual') as SecurityAgentTriggerSource,
+      status: String(row.status || 'completed') as SecurityAgentInvestigationStatus,
+      verdict: String(row.verdict || 'inconclusive') as SecurityAgentVerdict,
+      threat_label: String(row.threat_label ?? ''),
+      confidence: Number(row.confidence ?? 0),
+      what_script_is_doing: String(row.what_script_is_doing ?? ''),
+      evidence_chain: parseStrArr(row.evidence_chain_json),
+      ruled_out_hypotheses: parseStrArr(row.ruled_out_json),
+      recommended_actions: parseStrArr(row.actions_json),
+      tool_trace: parseTrace(row.tool_trace_json),
+      model_name: String(row.model_name ?? ''),
+      prompt_tokens: Number(row.prompt_tokens ?? 0),
+      completion_tokens: Number(row.completion_tokens ?? 0),
+      error_message: String(row.error_message ?? ''),
+      created_by: String(row.created_by ?? ''),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  async upsertSecurityAgentInvestigation(
+    projectId: string,
+    clusterId: string,
+    input: SecurityAgentInvestigationInput & { id?: string }
+  ): Promise<SecurityAgentInvestigationRecord> {
+    const id = input.id ?? `sinv_${crypto.randomBytes(8).toString('hex')}`;
+    const nowIso = new Date().toISOString();
+    const existing = this.db
+      .prepare('SELECT id, created_at FROM security_agent_investigations WHERE id = ?')
+      .get(id) as { id?: string; created_at?: string } | undefined;
+
+    if (existing?.id) {
+      this.db
+        .prepare(
+          `UPDATE security_agent_investigations SET
+            cluster_fingerprint = ?, status = ?, verdict = ?, threat_label = ?,
+            confidence = ?, what_script_is_doing = ?, evidence_chain_json = ?,
+            ruled_out_json = ?, actions_json = ?, tool_trace_json = ?,
+            model_name = ?, prompt_tokens = ?, completion_tokens = ?,
+            error_message = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          (input.cluster_fingerprint ?? '').slice(0, 128),
+          input.status ?? 'completed',
+          input.verdict,
+          (input.threat_label ?? '').slice(0, 160),
+          Math.max(0, Math.min(100, Number(input.confidence ?? 0))),
+          (input.what_script_is_doing ?? '').slice(0, 4000),
+          JSON.stringify((input.evidence_chain ?? []).slice(0, 20)),
+          JSON.stringify((input.ruled_out_hypotheses ?? []).slice(0, 15)),
+          JSON.stringify((input.recommended_actions ?? []).slice(0, 15)),
+          JSON.stringify((input.tool_trace ?? []).slice(0, 30)),
+          (input.model_name ?? '').slice(0, 128),
+          Math.max(0, Math.trunc(Number(input.prompt_tokens ?? 0))),
+          Math.max(0, Math.trunc(Number(input.completion_tokens ?? 0))),
+          (input.error_message ?? '').slice(0, 1000),
+          nowIso,
+          id
+        );
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO security_agent_investigations (
+            id, project_id, cluster_id, cluster_fingerprint, trigger_source, status,
+            verdict, threat_label, confidence, what_script_is_doing,
+            evidence_chain_json, ruled_out_json, actions_json, tool_trace_json,
+            model_name, prompt_tokens, completion_tokens, error_message, created_by,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          projectId,
+          clusterId.slice(0, 128),
+          (input.cluster_fingerprint ?? '').slice(0, 128),
+          input.trigger_source ?? 'manual',
+          input.status ?? 'completed',
+          input.verdict,
+          (input.threat_label ?? '').slice(0, 160),
+          Math.max(0, Math.min(100, Number(input.confidence ?? 0))),
+          (input.what_script_is_doing ?? '').slice(0, 4000),
+          JSON.stringify((input.evidence_chain ?? []).slice(0, 20)),
+          JSON.stringify((input.ruled_out_hypotheses ?? []).slice(0, 15)),
+          JSON.stringify((input.recommended_actions ?? []).slice(0, 15)),
+          JSON.stringify((input.tool_trace ?? []).slice(0, 30)),
+          (input.model_name ?? '').slice(0, 128),
+          Math.max(0, Math.trunc(Number(input.prompt_tokens ?? 0))),
+          Math.max(0, Math.trunc(Number(input.completion_tokens ?? 0))),
+          (input.error_message ?? '').slice(0, 1000),
+          (input.created_by ?? '').slice(0, 128),
+          nowIso,
+          nowIso
+        );
+    }
+    const row = this.db
+      .prepare('SELECT * FROM security_agent_investigations WHERE id = ?')
+      .get(id) as Record<string, unknown>;
+    return this.mapSecurityAgentInvestigation(row);
+  }
+
+  async getLatestSecurityAgentInvestigation(
+    projectId: string,
+    clusterId: string
+  ): Promise<SecurityAgentInvestigationRecord | null> {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM security_agent_investigations
+         WHERE project_id = ? AND cluster_id = ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(projectId, clusterId) as Record<string, unknown> | undefined;
+    return row ? this.mapSecurityAgentInvestigation(row) : null;
+  }
+
+  async listSecurityAgentInvestigations(
+    projectId: string,
+    options?: { clusterIds?: string[]; limit?: number }
+  ): Promise<SecurityAgentInvestigationRecord[]> {
+    const clusterIds = (options?.clusterIds ?? []).filter(Boolean);
+    if (clusterIds.length > 0) {
+      const latestByCluster = new Map<string, SecurityAgentInvestigationRecord>();
+      for (let i = 0; i < clusterIds.length; i += 200) {
+        const chunk = clusterIds.slice(i, i + 200);
+        const placeholders = chunk.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(
+            `SELECT * FROM security_agent_investigations
+             WHERE project_id = ? AND cluster_id IN (${placeholders})
+             ORDER BY created_at DESC`
+          )
+          .all(projectId, ...chunk) as Array<Record<string, unknown>>;
+        for (const r of rows) {
+          const rec = this.mapSecurityAgentInvestigation(r);
+          if (!latestByCluster.has(rec.cluster_id)) {
+            latestByCluster.set(rec.cluster_id, rec);
+          }
+        }
+      }
+      return Array.from(latestByCluster.values());
+    }
+    const safeLimit = Math.max(1, Math.min(200, options?.limit ?? 50));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM security_agent_investigations
+         WHERE project_id = ?
+         ORDER BY created_at DESC LIMIT ?`
+      )
+      .all(projectId, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSecurityAgentInvestigation(r));
+  }
+
+  async countRecentAutoInvestigations(projectId: string, sinceIso: string): Promise<number> {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM security_agent_investigations
+         WHERE project_id = ? AND trigger_source = 'auto_scheduler' AND created_at >= ?`
+      )
+      .get(projectId, sinceIso) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
   }
 }

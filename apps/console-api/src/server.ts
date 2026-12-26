@@ -10,6 +10,12 @@ import {
 import { createIngestGatewayApp } from '@prooftrace/ingest-gateway';
 import { createConsoleApiApp } from './app.js';
 import { parseAuthOptionsFromEnv } from './auth.js';
+import {
+  resolveSecurityAgentConfigFromEnv,
+  SecurityInvestigationAgent,
+  startSecurityAgentScheduler,
+  type SecurityAgentSchedulerHandle,
+} from './security-agent.js';
 
 async function main() {
   const port = Number(process.env.PORT ?? 4000);
@@ -44,6 +50,9 @@ async function main() {
     flushGatewayWork = gateway.flushPendingWork;
     rootApp.route('/', gateway.app);
   }
+  const securityAgentConfig = resolveSecurityAgentConfigFromEnv(process.env);
+  const securityAgent = new SecurityInvestigationAgent(storage, securityAgentConfig);
+
   const consoleApp = createConsoleApiApp({
     storage,
     enableDemoApi,
@@ -52,6 +61,7 @@ async function main() {
     getGatewayAlertSignals,
     isDraining: () => draining,
     disableMetricsRoute: unifiedMode,
+    securityAgent,
   });
   rootApp.route('/', consoleApp);
 
@@ -133,6 +143,16 @@ async function main() {
     });
   }
 
+  let securityAgentScheduler: SecurityAgentSchedulerHandle | null = null;
+  const securityAgentSchedulerEnabled =
+    securityAgentConfig.autoInvestigateEnabled && process.env.DEPLOY_MODE !== 'serverless';
+  if (securityAgentSchedulerEnabled) {
+    securityAgentScheduler = startSecurityAgentScheduler({
+      storage,
+      agent: securityAgent,
+    });
+  }
+
   const hostname = process.env.HOST ?? '::';
   const server = serve({ fetch: rootApp.fetch, port, hostname }, (info) => {
     logger.info('console-api started', {
@@ -143,6 +163,9 @@ async function main() {
       queue_mode: storage.queue.mode,
       alert_monitor: monitorEnabled,
       project_alert_scheduler: projectAlertSchedulerEnabled,
+      security_agent_provider: securityAgentConfig.provider,
+      security_agent_model: securityAgentConfig.model || undefined,
+      security_agent_scheduler: securityAgentSchedulerEnabled,
     });
   });
 
@@ -163,6 +186,10 @@ async function main() {
     if (projectAlertScheduler) {
       projectAlertScheduler.stop();
       projectAlertScheduler = null;
+    }
+    if (securityAgentScheduler) {
+      securityAgentScheduler.stop();
+      securityAgentScheduler = null;
     }
     logger.info('console-api shutting down gracefully', {
       signal,

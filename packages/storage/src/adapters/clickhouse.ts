@@ -77,7 +77,7 @@ import {
   extractSecurityFieldsFromRow,
   type BotSignalSessionRow,
   type SecurityEventRow,
-  type SensitiveEndpointSessionRow,
+  type WriteActionSessionRow,
 } from '../security-compute.js';
 import { prepareSafeReadonlySql } from '../safe-sql.js';
 import type {
@@ -4192,9 +4192,20 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     const fromIso = toClickHouseDateTime(new Date(fromTsMs).toISOString());
     const toIso = toClickHouseDateTime(new Date(toTsMs).toISOString());
 
+    const writeActionPredicate = `(
+      (event_type = 'custom' AND event_name = '$api_action')
+      OR (
+        event_type = '$network'
+        AND (
+          upper(coalesce(props_str['method'], '')) IN ('POST', 'PUT', 'PATCH', 'DELETE')
+          OR http_status >= 400
+        )
+      )
+    ) AND coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']) != ''`;
+
     const [epRawRows, botRawRows] = await Promise.all([
       this.queryJsonRows<Record<string, unknown>>(
-        'security_automation_endpoint_sessions',
+        'security_automation_write_action_sessions',
         projectId,
         {
           query: `
@@ -4204,13 +4215,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
               PREWHERE project_id = {projectId:String}
                 AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
                 AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
-              WHERE (event_type = '$network' OR (event_type = 'custom' AND event_name = '$api_action'))
-                AND (
-                  positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'sms') > 0
-                  OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'otp') > 0
-                  OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'send-code') > 0
-                  OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'send_code') > 0
-                )
+              WHERE ${writeActionPredicate}
               GROUP BY session_id
               ORDER BY max(event_time) DESC
               LIMIT 2000
@@ -4219,47 +4224,32 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
               session_id,
               any(anonymous_id) AS anonymous_id,
               argMin(url_path, event_time) AS entry_path,
-              anyIf(
+              argMinIf(
                 coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']),
-                (event_type = '$network' OR (event_type = 'custom' AND event_name = '$api_action'))
-                  AND (
-                    positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'sms') > 0
-                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'otp') > 0
-                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'send-code') > 0
-                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'send_code') > 0
-                  )
+                event_time,
+                ${writeActionPredicate}
               ) AS target_api_route,
+              argMinIf(
+                upper(coalesce(nullIf(props_str['method'], ''), '')),
+                event_time,
+                ${writeActionPredicate}
+              ) AS target_api_method,
               any(browser_name) AS browser_name,
               any(os_name) AS os_name,
               uniq(url_path) AS uniq_paths,
-              countIf(
-                event_type = '$identify'
-                OR (
-                  (event_type = '$network' OR (event_type = 'custom' AND event_name = '$api_action'))
-                  AND (
-                    positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), '/mobile') > 0
-                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'verify') > 0
-                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'confirm') > 0
-                  )
-                )
-              ) AS submit_cnt,
+              countIf(event_type = '$identify' OR user_id != '') AS identified_cnt,
               minIf(
                 toUnixTimestamp64Milli(event_time),
                 event_type = '$pageview'
               ) AS pv_ms,
               minIf(
                 toUnixTimestamp64Milli(event_time),
-                (event_type = '$network' OR (event_type = 'custom' AND event_name = '$api_action'))
-                  AND (
-                    positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'sms') > 0
-                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'otp') > 0
-                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'send-code') > 0
-                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'send_code') > 0
-                  )
+                ${writeActionPredicate}
               ) AS action_ms,
               min(toUnixTimestamp64Milli(event_time)) AS first_ms,
               max(toUnixTimestamp64Milli(event_time)) AS last_ms,
-              anyIf(error_message, event_type = '$error' AND error_message != '') AS co_error
+              anyIf(error_message, event_type = '$error' AND error_message != '') AS co_error,
+              countIf(event_type = '$error') AS error_cnt
             FROM events
             PREWHERE project_id = {projectId:String}
               AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
@@ -4305,27 +4295,30 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       ),
     ]);
 
-    const endpointSessions: SensitiveEndpointSessionRow[] = epRawRows.map((r) => {
+    const actionSessions: WriteActionSessionRow[] = epRawRows.map((r) => {
       const pvMs = Number(r.pv_ms ?? 0);
       const actionMs = Number(r.action_ms ?? 0);
       const firstMs = Number(r.first_ms ?? 0);
       const lastMs = Number(r.last_ms ?? 0);
+      const coError = String(r.co_error ?? '');
       return {
         session_id: String(r.session_id ?? ''),
         anonymous_id: String(r.anonymous_id ?? ''),
         entry_path: String(r.entry_path ?? '/'),
         target_api_route: String(r.target_api_route ?? ''),
+        target_api_method: String(r.target_api_method ?? ''),
         browser_name: String(r.browser_name ?? ''),
         os_name: String(r.os_name ?? ''),
         uniq_paths: Number(r.uniq_paths ?? 1),
-        submitted: Number(r.submit_cnt ?? 0) > 0,
+        identified: Number(r.identified_cnt ?? 0) > 0,
         pv_to_action_s:
           pvMs > 0 && actionMs >= pvMs ? Number(((actionMs - pvMs) / 1000).toFixed(2)) : null,
         post_action_exit_s:
           actionMs > 0 && lastMs >= actionMs
             ? Number(((lastMs - actionMs) / 1000).toFixed(2))
             : null,
-        co_occurring_error: String(r.co_error ?? ''),
+        co_occurring_error: coError,
+        has_error: Number(r.error_cnt ?? 0) > 0 || coError.length > 0,
         first_seen_ms: firstMs || fromTsMs,
         last_seen_ms: lastMs || toTsMs,
       };
@@ -4353,7 +4346,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       projectId,
       fromTsMs,
       toTsMs,
-      endpointSessions,
+      actionSessions,
       botSignalRows,
       limit,
     });

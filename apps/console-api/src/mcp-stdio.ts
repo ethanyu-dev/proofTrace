@@ -33,6 +33,12 @@ async function main() {
               throw new Error(`Project "${projectId}" is not in MCP_ALLOWED_PROJECT_IDS`);
             }
           },
+          assertProjectWrite: async (projectId: string) => {
+            if (!allowedProjectIds.includes(projectId)) {
+              throw new Error(`Project "${projectId}" is not in MCP_ALLOWED_PROJECT_IDS`);
+            }
+          },
+          actorName: 'mcp-stdio',
           listAccessibleProjects: async () => {
             const all = await storage.controlPlane.listProjects();
             return all.filter((p) => allowedProjectIds.includes(p.id));

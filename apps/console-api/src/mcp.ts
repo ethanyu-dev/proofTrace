@@ -21,6 +21,7 @@ function getSymbolicator(storage: StorageRuntime): SourceMapSymbolicator {
   return sym;
 }
 import {
+  SecurityAgentInvestigationInputSchema,
   sanitizeUntrustedTelemetryText,
   type ApiHealthSortBy,
   type CohortDimension,
@@ -37,6 +38,8 @@ import { buildMergedSemanticCatalog, buildMetricsGuideMarkdown } from './catalog
 
 export interface McpAccessContext {
   assertProjectRead: (projectId: string) => Promise<void>;
+  assertProjectWrite?: (projectId: string) => Promise<void>;
+  actorName?: string;
   listAccessibleProjects: () => Promise<ProjectConfig[]>;
 }
 
@@ -343,13 +346,59 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'get_automation_script_clusters',
     description:
-      'Proactively detect and classify automated browser / AI browser-use / SMS-bombing script clusters and explain what they are doing: identifies low-entropy hit-and-run SMS/OTP abuse clusters, Set-of-Mark (SoM) highlight overlay agents, and stealth bot interaction kinematics with conversion drop rates, exit speeds, shared error fingerprints, and replayable sample session IDs.',
+      'Retrieve site-wide objective anomaly clusters (low-entropy mechanical write/error clusters across ANY route, Set-of-Mark AI browser-use overlays, bot interaction kinematics, and automation environment signals) paired with same-entry-path baseline control groups and any persisted AI Agent forensic investigation verdicts. Call this first, then inspect sample_session_ids via get_behavior_narrative and persist your verdict via save_security_agent_investigation.',
     inputSchema: {
       type: 'object',
       properties: {
         project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
-        hours: { type: 'number', description: 'Lookback window in hours (default: 24)' },
+        hours: { type: 'number', description: 'Lookback window in hours (default: 168 = 7 days)' },
         limit: { type: 'number', description: 'Max clusters to return (default: 20, max: 50)' },
+      },
+    },
+  },
+  {
+    name: 'save_security_agent_investigation',
+    description:
+      'Persist an AI Agent forensic investigation conclusion for a detected automation anomaly cluster so the ProofTrace Web Console displays your evidence-backed verdict, threat label, behavior reconstruction, ruled-out hypotheses, and recommended actions. Requires project edit/write access.',
+    inputSchema: {
+      type: 'object',
+      required: ['cluster_id', 'verdict', 'threat_label', 'confidence', 'what_script_is_doing'],
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+        cluster_id: { type: 'string', description: 'Target cluster_id from get_automation_script_clusters' },
+        verdict: {
+          type: 'string',
+          enum: ['malicious_automation', 'grey_scraping', 'benign_bot', 'product_bug', 'inconclusive'],
+          description: 'Final classification based on forensic evidence',
+        },
+        threat_label: {
+          type: 'string',
+          description: 'Concise human-readable threat or finding label (e.g. 黑产短信轰炸 / 呼死你脚本, 竞品价格爬取脚本)',
+        },
+        confidence: { type: 'number', description: 'Confidence score 0-100' },
+        what_script_is_doing: {
+          type: 'string',
+          description: 'Plain-language reconstruction of what the script or traffic cohort is doing',
+        },
+        evidence_chain: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Direct forensic evidence items (metrics, timeline observations, sample session IDs)',
+        },
+        ruled_out_hypotheses: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Alternative hypotheses eliminated during investigation (e.g. product bug ruled out by healthy peer browsers)',
+        },
+        recommended_actions: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Actionable frontend/backend/edge mitigation steps',
+        },
+        model_name: {
+          type: 'string',
+          description: 'Optional model identifier used by the external agent (e.g. gemini-2.5-pro)',
+        },
       },
     },
   },
@@ -759,7 +808,7 @@ export async function executeMcpTool(
       }
 
       case 'get_automation_script_clusters': {
-        const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24);
+        const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24 * 7);
         const limit = Math.min(50, Math.max(1, Number(args.limit ?? 20) || 20));
         const report = await storage.analytics.getSecurityAutomationClusters(
           projectId,
@@ -767,6 +816,13 @@ export async function executeMcpTool(
           toTsMs,
           limit
         );
+        const investigations =
+          report.clusters.length > 0
+            ? await storage.controlPlane.listSecurityAgentInvestigations(projectId, {
+                clusterIds: report.clusters.map((c) => c.cluster_id),
+              })
+            : [];
+        const invByCluster = new Map(investigations.map((i) => [i.cluster_id, i]));
         return finish('ok', {
           data: {
             security_notice: UNTRUSTED_TELEMETRY_NOTICE,
@@ -776,10 +832,69 @@ export async function executeMcpTool(
               entry_path: sanitizeUntrustedTelemetryText(cls.entry_path, 200),
               target_api_route: sanitizeUntrustedTelemetryText(cls.target_api_route, 200),
               co_occurring_error: sanitizeUntrustedTelemetryText(cls.co_occurring_error, 200),
-              summary: sanitizeUntrustedTelemetryText(cls.summary, 500),
+              objective_summary: sanitizeUntrustedTelemetryText(cls.objective_summary, 600),
+              latest_investigation: invByCluster.get(cls.cluster_id) ?? null,
             })),
           },
         });
+      }
+
+      case 'save_security_agent_investigation': {
+        if (access) {
+          if (!access.assertProjectWrite) {
+            return finish('error', {
+              isError: true,
+              data: { error: 'Write scope is required to persist security agent investigations' },
+            });
+          }
+          await access.assertProjectWrite(projectId);
+        }
+        const clusterId = String(args.cluster_id || '').trim();
+        if (!clusterId || clusterId.length > 128) {
+          return finish('error', {
+            isError: true,
+            data: { error: 'Valid cluster_id (1-128 chars) is required' },
+          });
+        }
+        const parsed = SecurityAgentInvestigationInputSchema.safeParse({
+          ...args,
+          trigger_source: 'external_mcp',
+          status: 'completed',
+          created_by: access?.actorName || 'external_mcp_agent',
+        });
+        if (!parsed.success) {
+          return finish('error', {
+            isError: true,
+            data: { error: 'Invalid investigation payload', details: parsed.error.issues },
+          });
+        }
+        const saved = await storage.controlPlane.upsertSecurityAgentInvestigation(
+          projectId,
+          clusterId,
+          {
+            ...parsed.data,
+            trigger_source: 'external_mcp',
+            status: 'completed',
+            created_by: access?.actorName || 'external_mcp_agent',
+          }
+        );
+        void storage.controlPlane
+          .recordControlPlaneAuditLog({
+            project_id: projectId,
+            actor_user_id: 'mcp',
+            actor_name: access?.actorName || 'external_mcp_agent',
+            action: 'security.agent_investigation.save_mcp',
+            resource_type: 'security_agent_investigation',
+            resource_id: saved.id,
+            detail_json: {
+              cluster_id: clusterId,
+              verdict: saved.verdict,
+              confidence: saved.confidence,
+              model_name: saved.model_name,
+            },
+          })
+          .catch(() => {});
+        return finish('ok', { data: { investigation: saved } });
       }
 
       case 'triage_security_incidents': {

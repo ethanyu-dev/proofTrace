@@ -357,3 +357,31 @@ CREATE TABLE IF NOT EXISTS control_plane_audit_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_control_plane_audit_project_time
     ON control_plane_audit_logs (project_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS security_agent_investigations (
+    id                   VARCHAR(64) PRIMARY KEY,
+    project_id           VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    cluster_id           VARCHAR(128) NOT NULL,
+    cluster_fingerprint  VARCHAR(128) NOT NULL DEFAULT '',
+    trigger_source       VARCHAR(32) NOT NULL DEFAULT 'manual' CHECK (trigger_source IN ('manual', 'auto_scheduler', 'external_mcp')),
+    status               VARCHAR(24) NOT NULL DEFAULT 'completed' CHECK (status IN ('running', 'completed', 'failed')),
+    verdict              VARCHAR(32) NOT NULL DEFAULT 'inconclusive' CHECK (verdict IN ('malicious_automation', 'grey_scraping', 'benign_bot', 'product_bug', 'inconclusive')),
+    threat_label         VARCHAR(160) NOT NULL DEFAULT '',
+    confidence           DOUBLE PRECISION NOT NULL DEFAULT 0,
+    what_script_is_doing TEXT NOT NULL DEFAULT '',
+    evidence_chain_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    ruled_out_json       JSONB NOT NULL DEFAULT '[]'::jsonb,
+    actions_json         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    tool_trace_json      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    model_name           VARCHAR(128) NOT NULL DEFAULT '',
+    prompt_tokens        INTEGER NOT NULL DEFAULT 0,
+    completion_tokens    INTEGER NOT NULL DEFAULT 0,
+    error_message        TEXT NOT NULL DEFAULT '',
+    created_by           VARCHAR(128) NOT NULL DEFAULT '',
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_agent_inv_project_cluster
+    ON security_agent_investigations (project_id, cluster_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sec_agent_inv_project_trigger_time
+    ON security_agent_investigations (project_id, trigger_source, created_at DESC);
