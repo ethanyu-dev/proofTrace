@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  AlertDispatcher,
   DEFAULT_DEMO_PROJECT_ID,
   SecurityRiskEngine,
   SqliteUnifiedStore,
   SqlGuardError,
+  StructuredLogger,
   evaluateProjectAlertRules,
   prepareSafeReadonlySql,
   verifyEdgeSecuritySignature,
@@ -624,18 +626,18 @@ describe('@prooftrace/storage cybersecurity risk engine, store & SafeSQL', () =>
         })
       );
     }
-    // 5 non-SMS low-entropy sessions on /ai-computing/llm-api -> POST /v1/product/batch-price (proves zero SMS hardcoding!)
+    // 5 non-SMS interactive write sessions on /coupon/claim -> POST /v1/coupon/redeem at pv+4s with confirmed $pageleave (proves zero SMS hardcoding!)
     for (let i = 0; i < 5; i++) {
       const t0 = baseMs + i * 3000;
-      const sid = `sess_scrape_${i}`;
-      const aid = `anon_scrape_${i}`;
+      const sid = `sess_coupon_${i}`;
+      const aid = `anon_coupon_${i}`;
       bulkEvents.push(
         makeSecEvent({
           event_type: '$pageview',
           event_name: '$pageview',
           session_id: sid,
           anonymous_id: aid,
-          url_path: '/ai-computing/llm-api',
+          url_path: '/coupon/claim',
           browser_name: 'Chrome',
           os_name: 'Windows',
           event_time: new Date(t0).toISOString(),
@@ -646,22 +648,97 @@ describe('@prooftrace/storage cybersecurity risk engine, store & SafeSQL', () =>
           event_name: '$api_request',
           session_id: sid,
           anonymous_id: aid,
-          url_path: '/ai-computing/llm-api',
+          url_path: '/coupon/claim',
           browser_name: 'Chrome',
           os_name: 'Windows',
           http_status: 200,
-          props_str: { method: 'POST', api_route: '/v1/product/batch-price' },
-          event_time: new Date(t0 + 1_000).toISOString(),
-          event_time_ms: t0 + 1_000,
+          props_str: { method: 'POST', api_route: '/v1/coupon/redeem' },
+          event_time: new Date(t0 + 4_000).toISOString(),
+          event_time_ms: t0 + 4_000,
         }),
         makeSecEvent({
           event_type: '$pageleave',
           event_name: '$pageleave',
           session_id: sid,
           anonymous_id: aid,
-          url_path: '/ai-computing/llm-api',
+          url_path: '/coupon/claim',
           browser_name: 'Chrome',
           os_name: 'Windows',
+          event_time: new Date(t0 + 5_200).toISOString(),
+          event_time_ms: t0 + 5_200,
+        })
+      );
+    }
+    // 10 routine page-mount POST sessions on /pricing -> POST /v1/product/batch-price at pv+0.5s (must NOT be flagged!)
+    for (let i = 0; i < 10; i++) {
+      const t0 = baseMs + i * 2000;
+      const sid = `sess_mount_price_${i}`;
+      const aid = `anon_mount_price_${i}`;
+      bulkEvents.push(
+        makeSecEvent({
+          event_type: '$pageview',
+          event_name: '$pageview',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/pricing',
+          browser_name: 'Chrome',
+          os_name: 'macOS',
+          event_time: new Date(t0).toISOString(),
+          event_time_ms: t0,
+        }),
+        makeSecEvent({
+          event_type: '$network',
+          event_name: '$api_request',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/pricing',
+          browser_name: 'Chrome',
+          os_name: 'macOS',
+          http_status: 200,
+          props_str: { method: 'POST', api_route: '/v1/product/batch-price' },
+          event_time: new Date(t0 + 500).toISOString(),
+          event_time_ms: t0 + 500,
+        }),
+        makeSecEvent({
+          event_type: '$pageleave',
+          event_name: '$pageleave',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/pricing',
+          browser_name: 'Chrome',
+          os_name: 'macOS',
+          event_time: new Date(t0 + 2_000).toISOString(),
+          event_time_ms: t0 + 2_000,
+        })
+      );
+    }
+    // 9 iOS Safari sessions missing $pageleave on /ai-computing/llm-api (fake 0s exit artifact -> must NOT be flagged!)
+    for (let i = 0; i < 9; i++) {
+      const t0 = baseMs + i * 2500;
+      const sid = `sess_ios_noleave_${i}`;
+      const aid = `anon_ios_noleave_${i}`;
+      bulkEvents.push(
+        makeSecEvent({
+          event_type: '$pageview',
+          event_name: '$pageview',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/ai-computing/llm-api',
+          browser_name: 'Safari',
+          os_name: 'iOS',
+          event_time: new Date(t0).toISOString(),
+          event_time_ms: t0,
+        }),
+        makeSecEvent({
+          event_type: '$network',
+          event_name: '$api_request',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/ai-computing/llm-api',
+          browser_name: 'Safari',
+          os_name: 'iOS',
+          http_status: 200,
+          props_str: { method: 'POST', api_route: '/v1/product/batch-price' },
           event_time: new Date(t0 + 3_000).toISOString(),
           event_time_ms: t0 + 3_000,
         })
@@ -719,16 +796,52 @@ describe('@prooftrace/storage cybersecurity risk engine, store & SafeSQL', () =>
     });
     expect(regCluster!.baseline_comparison!.peer_p50_exit_s).toBeGreaterThanOrEqual(40);
 
-    // Non-SMS write API cluster discovered automatically with zero route hardcoding
+    // Non-SMS interactive write API cluster discovered automatically with zero route hardcoding
     const priceCluster = clustersReport.clusters.find(
-      (c) => c.cluster_kind === 'low_entropy_clone' && c.entry_path === '/ai-computing/llm-api'
+      (c) => c.cluster_kind === 'low_entropy_clone' && c.entry_path === '/coupon/claim'
     );
     expect(priceCluster).toBeDefined();
     expect(priceCluster).toMatchObject({
-      target_api_route: '/v1/product/batch-price',
+      target_api_route: '/v1/coupon/redeem',
       session_count: 5,
       identify_rate: 0,
     });
+
+    // Routine page-mount POST (/pricing) and missing-$pageleave iOS bounces (/ai-computing/llm-api) are filtered out
+    expect(
+      clustersReport.clusters.find(
+        (c) => c.cluster_kind === 'low_entropy_clone' && c.target_api_route === '/v1/product/batch-price'
+      )
+    ).toBeUndefined();
+
+    // 6. AlertDispatcher.sendOneShotAlert dispatches once without spurious ALERT_RESOLVED on periodic notify([])
+    const sentPayloads: string[] = [];
+    const dispatcher = new AlertDispatcher({
+      logger: new StructuredLogger({ service: 'test-alerts', level: 'error' }),
+      feishuWebhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-one-shot',
+      cooldownMs: 60_000,
+      fetcher: (async (_url: string | URL | Request, init?: RequestInit) => {
+        sentPayloads.push(String(init?.body || ''));
+        return new Response(JSON.stringify({ code: 0 }), { status: 200 });
+      }) as typeof fetch,
+    });
+    const fired = await dispatcher.sendOneShotAlert({
+      code: 'SECURITY_AGENT_MALICIOUS_CLUSTER',
+      fingerprint: 'sec_agent_test_1',
+      severity: 'critical',
+      service: 'security-agent',
+      project_id: DEFAULT_DEMO_PROJECT_ID,
+      title: 'Test malicious cluster',
+      message: 'Detected automated abuse',
+      metric_value: '92%',
+      threshold: '75%',
+      hint: 'Tighten rate limit',
+    });
+    expect(fired).toBe(true);
+    expect(sentPayloads).toHaveLength(1);
+    const sweepRes = await dispatcher.notify([]);
+    expect(sweepRes.resolved).toBe(0);
+    expect(sentPayloads).toHaveLength(1);
 
     const agentCluster = clustersReport.clusters.find((c) => c.cluster_kind === 'browser_use_som');
     expect(agentCluster).toBeDefined();

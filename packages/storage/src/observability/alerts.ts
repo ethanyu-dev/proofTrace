@@ -975,6 +975,61 @@ export class AlertDispatcher {
     }
   }
 
+  /**
+   * Sends a stateless one-shot event alert (e.g. a completed AI Security Agent verdict)
+   * without adding it to `activeFingerprints` / `notifiedActive`, so periodic infra health
+   * sweeps calling `notify(opsAlerts)` will never emit a spurious `ALERT_RESOLVED` afterwards.
+   */
+  async sendOneShotAlert(
+    alert: Omit<OpsAlert, 'detected_at'> & { detected_at?: string }
+  ): Promise<boolean> {
+    const now = this.nowFn();
+    const full: OpsAlert = {
+      ...alert,
+      detected_at: alert.detected_at ?? new Date(now).toISOString(),
+    };
+    const hasLastSent = this.lastSentAt.has(full.fingerprint);
+    const lastSent = this.lastSentAt.get(full.fingerprint) ?? 0;
+    if (hasLastSent && now - lastSent < this.cooldownMs) return false;
+
+    this.lastSentAt.set(full.fingerprint, now);
+    this.lastSentSeverity.set(full.fingerprint, full.severity);
+
+    const wonClusterDispatch = await this.tryClaimDistributedDispatch(
+      'fire',
+      full.fingerprint,
+      full.severity
+    );
+    if (!wonClusterDispatch) {
+      this.logger.debug(`ALERT_DEDUPED_BY_CLUSTER: ${full.title}`, {
+        alert_code: full.code,
+        alert_fingerprint: full.fingerprint,
+        alert_severity: full.severity,
+      });
+      return false;
+    }
+
+    const logFields = {
+      alert_code: full.code,
+      alert_fingerprint: full.fingerprint,
+      alert_severity: full.severity,
+      project_id: full.project_id,
+      metric_value: full.metric_value,
+      threshold: full.threshold,
+      hint: full.hint,
+    };
+    if (full.severity === 'critical') {
+      this.logger.error(`ALERT_FIRING: ${full.title} — ${full.message}`, logFields);
+    } else {
+      this.logger.warn(`ALERT_FIRING: ${full.title} — ${full.message}`, logFields);
+    }
+
+    if (this.feishuWebhookUrl) {
+      await this.sendFeishuNotification([full], []);
+    }
+    return true;
+  }
+
   private buildFeishuSign(timestampSec: string): string | undefined {
     if (!this.feishuWebhookSecret) return undefined;
     const stringToSign = `${timestampSec}\n${this.feishuWebhookSecret}`;

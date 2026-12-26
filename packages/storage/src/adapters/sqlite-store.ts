@@ -4736,6 +4736,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       os_name: string;
       paths: Set<string>;
       identified: boolean;
+      has_pageleave: boolean;
       pv_ms: number;
       action_ms: number;
       first_ms: number;
@@ -4817,6 +4818,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
           os_name: os,
           paths: new Set<string>(),
           identified: false,
+          has_pageleave: false,
           pv_ms: 0,
           action_ms: 0,
           first_ms: tsMs,
@@ -4830,6 +4832,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       if (tsMs < acc.first_ms) acc.first_ms = tsMs;
       if (tsMs > acc.last_ms) acc.last_ms = tsMs;
       if (evType === '$pageview' && acc.pv_ms === 0) acc.pv_ms = tsMs;
+      if (evType === '$pageleave') acc.has_pageleave = true;
       if (evType === '$identify' || userId.length > 0) acc.identified = true;
       if (evType === '$error') {
         acc.has_error = true;
@@ -4863,6 +4866,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         os_name: acc.os_name,
         uniq_paths: acc.paths.size,
         identified: acc.identified,
+        has_pageleave: acc.has_pageleave,
         pv_to_action_s:
           acc.pv_ms > 0 && acc.action_ms >= acc.pv_ms
             ? Number(((acc.action_ms - acc.pv_ms) / 1000).toFixed(2))

@@ -96,9 +96,9 @@ export function resolveSecurityAgentConfigFromEnv(
   const maxDailyRaw = Number(env.SECURITY_AGENT_MAX_DAILY_AUTO ?? 10);
   const cacheHoursRaw = Number(env.SECURITY_AGENT_CACHE_TTL_HOURS ?? 24);
   const scanIntervalRaw = Number(env.SECURITY_AGENT_SCAN_INTERVAL_MS ?? 10 * 60_000);
-  const maxRoundsRaw = Number(env.SECURITY_AGENT_MAX_TOOL_ROUNDS ?? 6);
+  const maxRoundsRaw = Number(env.SECURITY_AGENT_MAX_TOOL_ROUNDS ?? 4);
   const timeoutRaw = Number(env.SECURITY_AGENT_REQUEST_TIMEOUT_MS ?? 45_000);
-  const totalTimeoutRaw = Number(env.SECURITY_AGENT_TOTAL_TIMEOUT_MS ?? 75_000);
+  const totalTimeoutRaw = Number(env.SECURITY_AGENT_TOTAL_TIMEOUT_MS ?? 95_000);
 
   return {
     provider,
@@ -117,14 +117,14 @@ export function resolveSecurityAgentConfigFromEnv(
       ? Math.max(60_000, Math.trunc(scanIntervalRaw))
       : 10 * 60_000,
     maxToolRounds: Number.isFinite(maxRoundsRaw)
-      ? Math.max(1, Math.min(10, Math.trunc(maxRoundsRaw)))
-      : 6,
+      ? Math.max(1, Math.min(8, Math.trunc(maxRoundsRaw)))
+      : 4,
     requestTimeoutMs: Number.isFinite(timeoutRaw)
       ? Math.max(5_000, Math.min(120_000, Math.trunc(timeoutRaw)))
       : 45_000,
     totalTimeoutMs: Number.isFinite(totalTimeoutRaw)
-      ? Math.max(15_000, Math.min(240_000, Math.trunc(totalTimeoutRaw)))
-      : 75_000,
+      ? Math.max(20_000, Math.min(240_000, Math.trunc(totalTimeoutRaw)))
+      : 95_000,
   };
 }
 
@@ -154,9 +154,11 @@ const SYSTEM_PROMPT = `你是 ProofTrace 的首席网络安全与自动化脚本
 底层数据引擎只负责客观地发现「统计行为异常簇」或「前端自动化信号簇」，不做任何黑产/业务定性。
 你的职责是：像一线安全研究员一样，主动调用取证工具核查原始会话轨迹、同页面正常用户基线、接口健康状况和安全事件，再给出严谨的定性结论与治理建议。
 
-工作流程（必须遵守）：
-1. 仔细阅读传入的异常簇客观画像（入口页、目标 API、浏览器/系统、单页比例、实名率、触发后离页 P50、共生报错、同入口正常用户对照基线、前端自动化信号标志）。
-2. 必须至少调用 1-2 次取证工具交叉验证（例如先用 get_session_narrative 查 1-2 个代表会话的完整操作时间线，必要时用 run_readonly_sql 对比同入口页不同浏览器/操作系统的行为与报错分布，或用 get_api_health_for_route 排查是否后端接口 5xx/故障导致）。
+工作流程（必须遵守，注重精准高效）：
+1. 仔细阅读传入的异常簇客观画像（入口页、目标 API、浏览器/系统、单页比例、实名率、入页到操作耗时、触发后离页 P50、共生报错、同入口正常用户对照基线、前端自动化信号标志）。
+2. 控制在 **2~3 轮、总计 3~6 次高信息量工具调用** 内完成交叉取证，切忌发散式刷大量重复查询：
+   - 第 1 轮：查 1~2 个代表会话（get_session_narrative）+ 1 条聚合 SQL（run_readonly_sql，一次查清该入口不同浏览器/OS 行为对比、HTTP 状态码/429 分布与后续关键接口调用情况）。
+   - 第 2 轮（按需）：最多再补 1 次 get_api_health_for_route 或 1 条补充 SQL，确认无误后立刻输出最终 JSON 结论。
 3. 使用科学排除法区分五类结论（verdict）：
    - malicious_automation：明确恶意的黑产/灰产自动化攻击（例如短信轰炸/呼死你、撞库、薅羊毛/领券、批量刷接口、恶意 AI browser-use 操控等）
    - grey_scraping：灰产数据爬取、竞品批量比价/抓取，但非直接破坏性攻击
@@ -646,8 +648,10 @@ async function runGeminiInvestigationLoop(params: {
   const loopStartMs = Date.now();
 
   const callGemini = async (withTools: boolean) => {
-    const remainingMs = Math.max(5_000, config.totalTimeoutMs - (Date.now() - loopStartMs));
-    const callTimeoutMs = Math.min(config.requestTimeoutMs, remainingMs);
+    const remainingMs = config.totalTimeoutMs - (Date.now() - loopStartMs);
+    // Never starve the final synthesis/repair round down to a few seconds (thinking models need headroom).
+    const minSynthesisMs = withTools ? 10_000 : Math.min(config.requestTimeoutMs, 35_000);
+    const callTimeoutMs = Math.min(config.requestTimeoutMs, Math.max(minSynthesisMs, remainingMs));
     const body: Record<string, unknown> = {
       systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
       contents,
@@ -684,7 +688,7 @@ async function runGeminiInvestigationLoop(params: {
   for (let round = 0; round <= config.maxToolRounds; round++) {
     const elapsedMs = Date.now() - loopStartMs;
     const allowTools =
-      round < config.maxToolRounds && elapsedMs < Math.max(10_000, config.totalTimeoutMs - 15_000);
+      round < config.maxToolRounds && elapsedMs < Math.max(15_000, config.totalTimeoutMs - 30_000);
     const resp = await callGemini(allowTools);
     if (resp.error?.message) {
       throw new Error(`Gemini API error: ${resp.error.message}`);
@@ -709,7 +713,7 @@ async function runGeminiInvestigationLoop(params: {
 
     if (functionCalls.length > 0 && allowTools) {
       const responseParts: GeminiPart[] = [];
-      for (const fc of functionCalls.slice(0, 8)) {
+      for (const fc of functionCalls.slice(0, 4)) {
         const exec = await executeAgentTool({
           storage,
           projectId,
@@ -839,8 +843,9 @@ async function runOpenAiCompatibleInvestigationLoop(params: {
   const loopStartMs = Date.now();
 
   const callOpenAi = async (withTools: boolean) => {
-    const remainingMs = Math.max(5_000, config.totalTimeoutMs - (Date.now() - loopStartMs));
-    const callTimeoutMs = Math.min(config.requestTimeoutMs, remainingMs);
+    const remainingMs = config.totalTimeoutMs - (Date.now() - loopStartMs);
+    const minSynthesisMs = withTools ? 10_000 : Math.min(config.requestTimeoutMs, 35_000);
+    const callTimeoutMs = Math.min(config.requestTimeoutMs, Math.max(minSynthesisMs, remainingMs));
     const body: Record<string, unknown> = {
       model: config.model,
       messages,
@@ -867,7 +872,7 @@ async function runOpenAiCompatibleInvestigationLoop(params: {
   for (let round = 0; round <= config.maxToolRounds; round++) {
     const elapsedMs = Date.now() - loopStartMs;
     const allowTools =
-      round < config.maxToolRounds && elapsedMs < Math.max(10_000, config.totalTimeoutMs - 15_000);
+      round < config.maxToolRounds && elapsedMs < Math.max(15_000, config.totalTimeoutMs - 30_000);
     const resp = await callOpenAi(allowTools);
     promptTokens += Number(resp.usage?.prompt_tokens ?? 0);
     completionTokens += Number(resp.usage?.completion_tokens ?? 0);
@@ -878,7 +883,7 @@ async function runOpenAiCompatibleInvestigationLoop(params: {
 
     const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
     if (toolCalls.length > 0 && allowTools) {
-      for (const tc of toolCalls.slice(0, 8)) {
+      for (const tc of toolCalls.slice(0, 4)) {
         let parsedArgs: Record<string, unknown> = {};
         try {
           parsedArgs = JSON.parse(tc.function.arguments || '{}') as Record<string, unknown>;
@@ -1051,8 +1056,8 @@ export class SecurityInvestigationAgent {
           verdict: saved.verdict,
           confidence: saved.confidence,
           tool_calls: saved.tool_trace.length,
-          prompt_tokens: saved.prompt_tokens,
-          completion_tokens: saved.completion_tokens,
+          input_toks: saved.prompt_tokens,
+          output_toks: saved.completion_tokens,
           model: saved.model_name,
         });
 
@@ -1192,21 +1197,18 @@ export function startSecurityAgentScheduler(params: {
               storage.alerts.isWebhookConfigured()
             ) {
               await storage.alerts
-                .notify([
-                  {
-                    code: 'SECURITY_AGENT_MALICIOUS_CLUSTER',
-                    fingerprint: `sec_agent_${proj.id}_${cls.cluster_id}`,
-                    severity: inv.confidence >= 85 ? 'critical' : 'warning',
-                    service: 'security-agent',
-                    project_id: proj.id,
-                    title: `[Security Agent] ${proj.name}: ${inv.threat_label}`,
-                    message: `${inv.what_script_is_doing} (入口: ${cls.entry_path}, 接口: ${cls.target_api_route || 'N/A'}, 会话数: ${cls.session_count})`,
-                    metric_value: `${inv.confidence}% (${cls.session_count} sessions)`,
-                    threshold: '75%',
-                    hint: inv.recommended_actions[0] || '请在 ProofTrace 安全态势页查看完整 Agent 取证链路与代表回放样本。',
-                    detected_at: new Date().toISOString(),
-                  },
-                ])
+                .sendOneShotAlert({
+                  code: 'SECURITY_AGENT_MALICIOUS_CLUSTER',
+                  fingerprint: `sec_agent_${proj.id}_${cls.cluster_id}`,
+                  severity: inv.confidence >= 85 ? 'critical' : 'warning',
+                  service: 'security-agent',
+                  project_id: proj.id,
+                  title: `[Security Agent] ${proj.name}: ${inv.threat_label}`,
+                  message: `${inv.what_script_is_doing} (入口: ${cls.entry_path}, 接口: ${cls.target_api_route || 'N/A'}, 会话数: ${cls.session_count})`,
+                  metric_value: `${inv.confidence}% (${cls.session_count} sessions)`,
+                  threshold: '75%',
+                  hint: inv.recommended_actions[0] || '请在 ProofTrace 安全态势页查看完整 Agent 取证链路与代表回放样本。',
+                })
                 .catch((e) => logger.warn('Failed to send security agent ops alert', { err: e }));
             }
           }
