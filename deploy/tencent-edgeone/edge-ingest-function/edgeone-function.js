@@ -79,8 +79,21 @@ function parseEdgeOneBotScore(rawTag) {
 
 function readEnv(key) {
   try {
-    if (typeof globalThis !== 'undefined' && typeof globalThis[key] === 'string') {
-      return globalThis[key];
+    // Tencent Cloud EdgeOne Edge Functions inject secrets/variables on the global `env` object
+    if (typeof env !== 'undefined' && env && typeof env[key] === 'string') {
+      return env[key];
+    }
+  } catch {
+    // ignore ReferenceError when `env` is not defined
+  }
+  try {
+    if (typeof globalThis !== 'undefined') {
+      if (globalThis.env && typeof globalThis.env[key] === 'string') {
+        return globalThis.env[key];
+      }
+      if (typeof globalThis[key] === 'string') {
+        return globalThis[key];
+      }
     }
   } catch {
     // ignore

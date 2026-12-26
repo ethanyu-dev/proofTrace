@@ -4198,12 +4198,29 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         projectId,
         {
           query: `
+            WITH target_sessions AS (
+              SELECT session_id
+              FROM events
+              PREWHERE project_id = {projectId:String}
+                AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+                AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+              WHERE (event_type = '$network' OR (event_type = 'custom' AND event_name = '$api_action'))
+                AND (
+                  positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'sms') > 0
+                  OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'otp') > 0
+                  OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'send-code') > 0
+                  OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'send_code') > 0
+                )
+              GROUP BY session_id
+              ORDER BY max(event_time) DESC
+              LIMIT 2000
+            )
             SELECT
               session_id,
               any(anonymous_id) AS anonymous_id,
               argMin(url_path, event_time) AS entry_path,
               anyIf(
-                coalesce(nullIf(props_str['api_route'], ''), nullIf(props_str['api_path'], '')),
+                coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']),
                 (event_type = '$network' OR (event_type = 'custom' AND event_name = '$api_action'))
                   AND (
                     positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'sms') > 0
@@ -4247,6 +4264,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             PREWHERE project_id = {projectId:String}
               AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
               AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+            WHERE session_id IN (SELECT session_id FROM target_sessions)
             GROUP BY session_id
             HAVING target_api_route != ''
             ORDER BY last_ms DESC

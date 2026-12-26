@@ -56,6 +56,37 @@ const DEFAULT_SENSITIVE_ABUSE_PATTERNS = [
   '/v1/auth/send_code*',
 ];
 
+/**
+ * Linear-time O(N+M) wildcard glob matcher (`*` matches any sequence).
+ * Avoids per-event RegExp compilation and catastrophic backtracking (ReDoS).
+ */
+function wildcardMatch(pattern: string, text: string): boolean {
+  let pi = 0;
+  let ti = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (ti < text.length) {
+    if (pi < pattern.length && pattern[pi] === text[ti]) {
+      pi += 1;
+      ti += 1;
+    } else if (pi < pattern.length && pattern[pi] === '*') {
+      starIdx = pi;
+      matchIdx = ti;
+      pi += 1;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx += 1;
+      ti = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === '*') {
+    pi += 1;
+  }
+  return pi === pattern.length;
+}
+
 function matchesEndpointPattern(rawRoute: string, patternsCsv?: string): boolean {
   const route = (rawRoute || '').split('?')[0].trim().toLowerCase();
   if (!route) return false;
@@ -65,9 +96,7 @@ function matchesEndpointPattern(rawRoute: string, patternsCsv?: string): boolean
     .filter(Boolean);
   const effective = patterns.length > 0 ? patterns : DEFAULT_SENSITIVE_ABUSE_PATTERNS;
   for (const pat of effective) {
-    if (pat === '*') return true;
-    const escaped = pat.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-    if (new RegExp(`^${escaped}$`).test(route)) return true;
+    if (pat === '*' || wildcardMatch(pat, route)) return true;
   }
   return false;
 }
@@ -944,41 +973,41 @@ export class SecurityRiskEngine {
     }
 
     // 5. Sensitive endpoint / SMS bombing abuse check (supports HTTP 200 pre-send evaluation)
+    const smsRule = enabledRules.find((r) => r.rule_type === 'sensitive_endpoint_abuse');
     if (
-      params.req.action_type === 'sms_send' ||
-      (params.req.api_route && matchesEndpointPattern(params.req.api_route))
+      smsRule &&
+      (params.req.action_type === 'sms_send' ||
+        (params.req.api_route &&
+          matchesEndpointPattern(params.req.api_route, smsRule.filter_json?.endpoint_patterns)))
     ) {
-      const smsRule = enabledRules.find((r) => r.rule_type === 'sensitive_endpoint_abuse');
-      if (smsRule) {
-        const route = params.req.api_route || '/v1/user/sms';
-        const winMs = smsRule.window_seconds * 1000;
-        const sourceKey = ipHash || ipPrefix || asn || actor || 'anon';
-        const distinctTarget = targetAcctHash || actor || params.req.session_id || `${now}`;
-        const stats = this.pruneAndCount(
-          `eval_sms:${params.projectId}:${sourceKey}:${route}`,
+      const route = params.req.api_route || '/v1/user/sms';
+      const winMs = smsRule.window_seconds * 1000;
+      const sourceKey = ipHash || ipPrefix || asn || actor || 'anon';
+      const distinctTarget = targetAcctHash || actor || params.req.session_id || `${now}`;
+      const stats = this.pruneAndCount(
+        `eval_sms:${params.projectId}:${sourceKey}:${route}`,
+        winMs,
+        now,
+        { ts: now, distinctKey: distinctTarget }
+      );
+      if (stats.count >= smsRule.threshold_count && stats.distinctCount >= smsRule.distinct_threshold) {
+        recordHit(
+          smsRule,
+          `来源 ${sourceKey.slice(0, 12)} 在 ${smsRule.window_seconds}s 内调用 ${route} 达 ${stats.count} 次（涉及 ${stats.distinctCount} 个不同目标）`
+        );
+      }
+      if (targetAcctHash) {
+        const targetStats = this.pruneAndCount(
+          `eval_sms_target:${params.projectId}:${targetAcctHash}`,
           winMs,
           now,
-          { ts: now, distinctKey: distinctTarget }
+          { ts: now, distinctKey: sourceKey }
         );
-        if (stats.count >= smsRule.threshold_count && stats.distinctCount >= smsRule.distinct_threshold) {
+        if (targetStats.count >= Math.max(3, smsRule.threshold_count)) {
           recordHit(
             smsRule,
-            `来源 ${sourceKey.slice(0, 12)} 在 ${smsRule.window_seconds}s 内调用 ${route} 达 ${stats.count} 次（涉及 ${stats.distinctCount} 个不同目标）`
+            `同一目标手机号/账号在 ${smsRule.window_seconds}s 内被高频触发发码 ${targetStats.count} 次（疑似短信轰炸）`
           );
-        }
-        if (targetAcctHash) {
-          const targetStats = this.pruneAndCount(
-            `eval_sms_target:${params.projectId}:${targetAcctHash}`,
-            winMs,
-            now,
-            { ts: now, distinctKey: sourceKey }
-          );
-          if (targetStats.count >= Math.max(3, smsRule.threshold_count)) {
-            recordHit(
-              smsRule,
-              `同一目标手机号/账号在 ${smsRule.window_seconds}s 内被高频触发发码 ${targetStats.count} 次（疑似短信轰炸）`
-            );
-          }
         }
       }
     }

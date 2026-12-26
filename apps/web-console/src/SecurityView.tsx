@@ -328,6 +328,7 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
         score_weight: tpl.score_weight,
         action: tpl.action,
         cooldown_minutes: tpl.cooldown_minutes,
+        ...(tpl.filter_json ? { filter_json: tpl.filter_json } : {}),
       });
       setNotice({ kind: 'ok', text: `已以灰度观察模式（dry_run）启用规则「${tpl.name}」。` });
       await loadData();

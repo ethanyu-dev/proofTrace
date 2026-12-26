@@ -139,16 +139,18 @@ function isKnownSomOverlayElement(el: Element): string | null {
 
 function isHeuristicSomBadgeElement(el: Element): boolean {
   try {
+    // Leaf-node O(1) guard: never walk el.textContent on large mounted subtrees
+    if (el.childElementCount > 2) return false;
     const style = (el as HTMLElement).style;
     if (!style) return false;
     const pos = style.position;
     if (pos !== 'fixed' && pos !== 'absolute') return false;
     const zIndex = Number(style.zIndex);
     if (!Number.isFinite(zIndex) || zIndex < 9999) return false;
-    const txt = (el.textContent || '').trim();
-    if (txt.length > 0 && txt.length <= 4 && /^\d+$/.test(txt)) return true;
     const pe = style.pointerEvents;
     if (pe === 'none' && Boolean(style.border || style.outline)) return true;
+    const txt = (el.textContent || '').trim();
+    if (txt.length > 0 && txt.length <= 4 && /^\d+$/.test(txt)) return true;
   } catch {
     // Ignore restricted DOM access
   }

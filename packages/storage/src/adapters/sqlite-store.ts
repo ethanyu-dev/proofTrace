@@ -4632,15 +4632,57 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     toTsMs: number,
     limit = 20
   ): Promise<SecurityAutomationClustersReport> {
-    const rawEvents = this.db
+    // Stage 1: narrow to recent sessions that actually called SMS/OTP endpoints or emitted $sec_bot_signal
+    const targetSessionRows = this.db
+      .prepare(
+        `SELECT session_id
+         FROM events
+         WHERE project_id = ? AND event_time_ms >= ? AND event_time_ms <= ?
+           AND (event_type = '$network' OR (event_type = 'custom' AND event_name = '$api_action'))
+           AND (
+             LOWER(props_str) LIKE '%sms%'
+             OR LOWER(props_str) LIKE '%otp%'
+             OR LOWER(props_str) LIKE '%send-code%'
+             OR LOWER(props_str) LIKE '%send_code%'
+           )
+         GROUP BY session_id
+         ORDER BY MAX(event_time_ms) DESC
+         LIMIT 2000`
+      )
+      .all(projectId, fromTsMs, toTsMs) as Array<{ session_id: string }>;
+
+    const targetIds = targetSessionRows.map((r) => String(r.session_id || '')).filter(Boolean);
+    const epRawEvents: Array<Record<string, unknown>> = [];
+    if (targetIds.length > 0) {
+      // Chunk IN clause to stay well under SQLite variable limit
+      for (let i = 0; i < targetIds.length; i += 400) {
+        const chunk = targetIds.slice(i, i + 400);
+        const placeholders = chunk.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(
+            `SELECT
+              session_id, anonymous_id, event_type, event_name, url_path,
+              browser_name, os_name, error_message, event_time_ms, props_str, props_num
+             FROM events
+             WHERE project_id = ? AND event_time_ms >= ? AND event_time_ms <= ?
+               AND session_id IN (${placeholders})
+             ORDER BY event_time_ms ASC`
+          )
+          .all(projectId, fromTsMs, toTsMs, ...chunk) as Array<Record<string, unknown>>;
+        epRawEvents.push(...rows);
+      }
+    }
+
+    const botRawEvents = this.db
       .prepare(
         `SELECT
           session_id, anonymous_id, event_type, event_name, url_path,
           browser_name, os_name, error_message, event_time_ms, props_str, props_num
          FROM events
          WHERE project_id = ? AND event_time_ms >= ? AND event_time_ms <= ?
-         ORDER BY event_time_ms ASC
-         LIMIT 25000`
+           AND event_type = '$security' AND event_name = '$sec_bot_signal'
+         ORDER BY event_time_ms DESC
+         LIMIT 2000`
       )
       .all(projectId, fromTsMs, toTsMs) as Array<Record<string, unknown>>;
 
@@ -4668,17 +4710,13 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     const bySession = new Map<string, EpAccum>();
     const botSignalRows: BotSignalSessionRow[] = [];
 
-    for (const r of rawEvents) {
+    for (const r of botRawEvents) {
       const sid = String(r.session_id ?? '');
       const anon = String(r.anonymous_id ?? '');
-      const evType = String(r.event_type ?? '');
-      const evName = String(r.event_name ?? '');
       const urlPath = String(r.url_path ?? '/');
       const browser = String(r.browser_name ?? '');
       const os = String(r.os_name ?? '');
-      const errMsg = String(r.error_message ?? '');
       const tsMs = Number(r.event_time_ms ?? 0);
-
       let propsStr: Record<string, string> = {};
       let propsNum: Record<string, number> = {};
       try {
@@ -4691,25 +4729,41 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       } catch {
         propsNum = {};
       }
+      botSignalRows.push({
+        session_id: sid,
+        anonymous_id: anon,
+        url_path: urlPath,
+        api_route: String(propsStr.api_route || ''),
+        anomaly_kind: String(propsStr.anomaly_kind || ''),
+        browser_name: browser,
+        os_name: os,
+        signal_flags: String(propsStr.signal_flags || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        kinematics_score: Number(propsNum.bot_kinematics_score ?? 0),
+        som_overlay_detected: propsStr.som_overlay_detected === 'true',
+        page_depth: Number(propsNum.page_depth ?? 1),
+        event_time_ms: tsMs,
+      });
+    }
 
-      if (evType === '$security' && evName === '$sec_bot_signal') {
-        botSignalRows.push({
-          session_id: sid,
-          anonymous_id: anon,
-          url_path: urlPath,
-          api_route: String(propsStr.api_route || ''),
-          anomaly_kind: String(propsStr.anomaly_kind || ''),
-          browser_name: browser,
-          os_name: os,
-          signal_flags: String(propsStr.signal_flags || '')
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean),
-          kinematics_score: Number(propsNum.bot_kinematics_score ?? 0),
-          som_overlay_detected: propsStr.som_overlay_detected === 'true',
-          page_depth: Number(propsNum.page_depth ?? 1),
-          event_time_ms: tsMs,
-        });
+    for (const r of epRawEvents) {
+      const sid = String(r.session_id ?? '');
+      const anon = String(r.anonymous_id ?? '');
+      const evType = String(r.event_type ?? '');
+      const evName = String(r.event_name ?? '');
+      const urlPath = String(r.url_path ?? '/');
+      const browser = String(r.browser_name ?? '');
+      const os = String(r.os_name ?? '');
+      const errMsg = String(r.error_message ?? '');
+      const tsMs = Number(r.event_time_ms ?? 0);
+
+      let propsStr: Record<string, string> = {};
+      try {
+        propsStr = JSON.parse(String(r.props_str || '{}')) as Record<string, string>;
+      } catch {
+        propsStr = {};
       }
 
       let acc = bySession.get(sid);
