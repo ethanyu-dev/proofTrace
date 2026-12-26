@@ -11,6 +11,10 @@ import {
   type StorageRuntime,
 } from '@prooftrace/storage';
 import { createIngestGatewayApp } from '../src/app.js';
+import {
+  handleEdgeOneRequest,
+  type EdgeOneRequest,
+} from '../../../deploy/tencent-edgeone/edge-ingest-function/src/index.js';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -229,5 +233,128 @@ describe('@prooftrace/ingest-gateway cybersecurity trust tiers & risk evaluation
     const secondJson = await secondRes.json();
     expect(secondJson.action).toBe('block');
     expect(secondJson.risk_score).toBe(85);
+  });
+
+  it('verifies Tencent Cloud EdgeOne signed edge headers, prefers EO-Connecting-IP over spoofed XFF, and restores CN geo/ASN', async () => {
+    const sharedSecret = 'eo-shared-hmac-secret-test';
+    const gw = createIngestGatewayApp({
+      storage,
+      disableRateLimit: true,
+      edgeSigningSecret: sharedSecret,
+    });
+
+    // 1. Zero-RTT OPTIONS preflight answered directly at EdgeOne PoP
+    const preflightReq = new Request('https://ingest-cn.prooftrace.dev/v1/e', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://ppio.com', 'Access-Control-Request-Method': 'POST' },
+    }) as EdgeOneRequest;
+    const preflightRes = await handleEdgeOneRequest(preflightReq, {
+      EDGE_SIGNING_SECRET: sharedSecret,
+    });
+    expect(preflightRes.status).toBe(204);
+    expect(preflightRes.headers.get('access-control-allow-origin')).toBe('https://ppio.com');
+
+    // 2. Spoofed client headers are stripped and replaced with signed request.eo metadata
+    const incoming = new Request('https://ingest-cn.prooftrace.dev/v1/e', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Api-Key': DEFAULT_DEMO_API_KEY,
+        'X-Forwarded-For': '10.0.0.99', // Spoofed by attacker
+        'x-geo-country': 'US', // Spoofed by attacker
+        'x-pt-edge-asn': '99999', // Spoofed by attacker
+        'eo-bot-tag': JSON.stringify({ botScore: 18 }),
+        'eo-ja4': 't13d1516h2_8daaf6152771_b186095e22b6',
+      },
+      body: JSON.stringify({
+        api_key: DEFAULT_DEMO_API_KEY,
+        sent_at: Date.now(),
+        context: {
+          anonymous_id: 'anon_eo_1',
+          session_id: 'sess_eo_1',
+          tab_id: 't1',
+        },
+        events: [
+          {
+            event_id: crypto.randomUUID(),
+            seq_id: 1,
+            event_type: '$security',
+            event_name: '$sec_bot_signal',
+            client_ts: Date.now(),
+            url: 'https://ppio.com/user/register',
+            props: {
+              anomaly_kind: 'browser_use_som_overlay',
+              signal_flags: 'browser_use_som_overlay',
+              som_overlay_detected: true,
+              bot_kinematics_score: 75,
+            },
+          },
+        ],
+      }),
+    }) as EdgeOneRequest;
+    incoming.eo = {
+      clientIp: '203.0.113.45',
+      uuid: 'eo-req-123',
+      geo: {
+        asn: 4134,
+        countryCodeAlpha2: 'CN',
+        regionCode: 'SH',
+        cityName: 'Shanghai',
+        cisp: 'CHINANET',
+      },
+    };
+
+    const res = await handleEdgeOneRequest(
+      incoming,
+      { EDGE_SIGNING_SECRET: sharedSecret },
+      (url, init) => gw.app.request(String(url), init)
+    );
+    expect(res.status).toBe(202);
+
+    const timeline = await storage.analytics.getSessionTimeline(DEFAULT_DEMO_PROJECT_ID, 'sess_eo_1');
+    expect(timeline).toHaveLength(1);
+    expect(timeline[0].country).toBe('CN');
+    expect(timeline[0].region).toBe('SH');
+    expect(timeline[0].props_str.ip_prefix).toBe('203.0.113.0');
+    expect(timeline[0].props_str.asn).toBe('4134');
+    expect(timeline[0].props_str.as_org).toBe('CHINANET');
+    expect(timeline[0].props_str.tls_ja4).toBe('t13d1516h2_8daaf6152771_b186095e22b6');
+    expect(timeline[0].props_str.edge_provider).toBe('tencent-edgeone');
+    expect(timeline[0].props_num.edge_bot_score).toBe(18);
+    expect(JSON.stringify(timeline[0])).not.toContain('203.0.113.45');
+    expect(JSON.stringify(timeline[0])).not.toContain('10.0.0.99');
+
+    // 3. Unsigned EO-Connecting-IP + X-EO-Country fallback still beats spoofed XFF and avoids LOCAL
+    const fallbackRes = await gw.app.request('http://localhost/v1/e', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Api-Key': DEFAULT_DEMO_API_KEY,
+        'X-Forwarded-For': '10.0.0.1',
+        'EO-Connecting-IP': '198.51.100.22',
+        'X-EO-Country': 'CN',
+        'X-EO-Region': 'BJ',
+      },
+      body: JSON.stringify({
+        api_key: DEFAULT_DEMO_API_KEY,
+        sent_at: Date.now(),
+        context: { anonymous_id: 'anon_eo_2', session_id: 'sess_eo_2', tab_id: 't1' },
+        events: [
+          {
+            event_id: crypto.randomUUID(),
+            seq_id: 1,
+            event_type: '$security',
+            event_name: '$sec_bot_signal',
+            client_ts: Date.now(),
+            url: 'https://ppio.com/user/register',
+          },
+        ],
+      }),
+    });
+    expect(fallbackRes.status).toBe(202);
+    const fbTimeline = await storage.analytics.getSessionTimeline(DEFAULT_DEMO_PROJECT_ID, 'sess_eo_2');
+    expect(fbTimeline[0].country).toBe('CN');
+    expect(fbTimeline[0].region).toBe('BJ');
+    expect(fbTimeline[0].props_str.ip_prefix).toBe('198.51.100.0');
   });
 });

@@ -40,12 +40,16 @@ export function parseUserAgent(ua: string): ParsedUserAgent {
 export function extractGeoFromHeaders(headers: Headers): { country: string; region: string } {
   const country =
     headers.get('cf-ipcountry') ||
+    headers.get('x-eo-country') ||
+    headers.get('eo-country') ||
     headers.get('x-vercel-ip-country') ||
     headers.get('x-geo-country') ||
     'LOCAL';
   const region =
     headers.get('x-vercel-ip-country-region') ||
     headers.get('cf-region') ||
+    headers.get('x-eo-region') ||
+    headers.get('eo-region') ||
     headers.get('x-geo-region') ||
     '';
   return {

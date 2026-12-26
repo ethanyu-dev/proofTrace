@@ -44,6 +44,7 @@ import type {
   ReplayMode,
   RoutePerfSummaryResult,
   SecurityActorRiskProfile,
+  SecurityAutomationClustersReport,
   SecurityCategory,
   SecurityEnforcementLogRecord,
   SecurityIncidentDetail,
@@ -788,6 +789,11 @@ export const consoleApi = {
   getSecurityPosture: (projectId: string, hours = 24 * 7) =>
     requestJson<SecurityPostureReport>(
       `/api/projects/${encodeURIComponent(projectId)}/security/posture?hours=${hours}`
+    ),
+
+  getSecurityAutomationClusters: (projectId: string, hours = 24 * 7, limit = 20) =>
+    requestJson<SecurityAutomationClustersReport>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/automation-clusters?hours=${hours}&limit=${limit}`
     ),
 
   getSecurityCspSuggestion: (projectId: string) =>

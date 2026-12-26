@@ -243,6 +243,8 @@ export const SecurityRuleTypeSchema = z.enum([
   'data_exfil_burst',
   'supply_chain_tamper',
   'phishing_clone_detect',
+  'sensitive_endpoint_abuse',
+  'browser_use_automation',
 ]);
 export const SecurityRuleModeSchema = z.enum(['dry_run', 'enforce']);
 export const SecurityPolicyListTypeSchema = z.enum(['allow', 'watch', 'challenge', 'block']);
@@ -307,6 +309,7 @@ export const SecurityRiskEvaluateRequestSchema = z.object({
     'login',
     'mfa',
     'password_reset',
+    'sms_send',
     'payment',
     'export',
     'permission_change',

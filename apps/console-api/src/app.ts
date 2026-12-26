@@ -1572,6 +1572,22 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     return c.json(posture);
   });
 
+  app.get('/api/projects/:projectId/security/automation-clusters', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = safeDecodeParam(c.req.param('projectId'));
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const hours = parseBoundedInt(c.req.query('hours'), 24 * 7, 1, 24 * 90);
+    const limit = parseBoundedInt(c.req.query('limit'), 20, 1, 50);
+    const now = Date.now();
+    const report = await storage.analytics.getSecurityAutomationClusters(
+      projectId,
+      now - hours * 3_600_000,
+      now + 60_000,
+      limit
+    );
+    return c.json(report);
+  });
+
   app.get('/api/projects/:projectId/security/csp-suggestion', async (c) => {
     const principal = await auth.authenticateRequest(c);
     const projectId = safeDecodeParam(c.req.param('projectId'));

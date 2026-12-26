@@ -51,6 +51,7 @@ pnpm run build:sdk-cdn
 ### 4.1 已上线：腾讯云 EdgeOne 亚太直连采集与双线灾备（`ingest-cn.prooftrace.dev`）
 - **边缘入口**：`ingest-cn.prooftrace.dev` 通过腾讯云 EdgeOne（全球可用区不含中国大陆、CNAME 灰云直连，开启 HTTP/2、Brotli 智能压缩），实测国内节点直连 Railway 新加坡源站（`x-railway-edge: sin1`），彻底规避 Cloudflare Free 绕行欧美的问题。
 - **规则隔离**：通过规则引擎 `ingest-cn-nocache-v1` 对 `/v1/*` 与健康检查关闭节点缓存（确保多 Origin CORS 严格隔离），同时对 `/sdk/*` 保持 EdgeOne 边缘强缓存 + Brotli（整包 ~81.6 KB）。
+- **边缘安全签名与地理透传**：在 EdgeOne 边缘函数挂载 [deploy/tencent-edgeone/edge-ingest-function/edgeone-function.js](../deploy/tencent-edgeone/edge-ingest-function/edgeone-function.js)（详见 [README](../deploy/tencent-edgeone/edge-ingest-function/README.md)），注入权威 `EO-Connecting-IP`、`x-geo-country`、`x-geo-region`、`x-pt-edge-asn` 并以共享 `EDGE_SIGNING_SECRET` 计算 HMAC-SHA256 签名，使腾讯云链路与 Cloudflare Worker 同样具备 `edge_observed` 高可信等级与真实地理位置/ASN 聚合能力。
 - **SDK 选路与双活故障切换（`@prooftrace/sdk-web` / `sdk-react` / `sdk-nextjs`）**：
   - 保持默认 `region: 'global'`（`https://ingest.prooftrace.dev`）零破坏性兼容；
   - 国内业务站可直接指定 `endpoint: 'https://ingest-cn.prooftrace.dev'`（可选配 `fallbackEndpoints: ['https://ingest.prooftrace.dev']`），或使用 `region: 'cn'` / `region: 'auto'`；

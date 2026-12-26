@@ -340,6 +340,19 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       },
     },
   },
+  {
+    name: 'get_automation_script_clusters',
+    description:
+      'Proactively detect and classify automated browser / AI browser-use / SMS-bombing script clusters and explain what they are doing: identifies low-entropy hit-and-run SMS/OTP abuse clusters, Set-of-Mark (SoM) highlight overlay agents, and stealth bot interaction kinematics with conversion drop rates, exit speeds, shared error fingerprints, and replayable sample session IDs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+        hours: { type: 'number', description: 'Lookback window in hours (default: 24)' },
+        limit: { type: 'number', description: 'Max clusters to return (default: 20, max: 50)' },
+      },
+    },
+  },
 ];
 
 const UNTRUSTED_TELEMETRY_NOTICE =
@@ -740,6 +753,30 @@ export async function executeMcpTool(
             observed_hosts: posture.observed_hosts.map((h) => ({
               ...h,
               host: sanitizeUntrustedTelemetryText(h.host, 200),
+            })),
+          },
+        });
+      }
+
+      case 'get_automation_script_clusters': {
+        const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24);
+        const limit = Math.min(50, Math.max(1, Number(args.limit ?? 20) || 20));
+        const report = await storage.analytics.getSecurityAutomationClusters(
+          projectId,
+          fromTsMs,
+          toTsMs,
+          limit
+        );
+        return finish('ok', {
+          data: {
+            security_notice: UNTRUSTED_TELEMETRY_NOTICE,
+            ...report,
+            clusters: report.clusters.map((cls) => ({
+              ...cls,
+              entry_path: sanitizeUntrustedTelemetryText(cls.entry_path, 200),
+              target_api_route: sanitizeUntrustedTelemetryText(cls.target_api_route, 200),
+              co_occurring_error: sanitizeUntrustedTelemetryText(cls.co_occurring_error, 200),
+              summary: sanitizeUntrustedTelemetryText(cls.summary, 500),
             })),
           },
         });

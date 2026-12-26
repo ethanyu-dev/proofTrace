@@ -1138,7 +1138,9 @@ export type SecurityRuleType =
   | 'headless_bypass_ui'
   | 'data_exfil_burst'
   | 'supply_chain_tamper'
-  | 'phishing_clone_detect';
+  | 'phishing_clone_detect'
+  | 'sensitive_endpoint_abuse'
+  | 'browser_use_automation';
 export type SecurityRuleMode = 'dry_run' | 'enforce';
 export type SecurityPolicyListType = 'allow' | 'watch' | 'challenge' | 'block';
 export type SecurityPolicyEntityType = 'ip_hash' | 'ip_prefix' | 'asn' | 'actor_id' | 'domain';
@@ -1326,6 +1328,46 @@ export interface SecurityIncidentUpdateInput {
   note?: string;
 }
 
+export type AutomationClusterIntent =
+  | 'sms_bombing_suspect'
+  | 'browser_use_agent'
+  | 'credential_abuse_script'
+  | 'automated_scraping_or_probe';
+
+export interface SecurityAutomationCluster {
+  cluster_id: string;
+  intent: AutomationClusterIntent;
+  intent_label: string;
+  severity: SecuritySeverity;
+  confidence: number;
+  summary: string;
+  recommended_action: string;
+  entry_path: string;
+  target_api_route: string;
+  browser_os: string;
+  session_count: number;
+  unique_anons: number;
+  single_page_ratio: number;
+  submit_conversion_rate: number | null;
+  p50_post_action_exit_s: number | null;
+  p50_time_to_action_s: number | null;
+  avg_kinematics_score: number | null;
+  som_overlay_sessions: number;
+  co_occurring_error: string;
+  signal_flags: string[];
+  first_seen_at: string;
+  last_seen_at: string;
+  sample_session_ids: string[];
+}
+
+export interface SecurityAutomationClustersReport {
+  project_id: string;
+  from_ts_ms: number;
+  to_ts_ms: number;
+  total_suspect_sessions: number;
+  clusters: SecurityAutomationCluster[];
+}
+
 export interface SecurityPolicyListEntry {
   id: string;
   project_id: string;
@@ -1450,7 +1492,7 @@ export interface SecurityActorRiskProfile {
 }
 
 export interface SecurityRiskEvaluateRequest {
-  action_type: 'login' | 'mfa' | 'password_reset' | 'payment' | 'export' | 'permission_change' | 'api_write' | 'custom';
+  action_type: 'login' | 'mfa' | 'password_reset' | 'sms_send' | 'payment' | 'export' | 'permission_change' | 'api_write' | 'custom';
   actor_id?: string;
   anonymous_id?: string;
   session_id?: string;

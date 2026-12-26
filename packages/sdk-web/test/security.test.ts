@@ -194,4 +194,101 @@ describe('@prooftrace/sdk-web SecurityPlugin & forensic replay integration', () 
       force_replay: true,
     });
   });
+
+  it('detects AI browser-use Set-of-Mark (SoM) highlight overlays via MutationObserver', async () => {
+    const emitted: RawTelemetryEvent[] = [];
+    tracker = createTracker({
+      apiKey: 'pk_test_som',
+      endpoint: 'https://ingest.prooftrace.test',
+      remoteConfig: false,
+      replay: { enabled: false },
+      security: { enabled: true },
+    });
+    tracker.onEvent((ev) => emitted.push(ev));
+
+    const overlay = document.createElement('div');
+    overlay.id = 'playwright-highlight-container';
+    document.body.appendChild(overlay);
+    await new Promise((r) => setTimeout(r, 20));
+    overlay.remove();
+
+    const somEv = emitted.find(
+      (e) => e.event_name === '$sec_bot_signal' && e.props?.anomaly_kind === 'browser_use_som_overlay'
+    );
+    expect(somEv).toBeDefined();
+    expect(somEv?.props?.som_overlay_detected).toBe(true);
+    expect(Number(somEv?.props?.bot_kinematics_score)).toBeGreaterThanOrEqual(70);
+  });
+
+  it('detects stealth automation kinematics on sensitive SMS endpoints while staying silent for normal users', async () => {
+    const emitted: RawTelemetryEvent[] = [];
+    tracker = createTracker({
+      apiKey: 'pk_test_kin',
+      endpoint: 'https://ingest.prooftrace.test',
+      remoteConfig: false,
+      replay: { enabled: false },
+      security: { enabled: true },
+    });
+    tracker.onEvent((ev) => emitted.push(ev));
+
+    // Simulate stealth script: zero pointermove, programmatic input without keydown, click, then POST /v1/user/sms/send
+    const input = document.createElement('input');
+    input.type = 'tel';
+    const btn = document.createElement('button');
+    document.body.append(input, btn);
+
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    btn.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 50, clientY: 20 }));
+
+    tracker.enqueueEvent({
+      event_type: '$network',
+      event_name: '$api_request',
+      url: 'https://ppio.com/user/register',
+      path: '/user/register',
+      http_status: 200,
+      props: { method: 'POST', api_route: '/v1/user/sms/*', api_path: '/v1/user/sms/*' },
+    });
+
+    const kinEv = emitted.find(
+      (e) => e.event_name === '$sec_bot_signal' && e.props?.anomaly_kind === 'bot_kinematics'
+    );
+    expect(kinEv).toBeDefined();
+    expect(Number(kinEv?.props?.bot_kinematics_score)).toBeGreaterThanOrEqual(45);
+    expect(String(kinEv?.props?.signal_flags)).toContain('zero_keydown_input');
+    input.remove();
+    btn.remove();
+
+    // Verify normal touch/mobile interaction stays completely silent (no false positives)
+    tracker.destroy();
+    const touchEmitted: RawTelemetryEvent[] = [];
+    tracker = createTracker({
+      apiKey: 'pk_test_touch',
+      endpoint: 'https://ingest.prooftrace.test',
+      remoteConfig: false,
+      replay: { enabled: false },
+      security: { enabled: true },
+    });
+    tracker.onEvent((ev) => touchEmitted.push(ev));
+
+    const mobileBtn = document.createElement('button');
+    document.body.appendChild(mobileBtn);
+    const pd = new Event('pointerdown', { bubbles: true });
+    Object.defineProperty(pd, 'pointerType', { value: 'touch' });
+    mobileBtn.dispatchEvent(pd);
+    mobileBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+    tracker.enqueueEvent({
+      event_type: '$network',
+      event_name: '$api_request',
+      url: 'https://ppio.com/user/register',
+      path: '/user/register',
+      http_status: 200,
+      props: { method: 'POST', api_route: '/v1/user/sms/*', api_path: '/v1/user/sms/*' },
+    });
+
+    expect(
+      touchEmitted.find((e) => e.event_name === '$sec_bot_signal' && e.props?.anomaly_kind === 'bot_kinematics')
+    ).toBeUndefined();
+    mobileBtn.remove();
+  });
 });

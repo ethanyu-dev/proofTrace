@@ -44,6 +44,7 @@ import type {
   ReplayMode,
   RoutePerfSummaryResult,
   SecurityActorRiskProfile,
+  SecurityAutomationClustersReport,
   SecurityCategory,
   SecurityEnforcementLogRecord,
   SecurityIncidentDetail,
@@ -510,6 +511,12 @@ export interface AnalyticsStore {
     toTsMs: number,
     policyMatches?: SecurityPolicyListEntry[]
   ): Promise<SecurityActorRiskProfile>;
+  getSecurityAutomationClusters(
+    projectId: string,
+    fromTsMs: number,
+    toTsMs: number,
+    limit?: number
+  ): Promise<SecurityAutomationClustersReport>;
 
   /** GDPR / PIPL Right-to-be-Forgotten deletion; returns object keys to purge from blob storage. */
   deleteActorData(projectId: string, actorId: string): Promise<{ deletedObjectKeys: string[] }>;

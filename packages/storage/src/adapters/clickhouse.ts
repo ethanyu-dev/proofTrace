@@ -27,6 +27,7 @@ import {
   type RoutePerfRow,
   type RoutePerfSummaryResult,
   type SecurityActorRiskProfile,
+  type SecurityAutomationClustersReport,
   type SecurityPolicyListEntry,
   type SecurityPostureReport,
   type SessionNarrativeResult,
@@ -69,11 +70,14 @@ import {
 } from '../stability-compute.js';
 import {
   computeActorRiskProfileFromRows,
+  computeAutomationClustersFromData,
   computeSecurityIncidentAggregatesFromRows,
   computeSecurityIncidentDetailFromRows,
   computeSecurityPostureFromRows,
   extractSecurityFieldsFromRow,
+  type BotSignalSessionRow,
   type SecurityEventRow,
+  type SensitiveEndpointSessionRow,
 } from '../security-compute.js';
 import { prepareSafeReadonlySql } from '../safe-sql.js';
 import type {
@@ -4176,6 +4180,164 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       api4xx401403Count: Number(errRows[0]?.cnt ?? 0),
       replayStartMap: replayMap,
       policyMatches,
+    });
+  }
+
+  async getSecurityAutomationClusters(
+    projectId: string,
+    fromTsMs: number,
+    toTsMs: number,
+    limit = 20
+  ): Promise<SecurityAutomationClustersReport> {
+    const fromIso = toClickHouseDateTime(new Date(fromTsMs).toISOString());
+    const toIso = toClickHouseDateTime(new Date(toTsMs).toISOString());
+
+    const [epRawRows, botRawRows] = await Promise.all([
+      this.queryJsonRows<Record<string, unknown>>(
+        'security_automation_endpoint_sessions',
+        projectId,
+        {
+          query: `
+            SELECT
+              session_id,
+              any(anonymous_id) AS anonymous_id,
+              argMin(url_path, event_time) AS entry_path,
+              anyIf(
+                coalesce(nullIf(props_str['api_route'], ''), nullIf(props_str['api_path'], '')),
+                (event_type = '$network' OR (event_type = 'custom' AND event_name = '$api_action'))
+                  AND (
+                    positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'sms') > 0
+                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'otp') > 0
+                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'send-code') > 0
+                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'send_code') > 0
+                  )
+              ) AS target_api_route,
+              any(browser_name) AS browser_name,
+              any(os_name) AS os_name,
+              uniq(url_path) AS uniq_paths,
+              countIf(
+                event_type = '$identify'
+                OR (
+                  (event_type = '$network' OR (event_type = 'custom' AND event_name = '$api_action'))
+                  AND (
+                    positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), '/mobile') > 0
+                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'verify') > 0
+                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'confirm') > 0
+                  )
+                )
+              ) AS submit_cnt,
+              minIf(
+                toUnixTimestamp64Milli(event_time),
+                event_type = '$pageview'
+              ) AS pv_ms,
+              minIf(
+                toUnixTimestamp64Milli(event_time),
+                (event_type = '$network' OR (event_type = 'custom' AND event_name = '$api_action'))
+                  AND (
+                    positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'sms') > 0
+                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'otp') > 0
+                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'send-code') > 0
+                    OR positionCaseInsensitive(coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']), 'send_code') > 0
+                  )
+              ) AS action_ms,
+              min(toUnixTimestamp64Milli(event_time)) AS first_ms,
+              max(toUnixTimestamp64Milli(event_time)) AS last_ms,
+              anyIf(error_message, event_type = '$error' AND error_message != '') AS co_error
+            FROM events
+            PREWHERE project_id = {projectId:String}
+              AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+              AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+            GROUP BY session_id
+            HAVING target_api_route != ''
+            ORDER BY last_ms DESC
+            LIMIT 2000
+          `,
+          query_params: { projectId, fromIso, toIso },
+        }
+      ),
+      this.queryJsonRows<Record<string, unknown>>(
+        'security_automation_bot_signals',
+        projectId,
+        {
+          query: `
+            SELECT
+              session_id,
+              anonymous_id,
+              url_path,
+              coalesce(props_str['api_route'], '') AS api_route,
+              coalesce(props_str['anomaly_kind'], '') AS anomaly_kind,
+              browser_name,
+              os_name,
+              coalesce(props_str['signal_flags'], '') AS signal_flags,
+              coalesce(props_num['bot_kinematics_score'], 0) AS kinematics_score,
+              coalesce(props_str['som_overlay_detected'], '') AS som_overlay_detected,
+              coalesce(props_num['page_depth'], 1) AS page_depth,
+              toUnixTimestamp64Milli(event_time) AS event_time_ms
+            FROM events
+            PREWHERE project_id = {projectId:String}
+              AND event_type = '$security'
+              AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+              AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+            WHERE event_name = '$sec_bot_signal'
+            ORDER BY event_time DESC
+            LIMIT 2000
+          `,
+          query_params: { projectId, fromIso, toIso },
+        }
+      ),
+    ]);
+
+    const endpointSessions: SensitiveEndpointSessionRow[] = epRawRows.map((r) => {
+      const pvMs = Number(r.pv_ms ?? 0);
+      const actionMs = Number(r.action_ms ?? 0);
+      const firstMs = Number(r.first_ms ?? 0);
+      const lastMs = Number(r.last_ms ?? 0);
+      return {
+        session_id: String(r.session_id ?? ''),
+        anonymous_id: String(r.anonymous_id ?? ''),
+        entry_path: String(r.entry_path ?? '/'),
+        target_api_route: String(r.target_api_route ?? ''),
+        browser_name: String(r.browser_name ?? ''),
+        os_name: String(r.os_name ?? ''),
+        uniq_paths: Number(r.uniq_paths ?? 1),
+        submitted: Number(r.submit_cnt ?? 0) > 0,
+        pv_to_action_s:
+          pvMs > 0 && actionMs >= pvMs ? Number(((actionMs - pvMs) / 1000).toFixed(2)) : null,
+        post_action_exit_s:
+          actionMs > 0 && lastMs >= actionMs
+            ? Number(((lastMs - actionMs) / 1000).toFixed(2))
+            : null,
+        co_occurring_error: String(r.co_error ?? ''),
+        first_seen_ms: firstMs || fromTsMs,
+        last_seen_ms: lastMs || toTsMs,
+      };
+    });
+
+    const botSignalRows: BotSignalSessionRow[] = botRawRows.map((r) => ({
+      session_id: String(r.session_id ?? ''),
+      anonymous_id: String(r.anonymous_id ?? ''),
+      url_path: String(r.url_path ?? '/'),
+      api_route: String(r.api_route ?? ''),
+      anomaly_kind: String(r.anomaly_kind ?? ''),
+      browser_name: String(r.browser_name ?? ''),
+      os_name: String(r.os_name ?? ''),
+      signal_flags: String(r.signal_flags ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      kinematics_score: Number(r.kinematics_score ?? 0),
+      som_overlay_detected: String(r.som_overlay_detected ?? '') === 'true',
+      page_depth: Number(r.page_depth ?? 1),
+      event_time_ms: Number(r.event_time_ms ?? fromTsMs),
+    }));
+
+    return computeAutomationClustersFromData({
+      projectId,
+      fromTsMs,
+      toTsMs,
+      endpointSessions,
+      botSignalRows,
+      limit,
     });
   }
 

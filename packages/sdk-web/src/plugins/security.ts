@@ -20,6 +20,13 @@ const DEFAULT_SENSITIVE_ROUTES = ['/checkout', '/billing', '/settings', '/admin'
 const DEFAULT_MAX_PER_MIN = 5;
 const DEFAULT_COPY_BURST_THRESHOLD = 5;
 const DEFAULT_COPY_BURST_WINDOW_MS = 10_000;
+const SOM_OVERLAY_ATTR_RE =
+  /(?:playwright[-_]?highlight|browser[-_]?use[-_]?highlight|webvoyager|stagehand[-_]?highlight|skyvern[-_]?overlay|vimium[-_]?hint|som[-_]?overlay|agent[-_]?highlight)/i;
+const SENSITIVE_BOT_API_RE =
+  /(?:\/sms\b|\/otp\b|\/send[-_]?code|\/verify[-_]?code|\/register\b|\/signup\b|\/login\b|\/auth\/|\/api[-_]?key|\/checkout\b|\/billing\b)/i;
+const POINTER_MOVE_SAMPLE_MS = 50;
+const SOM_BURST_WINDOW_MS = 500;
+const SOM_BURST_MIN_NODES = 8;
 
 interface ReportingObserverLike {
   observe(): void;
@@ -90,10 +97,62 @@ function detectAutomationFlags(): string[] {
         }
       }
     }
+    const ua = navigator.userAgent || '';
+    if (/HeadlessChrome|PhantomJS|Playwright|Puppeteer/i.test(ua)) {
+      flags.push('headless_ua');
+    }
+    if (
+      typeof window.outerWidth === 'number' &&
+      typeof window.innerWidth === 'number' &&
+      window.outerWidth === 0 &&
+      window.innerWidth > 0
+    ) {
+      flags.push('headless_viewport');
+    }
   } catch {
     // Ignore restricted environments
   }
   return flags;
+}
+
+function isKnownSomOverlayElement(el: Element): string | null {
+  try {
+    const id = el.getAttribute('id') || '';
+    if (id && SOM_OVERLAY_ATTR_RE.test(id)) return `id:${truncateString(id, 64)}`;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (cls && SOM_OVERLAY_ATTR_RE.test(cls)) return `class:${truncateString(cls, 64)}`;
+    for (const attr of [
+      'data-browser-use',
+      'data-browser-use-id',
+      'data-agent-id',
+      'data-som-id',
+      'data-playwright-highlight',
+      'browser-user-highlight-id',
+    ]) {
+      if (el.hasAttribute(attr)) return `attr:${attr}`;
+    }
+  } catch {
+    // Ignore restricted element access
+  }
+  return null;
+}
+
+function isHeuristicSomBadgeElement(el: Element): boolean {
+  try {
+    const style = (el as HTMLElement).style;
+    if (!style) return false;
+    const pos = style.position;
+    if (pos !== 'fixed' && pos !== 'absolute') return false;
+    const zIndex = Number(style.zIndex);
+    if (!Number.isFinite(zIndex) || zIndex < 9999) return false;
+    const txt = (el.textContent || '').trim();
+    if (txt.length > 0 && txt.length <= 4 && /^\d+$/.test(txt)) return true;
+    const pe = style.pointerEvents;
+    if (pe === 'none' && Boolean(style.border || style.outline)) return true;
+  } catch {
+    // Ignore restricted DOM access
+  }
+  return false;
 }
 
 /**
@@ -132,12 +191,37 @@ export class SecurityPlugin implements TrackerPlugin {
   private fpCounts = new Map<string, { count: number; windowStart: number }>();
   private copyTimestamps: number[] = [];
   private botSignalEmitted = false;
+  private somSignalEmitted = false;
+  private kinematicsEmittedScore = 0;
   private hasHumanInput = false;
+
+  // Lightweight passive interaction kinematics state (zero PII)
+  private sessionStartTs = Date.now();
+  private visitedPaths = new Set<string>();
+  private pointerMoveCount = 0;
+  private lastPointerMoveSampleTs = 0;
+  private lastPointerMoveTs = 0;
+  private lastPointerDownTs = 0;
+  private lastPointerWasTouch = false;
+  private desktopClickCount = 0;
+  private zeroMoveClicks = 0;
+  private centerClicks = 0;
+  private instantClicks = 0;
+  private untrustedEvents = 0;
+  private keydownCount = 0;
+  private lastKeydownTs = 0;
+  private zeroKeydownInputs = 0;
+  private somBurstTimestamps: number[] = [];
 
   private cspListener: ((ev: Event) => void) | null = null;
   private sriErrorListener: ((ev: Event) => void) | null = null;
   private copyListener: (() => void) | null = null;
   private humanInputListener: (() => void) | null = null;
+  private pointerMoveListener: ((ev: Event) => void) | null = null;
+  private pointerDownListener: ((ev: Event) => void) | null = null;
+  private clickListener: ((ev: Event) => void) | null = null;
+  private keydownListener: ((ev: Event) => void) | null = null;
+  private inputListener: ((ev: Event) => void) | null = null;
   private mutationObserver: MutationObserver | null = null;
   private shadowMutationObserver: MutationObserver | null = null;
   private reportingObserver: ReportingObserverLike | null = null;
@@ -167,6 +251,9 @@ export class SecurityPlugin implements TrackerPlugin {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
     if (!this.enabled) return;
 
+    this.visitedPaths.clear();
+    const initialPath = getCurrentHrefAndPath().path;
+    if (initialPath) this.visitedPaths.add(initialPath);
     this.attachListeners();
     this.runInitialIntegrityChecks();
   }
@@ -209,16 +296,48 @@ export class SecurityPlugin implements TrackerPlugin {
     }
   }
 
+  private resetKinematicsState(): void {
+    this.sessionStartTs = Date.now();
+    this.visitedPaths.clear();
+    const currentPath = getCurrentHrefAndPath().path;
+    if (currentPath) this.visitedPaths.add(currentPath);
+    this.pointerMoveCount = 0;
+    this.lastPointerMoveSampleTs = 0;
+    this.lastPointerMoveTs = 0;
+    this.lastPointerDownTs = 0;
+    this.lastPointerWasTouch = false;
+    this.desktopClickCount = 0;
+    this.zeroMoveClicks = 0;
+    this.centerClicks = 0;
+    this.instantClicks = 0;
+    this.untrustedEvents = 0;
+    this.keydownCount = 0;
+    this.lastKeydownTs = 0;
+    this.zeroKeydownInputs = 0;
+    this.somBurstTimestamps.length = 0;
+    this.somSignalEmitted = false;
+    this.kinematicsEmittedScore = 0;
+  }
+
   onReset(): void {
     this.fpCounts.clear();
     this.copyTimestamps.length = 0;
     this.botSignalEmitted = false;
+    this.resetKinematicsState();
   }
 
   onSessionRotated(): void {
     this.fpCounts.clear();
     this.copyTimestamps.length = 0;
     this.botSignalEmitted = false;
+    this.resetKinematicsState();
+  }
+
+  onFlush(useBeacon = false): void {
+    if (!this.enabled || !this.collectBotSignals) return;
+    if (useBeacon) {
+      this.evaluateAndEmitBotKinematics({ triggerContext: 'page_unload', minScore: 55 });
+    }
   }
 
   teardown(): void {
@@ -228,6 +347,21 @@ export class SecurityPlugin implements TrackerPlugin {
       if (this.humanInputListener) {
         document.removeEventListener('pointerdown', this.humanInputListener, true);
         document.removeEventListener('keydown', this.humanInputListener, true);
+      }
+      if (this.pointerMoveListener) {
+        document.removeEventListener('pointermove', this.pointerMoveListener, true);
+      }
+      if (this.pointerDownListener) {
+        document.removeEventListener('pointerdown', this.pointerDownListener, true);
+      }
+      if (this.clickListener) {
+        document.removeEventListener('click', this.clickListener, true);
+      }
+      if (this.keydownListener) {
+        document.removeEventListener('keydown', this.keydownListener, true);
+      }
+      if (this.inputListener) {
+        document.removeEventListener('input', this.inputListener, true);
       }
     }
     if (typeof window !== 'undefined' && this.sriErrorListener) {
@@ -245,6 +379,11 @@ export class SecurityPlugin implements TrackerPlugin {
     this.sriErrorListener = null;
     this.copyListener = null;
     this.humanInputListener = null;
+    this.pointerMoveListener = null;
+    this.pointerDownListener = null;
+    this.clickListener = null;
+    this.keydownListener = null;
+    this.inputListener = null;
     this.mutationObserver = null;
     this.shadowMutationObserver = null;
     this.reportingObserver = null;
@@ -355,6 +494,120 @@ export class SecurityPlugin implements TrackerPlugin {
     };
     document.addEventListener('pointerdown', this.humanInputListener, { capture: true, passive: true });
     document.addEventListener('keydown', this.humanInputListener, { capture: true, passive: true });
+
+    // 0. Passive interaction kinematics for stealth RPA / browser-use detection (zero PII)
+    if (this.collectBotSignals) {
+      this.pointerMoveListener = (ev: Event) => {
+        try {
+          const pe = ev as PointerEvent;
+          if (pe.pointerType === 'touch' || pe.pointerType === 'pen') return;
+          const now = Date.now();
+          if (now - this.lastPointerMoveSampleTs < POINTER_MOVE_SAMPLE_MS) return;
+          this.lastPointerMoveSampleTs = now;
+          this.lastPointerMoveTs = now;
+          this.pointerMoveCount += 1;
+        } catch {
+          // Isolate errors
+        }
+      };
+      this.pointerDownListener = (ev: Event) => {
+        try {
+          const pe = ev as PointerEvent;
+          this.lastPointerDownTs = Date.now();
+          this.lastPointerWasTouch = pe.pointerType === 'touch' || pe.pointerType === 'pen';
+          if (ev.isTrusted === false) {
+            this.untrustedEvents += 1;
+          }
+        } catch {
+          // Isolate errors
+        }
+      };
+      this.clickListener = (ev: Event) => {
+        try {
+          const me = ev as MouseEvent;
+          const now = Date.now();
+          if (ev.isTrusted === false) {
+            this.untrustedEvents += 1;
+          }
+          if (this.lastPointerWasTouch) return;
+          this.desktopClickCount += 1;
+          if (this.pointerMoveCount === 0 || (this.lastPointerMoveTs > 0 && now - this.lastPointerMoveTs > 3000)) {
+            this.zeroMoveClicks += 1;
+          }
+          if (this.lastPointerDownTs > 0 && now - this.lastPointerDownTs <= 1) {
+            this.instantClicks += 1;
+          }
+          const target = ev.target as Element | null;
+          if (target && typeof target.getBoundingClientRect === 'function') {
+            const tag = target.tagName?.toLowerCase() || '';
+            if (tag === 'button' || tag === 'a' || tag === 'input' || target.getAttribute('role') === 'button') {
+              const rect = target.getBoundingClientRect();
+              if (rect.width >= 20 && rect.height >= 16) {
+                const cx = rect.left + rect.width / 2;
+                const cy = rect.top + rect.height / 2;
+                if (
+                  typeof me.clientX === 'number' &&
+                  typeof me.clientY === 'number' &&
+                  Math.abs(me.clientX - cx) <= 1.5 &&
+                  Math.abs(me.clientY - cy) <= 1.5
+                ) {
+                  this.centerClicks += 1;
+                }
+              }
+            }
+          }
+        } catch {
+          // Isolate errors
+        }
+      };
+      this.keydownListener = (ev: Event) => {
+        try {
+          this.keydownCount += 1;
+          this.lastKeydownTs = Date.now();
+          if (ev.isTrusted === false) {
+            this.untrustedEvents += 1;
+          }
+        } catch {
+          // Isolate errors
+        }
+      };
+      this.inputListener = (ev: Event) => {
+        try {
+          const target = ev.target as HTMLElement | null;
+          if (!target || typeof target.tagName !== 'string') return;
+          const tag = target.tagName.toLowerCase();
+          if (tag !== 'input' && tag !== 'textarea') return;
+          if (tag === 'input') {
+            const inputTypeAttr = (target.getAttribute('type') || 'text').toLowerCase();
+            if (
+              inputTypeAttr === 'checkbox' ||
+              inputTypeAttr === 'radio' ||
+              inputTypeAttr === 'file' ||
+              inputTypeAttr === 'range'
+            ) {
+              return;
+            }
+          }
+          const ie = ev as InputEvent;
+          if (ev.isTrusted === false) {
+            this.untrustedEvents += 1;
+          }
+          // Skip browser autofill replacement events
+          if (ie.inputType === 'insertReplacementText') return;
+          const now = Date.now();
+          if (this.lastKeydownTs === 0 || now - this.lastKeydownTs > 2000) {
+            this.zeroKeydownInputs += 1;
+          }
+        } catch {
+          // Isolate errors
+        }
+      };
+      document.addEventListener('pointermove', this.pointerMoveListener, { capture: true, passive: true });
+      document.addEventListener('pointerdown', this.pointerDownListener, { capture: true, passive: true });
+      document.addEventListener('click', this.clickListener, { capture: true, passive: true });
+      document.addEventListener('keydown', this.keydownListener, { capture: true, passive: true });
+      document.addEventListener('input', this.inputListener, { capture: true, passive: true });
+    }
 
     // 1. CSP violation listener
     if (this.collectCsp) {
@@ -469,10 +722,61 @@ export class SecurityPlugin implements TrackerPlugin {
     }
 
     // 3. Lightweight DOM mutation monitoring for unauthorized script/iframe/form injection
-    if (this.collectDomTamper && typeof MutationObserver !== 'undefined') {
+    //    AND AI browser-use Set-of-Mark (SoM) highlight overlay detection
+    if ((this.collectDomTamper || this.collectBotSignals) && typeof MutationObserver !== 'undefined') {
       const inspectElement = (el: Element, isAttrMutation = false): void => {
         const tag = el.tagName?.toLowerCase();
         if (!tag) return;
+
+        // AI browser-use / Vision Agent Set-of-Mark (SoM) highlight overlay detection
+        if (this.collectBotSignals && !this.somSignalEmitted && !isAttrMutation) {
+          const knownSom = isKnownSomOverlayElement(el);
+          if (knownSom) {
+            this.somSignalEmitted = true;
+            this.emitSecuritySignal({
+              eventName: '$sec_bot_signal',
+              category: 'bot_automation',
+              severity: 'medium',
+              anomalyKind: 'browser_use_som_overlay',
+              title: `AI browser-use highlight overlay detected (${knownSom})`,
+              props: {
+                signal_flags: 'browser_use_som_overlay',
+                som_overlay_detected: true,
+                overlay_hint: knownSom,
+                bot_kinematics_score: 75,
+                has_human_input: this.hasHumanInput,
+              },
+            });
+          } else if (isHeuristicSomBadgeElement(el)) {
+            const now = Date.now();
+            this.somBurstTimestamps.push(now);
+            const cutoff = now - SOM_BURST_WINDOW_MS;
+            while (this.somBurstTimestamps.length > 0 && this.somBurstTimestamps[0] < cutoff) {
+              this.somBurstTimestamps.shift();
+            }
+            if (this.somBurstTimestamps.length >= SOM_BURST_MIN_NODES) {
+              const burstCount = this.somBurstTimestamps.length;
+              this.somBurstTimestamps.length = 0;
+              this.somSignalEmitted = true;
+              this.emitSecuritySignal({
+                eventName: '$sec_bot_signal',
+                category: 'bot_automation',
+                severity: 'medium',
+                anomalyKind: 'browser_use_som_overlay',
+                title: `Burst of ${burstCount} fixed high-z-index SoM overlay boxes injected`,
+                props: {
+                  signal_flags: 'browser_use_som_overlay,som_burst',
+                  som_overlay_detected: true,
+                  overlay_burst_count: burstCount,
+                  bot_kinematics_score: 70,
+                  has_human_input: this.hasHumanInput,
+                },
+              });
+            }
+          }
+        }
+
+        if (!this.collectDomTamper) return;
         if (tag === 'script') {
           const src = el.getAttribute('src');
           if (src) {
@@ -581,9 +885,22 @@ export class SecurityPlugin implements TrackerPlugin {
                 const el = node as Element;
                 inspectElement(el, false);
                 if (el.childElementCount > 0 && typeof el.querySelectorAll === 'function') {
-                  const nested = el.querySelectorAll('script,iframe,object,embed,form[action]');
-                  for (let i = 0; i < Math.min(nested.length, 16); i++) {
-                    inspectElement(nested[i], false);
+                  if (
+                    this.collectBotSignals &&
+                    !this.somSignalEmitted &&
+                    el.childElementCount >= SOM_BURST_MIN_NODES
+                  ) {
+                    const kids = el.children;
+                    for (let k = 0; k < Math.min(kids.length, SOM_BURST_MIN_NODES + 4); k++) {
+                      inspectElement(kids[k], false);
+                      if (this.somSignalEmitted) break;
+                    }
+                  }
+                  if (this.collectDomTamper) {
+                    const nested = el.querySelectorAll('script,iframe,object,embed,form[action]');
+                    for (let i = 0; i < Math.min(nested.length, 16); i++) {
+                      inspectElement(nested[i], false);
+                    }
                   }
                 }
               }
@@ -650,34 +967,68 @@ export class SecurityPlugin implements TrackerPlugin {
         }
       };
       document.addEventListener('copy', this.copyListener, { capture: true, passive: true });
+    }
 
+    // 5. Internal event bus subscription for sensitive-route exfil & stealth bot kinematics
+    if (this.collectExfil || this.collectBotSignals) {
       this.unsubEvents = this.kernel.onEvent((ev) => {
         try {
+          if (ev.event_type === '$pageview') {
+            const p = String(ev.path || getCurrentHrefAndPath().path || '/');
+            if (p && this.visitedPaths.size < 16) {
+              this.visitedPaths.add(p);
+            }
+            return;
+          }
+          if (ev.event_type === '$pageleave' && this.collectBotSignals) {
+            this.evaluateAndEmitBotKinematics({ triggerContext: 'pageleave', minScore: 55 });
+            return;
+          }
           if (ev.event_type === '$network' || (ev.event_type === 'custom' && ev.event_name === '$api_action')) {
             const { path } = getCurrentHrefAndPath();
-            if (!isRouteSensitive(path, this.sensitiveRoutes)) return;
-            const rawTarget = String(ev.props?.api_url || '');
-            if (!rawTarget) return;
-            const { host } = resolveHostFromAttr(rawTarget);
-            if (host && !this.isConnectHostAllowed(host)) {
-              const hasAllowlist = this.allowedConnectDomains.length > 0;
-              this.emitSecuritySignal({
-                eventName: '$sec_exfil_suspect',
-                category: 'data_exfil',
-                severity: hasAllowlist ? 'high' : 'low',
-                targetHost: host,
-                apiRoute: String(ev.props?.api_route || ''),
-                anomalyKind: 'unexpected_outbound_host',
-                title: hasAllowlist
-                  ? `Unexpected outbound request to ${host} from sensitive page ${path}`
-                  : `Observed third-party outbound request to ${host} from sensitive page ${path}`,
-                props: {
-                  exfil_channel: 'fetch_xhr',
-                  target_host: host,
-                  method: String(ev.props?.method || 'GET'),
-                  sensitive_page: true,
-                },
+            const apiRoute = String(ev.props?.api_route || ev.props?.api_path || '');
+            const method = String(ev.props?.method || 'GET').toUpperCase();
+
+            // Check stealth bot kinematics right when sensitive auth/SMS/write endpoints fire
+            if (
+              this.collectBotSignals &&
+              (SENSITIVE_BOT_API_RE.test(apiRoute) ||
+                SENSITIVE_BOT_API_RE.test(path) ||
+                isRouteSensitive(path, this.sensitiveRoutes))
+            ) {
+              this.evaluateAndEmitBotKinematics({
+                triggerContext: `${method} ${apiRoute || path}`,
+                apiRoute,
+                isSensitiveAction: true,
+                minScore: 45,
               });
+            }
+
+            if (this.collectExfil) {
+              if (!isRouteSensitive(path, this.sensitiveRoutes)) return;
+              const rawTarget = String(ev.props?.api_url || '');
+              if (!rawTarget) return;
+              const { host } = resolveHostFromAttr(rawTarget);
+              if (host && !this.isConnectHostAllowed(host)) {
+                const hasAllowlist = this.allowedConnectDomains.length > 0;
+                this.emitSecuritySignal({
+                  eventName: '$sec_exfil_suspect',
+                  category: 'data_exfil',
+                  severity: hasAllowlist ? 'high' : 'low',
+                  targetHost: host,
+                  apiRoute,
+                  anomalyKind: 'unexpected_outbound_host',
+                  title: hasAllowlist
+                    ? `Unexpected outbound request to ${host} from sensitive page ${path}`
+                    : `Observed third-party outbound request to ${host} from sensitive page ${path}`,
+                  props: {
+                    exfil_channel: 'fetch_xhr',
+                    target_host: host,
+                    method,
+                    sensitive_page: true,
+                  },
+                });
+              }
             }
           }
         } catch {
@@ -685,6 +1036,90 @@ export class SecurityPlugin implements TrackerPlugin {
         }
       });
     }
+  }
+
+  private evaluateAndEmitBotKinematics(opts: {
+    triggerContext: string;
+    apiRoute?: string;
+    isSensitiveAction?: boolean;
+    minScore: number;
+  }): void {
+    if (!this.collectBotSignals) return;
+    const flags: string[] = [];
+    let score = 0;
+
+    if (this.somSignalEmitted) {
+      flags.push('som_overlay');
+      score += 55;
+    }
+    if (this.untrustedEvents > 0) {
+      flags.push('untrusted_event');
+      score += 25;
+    }
+    if (this.desktopClickCount >= 2 && this.pointerMoveCount === 0 && this.zeroMoveClicks >= 2) {
+      flags.push('zero_move_clicks');
+      score += 35;
+    } else if (
+      opts.isSensitiveAction &&
+      this.desktopClickCount >= 1 &&
+      this.pointerMoveCount === 0 &&
+      this.zeroMoveClicks >= 1
+    ) {
+      flags.push('zero_move_click');
+      score += 25;
+    }
+    if (this.desktopClickCount >= 2 && this.centerClicks >= 2 && this.centerClicks / this.desktopClickCount >= 0.8) {
+      flags.push('center_clicks');
+      score += 20;
+    }
+    if (this.zeroKeydownInputs >= 1 && this.keydownCount === 0) {
+      flags.push('zero_keydown_input');
+      score += 25;
+    }
+    if (this.instantClicks >= 2) {
+      flags.push('instant_clicks');
+      score += 15;
+    }
+
+    const pageDepth = Math.max(1, this.visitedPaths.size);
+    // Only add direct-landing weight when corroborated by at least one kinematic anomaly
+    if (score > 0 && opts.isSensitiveAction && pageDepth <= 1) {
+      flags.push('direct_sensitive_landing');
+      score += 10;
+    }
+
+    const clampedScore = Math.min(100, score);
+    if (clampedScore < opts.minScore || clampedScore <= this.kinematicsEmittedScore) {
+      return;
+    }
+    this.kinematicsEmittedScore = clampedScore;
+
+    const severity: SecuritySeverity = clampedScore >= 70 ? 'high' : 'medium';
+    this.emitSecuritySignal({
+      eventName: '$sec_bot_signal',
+      category: 'bot_automation',
+      severity,
+      apiRoute: opts.apiRoute,
+      anomalyKind: 'bot_kinematics',
+      title: `Automated interaction kinematics detected (${flags.join(', ')}) [score=${clampedScore}]`,
+      props: {
+        signal_flags: flags.join(','),
+        bot_kinematics_score: clampedScore,
+        trigger_context: truncateString(opts.triggerContext, 128),
+        pointer_move_count: this.pointerMoveCount,
+        desktop_click_count: this.desktopClickCount,
+        zero_move_clicks: this.zeroMoveClicks,
+        center_clicks: this.centerClicks,
+        instant_clicks: this.instantClicks,
+        untrusted_events: this.untrustedEvents,
+        keydown_count: this.keydownCount,
+        zero_keydown_inputs: this.zeroKeydownInputs,
+        page_depth: pageDepth,
+        time_on_page_ms: Math.max(0, Date.now() - this.sessionStartTs),
+        som_overlay_detected: this.somSignalEmitted,
+        has_human_input: this.hasHumanInput,
+      },
+    });
   }
 
   private runInitialIntegrityChecks(): void {

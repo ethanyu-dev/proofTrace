@@ -415,4 +415,213 @@ describe('@prooftrace/storage cybersecurity risk engine, store & SafeSQL', () =>
     expect(obs.directive?.action).toBe('challenge');
     expect(obs.directive?.action).not.toBe('block');
   });
+
+  it('detects HTTP-200 sensitive SMS endpoint abuse and browser-use automation clusters in engine & analytics', async () => {
+    await store.createSecurityRiskRule(DEFAULT_DEMO_PROJECT_ID, {
+      name: 'SMS Abuse Guard',
+      rule_type: 'sensitive_endpoint_abuse',
+      enabled: true,
+      mode: 'dry_run',
+      window_seconds: 600,
+      threshold_count: 3,
+      distinct_threshold: 2,
+      score_weight: 80,
+      action: 'challenge',
+    });
+    await store.createSecurityRiskRule(DEFAULT_DEMO_PROJECT_ID, {
+      name: 'Browser-Use Guard',
+      rule_type: 'browser_use_automation',
+      enabled: true,
+      mode: 'dry_run',
+      window_seconds: 600,
+      threshold_count: 2,
+      distinct_threshold: 2,
+      score_weight: 75,
+      action: 'challenge',
+    });
+    engine.invalidateProject(DEFAULT_DEMO_PROJECT_ID);
+
+    // 1. Three HTTP-200 POST /v1/user/sms/* calls from the same ip_hash across distinct anonymous_ids trigger sensitive_endpoint_abuse
+    let lastObs;
+    for (let i = 0; i < 3; i++) {
+      lastObs = await engine.observeIngestedBatch({
+        projectId: DEFAULT_DEMO_PROJECT_ID,
+        events: [
+          makeSecEvent({
+            event_type: '$network',
+            event_name: '$api_request',
+            anonymous_id: `anon_sms_${i}`,
+            session_id: `sess_sms_${i}`,
+            url: 'https://ppio.com/user/register',
+            url_path: '/user/register',
+            http_status: 200,
+            props_str: { method: 'POST', api_route: '/v1/user/sms/*', api_path: '/v1/user/sms/*' },
+          }),
+        ],
+        ipHash: 'ip_bomber_subnet',
+        ipPrefix: '198.51.100.0',
+        asn: '4134',
+        country: 'CN',
+        trustTier: 'edge_observed',
+      });
+    }
+    expect(lastObs?.highRiskTriggerEvents.some((h) => h.rule_type === 'sensitive_endpoint_abuse')).toBe(true);
+    expect(lastObs?.directive?.force_replay).toBe(true);
+
+    // 2. Synchronous pre-send evaluateRiskDecision with action_type='sms_send' catches target phone bombing
+    for (let i = 0; i < 2; i++) {
+      await engine.evaluateRiskDecision({
+        projectId: DEFAULT_DEMO_PROJECT_ID,
+        req: {
+          action_type: 'sms_send',
+          api_route: '/v1/user/sms/send',
+          target_account: '+8613800138000',
+          ip: `203.0.113.${10 + i}`,
+        },
+      });
+    }
+    const smsEval = await engine.evaluateRiskDecision({
+      projectId: DEFAULT_DEMO_PROJECT_ID,
+      req: {
+        action_type: 'sms_send',
+        api_route: '/v1/user/sms/send',
+        target_account: '+8613800138000',
+        ip: '203.0.113.12',
+      },
+    });
+    expect(smsEval.matched_rules.some((r) => r.rule_type === 'sensitive_endpoint_abuse')).toBe(true);
+    expect(smsEval.dry_run_actions).toContain('challenge');
+
+    // 3. Direct browser-use SoM overlay signal triggers browser_use_automation + force_replay
+    const somObs = await engine.observeIngestedBatch({
+      projectId: DEFAULT_DEMO_PROJECT_ID,
+      events: [
+        makeSecEvent({
+          event_name: '$sec_bot_signal',
+          anonymous_id: 'anon_som_1',
+          session_id: 'sess_som_1',
+          url_path: '/models-console/library',
+          props_str: {
+            sec_category: 'bot_automation',
+            sec_severity: 'medium',
+            sec_trust_tier: 'client_advisory',
+            sec_fingerprint: 'sec_som_1',
+            anomaly_kind: 'browser_use_som_overlay',
+            som_overlay_detected: 'true',
+            signal_flags: 'browser_use_som_overlay',
+          },
+          props_num: { bot_kinematics_score: 75 },
+        }),
+      ],
+      ipHash: 'ip_agent_1',
+      ipPrefix: '203.0.113.0',
+      asn: '13335',
+      country: 'US',
+      trustTier: 'edge_observed',
+    });
+    expect(somObs.highRiskTriggerEvents.some((h) => h.rule_type === 'browser_use_automation')).toBe(true);
+    expect(somObs.directive?.force_replay).toBe(true);
+
+    // 4. Analytics getSecurityAutomationClusters classifies SMS bombing cluster & browser-use cluster while ignoring normal users
+    const baseMs = Date.now() - 60_000;
+    const bulkEvents: NormalizedEvent[] = [];
+    // 6 SMS-bombing sessions (single-page /user/register -> ScriptError -> SMS 200 -> 0.8s exit, 0 submit)
+    for (let i = 0; i < 6; i++) {
+      const t0 = baseMs + i * 5000;
+      const sid = `sess_bomb_${i}`;
+      const aid = `anon_bomb_${i}`;
+      bulkEvents.push(
+        makeSecEvent({
+          event_type: '$pageview',
+          event_name: '$pageview',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/user/register',
+          browser_name: 'Chrome',
+          os_name: 'Windows',
+          event_time: new Date(t0).toISOString(),
+          event_time_ms: t0,
+        }),
+        makeSecEvent({
+          event_type: '$error',
+          event_name: '$js_error',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/user/register',
+          browser_name: 'Chrome',
+          os_name: 'Windows',
+          error_message: 'ScriptError at script:0:0',
+          event_time: new Date(t0 + 2000).toISOString(),
+          event_time_ms: t0 + 2000,
+        }),
+        makeSecEvent({
+          event_type: '$network',
+          event_name: '$api_request',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/user/register',
+          browser_name: 'Chrome',
+          os_name: 'Windows',
+          http_status: 200,
+          props_str: { method: 'POST', api_route: '/v1/user/sms/*' },
+          event_time: new Date(t0 + 15_000).toISOString(),
+          event_time_ms: t0 + 15_000,
+        }),
+        makeSecEvent({
+          event_type: '$pageleave',
+          event_name: '$pageleave',
+          session_id: sid,
+          anonymous_id: aid,
+          url_path: '/user/register',
+          browser_name: 'Chrome',
+          os_name: 'Windows',
+          event_time: new Date(t0 + 15_800).toISOString(),
+          event_time_ms: t0 + 15_800,
+        })
+      );
+    }
+    // 1 AI browser-use SoM overlay session
+    bulkEvents.push(
+      makeSecEvent({
+        event_type: '$security',
+        event_name: '$sec_bot_signal',
+        session_id: 'sess_agent_som',
+        anonymous_id: 'anon_agent_som',
+        url_path: '/pricing',
+        browser_name: 'Chrome',
+        os_name: 'Linux',
+        props_str: {
+          anomaly_kind: 'browser_use_som_overlay',
+          som_overlay_detected: 'true',
+          signal_flags: 'browser_use_som_overlay',
+          api_route: '/v1/pricing/list',
+        },
+        props_num: { bot_kinematics_score: 75, page_depth: 1 },
+        event_time: new Date(baseMs + 30_000).toISOString(),
+        event_time_ms: baseMs + 30_000,
+      })
+    );
+    await store.insertEvents(bulkEvents);
+
+    const clustersReport = await store.getSecurityAutomationClusters(
+      DEFAULT_DEMO_PROJECT_ID,
+      baseMs - 60_000,
+      Date.now() + 60_000
+    );
+    expect(clustersReport.total_suspect_sessions).toBe(7);
+    const smsCluster = clustersReport.clusters.find((c) => c.intent === 'sms_bombing_suspect');
+    expect(smsCluster).toBeDefined();
+    expect(smsCluster).toMatchObject({
+      entry_path: '/user/register',
+      target_api_route: '/v1/user/sms/*',
+      session_count: 6,
+      submit_conversion_rate: 0,
+      co_occurring_error: 'ScriptError at script:0:0',
+    });
+    expect(smsCluster!.p50_post_action_exit_s).toBeLessThanOrEqual(1);
+
+    const agentCluster = clustersReport.clusters.find((c) => c.intent === 'browser_use_agent');
+    expect(agentCluster).toBeDefined();
+    expect(agentCluster?.som_overlay_sessions).toBe(1);
+  });
 });

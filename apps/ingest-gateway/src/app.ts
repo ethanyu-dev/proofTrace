@@ -177,6 +177,20 @@ async function readRequestBodyWithLimit(req: Request, maxBytes: number): Promise
   return merged;
 }
 
+function extractRequestClientIp(
+  getHeader: (name: string) => string | undefined,
+  verifiedEdgeIp?: string
+): string {
+  if (verifiedEdgeIp) return verifiedEdgeIp;
+  const raw =
+    getHeader('cf-connecting-ip') ||
+    getHeader('eo-connecting-ip') ||
+    getHeader('x-forwarded-for') ||
+    getHeader('x-real-ip') ||
+    '127.0.0.1';
+  return raw.split(',')[0].trim() || '127.0.0.1';
+}
+
 function buildRemoteSdkConfig(
   project: ProjectConfig,
   secConfig?: ProjectSecurityConfig | null
@@ -627,11 +641,7 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       }
 
       if (!options.disableRateLimit) {
-        const rawIp =
-          c.req.header('cf-connecting-ip') ||
-          c.req.header('x-forwarded-for') ||
-          c.req.header('x-real-ip') ||
-          '127.0.0.1';
+        const rawIp = extractRequestClientIp((n) => c.req.header(n));
         const maskedIp = maskIpAddress(rawIp);
         if (!limiter.consume(`cfg:${maskedIp}`, 1, 30, 100)) {
           statusCode = 429;
@@ -691,11 +701,7 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
 
       // Pre-parse IP rate limit guards gunzip / JSON.parse / Zod CPU from unauthenticated floods
       if (!options.disableRateLimit) {
-        const rawIp =
-          c.req.header('cf-connecting-ip') ||
-          c.req.header('x-forwarded-for') ||
-          c.req.header('x-real-ip') ||
-          '127.0.0.1';
+        const rawIp = extractRequestClientIp((n) => c.req.header(n));
         const maskedIp = maskIpAddress(rawIp);
         const ipAllowed = await limiter.consume(`ip:${maskedIp}`, 1, 50, 150);
         if (!ipAllowed) {
@@ -812,14 +818,8 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
 
       const uaInfo = parseUserAgent(c.req.header('user-agent') || '');
       const geoInfo = extractGeoFromHeaders(c.req.raw.headers);
-      const rawIp =
-        c.req.header('cf-connecting-ip') ||
-        c.req.header('x-forwarded-for') ||
-        c.req.header('x-real-ip') ||
-        '127.0.0.1';
-      const maskedIp = maskIpAddress(rawIp);
 
-      // Verify optional server-only secret key (`sk_*`) and signed Cloudflare edge headers
+      // Verify optional server-only secret key (`sk_*`) and signed edge headers (Cloudflare / Tencent EdgeOne)
       const headerSecretKey = (c.req.header('x-secret-key') || '').trim();
       let isServerVerified = false;
       if (headerSecretKey) {
@@ -837,6 +837,11 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
         getHeader: (n) => c.req.header(n),
         secret: edgeSigningSecret,
       });
+      const rawIp = extractRequestClientIp(
+        (n) => c.req.header(n),
+        edgeSig.verified ? edgeSig.clientIp : undefined
+      );
+      const maskedIp = maskIpAddress(rawIp);
       const batchTrustTier: SecurityTrustTier = isServerVerified
         ? 'server_verified'
         : edgeSig.verified
@@ -945,6 +950,7 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
             if (edgeSig.asn) props_str.asn = edgeSig.asn;
             if (edgeSig.asOrg) props_str.as_org = truncateString(edgeSig.asOrg, 128);
             if (edgeSig.ja4) props_str.tls_ja4 = edgeSig.ja4;
+            if (edgeSig.provider) props_str.edge_provider = truncateString(edgeSig.provider, 32);
             if (edgeSig.botScore !== null) props_num.edge_bot_score = edgeSig.botScore;
             if (edgeSig.threatScore !== null) props_num.edge_threat_score = edgeSig.threatScore;
           }
@@ -1204,11 +1210,7 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
     metrics.recordRequestStart('/v1/risk/evaluate');
 
     try {
-      const callerIp =
-        c.req.header('cf-connecting-ip') ||
-        c.req.header('x-forwarded-for') ||
-        c.req.header('x-real-ip') ||
-        '127.0.0.1';
+      const callerIp = extractRequestClientIp((n) => c.req.header(n));
       if (!options.disableRateLimit) {
         const maskedCallerIp = maskIpAddress(callerIp);
         const ipAllowed = await limiter.consume(`risk_ip:${maskedCallerIp}`, 1, 60, 200);
@@ -1537,11 +1539,7 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       }
 
       if (!options.disableRateLimit) {
-        const rawIp =
-          c.req.header('cf-connecting-ip') ||
-          c.req.header('x-forwarded-for') ||
-          c.req.header('x-real-ip') ||
-          '127.0.0.1';
+        const rawIp = extractRequestClientIp((n) => c.req.header(n));
         const maskedIp = maskIpAddress(rawIp);
         const [sessionAllowed, projectReplayAllowed, ipReplayAllowed] = await Promise.all([
           limiter.consume(`replay:${project.id}:${meta.session_id}`, 1, 0.5, 25),
