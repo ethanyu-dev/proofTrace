@@ -259,11 +259,14 @@ describe('Web Console Security Center routes & view', () => {
     expect(host.querySelector('[data-testid="security-automation-clusters"]')).not.toBeNull();
     expect(host.textContent).toContain('低熵克隆写操作簇');
     expect(host.textContent).toContain('同入口对照基线');
+    expect(host.textContent).toContain('机械偏离度 96');
+    // Before Agent verdict completes, header badge shows neutral "待研判" instead of scary "严重/高危"
+    expect(host.querySelector('[data-testid="cluster-badge-cls_ep_demo"]')?.textContent).toBe('待研判');
     expect(host.textContent).toContain('ScriptError at script:0:0');
     expect(host.textContent).toContain('unknown-widget.tld');
     expect(host.textContent).toContain('一键纳管基线');
 
-    // Trigger Agent deep investigation and verify verdict panel renders
+    // Trigger Agent deep investigation and verify header badge upgrades to Agent-driven verdict
     const invBtn = host.querySelector<HTMLButtonElement>('[data-testid="investigate-cluster-cls_ep_demo"]')!;
     expect(invBtn).not.toBeNull();
     await act(async () => {
@@ -275,6 +278,9 @@ describe('Web Console Security Center routes & view', () => {
       force: false,
       hours: 24 * 7,
     });
+    expect(host.querySelector('[data-testid="cluster-badge-cls_ep_demo"]')?.textContent).toBe(
+      '严重 · 恶意自动化'
+    );
     expect(host.querySelector('[data-testid="agent-verdict-cls_ep_demo"]')).not.toBeNull();
     expect(host.textContent).toContain('黑产短信轰炸 / 呼死你脚本');
     expect(host.textContent).toContain('gemini:gemini-2.5-flash');

@@ -4201,7 +4201,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           OR http_status >= 400
         )
       )
-    ) AND coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']) != ''`;
+    ) AND coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']) NOT IN ('', '/:other')`;
 
     const [epRawRows, botRawRows] = await Promise.all([
       this.queryJsonRows<Record<string, unknown>>(

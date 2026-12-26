@@ -230,3 +230,9 @@
   color: var(--ds-gray-800);
   border: 1px solid var(--ds-gray-alpha-200);
 }
+
+.v-sec-verdict-pending {
+  background: var(--ds-gray-alpha-100);
+  color: var(--ds-gray-900);
+  border: 1px dashed var(--ds-gray-alpha-300, var(--ds-gray-alpha-200));
+}
