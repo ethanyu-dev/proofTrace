@@ -188,7 +188,7 @@ function buildModuleProjectionSql(opts: {
       );
       lines.push(`if(_raw_path_clean, '', trimBoth(_raw_path)) AS _dirty_trimmed`);
       lines.push(
-        `trimRight(replaceRegexpAll(if(empty(_dirty_trimmed), '', if(startsWith(_dirty_trimmed, '/'), _dirty_trimmed, concat('/', _dirty_trimmed))), '/{2,}', '/'), '/') AS _dirty_clean`
+        `replaceRegexpOne(replaceRegexpAll(if(empty(_dirty_trimmed), '', if(startsWith(_dirty_trimmed, '/'), _dirty_trimmed, concat('/', _dirty_trimmed))), '/{2,}', '/'), '/+$', '') AS _dirty_clean`
       );
       lines.push(
         `if(_raw_path_clean, _raw_path, if(empty(_dirty_clean), '/', _dirty_clean)) AS norm_path`
@@ -211,7 +211,7 @@ function buildModuleProjectionSql(opts: {
       );
       lines.push(`if(_needs_path_fb AND NOT _raw_path_clean, trimBoth(_raw_path), '') AS _dirty_trimmed`);
       lines.push(
-        `trimRight(replaceRegexpAll(if(empty(_dirty_trimmed), '', if(startsWith(_dirty_trimmed, '/'), _dirty_trimmed, concat('/', _dirty_trimmed))), '/{2,}', '/'), '/') AS _dirty_clean`
+        `replaceRegexpOne(replaceRegexpAll(if(empty(_dirty_trimmed), '', if(startsWith(_dirty_trimmed, '/'), _dirty_trimmed, concat('/', _dirty_trimmed))), '/{2,}', '/'), '/+$', '') AS _dirty_clean`
       );
       lines.push(
         `if(_needs_path_fb, if(_raw_path_clean, _raw_path, if(empty(_dirty_clean), '/', _dirty_clean)), '') AS _fb_norm_path`
@@ -255,13 +255,14 @@ function buildModuleProjectionSql(opts: {
 function buildPostAggMetaResolveSql(metaAlias: string): string {
   return `
     if(${metaAlias}.3 != '', ${metaAlias}.3, if(${metaAlias}.4 != '', ${metaAlias}.4, '/')) AS _meta_raw_path,
-    trimRight(
+    replaceRegexpOne(
       replaceRegexpAll(
         if(startsWith(trimBoth(_meta_raw_path), '/'), trimBoth(_meta_raw_path), concat('/', trimBoth(_meta_raw_path))),
         '/{2,}',
         '/'
       ),
-      '/'
+      '/+$',
+      ''
     ) AS _meta_clean_path,
     if(empty(_meta_clean_path), '/', _meta_clean_path) AS normalized_path,
     arrayFilter(x -> x != '', splitByChar('/', normalized_path)) AS _meta_parts,
