@@ -1456,16 +1456,15 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     if (!rotated) return c.json({ error: 'Project not found' }, 404);
     auth.invalidateAccessCache({ projectId });
     onProjectMutated?.(rotated.previous_api_key, projectId);
-    void storage.controlPlane
-      .recordControlPlaneAuditLog({
-        project_id: projectId,
-        actor_user_id: principal.userId || 'local',
-        actor_name: getPrincipalDisplayName(principal),
-        action: 'project.api_key.rotated',
-        resource_type: 'project',
-        resource_id: projectId,
-      })
-      .catch(() => {});
+    recordAudit(
+      principal,
+      projectId,
+      'project.api_key.rotated',
+      'project',
+      projectId,
+      undefined,
+      auth.resolveClientIp(c)
+    );
     return c.json({
       project: { ...rotated.project, effective_role: effectiveRole },
       rotated: true,
@@ -1490,17 +1489,15 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     await storage.controlPlane.deleteProject(projectId);
     auth.invalidateAccessCache({ projectId });
     onProjectMutated?.(project.public_api_key, projectId);
-    void storage.controlPlane
-      .recordControlPlaneAuditLog({
-        project_id: projectId,
-        actor_user_id: principal.userId || 'local',
-        actor_name: getPrincipalDisplayName(principal),
-        action: 'project.deleted',
-        resource_type: 'project',
-        resource_id: projectId,
-        detail_json: { name: project.name },
-      })
-      .catch(() => {});
+    recordAudit(
+      principal,
+      projectId,
+      'project.deleted',
+      'project',
+      projectId,
+      { name: project.name },
+      auth.resolveClientIp(c)
+    );
     return c.json({
       deleted: true,
       project_id: projectId,
@@ -3409,11 +3406,19 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
         parsed.data.sql,
         { limit: parsed.data.limit }
       );
-      recordAudit(principal, parsed.data.project_id, 'agent.sql.executed', 'sql_query', '', {
-        row_count: result.row_count,
-        elapsed_ms: result.elapsed_ms,
-        sql_preview: parsed.data.sql.slice(0, 160),
-      });
+      recordAudit(
+        principal,
+        parsed.data.project_id,
+        'agent.sql.executed',
+        'sql_query',
+        '',
+        {
+          row_count: result.row_count,
+          elapsed_ms: result.elapsed_ms,
+          sql_preview: parsed.data.sql.slice(0, 160),
+        },
+        auth.resolveClientIp(c)
+      );
       return c.json(result);
     } catch (err) {
       if (err instanceof SqlGuardError) {

@@ -335,29 +335,34 @@ export const consoleApi = {
     requestJson<{
       status: 'ok' | 'warning' | 'critical';
       alerts: Array<{
-        id: string;
+        code: string;
+        fingerprint: string;
         severity: 'warning' | 'critical';
-        category: string;
+        service: string;
         title: string;
         message: string;
+        hint?: string;
+        detected_at: string;
       }>;
       alert_count: number;
       webhook_configured: boolean;
       runtime: {
-        uptime_sec: number;
-        rss_mb: number;
-        heap_used_mb: number;
-        heap_total_mb: number;
-        event_loop_lag_p99_ms?: number;
+        uptimeSeconds: number;
+        rssBytes: number;
+        heapUsedBytes: number;
+        heapTotalBytes: number;
+        heapSizeLimitBytes?: number;
+        eventLoopLagP99Ms: number;
+        eventLoopLagMaxMs: number;
       };
-      dependencies: Record<string, { ok: boolean; latency_ms?: number; detail?: string }>;
+      dependencies: Record<string, { ok: boolean; latency_ms: number; error?: string }>;
       timestamp: string;
     }>('/api/admin/ops/health'),
   triggerAdminOpsAlertsCheck: () =>
     requestJson<{
       status: string;
       alert_count: number;
-      dispatched: number;
+      dispatched: { sent: number; resolved: number };
       webhook_configured: boolean;
       timestamp: string;
     }>('/api/admin/ops/alerts/check', { method: 'POST', body: JSON.stringify({}) }),

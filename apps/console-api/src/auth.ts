@@ -54,6 +54,8 @@ export interface AuthServiceOptions {
   localAdminToken?: string;
   publicUrl?: string;
   trustProxy?: boolean;
+  /** Optional explicit proxy header name to trust exclusively for client IP (e.g. `cf-connecting-ip`) */
+  trustedIpHeader?: string;
   fetcher?: typeof fetch;
 }
 
@@ -165,6 +167,7 @@ export function parseAuthOptionsFromEnv(
     env.TRUST_PROXY === '1' ||
     env.VERCEL === '1' ||
     Boolean(env.RAILWAY_ENVIRONMENT?.trim());
+  const trustedIpHeader = env.TRUST_PROXY_IP_HEADER?.trim().toLowerCase() || undefined;
 
   let feishuSso: FeishuSsoConfig | undefined;
   if (tenantKey || appId || appSecret) {
@@ -184,7 +187,7 @@ export function parseAuthOptionsFromEnv(
     );
   }
 
-  return { feishuSso, localAdminToken, publicUrl, trustProxy };
+  return { feishuSso, localAdminToken, publicUrl, trustProxy, trustedIpHeader };
 }
 
 export function maskApiKeyForViewer(key: string): string {
@@ -197,6 +200,7 @@ export class AuthService {
   private readonly localAdminToken?: string;
   private readonly configuredPublicOrigin?: string;
   private readonly trustProxy: boolean;
+  private readonly trustedIpHeader?: string;
   private readonly fetcher: typeof fetch;
   private lastCleanupAt = 0;
   private readonly localLoginAttempts = new Map<string, { count: number; resetAt: number }>();
@@ -221,6 +225,7 @@ export class AuthService {
       ? new URL(options.publicUrl).origin
       : undefined;
     this.trustProxy = Boolean(options.trustProxy);
+    this.trustedIpHeader = options.trustedIpHeader?.trim().toLowerCase() || undefined;
     this.fetcher = options.fetcher ?? fetch;
   }
 
@@ -252,15 +257,28 @@ export class AuthService {
 
   resolveClientIp(c: Context): string {
     if (this.trustProxy) {
-      const candidates = [
-        c.req.header('cf-connecting-ip'),
-        c.req.header('eo-connecting-ip'),
-        c.req.header('x-forwarded-for'),
-        c.req.header('x-real-ip'),
-      ];
-      for (const raw of candidates) {
+      if (this.trustedIpHeader) {
+        const raw = c.req.header(this.trustedIpHeader);
         const normalized = normalizeIpAddress(raw);
         if (normalized) return normalized;
+      } else {
+        // Cloudflare overwrites cf-connecting-ip on proxied domains (e.g. prooftrace.dev)
+        const cfIp = normalizeIpAddress(c.req.header('cf-connecting-ip'));
+        if (cfIp) return cfIp;
+
+        // Read X-Forwarded-For from RIGHT to LEFT so attackers cannot bypass IP allowlists
+        // by prepending a spoofed whitelisted IP on the left of the header chain.
+        const xff = c.req.header('x-forwarded-for');
+        if (xff) {
+          const parts = xff.split(',');
+          for (let i = parts.length - 1; i >= 0; i--) {
+            const normalized = normalizeIpAddress(parts[i]);
+            if (normalized) return normalized;
+          }
+        }
+
+        const realIp = normalizeIpAddress(c.req.header('x-real-ip'));
+        if (realIp) return realIp;
       }
     }
     const envIncoming = (

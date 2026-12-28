@@ -364,6 +364,25 @@ describe('Admin RBAC, Members Tab, Audit Center & MCP Token IP Whitelist UI', ()
     vi.spyOn(consoleApi, 'getAdminAuditOverview').mockResolvedValue(mockOverview);
     vi.spyOn(consoleApi, 'listAdminTokens').mockResolvedValue({ tokens: [] });
     vi.spyOn(consoleApi, 'listAdminControlPlaneAuditLogs').mockResolvedValue({ logs: [] });
+    vi.spyOn(consoleApi, 'getAdminOpsHealth').mockResolvedValue({
+      status: 'ok',
+      alerts: [],
+      alert_count: 0,
+      webhook_configured: true,
+      runtime: {
+        uptimeSeconds: 7320,
+        rssBytes: 256 * 1024 * 1024,
+        heapUsedBytes: 96 * 1024 * 1024,
+        heapTotalBytes: 128 * 1024 * 1024,
+        eventLoopLagP99Ms: 12.4,
+        eventLoopLagMaxMs: 25.0,
+      },
+      dependencies: {
+        postgres: { ok: true, latency_ms: 4 },
+        clickhouse: { ok: true, latency_ms: 8 },
+      },
+      timestamp: '2026-12-28T07:00:00.000Z',
+    });
 
     await act(async () => {
       root.render(
@@ -392,6 +411,18 @@ describe('Admin RBAC, Members Tab, Audit Center & MCP Token IP Whitelist UI', ()
       tokensTab.click();
     });
     expect(container.querySelector('[data-testid="audit-tokens-card"]')).not.toBeNull();
+
+    // Switch to ops health sub-tab and verify real NodeRuntimeSnapshot & dependency formatting
+    const opsTab = container.querySelector('[data-testid="audit-subtab-ops"]') as HTMLButtonElement;
+    await act(async () => {
+      opsTab.click();
+    });
+    const opsCard = container.querySelector('[data-testid="audit-ops-card"]');
+    expect(opsCard?.textContent).toContain('256 MB');
+    expect(opsCard?.textContent).toContain('Heap 96 / 128 MB');
+    expect(opsCard?.textContent).toContain('2h 2m');
+    expect(opsCard?.textContent).toContain('12.4ms');
+    expect(opsCard?.textContent).toContain('postgres');
   });
 
   it('validates IP/CIDR whitelist on PersonalTokensView, fills current IP, and updates token allowlist', async () => {

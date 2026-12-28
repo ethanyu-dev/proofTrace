@@ -550,13 +550,14 @@ describe('@prooftrace/console-api Feishu SSO, user projects, invites, and scoped
     expect(bobTok.allowed_ips).toEqual(['203.0.113.10', '10.20.0.0/16']);
     expect(bobTok.allowed_project_ids).toEqual([prodProj.id]);
 
-    // Blocked from non-whitelisted IP
+    // Blocked from non-whitelisted IP (even when attacker spoofs whitelisted IP on the left of XFF or via eo-connecting-ip)
     const mcpIpBlocked = await app.request('http://console.test/mcp', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         authorization: `Bearer ${bobPat}`,
-        'x-forwarded-for': '198.51.100.7',
+        'x-forwarded-for': '203.0.113.10, 198.51.100.7',
+        'eo-connecting-ip': '203.0.113.10',
       },
       body: JSON.stringify({
         jsonrpc: '2.0',

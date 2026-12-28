@@ -195,7 +195,7 @@ export const AdminAuditView: React.FC<AdminAuditViewProps> = ({
       const res = await consoleApi.triggerAdminOpsAlertsCheck();
       setNotice({
         kind: 'ok',
-        text: `巡检完成：状态 ${res.status}，活跃告警 ${res.alert_count} 条，推送 ${res.dispatched} 条。`,
+        text: `巡检完成：状态 ${res.status}，活跃告警 ${res.alert_count} 条，推送 ${res.dispatched.sent} 条，恢复 ${res.dispatched.resolved} 条。`,
       });
       await loadData();
     } catch (err) {
@@ -917,20 +917,21 @@ export const AdminAuditView: React.FC<AdminAuditViewProps> = ({
                 <div className="g-card v-admin-kpi-card">
                   <div className="v-admin-kpi-label">运行内存 (RSS / Heap)</div>
                   <div className="v-admin-kpi-value geist-mono">
-                    {opsHealth.runtime.rss_mb} MB
+                    {Math.round((opsHealth.runtime.rssBytes ?? 0) / (1024 * 1024))} MB
                   </div>
                   <div className="v-admin-kpi-hint">
-                    Heap {opsHealth.runtime.heap_used_mb} / {opsHealth.runtime.heap_total_mb} MB
+                    Heap {Math.round((opsHealth.runtime.heapUsedBytes ?? 0) / (1024 * 1024))} /{' '}
+                    {Math.round((opsHealth.runtime.heapTotalBytes ?? 0) / (1024 * 1024))} MB
                   </div>
                 </div>
                 <div className="g-card v-admin-kpi-card">
                   <div className="v-admin-kpi-label">进程已运行</div>
                   <div className="v-admin-kpi-value geist-mono">
-                    {Math.floor(opsHealth.runtime.uptime_sec / 3600)}h{' '}
-                    {Math.floor((opsHealth.runtime.uptime_sec % 3600) / 60)}m
+                    {Math.floor((opsHealth.runtime.uptimeSeconds ?? 0) / 3600)}h{' '}
+                    {Math.floor(((opsHealth.runtime.uptimeSeconds ?? 0) % 3600) / 60)}m
                   </div>
                   <div className="v-admin-kpi-hint">
-                    EventLoop P99: {opsHealth.runtime.event_loop_lag_p99_ms ?? 0}ms
+                    EventLoop P99: {(opsHealth.runtime.eventLoopLagP99Ms ?? 0).toFixed(1)}ms
                   </div>
                 </div>
                 <div className="g-card v-admin-kpi-card">
@@ -978,7 +979,7 @@ export const AdminAuditView: React.FC<AdminAuditViewProps> = ({
                           {dep.latency_ms !== undefined ? `${dep.latency_ms}ms` : '—'}
                         </td>
                         <td className="geist-mono" style={{ fontSize: 12, color: 'var(--ds-gray-800)' }}>
-                          {dep.detail || 'OK'}
+                          {dep.error || 'OK'}
                         </td>
                       </tr>
                     ))}
@@ -996,7 +997,7 @@ export const AdminAuditView: React.FC<AdminAuditViewProps> = ({
                   <div className="v-card-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                     {opsHealth.alerts.map((al) => (
                       <div
-                        key={al.id}
+                        key={al.fingerprint}
                         className={`v-callout ${al.severity === 'critical' ? 'v-callout-error' : ''}`}
                       >
                         <div>
@@ -1004,6 +1005,11 @@ export const AdminAuditView: React.FC<AdminAuditViewProps> = ({
                             [{al.severity.toUpperCase()}] {al.title}
                           </strong>
                           <div style={{ fontSize: 12.5, marginTop: 2 }}>{al.message}</div>
+                          {al.hint && (
+                            <div style={{ fontSize: 12, marginTop: 2, color: 'var(--ds-gray-800)' }}>
+                              建议：{al.hint}
+                            </div>
+                          )}
                         </div>
                       </div>
                     ))}

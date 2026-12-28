@@ -325,6 +325,9 @@ async function proxyRequest(req, res, targetBase) {
   if (!headers.has('x-forwarded-proto')) {
     headers.set('x-forwarded-proto', 'http');
   }
+  if (!headers.has('x-forwarded-for') && req.socket?.remoteAddress) {
+    headers.set('x-forwarded-for', req.socket.remoteAddress);
+  }
 
   const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
   let body;
