@@ -55,7 +55,6 @@ import {
   buildUserActivityDailyQuery,
   buildUserActivityTopActorsQuery,
   buildUserActivityTopModulesQuery,
-  buildUserActivityWallSpanQuery,
   computeCohortPctDelta,
   unwrapClickHouseJsonRows,
 } from './clickhouse-analytics-sql.js';
@@ -116,6 +115,8 @@ export interface ClickHouseConfig {
   queryTimeoutSec?: number;
   maxRowsToRead?: string;
   maxMemoryUsage?: string;
+  /** Cap per-query ClickHouse worker threads (default 4; set 0 for server auto) to prevent CPU contention on shared hosts */
+  maxThreads?: number;
   /** @deprecated No longer needed after ClickHouse SQL pushdown; kept optional for config compatibility */
   analyticsMaxRows?: number;
   analyticsCacheTtlMs?: number;
@@ -176,6 +177,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
   private readonly queryTimeoutSec: number;
   private readonly maxRowsToRead: string;
   private readonly maxMemoryUsage: string;
+  private readonly maxThreads: number;
   private readonly analyticsCacheTtlMs: number;
   private readonly diagnosticsCacheTtlMs: number;
   private readonly slowQueryMs: number;
@@ -207,6 +209,10 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     this.queryTimeoutSec = Math.max(2, config.queryTimeoutSec ?? 15);
     this.maxRowsToRead = config.maxRowsToRead ?? '20000000';
     this.maxMemoryUsage = config.maxMemoryUsage ?? '2000000000';
+    this.maxThreads =
+      config.maxThreads !== undefined && Number.isFinite(config.maxThreads)
+        ? Math.max(0, Math.floor(config.maxThreads))
+        : 4;
     this.analyticsCacheTtlMs = Math.max(
       0,
       Number.isFinite(config.analyticsCacheTtlMs) ? Number(config.analyticsCacheTtlMs) : 30_000
@@ -286,6 +292,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           max_execution_time: this.queryTimeoutSec,
           max_rows_to_read: this.maxRowsToRead,
           max_memory_usage: this.maxMemoryUsage,
+          ...(this.maxThreads > 0 ? { max_threads: this.maxThreads } : {}),
           log_comment: logComment,
           ...(params.clickhouse_settings ?? {}),
         },
@@ -1862,16 +1869,10 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       if (topActors.length === 0) {
         return { users: [], total_active_users: 0, total_deduped_active_ms: 0 };
       }
-      const wallQuery = buildUserActivityWallSpanQuery(effectiveFilter, topActors);
       const dailyQuery = buildUserActivityDailyQuery(effectiveFilter, topActors);
       const modulesQuery = buildUserActivityTopModulesQuery(effectiveFilter, topActors);
 
-      const [wallRows, dailyRows, moduleRows] = await Promise.all([
-        this.queryJsonRows<Record<string, unknown>>(
-          'user_activity_wall_span',
-          filter.projectId,
-          wallQuery
-        ),
+      const [dailyRows, moduleRows] = await Promise.all([
         this.queryJsonRows<Record<string, unknown>>(
           'user_activity_daily',
           filter.projectId,
@@ -1887,7 +1888,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       return assembleUserActivityReport(
         filter.projectId,
         topActorRows,
-        wallRows,
+        [],
         dailyRows,
         moduleRows
       );
@@ -4192,70 +4193,63 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     const fromIso = toClickHouseDateTime(new Date(fromTsMs).toISOString());
     const toIso = toClickHouseDateTime(new Date(toTsMs).toISOString());
 
-    const writeActionPredicate = `(
-      (event_type = 'custom' AND event_name = '$api_action')
-      OR (
-        event_type = '$network'
-        AND (
-          upper(coalesce(props_str['method'], '')) IN ('POST', 'PUT', 'PATCH', 'DELETE')
-          OR http_status >= 400
-        )
-      )
-    ) AND coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']) NOT IN ('', '/:other')`;
-
     const [epRawRows, botRawRows] = await Promise.all([
       this.queryJsonRows<Record<string, unknown>>(
         'security_automation_write_action_sessions',
         projectId,
         {
           query: `
-            WITH target_sessions AS (
-              SELECT session_id
-              FROM events
-              PREWHERE project_id = {projectId:String}
-                AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
-                AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
-              WHERE ${writeActionPredicate}
-              GROUP BY session_id
-              ORDER BY max(event_time) DESC
-              LIMIT 2000
-            )
             SELECT
               session_id,
               any(anonymous_id) AS anonymous_id,
               argMin(url_path, event_time) AS entry_path,
-              argMinIf(
-                coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']),
-                event_time,
-                ${writeActionPredicate}
-              ) AS target_api_route,
-              argMinIf(
-                upper(coalesce(nullIf(props_str['method'], ''), '')),
-                event_time,
-                ${writeActionPredicate}
-              ) AS target_api_method,
+              argMinIf(_api_route, event_time, _is_write_action = 1) AS target_api_route,
+              argMinIf(_api_method, event_time, _is_write_action = 1) AS target_api_method,
               any(browser_name) AS browser_name,
               any(os_name) AS os_name,
               uniq(url_path) AS uniq_paths,
               countIf(event_type = '$identify' OR user_id != '') AS identified_cnt,
               countIf(event_type = '$pageleave') AS pageleave_cnt,
-              minIf(
-                toUnixTimestamp64Milli(event_time),
-                event_type = '$pageview'
-              ) AS pv_ms,
-              minIf(
-                toUnixTimestamp64Milli(event_time),
-                ${writeActionPredicate}
-              ) AS action_ms,
-              min(toUnixTimestamp64Milli(event_time)) AS first_ms,
-              max(toUnixTimestamp64Milli(event_time)) AS last_ms,
+              minIf(_ev_time_ms, event_type = '$pageview') AS pv_ms,
+              minIf(_ev_time_ms, _is_write_action = 1) AS action_ms,
+              min(_ev_time_ms) AS first_ms,
+              max(_ev_time_ms) AS last_ms,
               anyIf(error_message, event_type = '$error' AND error_message != '') AS co_error,
               countIf(event_type = '$error') AS error_cnt
-            FROM events
-            PREWHERE project_id = {projectId:String}
-              AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
-              AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
-            WHERE session_id IN (SELECT session_id FROM target_sessions)
+            FROM (
+              SELECT
+                session_id,
+                anonymous_id,
+                user_id,
+                url_path,
+                event_type,
+                event_time,
+                toUnixTimestamp64Milli(event_time) AS _ev_time_ms,
+                browser_name,
+                os_name,
+                error_message,
+                coalesce(nullIf(props_str['api_route'], ''), props_str['api_path']) AS _api_route,
+                upper(coalesce(nullIf(props_str['method'], ''), '')) AS _api_method,
+                toUInt8(
+                  (
+                    (event_type = 'custom' AND event_name = '$api_action')
+                    OR (
+                      event_type = '$network'
+                      AND (
+                        _api_method IN ('POST', 'PUT', 'PATCH', 'DELETE')
+                        OR http_status >= 400
+                      )
+                    )
+                  ) AND _api_route NOT IN ('', '/:other')
+                ) AS _is_write_action
+              FROM events
+              PREWHERE project_id = {projectId:String}
+                AND event_type IN ('$pageview', '$pageleave', '$heartbeat', '$subview', 'custom', '$error', '$identify', '$network', '$security')
+                AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+                AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
+                AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
+                AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+            )
             GROUP BY session_id
             HAVING target_api_route != ''
             ORDER BY last_ms DESC
@@ -4285,9 +4279,11 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             FROM events
             PREWHERE project_id = {projectId:String}
               AND event_type = '$security'
+              AND event_name = '$sec_bot_signal'
+              AND toStartOfHour(event_time) >= toStartOfHour(parseDateTime64BestEffort({fromIso:String}, 3, 'UTC'))
+              AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
               AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
               AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
-            WHERE event_name = '$sec_bot_signal'
             ORDER BY event_time DESC
             LIMIT 2000
           `,

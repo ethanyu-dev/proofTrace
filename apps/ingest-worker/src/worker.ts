@@ -35,7 +35,7 @@ export interface IngestWorkerOptions {
   alerts?: AlertDispatcher;
   consumerName?: string;
   batchFlushSize?: number; // default 2000 events
-  batchFlushMs?: number; // default 5000 ms
+  batchFlushMs?: number; // default 15000 ms
   readCount?: number; // default 100 stream messages per XREADGROUP
   blockMs?: number; // default 1000 ms
   reclaimIdleMs?: number; // default 30_000 ms
@@ -150,7 +150,7 @@ export class RedisIngestWorker {
     this.consumerName =
       opts.consumerName ?? `worker-${replicaToken}-${process.pid}-${uniqueSuffix}`;
     this.batchFlushSize = opts.batchFlushSize ?? 2000;
-    this.batchFlushMs = opts.batchFlushMs ?? 5000;
+    this.batchFlushMs = opts.batchFlushMs ?? 15_000;
     this.readCount = opts.readCount ?? 100;
     this.blockMs = opts.blockMs ?? 1000;
     this.reclaimIdleMs = opts.reclaimIdleMs ?? 30_000;

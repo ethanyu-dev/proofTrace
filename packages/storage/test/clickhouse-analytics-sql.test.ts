@@ -61,8 +61,10 @@ describe('clickhouse-analytics-sql', () => {
       });
 
       expect(built.query).toContain('PREWHERE project_id = {projectId:String}');
+      expect(built.query).toContain("event_name NOT IN ('$api_request', '$api_slow')");
       expect(built.query).toContain("toDate(event_time, 'UTC')");
       expect(built.query).toContain('arrayFold(');
+      expect(built.query).toContain('sum(sess_wall_ms) AS wall_span_ms');
       expect(built.query).toContain('positionCaseInsensitive(actor_id, {actorQuery:String}) > 0');
       expect(built.query).toContain('count() OVER () AS total_active_users');
       expect(built.query).toContain('sum(deduped_active_ms) OVER () AS total_deduped_active_ms');
@@ -218,6 +220,39 @@ describe('clickhouse-analytics-sql', () => {
       expect(report.users).toHaveLength(1);
       expect(report.total_active_users).toBe(350);
       expect(report.total_deduped_active_ms).toBe(127_020_000);
+
+      // Uses topActorRows.wall_span_ms directly when wallRows is omitted/empty
+      const integratedWall = assembleUserActivitySummaries(
+        'proj_1',
+        [
+          {
+            actor_id: 'u2',
+            display_name: 'Bob',
+            linked_anonymous_ids: ['anon-2'],
+            session_count: '1',
+            active_days: '1',
+            deduped_active_ms: '10000',
+            raw_active_ms: '10000',
+            wall_span_ms: '42000',
+            pageview_count: '1',
+            custom_event_count: '0',
+            write_action_count: '0',
+            write_success_count: '0',
+            write_error_count: '0',
+            ai_tool_call_count: '0',
+            js_error_count: '0',
+            api_error_count: '0',
+            first_seen_ms: String(FROM_MS),
+            last_seen_ms: String(TO_MS),
+            brands: [],
+            runtime_modes: [],
+          },
+        ],
+        [],
+        [],
+        []
+      );
+      expect(integratedWall[0].wall_span_ms).toBe(42_000);
     });
   });
 
@@ -234,6 +269,10 @@ describe('clickhouse-analytics-sql', () => {
         });
 
         expect(built.query).toContain('PREWHERE project_id = {projectId:String}');
+        expect(built.query).toContain("event_name NOT IN ('$api_request', '$api_slow')");
+        expect(built.query).toContain("event_type IN ('$pageview', '$pageleave', '$heartbeat', '$subview', 'custom')");
+        expect(built.query).toContain('arraySplit(');
+        expect(built.query).not.toContain('row_number() OVER');
         expect(built.query).toContain(
           "(props_str['module_group'] = {moduleGroup:String} OR props_str['module_group'] = '')"
         );
@@ -250,6 +289,16 @@ describe('clickhouse-analytics-sql', () => {
           expect(built.query).toContain('LIMIT 2000');
         }
       }
+
+      // Default module_key mode skips identity_dict lookup inside the visit_stats branch
+      const defaultModQ = buildModuleUsageReportQuery({
+        projectId: 'proj_1',
+        fromTsMs: FROM_MS,
+        toTsMs: TO_MS,
+      });
+      const visitPart = defaultModQ.query.split('tab_visits AS')[1] ?? '';
+      expect(visitPart).not.toContain('identity_dict');
+      expect(visitPart).not.toContain("'$network'");
 
       const withQuery = buildModuleUsageReportQuery({
         projectId: 'proj_1',
@@ -363,8 +412,11 @@ describe('clickhouse-analytics-sql', () => {
         const visitQ = buildCohortVisitSummaryQuery(req, req.left, FROM_MS, TO_MS);
 
         expect(actorQ.query).toContain('PREWHERE project_id = {projectId:String}');
+        expect(actorQ.query).toContain("event_name NOT IN ('$api_request', '$api_slow')");
         expect(actorQ.query).toContain('WHERE mod_group = {moduleGroup:String}');
         expect(visitQ.query).toContain('WHERE mod_group = {moduleGroup:String}');
+        expect(visitQ.query).toContain('arraySplit(');
+        expect(visitQ.query).not.toContain('row_number() OVER');
         if (d.expected) {
           expect(actorQ.query).toContain(d.expected);
           expect(visitQ.query).toContain(d.expected);

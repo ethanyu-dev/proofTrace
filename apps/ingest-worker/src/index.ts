@@ -156,7 +156,7 @@ async function main() {
     logger,
     alerts: storage.alerts,
     batchFlushSize: parseFiniteEnv(process.env.BATCH_FLUSH_SIZE, 2000),
-    batchFlushMs: parseFiniteEnv(process.env.BATCH_FLUSH_MS, 5000),
+    batchFlushMs: parseFiniteEnv(process.env.BATCH_FLUSH_MS, 15_000),
     alertCheckIntervalMs: Math.max(15_000, parseFiniteEnv(process.env.ALERT_CHECK_INTERVAL_MS, 60_000)),
     identityDedupeTtlMs: parseFiniteEnv(process.env.WORKER_IDENTITY_DEDUPE_TTL_MS, 30 * 60_000),
     reclaimIdleMs: parseFiniteEnv(process.env.WORKER_RECLAIM_IDLE_MS, 30_000),

@@ -181,7 +181,13 @@ describe('@prooftrace/storage observability & resilience', () => {
       analyticsCacheTtlMs: 15_000,
     });
 
-    const queryCalls: Array<{ query: string; format?: string; query_id?: string; query_params?: Record<string, unknown> }> = [];
+    const queryCalls: Array<{
+      query: string;
+      format?: string;
+      query_id?: string;
+      query_params?: Record<string, unknown>;
+      clickhouse_settings?: Record<string, unknown>;
+    }> = [];
     const insertCalls: Array<{ table: string; settings?: Record<string, unknown> }> = [];
     const now = Date.now();
     let returnEmptyUsers = false;
@@ -200,12 +206,14 @@ describe('@prooftrace/storage observability & resilience', () => {
         format?: string;
         query_id?: string;
         query_params?: Record<string, unknown>;
+        clickhouse_settings?: Record<string, unknown>;
       }) {
         queryCalls.push({
           query: args.query,
           format: args.format,
           query_id: args.query_id,
           query_params: args.query_params,
+          clickhouse_settings: args.clickhouse_settings,
         });
         await new Promise((r) => setTimeout(r, 15));
         return {
@@ -222,6 +230,7 @@ describe('@prooftrace/storage observability & resilience', () => {
                   active_days: 1,
                   deduped_active_ms: 40_000,
                   raw_active_ms: 50_000,
+                  wall_span_ms: 50_000,
                   pageview_count: 3,
                   custom_event_count: 2,
                   write_action_count: 2,
@@ -367,10 +376,13 @@ describe('@prooftrace/storage observability & resilience', () => {
     ]);
     expect(queryCalls.length).toBe(1);
     expect(queryCalls[0].format).toBe('JSONCompact');
+    expect(queryCalls[0].clickhouse_settings?.max_threads).toBe(4);
     expect(queryCalls[0].query).toContain('PREWHERE project_id = {projectId:String}');
     expect(queryCalls[0].query).toContain('toStartOfHour(event_time) >=');
     expect(queryCalls[0].query).toContain("event_type IN ('$pageview', '$pageleave', '$heartbeat', '$subview', 'custom', '$error', '$identify', '$network')");
-    expect(queryCalls[0].query).toContain('row_number() OVER (PARTITION BY session_id, tab_id');
+    expect(queryCalls[0].query).toContain("event_name NOT IN ('$api_request', '$api_slow')");
+    expect(queryCalls[0].query).toContain('arraySplit(');
+    expect(queryCalls[0].query).not.toContain('row_number() OVER');
     expect(modA.total_visits).toBe(3);
     expect(modB.rows[0].avg_first_write_ms).toBe(9733);
     expect(modB.rows[0].ai_tool_total_ms).toBe(421);
@@ -379,14 +391,16 @@ describe('@prooftrace/storage observability & resilience', () => {
     await store.getModuleUsageReport({ projectId: 'proj_sf', fromTsMs, toTsMs });
     expect(queryCalls.length).toBe(1);
 
-    // 2. Concurrent identical getUserActivitySummaries share singleflight: 1 Stage-1 + 3 Stage-2 = 4 aggregate queries
+    // 2. Concurrent identical getUserActivitySummaries share singleflight: 1 Stage-1 (with wall_span_ms) + 2 Stage-2 = 3 aggregate queries
     const [usersA, usersB] = await Promise.all([
       store.getUserActivitySummaries({ projectId: 'proj_sf', fromTsMs, toTsMs, limit: 50 }),
       store.getUserActivitySummaries({ projectId: 'proj_sf', fromTsMs: fromTsMs + 50, toTsMs: toTsMs + 50, limit: 50 }),
     ]);
-    expect(queryCalls.length).toBe(5);
+    expect(queryCalls.length).toBe(4);
+    expect(queryCalls.some((c) => (c.query_id ?? '').includes('user_activity_wall_span'))).toBe(false);
     const stage1Call = queryCalls[1];
     expect(stage1Call.query).toContain('arrayFold(');
+    expect(stage1Call.query).toContain('sum(sess_wall_ms) AS wall_span_ms');
     expect(stage1Call.query).toContain('LIMIT {limit:UInt32}');
     expect(usersA.length).toBe(1);
     expect(usersB[0]).toMatchObject({
@@ -406,7 +420,7 @@ describe('@prooftrace/storage observability & resilience', () => {
       toTsMs,
       limit: 50,
     });
-    expect(queryCalls.length).toBe(5);
+    expect(queryCalls.length).toBe(4);
     expect(usersReport.total_active_users).toBe(250);
     expect(usersReport.total_deduped_active_ms).toBe(950_000);
 
@@ -419,7 +433,7 @@ describe('@prooftrace/storage observability & resilience', () => {
       left: { value: 'novita', label: 'Novita' },
       right: { value: 'ppio', label: 'PPIO' },
     });
-    expect(queryCalls.length).toBe(9);
+    expect(queryCalls.length).toBe(8);
     expect(cmp.left.avg_active_ms_per_actor).toBe(40_000);
     expect(cmp.right.avg_active_ms_per_actor).toBe(20_000);
     expect(cmp.deltas.avg_active_ms_per_actor_pct).toBe(-50);
@@ -433,7 +447,47 @@ describe('@prooftrace/storage observability & resilience', () => {
     returnEmptyUsers = true;
     const emptyUsers = await store.getUserActivitySummaries({ projectId: 'proj_sf', fromTsMs, toTsMs, limit: 50 });
     expect(emptyUsers).toEqual([]);
-    expect(queryCalls.length).toBe(10);
+    expect(queryCalls.length).toBe(9);
+
+    // 4b. getSecurityAutomationClusters uses single-scan PREWHERE with toStartOfHour and excludes $vital/$frustration
+    await store.getSecurityAutomationClusters('proj_sf', fromTsMs, toTsMs, 20);
+    const secWriteCall = queryCalls.find((c) =>
+      String(c.clickhouse_settings?.log_comment ?? '').includes('"op":"security_automation_write_action_sessions"')
+    );
+    const secBotCall = queryCalls.find((c) =>
+      String(c.clickhouse_settings?.log_comment ?? '').includes('"op":"security_automation_bot_signals"')
+    );
+    expect(secWriteCall).toBeDefined();
+    expect(secWriteCall!.query).not.toContain('target_sessions');
+    expect((secWriteCall!.query.match(/FROM events/g) ?? []).length).toBe(1);
+    expect(secWriteCall!.query).toContain('toStartOfHour(event_time) >=');
+    expect(secWriteCall!.query).toContain(
+      "event_type IN ('$pageview', '$pageleave', '$heartbeat', '$subview', 'custom', '$error', '$identify', '$network', '$security')"
+    );
+    expect(secBotCall).toBeDefined();
+    expect(secBotCall!.query).toContain("AND event_name = '$sec_bot_signal'");
+    expect(secBotCall!.query).toContain('toStartOfHour(event_time) >=');
+
+    // 4c. maxThreads supports custom positive values and 0 (omits max_threads to use ClickHouse server auto)
+    const customSettings: Array<Record<string, unknown> | undefined> = [];
+    const makeThreadStore = (maxThreads?: number) => {
+      const s = new ClickHouseAnalyticsStore({
+        url: 'http://127.0.0.1:8123',
+        maxThreads,
+      });
+      (s as unknown as { client: unknown }).client = {
+        async query(args: { clickhouse_settings?: Record<string, unknown> }) {
+          customSettings.push(args.clickhouse_settings);
+          return { async json() { return toCompact([]); } };
+        },
+        async close() {},
+      };
+      return s;
+    };
+    await makeThreadStore(6).getModuleUsageReport({ projectId: 'proj_t6', fromTsMs, toTsMs });
+    await makeThreadStore(0).getModuleUsageReport({ projectId: 'proj_t0', fromTsMs, toTsMs });
+    expect(customSettings[0]?.max_threads).toBe(6);
+    expect(customSettings[1]).not.toHaveProperty('max_threads');
 
     // 5. insertReplayChunkMeta uses 10s async_insert timeout & 10MB buffer size
     await store.insertReplayChunkMeta({
