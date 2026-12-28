@@ -121,6 +121,7 @@ export async function createStorageFromEnv(
       queryTimeoutSec: Number(env.CH_QUERY_TIMEOUT_SEC ?? 15),
       maxRowsToRead: env.CH_MAX_ROWS_TO_READ ?? '20000000',
       maxMemoryUsage: env.CH_MAX_MEMORY_USAGE ?? '2000000000',
+      maxThreads: parseOptionalInt(env.CH_MAX_THREADS ?? env.CLICKHOUSE_MAX_THREADS, 4, 0),
       analyticsMaxRows: Number(env.CH_ANALYTICS_MAX_ROWS ?? 200_000),
       analyticsCacheTtlMs:
         env.CH_ANALYTICS_CACHE_TTL_MS !== undefined && env.CH_ANALYTICS_CACHE_TTL_MS.trim() !== ''
