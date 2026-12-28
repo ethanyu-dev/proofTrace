@@ -194,6 +194,7 @@ export class BehaviorTracker implements TrackerKernel {
       requestTimeoutMs: config.requestTimeoutMs,
       maxInFlightRequests: config.maxInFlightRequests,
       maxQueueSize: config.maxQueueSize,
+      offlineDrainIntervalMs: config.offlineDrainIntervalMs,
       circuitBreaker: config.circuitBreaker,
       debug: config.debug,
       getEnvelopeBase: () => ({

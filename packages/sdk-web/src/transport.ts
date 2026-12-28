@@ -176,6 +176,50 @@ const DEFAULT_MAX_QUEUE_SIZE = 500;
 const DEFAULT_FAILURE_THRESHOLD = 3;
 const DEFAULT_BASE_COOLDOWN_MS = 15_000;
 const DEFAULT_MAX_COOLDOWN_MS = 120_000;
+const DEFAULT_OFFLINE_DRAIN_INTERVAL_MS = 800;
+const MAX_OFFLINE_DRAIN_DELAY_MS = 10_000;
+const OFFLINE_DRAIN_TARGET_EVENTS_PER_SEC = 20;
+const OFFLINE_LOCK_LEASE_MS = 30_000;
+const OFFLINE_LOCK_KEY_PREFIX = 'prooftrace_offline_drain_v1_';
+
+function hashLockScope(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function getSafeLocalStorage(): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // Restricted storage environment (e.g. sandboxed iframe or private browsing)
+  }
+  return null;
+}
+
+interface OfflineDrainLease {
+  owner: string;
+  expiresAt: number;
+}
+
+function readOfflineDrainLease(storage: Storage, key: string): OfflineDrainLease | null {
+  try {
+    const raw = storage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { owner?: unknown; expiresAt?: unknown };
+    if (typeof parsed.owner === 'string' && typeof parsed.expiresAt === 'number' && Number.isFinite(parsed.expiresAt)) {
+      return { owner: parsed.owner, expiresAt: parsed.expiresAt };
+    }
+  } catch {
+    // Corrupted or inaccessible storage entry
+  }
+  return null;
+}
 
 export interface TransportConfig {
   endpoint: string;
@@ -186,6 +230,7 @@ export interface TransportConfig {
   requestTimeoutMs?: number;
   maxInFlightRequests?: number;
   maxQueueSize?: number;
+  offlineDrainIntervalMs?: number;
   circuitBreaker?: CircuitBreakerConfig;
   debug?: boolean;
   getEnvelopeBase: () => Omit<BatchEnvelope, 'events' | 'sent_at'>;
@@ -359,6 +404,11 @@ export class EventTransport {
   private drainingOffline = false;
   private stopped = false;
   private inFlightFlushes = new Set<Promise<void>>();
+  private drainSleepTimer: ReturnType<typeof setTimeout> | null = null;
+  private drainSleepResolve: (() => void) | null = null;
+  private readonly offlineDrainLockKey: string;
+  private readonly lockOwnerId: string;
+  private readonly offlineDrainIntervalMs: number;
 
   // Resilience controls: per-request timeout, bounded concurrency/queue, endpoint failover, circuit breaker
   private readonly endpoints: string[];
@@ -403,6 +453,12 @@ export class EventTransport {
         : DEFAULT_REQUEST_TIMEOUT_MS;
     this.maxInFlightRequests = Math.max(1, config.maxInFlightRequests ?? DEFAULT_MAX_IN_FLIGHT);
     this.maxQueueSize = Math.max(1, config.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE);
+    this.offlineDrainIntervalMs =
+      config.offlineDrainIntervalMs !== undefined && Number.isFinite(config.offlineDrainIntervalMs)
+        ? Math.max(0, config.offlineDrainIntervalMs)
+        : DEFAULT_OFFLINE_DRAIN_INTERVAL_MS;
+    this.offlineDrainLockKey = `${OFFLINE_LOCK_KEY_PREFIX}${hashLockScope(config.apiKey)}`;
+    this.lockOwnerId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
     this.failureThreshold = Math.max(
       1,
       config.circuitBreaker?.failureThreshold ?? DEFAULT_FAILURE_THRESHOLD
@@ -440,6 +496,7 @@ export class EventTransport {
 
   stop(): void {
     this.stopped = true;
+    this.cancelDrainSleep();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -748,22 +805,193 @@ export class EventTransport {
     }
   }
 
+  private computeOfflineDrainDelayMs(lastBatchEventCount: number): number {
+    if (this.offlineDrainIntervalMs <= 0) return 0;
+    const proportionalMs = Math.ceil(
+      (Math.max(1, lastBatchEventCount) / OFFLINE_DRAIN_TARGET_EVENTS_PER_SEC) * 1000
+    );
+    return Math.min(MAX_OFFLINE_DRAIN_DELAY_MS, Math.max(this.offlineDrainIntervalMs, proportionalMs));
+  }
+
+  private sleepForOfflineDrain(ms: number): Promise<void> {
+    if (ms <= 0 || this.stopped) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.drainSleepResolve = resolve;
+      this.drainSleepTimer = setTimeout(() => {
+        this.drainSleepTimer = null;
+        this.drainSleepResolve = null;
+        resolve();
+      }, ms);
+    });
+  }
+
+  private cancelDrainSleep(): void {
+    if (this.drainSleepTimer) {
+      clearTimeout(this.drainSleepTimer);
+      this.drainSleepTimer = null;
+    }
+    if (this.drainSleepResolve) {
+      const resolve = this.drainSleepResolve;
+      this.drainSleepResolve = null;
+      resolve();
+    }
+  }
+
+  /**
+   * Acquires an origin-wide exclusive lock scoped to this API key so multiple open tabs never
+   * concurrently drain and duplicate the same IndexedDB offline backlog.
+   * Prefers the browser Web Locks API (auto-releases on tab crash) and falls back to a renewable
+   * `localStorage` lease when Web Locks is unavailable.
+   */
+  private async withCrossTabOfflineLock(
+    work: (renewLease: () => void) => Promise<void>
+  ): Promise<boolean> {
+    const lockName = this.offlineDrainLockKey;
+    const webLocks =
+      typeof navigator !== 'undefined'
+        ? (navigator as Navigator & {
+            locks?: {
+              request?: (
+                name: string,
+                options: { mode?: 'exclusive' | 'shared'; ifAvailable?: boolean },
+                callback: (lock: unknown | null) => Promise<void> | void
+              ) => Promise<void>;
+            };
+          }).locks
+        : undefined;
+
+    if (webLocks && typeof webLocks.request === 'function') {
+      let acquired = false;
+      try {
+        await webLocks.request(lockName, { mode: 'exclusive', ifAvailable: true }, async (lock) => {
+          if (!lock) return;
+          acquired = true;
+          await work(() => {});
+        });
+        return acquired;
+      } catch (err) {
+        // Only fall back to localStorage lease when acquiring Web Locks itself fails
+        // (e.g. opaque/sandboxed iframe), never re-run work after a callback failure.
+        if (acquired) throw err;
+      }
+    }
+
+    const storage = getSafeLocalStorage();
+    if (!storage) {
+      await work(() => {});
+      return true;
+    }
+
+    const existing = readOfflineDrainLease(storage, lockName);
+    const now = Date.now();
+    if (existing && existing.owner !== this.lockOwnerId && existing.expiresAt > now) {
+      return false;
+    }
+
+    const writeLease = () => {
+      try {
+        storage.setItem(
+          lockName,
+          JSON.stringify({
+            owner: this.lockOwnerId,
+            expiresAt: Date.now() + OFFLINE_LOCK_LEASE_MS,
+          })
+        );
+      } catch {
+        // Ignore storage quota / security errors
+      }
+    };
+
+    writeLease();
+    const confirmed = readOfflineDrainLease(storage, lockName);
+    if (confirmed && confirmed.owner !== this.lockOwnerId) {
+      return false;
+    }
+
+    try {
+      await work(() => {
+        const current = readOfflineDrainLease(storage, lockName);
+        if (!current || current.owner === this.lockOwnerId) {
+          writeLease();
+        }
+      });
+      return true;
+    } finally {
+      try {
+        const current = readOfflineDrainLease(storage, lockName);
+        if (current?.owner === this.lockOwnerId) {
+          storage.removeItem(lockName);
+        }
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+
   private async drainOffline(): Promise<void> {
     if (this.stopped || this.drainingOffline || isBrowserOffline() || this.isCircuitOpen()) return;
     this.drainingOffline = true;
     try {
-      const pending = await this.offlineQueue.peekAll();
-      for (const item of pending) {
-        if (this.stopped || isBrowserOffline() || this.isCircuitOpen()) break;
-        const res = await this.deliverEnvelope({ ...item.payload, sent_at: Date.now() }, false);
-        if (res.ok) {
-          await this.offlineQueue.deleteKey(item.id);
-        } else {
-          // Leave this and all remaining items intact in IDB and retry with backoff
-          this.scheduleRetry(res.retryAfterMs);
-          break;
+      // Fast-path skip lock acquisition when no offline batches exist for this project
+      const initialPending = await this.offlineQueue.peekAll();
+      const hasOwnPending = initialPending.some(
+        (item) => !item.payload.api_key || item.payload.api_key === this.config.apiKey
+      );
+      if (!hasOwnPending) return;
+
+      await this.withCrossTabOfflineLock(async (renewLease) => {
+        let deliveredInCycle = 0;
+        let lastDeliveredEventCount = 0;
+        const maxDeliveriesPerCycle = MAX_OFFLINE_BATCHES * 2;
+
+        while (
+          deliveredInCycle < maxDeliveriesPerCycle &&
+          !this.stopped &&
+          !isBrowserOffline() &&
+          !this.isCircuitOpen()
+        ) {
+          const pending = (await this.offlineQueue.peekAll()).filter(
+            (item) => !item.payload.api_key || item.payload.api_key === this.config.apiKey
+          );
+          if (pending.length === 0) break;
+
+          let stoppedEarly = false;
+          for (const item of pending) {
+            if (
+              deliveredInCycle >= maxDeliveriesPerCycle ||
+              this.stopped ||
+              isBrowserOffline() ||
+              this.isCircuitOpen()
+            ) {
+              stoppedEarly = true;
+              break;
+            }
+            if (deliveredInCycle > 0) {
+              const paceDelayMs = this.computeOfflineDrainDelayMs(lastDeliveredEventCount);
+              if (paceDelayMs > 0) {
+                await this.sleepForOfflineDrain(paceDelayMs);
+              }
+              if (this.stopped || isBrowserOffline() || this.isCircuitOpen()) {
+                stoppedEarly = true;
+                break;
+              }
+            }
+            renewLease();
+            const res = await this.deliverEnvelope({ ...item.payload, sent_at: Date.now() }, false);
+            if (res.ok) {
+              await this.offlineQueue.deleteKey(item.id);
+              deliveredInCycle += 1;
+              lastDeliveredEventCount = item.payload.events?.length ?? 1;
+            } else {
+              // Leave this and all remaining items intact in IDB and retry with backoff
+              this.scheduleRetry(res.retryAfterMs);
+              stoppedEarly = true;
+              break;
+            }
+          }
+          if (stoppedEarly) break;
         }
-      }
+      });
     } catch {
       // Never surface background offline drain errors
     } finally {

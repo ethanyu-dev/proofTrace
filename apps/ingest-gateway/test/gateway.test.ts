@@ -597,4 +597,76 @@ describe('@prooftrace/ingest-gateway', () => {
     const prom = gw.metrics.renderPrometheus();
     expect(prom).toContain('prooftrace_ingest_replay_ignored_total 3');
   });
+
+  it('exposes Retry-After via CORS, awaits /v1/config rate limiting, and strictly expires 5m per-dimension alert windows', async () => {
+    const gw = createIngestGatewayApp({
+      storage: {
+        ...storage,
+        redisQueue: {
+          async consumeRateLimit(key: string) {
+            return !key.startsWith('cfg:') && !key.startsWith('sess:');
+          },
+        } as never,
+      },
+      disableRateLimit: false,
+    });
+
+    // 1. /v1/config must await async limiter.consume() and return 429 with CORS-exposed Retry-After
+    const cfgRes = await gw.app.request('/v1/config', {
+      headers: {
+        'X-Api-Key': DEFAULT_DEMO_API_KEY,
+        Origin: 'https://app.example.com',
+        'X-Forwarded-For': '198.51.100.9',
+      },
+    });
+    expect(cfgRes.status).toBe(429);
+    expect(cfgRes.headers.get('retry-after')).toBe('2');
+    expect(cfgRes.headers.get('access-control-expose-headers')).toContain('Retry-After');
+
+    // 2. /v1/e session rate limit also exposes Retry-After and records dimension breakdown
+    const now = Date.now();
+    const evRes = await gw.app.request('/v1/e', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://app.example.com',
+      },
+      body: JSON.stringify({
+        api_key: DEFAULT_DEMO_API_KEY,
+        sent_at: now,
+        context: { anonymous_id: 'anon_rl', session_id: 'sess_rl', tab_id: 't1' },
+        events: [
+          {
+            event_id: '0193ce92-0100-7000-d001-000000000001',
+            seq_id: 1,
+            event_type: 'custom',
+            event_name: 'rl_test',
+            client_ts: now,
+            url: 'https://app.example.com/',
+          },
+        ],
+      }),
+    });
+    expect(evRes.status).toBe(429);
+    expect(evRes.headers.get('retry-after')).toBe('2');
+    expect(evRes.headers.get('access-control-expose-headers')).toContain('Retry-After');
+
+    // 3. SlidingWindowCounter tracks dimensions and strictly expires after 5m (no ghost decay tail at 5m18s)
+    const t0 = 1_798_423_823_000;
+    for (let i = 0; i < 199; i++) {
+      gw.metrics.recordRateLimited('proj_burst', 'session', 15, t0 + i * 50);
+    }
+    gw.metrics.recordRateLimited('proj_burst', 'project', 15, t0 + 10_000);
+
+    const active = gw.metrics.getProjectAlertSignals(2000, t0 + 18_000).find((s) => s.project_id === 'proj_burst');
+    expect(active).toBeDefined();
+    expect(active?.rate_limited_total).toBe(200);
+    expect(active?.rate_limited_by_dimension).toEqual({ session: 199, project: 1 });
+
+    // Exactly 5m18s after the burst (cooldown expiry): count must be 0, never a 187 ghost tail
+    const expired = gw.metrics
+      .getProjectAlertSignals(2000, t0 + 5 * 60_000 + 18_000)
+      .find((s) => s.project_id === 'proj_burst');
+    expect(expired).toBeUndefined();
+  });
 });
