@@ -464,9 +464,20 @@ describe('Admin RBAC, Members Tab, Audit Center & MCP Token IP Whitelist UI', ()
       );
     });
 
-    const nameInput = container.querySelector('#personal-token-name') as HTMLInputElement;
-    const ipTextarea = container.querySelector('#personal-token-allowed-ips') as HTMLTextAreaElement;
-    const submitBtn = container.querySelector('button[type="submit"]') as HTMLButtonElement;
+    // Create form is hidden behind modal until trigger button is clicked
+    expect(container.querySelector('[data-testid="create-token-modal"]')).toBeNull();
+    const openCreateBtn = container.querySelector(
+      '[data-testid="open-create-token-btn"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      openCreateBtn.click();
+    });
+    const createModal = container.querySelector('[data-testid="create-token-modal"]')!;
+    expect(createModal).not.toBeNull();
+
+    const nameInput = createModal.querySelector('#personal-token-name') as HTMLInputElement;
+    const ipTextarea = createModal.querySelector('#personal-token-allowed-ips') as HTMLTextAreaElement;
+    const submitBtn = createModal.querySelector('button[type="submit"]') as HTMLButtonElement;
 
     // Invalid IP shows error and blocks submit
     await act(async () => {
@@ -477,7 +488,7 @@ describe('Admin RBAC, Members Tab, Audit Center & MCP Token IP Whitelist UI', ()
       submitBtn.click();
     });
     expect(createSpy).not.toHaveBeenCalled();
-    expect(container.querySelector('[data-testid="personal-token-ip-error"]')?.textContent).toContain(
+    expect(createModal.querySelector('[data-testid="personal-token-ip-error"]')?.textContent).toContain(
       '999.999.1.1'
     );
 
@@ -485,7 +496,7 @@ describe('Admin RBAC, Members Tab, Audit Center & MCP Token IP Whitelist UI', ()
     await act(async () => {
       setNativeValue(ipTextarea, '10.0.0.0/8');
     });
-    const fillIpBtn = container.querySelector('[data-testid="fill-current-ip-btn"]') as HTMLButtonElement;
+    const fillIpBtn = createModal.querySelector('[data-testid="fill-current-ip-btn"]') as HTMLButtonElement;
     await act(async () => {
       fillIpBtn.click();
     });
@@ -500,6 +511,7 @@ describe('Admin RBAC, Members Tab, Audit Center & MCP Token IP Whitelist UI', ()
       expires_in_days: 90,
       allowed_ips: ['10.0.0.0/8', '198.51.100.42'],
     });
+    expect(container.querySelector('[data-testid="create-token-modal"]')).toBeNull();
 
     // Open edit whitelist modal for existing token and save
     const editBtn = container.querySelector('[data-testid="edit-token-btn-tok_ip_1"]') as HTMLButtonElement;

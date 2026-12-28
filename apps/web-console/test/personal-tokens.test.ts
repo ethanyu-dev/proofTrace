@@ -65,7 +65,20 @@ describe('PersonalTokensView token name validation and creation', () => {
     });
   }
 
-  it('shows an inline error and focuses the input when submitting with an empty or whitespace-only name', async () => {
+  async function openCreateModal(): Promise<HTMLElement> {
+    const trigger = container.querySelector(
+      '[data-testid="open-create-token-btn"]'
+    ) as HTMLButtonElement;
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger.click();
+    });
+    const modal = container.querySelector('[data-testid="create-token-modal"]') as HTMLElement;
+    expect(modal).not.toBeNull();
+    return modal;
+  }
+
+  it('keeps the create form closed until clicked, validates empty/whitespace name in the modal, and closes on Escape', async () => {
     vi.spyOn(consoleApi, 'listTokens').mockResolvedValue({
       tokens: [existingToken],
       auth_required: true,
@@ -74,14 +87,20 @@ describe('PersonalTokensView token name validation and creation', () => {
 
     await renderTokensView();
 
-    const label = container.querySelector('label[for="personal-token-name"]');
-    const input = container.querySelector('#personal-token-name') as HTMLInputElement;
-    const submitBtn = container.querySelector('button[type="submit"]') as HTMLButtonElement;
+    // Form is not shown inline by default
+    expect(container.querySelector('[data-testid="create-token-modal"]')).toBeNull();
+    expect(container.querySelector('#personal-token-name')).toBeNull();
+
+    const modal = await openCreateModal();
+
+    const label = modal.querySelector('label[for="personal-token-name"]');
+    const input = modal.querySelector('#personal-token-name') as HTMLInputElement;
+    const submitBtn = modal.querySelector('button[type="submit"]') as HTMLButtonElement;
     expect(label?.textContent).toContain('令牌名称');
     expect(input).not.toBeNull();
     expect(submitBtn).not.toBeNull();
     expect(input.getAttribute('aria-invalid')).toBe('false');
-    expect(container.querySelector('#personal-token-name-error')).toBeNull();
+    expect(modal.querySelector('#personal-token-name-error')).toBeNull();
 
     // Submit empty
     await act(async () => {
@@ -89,7 +108,7 @@ describe('PersonalTokensView token name validation and creation', () => {
     });
 
     expect(createSpy).not.toHaveBeenCalled();
-    const errorEl = container.querySelector('#personal-token-name-error');
+    const errorEl = modal.querySelector('#personal-token-name-error');
     expect(errorEl).not.toBeNull();
     expect(errorEl?.getAttribute('role')).toBe('alert');
     expect(errorEl?.textContent).toContain('请输入令牌名称');
@@ -102,7 +121,7 @@ describe('PersonalTokensView token name validation and creation', () => {
     await act(async () => {
       setNativeInputValue(input, '   ');
     });
-    expect(container.querySelector('#personal-token-name-error')).toBeNull();
+    expect(modal.querySelector('#personal-token-name-error')).toBeNull();
     expect(input.getAttribute('aria-invalid')).toBe('false');
 
     // Submitting whitespace-only triggers the error again
@@ -110,13 +129,19 @@ describe('PersonalTokensView token name validation and creation', () => {
       submitBtn.click();
     });
     expect(createSpy).not.toHaveBeenCalled();
-    expect(container.querySelector('#personal-token-name-error')?.textContent).toContain(
+    expect(modal.querySelector('#personal-token-name-error')?.textContent).toContain(
       '请输入令牌名称'
     );
     expect(input.getAttribute('aria-invalid')).toBe('true');
+
+    // Escape closes the modal cleanly
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="create-token-modal"]')).toBeNull();
   });
 
-  it('creates a token with trimmed name and clears validation state on success', async () => {
+  it('creates a token via modal, closes the modal, and displays the fresh MCP config callout', async () => {
     const createdToken: UserApiTokenRecord = {
       id: 'tok_2',
       user_id: 'u_1',
@@ -139,22 +164,23 @@ describe('PersonalTokensView token name validation and creation', () => {
 
     await renderTokensView();
 
-    const input = container.querySelector('#personal-token-name') as HTMLInputElement;
-    const checkbox = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
-    const submitBtn = container.querySelector('button[type="submit"]') as HTMLButtonElement;
+    const modal = await openCreateModal();
+    const input = modal.querySelector('#personal-token-name') as HTMLInputElement;
+    const checkbox = modal.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    const submitBtn = modal.querySelector('button[type="submit"]') as HTMLButtonElement;
 
     // Trigger error first
     await act(async () => {
       submitBtn.click();
     });
-    expect(container.querySelector('#personal-token-name-error')).not.toBeNull();
+    expect(modal.querySelector('#personal-token-name-error')).not.toBeNull();
 
     // Fill valid name and enable write scope
     await act(async () => {
       setNativeInputValue(input, '  Cursor MCP  ');
       checkbox.click();
     });
-    expect(container.querySelector('#personal-token-name-error')).toBeNull();
+    expect(modal.querySelector('#personal-token-name-error')).toBeNull();
 
     await act(async () => {
       submitBtn.click();
@@ -166,11 +192,18 @@ describe('PersonalTokensView token name validation and creation', () => {
       scopes: ['read', 'write'],
       expires_in_days: 90,
     });
-    expect(input.value).toBe('');
-    expect(container.textContent).toContain('pt_pat_secret_plaintext_123456');
+    // Modal closes and fresh plaintext token callout appears on the page
+    expect(container.querySelector('[data-testid="create-token-modal"]')).toBeNull();
+    expect(container.querySelector('[data-testid="fresh-token-callout"]')?.textContent).toContain(
+      'pt_pat_secret_plaintext_123456'
+    );
+
+    // Reopening modal starts with a clean form
+    const reopened = await openCreateModal();
+    expect((reopened.querySelector('#personal-token-name') as HTMLInputElement).value).toBe('');
   });
 
-  it('surfaces API errors on create and revoke without leaving the form stuck', async () => {
+  it('surfaces API errors on create (inside modal) and revoke (on page) without leaving controls stuck', async () => {
     vi.spyOn(consoleApi, 'listTokens').mockResolvedValue({
       tokens: [existingToken],
       auth_required: true,
@@ -180,8 +213,9 @@ describe('PersonalTokensView token name validation and creation', () => {
 
     await renderTokensView();
 
-    const input = container.querySelector('#personal-token-name') as HTMLInputElement;
-    const submitBtn = container.querySelector('button[type="submit"]') as HTMLButtonElement;
+    const modal = await openCreateModal();
+    const input = modal.querySelector('#personal-token-name') as HTMLInputElement;
+    const submitBtn = modal.querySelector('button[type="submit"]') as HTMLButtonElement;
 
     await act(async () => {
       setNativeInputValue(input, 'CI Token');
@@ -191,7 +225,17 @@ describe('PersonalTokensView token name validation and creation', () => {
     });
 
     expect(submitBtn.disabled).toBe(false);
-    expect(container.querySelector('.v-callout-error')?.textContent).toContain('服务暂时不可用');
+    expect(modal.querySelector('.v-callout-error')?.textContent).toContain('服务暂时不可用');
+
+    // Close create modal via 取消 button; no stale create error remains on page
+    const cancelBtn = Array.from(modal.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === '取消'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      cancelBtn.click();
+    });
+    expect(container.querySelector('[data-testid="create-token-modal"]')).toBeNull();
+    expect(container.querySelector('.v-callout-error')).toBeNull();
 
     const revokeBtn = Array.from(container.querySelectorAll('button')).find(
       (btn) => btn.textContent?.trim() === '撤销'
