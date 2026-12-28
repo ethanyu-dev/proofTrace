@@ -2104,4 +2104,173 @@ describe('@prooftrace/storage observability & resilience', () => {
       await immediateStorage.close();
     }
   });
+
+  it('produces dimension-aware PROJECT_RATE_LIMITED alerts and deduplicates them cluster-wide', () => {
+    const baseRuntime = {
+      rssBytes: 100 * 1024 * 1024,
+      heapUsedBytes: 50 * 1024 * 1024,
+      heapTotalBytes: 100 * 1024 * 1024,
+      externalBytes: 0,
+      uptimeSeconds: 120,
+      eventLoopLagP99Ms: 5,
+      eventLoopLagMaxMs: 10,
+    };
+
+    const alerts = evaluateOperationalAlerts({
+      service: 'ingest-gateway',
+      runtime: baseRuntime,
+      dependencies: {},
+      projectSignals: [
+        {
+          project_id: 'proj_sess',
+          rate_limited_total: 199,
+          rate_limited_by_dimension: { session: 199 },
+          overflow_total: 0,
+          window_minutes: 5,
+        },
+        {
+          project_id: 'proj_quota',
+          rate_limited_total: 120,
+          rate_limited_by_dimension: { project: 100, session: 20 },
+          overflow_total: 0,
+          window_minutes: 5,
+        },
+        {
+          project_id: 'proj_ip',
+          rate_limited_total: 80,
+          rate_limited_by_dimension: { ip: 80 },
+          overflow_total: 0,
+          window_minutes: 5,
+        },
+        {
+          project_id: 'proj_replay',
+          rate_limited_total: 60,
+          rate_limited_by_dimension: { replay: 60 },
+          overflow_total: 0,
+          window_minutes: 5,
+        },
+      ],
+    });
+
+    const sessAlert = alerts.find((a) => a.project_id === 'proj_sess');
+    expect(sessAlert?.code).toBe('PROJECT_RATE_LIMITED');
+    expect(sessAlert?.title).toContain('单会话');
+    expect(sessAlert?.message).toContain('（session: 199）');
+    expect(sessAlert?.hint).toContain('调高 rate_limit_qps 无效');
+    expect(isClusterWideAlertFingerprint(sessAlert!.fingerprint)).toBe(true);
+
+    const quotaAlert = alerts.find((a) => a.project_id === 'proj_quota');
+    expect(quotaAlert?.title).toContain('项目频繁触发写入限流');
+    expect(quotaAlert?.message).toContain('（project: 100, session: 20）');
+    expect(quotaAlert?.hint).toContain('rate_limit_qps');
+
+    const ipAlert = alerts.find((a) => a.project_id === 'proj_ip');
+    expect(ipAlert?.title).toContain('单 IP');
+    expect(ipAlert?.message).toContain('（ip: 80）');
+
+    const replayAlert = alerts.find((a) => a.project_id === 'proj_replay');
+    expect(replayAlert?.title).toContain('录像分片');
+    expect(replayAlert?.message).toContain('（replay: 60）');
+  });
+
+  it('passes sentinel nowMs=-1 and monotonic server-TIME Lua script in consumeRateLimit', async () => {
+    const evalCalls: Array<unknown[]> = [];
+    const fakeQueue = Object.create(RedisStreamQueueAdapter.prototype) as RedisStreamQueueAdapter;
+    (fakeQueue as unknown as { redis: { eval: (...args: unknown[]) => Promise<number> } }).redis = {
+      eval: async (...args: unknown[]) => {
+        evalCalls.push(args);
+        return 1;
+      },
+    };
+
+    expect(await fakeQueue.consumeRateLimit('sess:proj:s1', 15, 25, 100)).toBe(true);
+    expect(await fakeQueue.consumeRateLimit('sess:proj:s1', 15, 25, 100, 1_798_423_820_500)).toBe(true);
+
+    expect(evalCalls).toHaveLength(2);
+    const [lua, numKeys, redisKey, cost, rate, burst, defaultNowArg] = evalCalls[0]!;
+    expect(numKeys).toBe(1);
+    expect(redisKey).toBe('prooftrace:rl:sess:proj:s1');
+    expect(cost).toBe('15');
+    expect(rate).toBe('25');
+    expect(burst).toBe('100');
+    expect(defaultNowArg).toBe('-1');
+    expect(String(lua)).toContain("redis.call('TIME')");
+    expect(String(lua)).toContain('elseif now > ts then');
+    // Rejection path returns 0 before HMSET so rejected calls never rewrite stored state
+    const rejectIdx = String(lua).indexOf('if tokens < cost then');
+    const hmsetIdx = String(lua).indexOf("redis.call('HMSET'");
+    expect(rejectIdx).toBeGreaterThan(0);
+    expect(hmsetIdx).toBeGreaterThan(rejectIdx);
+
+    expect(evalCalls[1]![6]).toBe('1798423820500');
+  });
+
+  it('uses Redis server TIME by default and resists cross-replica clock skew in consumeRateLimit', async () => {
+    let redisProc: ChildProcess | null = null;
+    let redisUrl = process.env.TEST_REDIS_URL;
+
+    if (!redisUrl) {
+      const candidates = ['/opt/homebrew/bin/redis-server', '/usr/local/bin/redis-server', 'redis-server'];
+      for (const bin of candidates) {
+        try {
+          const proc = spawn(bin, [
+            '--port',
+            '16402',
+            '--save',
+            '',
+            '--appendonly',
+            'no',
+            '--loglevel',
+            'warning',
+          ]);
+          const started = await new Promise<boolean>((resolve) => {
+            const timer = setTimeout(() => resolve(true), 350);
+            proc.once('error', () => {
+              clearTimeout(timer);
+              resolve(false);
+            });
+          });
+          if (started) {
+            redisProc = proc;
+            redisUrl = 'redis://127.0.0.1:16402';
+            break;
+          }
+        } catch {
+          // try next
+        }
+      }
+      if (!redisUrl) return;
+    }
+
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const queue = new RedisStreamQueueAdapter({
+      redisUrl,
+      streamKey: `test:rl:events:${suffix}`,
+      consumerGroup: `test-rl-grp-${suffix}`,
+    });
+
+    try {
+      // 1. Default call omits nowMs -> uses authoritative Redis server TIME without error
+      const liveKey = `sess:live:${suffix}`;
+      expect(await queue.consumeRateLimit(liveKey, 60, 25, 100)).toBe(true);
+      expect(await queue.consumeRateLimit(liveKey, 40, 25, 100)).toBe(true);
+      expect(await queue.consumeRateLimit(liveKey, 15, 25, 100)).toBe(false);
+
+      // 2. Even with explicit skewed clocks from two replicas (Replica B 500ms ahead of Replica A),
+      //    rejected calls from slow Replica A must NOT rewind `ts` to mint phantom tokens for Replica B
+      const skewKey = `sess:skew:${suffix}`;
+      const baseMs = 1_798_423_820_000;
+      // Drain burst completely at T + 500ms (fast replica)
+      expect(await queue.consumeRateLimit(skewKey, 100, 25, 100, baseMs + 500)).toBe(true);
+      // Slow replica arrives at T + 10ms (behind stored ts = T + 500ms) -> rejected, must NOT rewind ts
+      expect(await queue.consumeRateLimit(skewKey, 15, 25, 100, baseMs + 10)).toBe(false);
+      // Fast replica arrives 20ms later (T + 520ms) -> only 20ms elapsed (0.5 tokens), MUST still be rejected!
+      expect(await queue.consumeRateLimit(skewKey, 15, 25, 100, baseMs + 520)).toBe(false);
+      // Once a real 600ms has actually passed past stored ts (T + 1100ms -> 15 tokens), allowed again
+      expect(await queue.consumeRateLimit(skewKey, 15, 25, 100, baseMs + 1100)).toBe(true);
+    } finally {
+      await queue.close();
+      redisProc?.kill('SIGTERM');
+    }
+  });
 });

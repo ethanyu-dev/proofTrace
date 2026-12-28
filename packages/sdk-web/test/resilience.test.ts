@@ -544,4 +544,390 @@ describe('@prooftrace/sdk-web API outage resilience', () => {
     await window.fetch('http://backup.ingest.test/v1/e', { method: 'POST', body: '{}' });
     expect(capturedEvents.some((e) => e.event_type === '$network')).toBe(false);
   });
+
+  describe('offline IndexedDB drain cross-tab deduplication and pacing', () => {
+    let origIndexedDb: typeof globalThis.indexedDB;
+    let origNavigatorLocks: unknown;
+
+    interface MockIdbRow {
+      id: number;
+      payload: unknown;
+      createdAt: number;
+    }
+
+    function installMockIndexedDb() {
+      let nextId = 1;
+      const rows = new Map<number, MockIdbRow>();
+
+      const makeTx = () => {
+        const tx: {
+          oncomplete: (() => void) | null;
+          onerror: (() => void) | null;
+          onabort: (() => void) | null;
+          objectStore: () => unknown;
+        } = {
+          oncomplete: null,
+          onerror: null,
+          onabort: null,
+          objectStore: () => ({
+            count: () => {
+              const req: { result: number; onsuccess: (() => void) | null } = {
+                result: rows.size,
+                onsuccess: null,
+              };
+              queueMicrotask(() => {
+                req.onsuccess?.();
+                queueMicrotask(() => tx.oncomplete?.());
+              });
+              return req;
+            },
+            add: (val: { payload: unknown; createdAt: number }) => {
+              const id = nextId++;
+              rows.set(id, { id, payload: val.payload, createdAt: val.createdAt });
+            },
+            delete: (id: number) => {
+              rows.delete(id);
+              queueMicrotask(() => tx.oncomplete?.());
+            },
+            openCursor: () => {
+              const entries = Array.from(rows.entries()).sort((a, b) => a[0] - b[0]);
+              let idx = 0;
+              const req: {
+                result: { key: number; value: MockIdbRow; continue: () => void; delete: () => void } | null;
+                onsuccess: (() => void) | null;
+                onerror: (() => void) | null;
+              } = {
+                result: null,
+                onsuccess: null,
+                onerror: null,
+              };
+              const step = () => {
+                if (idx < entries.length) {
+                  const [key, value] = entries[idx++];
+                  req.result = {
+                    key,
+                    value,
+                    continue: () => queueMicrotask(step),
+                    delete: () => {
+                      rows.delete(key);
+                    },
+                  };
+                } else {
+                  req.result = null;
+                }
+                req.onsuccess?.();
+              };
+              queueMicrotask(step);
+              return req;
+            },
+          }),
+        };
+        return tx;
+      };
+
+      const fakeDb = {
+        objectStoreNames: { contains: () => true },
+        createObjectStore: () => {},
+        transaction: () => makeTx(),
+      };
+
+      const fakeIdb = {
+        open: () => {
+          const req: {
+            result: typeof fakeDb;
+            onupgradeneeded: (() => void) | null;
+            onsuccess: (() => void) | null;
+            onerror: (() => void) | null;
+            onblocked: (() => void) | null;
+          } = {
+            result: fakeDb,
+            onupgradeneeded: null,
+            onsuccess: null,
+            onerror: null,
+            onblocked: null,
+          };
+          queueMicrotask(() => req.onsuccess?.());
+          return req;
+        },
+      };
+
+      Object.defineProperty(globalThis, 'indexedDB', {
+        value: fakeIdb,
+        configurable: true,
+        writable: true,
+      });
+
+      return { rows };
+    }
+
+    beforeEach(() => {
+      origIndexedDb = globalThis.indexedDB;
+      origNavigatorLocks = (navigator as Navigator & { locks?: unknown }).locks;
+    });
+
+    afterEach(() => {
+      Object.defineProperty(globalThis, 'indexedDB', {
+        value: origIndexedDb,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(navigator, 'locks', {
+        value: origNavigatorLocks,
+        configurable: true,
+        writable: true,
+      });
+    });
+
+    it('uses Web Locks API so 4 concurrent tabs waking on `online` deliver each offline batch exactly once with pacing', async () => {
+      const { rows } = installMockIndexedDb();
+
+      // Simulate browser-native Web Locks API shared across tabs on the same origin
+      const activeLocks = new Set<string>();
+      Object.defineProperty(navigator, 'locks', {
+        configurable: true,
+        writable: true,
+        value: {
+          async request(
+            name: string,
+            options: { mode?: string; ifAvailable?: boolean },
+            cb: (lock: unknown | null) => Promise<void> | void
+          ) {
+            if (activeLocks.has(name)) {
+              if (options?.ifAvailable) {
+                await cb(null);
+                return;
+              }
+            }
+            activeLocks.add(name);
+            try {
+              await cb({ name, mode: options?.mode ?? 'exclusive' });
+            } finally {
+              activeLocks.delete(name);
+            }
+          },
+        },
+      });
+
+      // Pre-seed 3 offline batches for `pk_multitab` + 1 batch for an unrelated `pk_other`
+      for (let b = 0; b < 3; b++) {
+        rows.set(b + 1, {
+          id: b + 1,
+          createdAt: Date.now(),
+          payload: {
+            api_key: 'pk_multitab',
+            sent_at: Date.now() - 60_000,
+            context: { anonymous_id: 'a1', session_id: 's1', tab_id: 't1' },
+            events: Array.from({ length: 15 }, (_, idx) => ({
+              event_id: `ev_${b}_${idx}`,
+              seq_id: b * 15 + idx + 1,
+              event_type: '$error',
+              event_name: '$resource_error',
+              client_ts: Date.now() - 60_000,
+              url: 'https://app.test/',
+            })),
+          },
+        });
+      }
+      rows.set(99, {
+        id: 99,
+        createdAt: Date.now(),
+        payload: {
+          api_key: 'pk_other',
+          sent_at: Date.now() - 60_000,
+          context: { anonymous_id: 'a2', session_id: 's2', tab_id: 't2' },
+          events: [
+            {
+              event_id: 'ev_other_1',
+              seq_id: 1,
+              event_type: 'custom',
+              event_name: 'other_ev',
+              client_ts: Date.now() - 60_000,
+              url: 'https://app.test/',
+            },
+          ],
+        },
+      });
+
+      const deliveredTimestamps: number[] = [];
+      const deliveredFirstEventIds: string[] = [];
+      const { gunzipSync, strFromU8 } = await import('fflate');
+
+      window.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        deliveredTimestamps.push(Date.now());
+        const hdrs = new Headers(init?.headers);
+        let text: string;
+        if (hdrs.get('content-encoding') === 'gzip' && init?.body instanceof Uint8Array) {
+          text = strFromU8(gunzipSync(init.body));
+        } else {
+          text = String(init?.body ?? '{}');
+        }
+        const parsed = JSON.parse(text) as { events: Array<{ event_id: string }> };
+        deliveredFirstEventIds.push(parsed.events[0]?.event_id ?? '');
+        await new Promise((r) => setTimeout(r, 10));
+        return new Response(JSON.stringify({ accepted: parsed.events.length }), { status: 202 });
+      }) as unknown as typeof window.fetch;
+
+      const tabs: BehaviorTracker[] = [];
+      try {
+        // Spawn 4 concurrent tabs on the same origin with short 80ms pacing for fast deterministic test
+        for (let i = 0; i < 4; i++) {
+          tabs.push(
+            createTracker({
+              apiKey: 'pk_multitab',
+              endpoint: 'http://ingest.multitab.test',
+              batchSize: 50,
+              flushIntervalMs: 60_000,
+              offlineDrainIntervalMs: 80,
+              remoteConfig: false,
+              replay: { enabled: false },
+            })
+          );
+        }
+
+        // Fire simultaneous `online` event across all 4 tabs
+        window.dispatchEvent(new Event('online'));
+
+        // Wait for paced drain of 3 batches (1st immediate + 2 × >=750ms proportional or wait:
+        // 15 events / 20 ev/s = 750ms proportional pacing -> wait up to 2.2s)
+        await vi.waitFor(
+          () => {
+            expect(deliveredFirstEventIds).toHaveLength(3);
+          },
+          { timeout: 3_000 }
+        );
+        // Give any stray duplicate tab a chance to fire (must remain 3!)
+        await new Promise((r) => setTimeout(r, 150));
+
+        // Exactly 3 deliveries (zero duplicates across 4 tabs), and pk_other batch stays untouched in IDB
+        expect(deliveredFirstEventIds).toEqual(['ev_0_0', 'ev_1_0', 'ev_2_0']);
+        expect(rows.has(99)).toBe(true);
+        expect(rows.size).toBe(1);
+
+        // Consecutive batches must be paced (>= 600ms between batches for 15-event batches)
+        expect(deliveredTimestamps[1] - deliveredTimestamps[0]).toBeGreaterThanOrEqual(600);
+        expect(deliveredTimestamps[2] - deliveredTimestamps[1]).toBeGreaterThanOrEqual(600);
+      } finally {
+        for (const t of tabs) t.destroy();
+      }
+    });
+
+    it('falls back to localStorage lease lock when navigator.locks is absent and takes over expired leases', async () => {
+      const { rows } = installMockIndexedDb();
+
+      // Remove navigator.locks to force localStorage lease path
+      Object.defineProperty(navigator, 'locks', {
+        configurable: true,
+        writable: true,
+        value: undefined,
+      });
+
+      rows.set(1, {
+        id: 1,
+        createdAt: Date.now(),
+        payload: {
+          api_key: 'pk_lease_fallback',
+          sent_at: Date.now() - 10_000,
+          context: { anonymous_id: 'a1', session_id: 's1', tab_id: 't1' },
+          events: [
+            {
+              event_id: 'ev_lease_1',
+              seq_id: 1,
+              event_type: 'custom',
+              event_name: 'lease_ev',
+              client_ts: Date.now() - 10_000,
+              url: 'https://app.test/',
+            },
+          ],
+        },
+      });
+
+      let fetchCount = 0;
+      let releaseFirstFetch!: () => void;
+      const firstFetchGate = new Promise<void>((r) => {
+        releaseFirstFetch = r;
+      });
+
+      window.fetch = vi.fn(async () => {
+        fetchCount++;
+        if (fetchCount === 1) {
+          await firstFetchGate;
+        }
+        return new Response(JSON.stringify({ accepted: 1 }), { status: 202 });
+      }) as unknown as typeof window.fetch;
+
+      // Tab 1 acquires localStorage lease and starts draining batch #1 (held in-flight)
+      tracker = createTracker({
+        apiKey: 'pk_lease_fallback',
+        endpoint: 'http://ingest.lease.test',
+        batchSize: 50,
+        flushIntervalMs: 60_000,
+        offlineDrainIntervalMs: 0,
+        remoteConfig: false,
+        replay: { enabled: false },
+      });
+
+      await vi.waitFor(() => {
+        expect(fetchCount).toBe(1);
+      });
+
+      const activeLockKeys = Object.keys(window.localStorage).filter((k) =>
+        k.startsWith('prooftrace_offline_drain_v1_')
+      );
+      expect(activeLockKeys).toHaveLength(1);
+      const leaseKey = activeLockKeys[0]!;
+
+      // Tab 2 starts while Tab 1 holds an active localStorage lease -> must NOT send duplicate
+      extraTracker = createTracker({
+        apiKey: 'pk_lease_fallback',
+        endpoint: 'http://ingest.lease.test',
+        batchSize: 50,
+        flushIntervalMs: 60_000,
+        offlineDrainIntervalMs: 0,
+        remoteConfig: false,
+        replay: { enabled: false },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(fetchCount).toBe(1);
+
+      // Release Tab 1's fetch -> deletes row #1 and cleanly removes localStorage lease
+      releaseFirstFetch();
+      await vi.waitFor(() => {
+        expect(rows.size).toBe(0);
+      });
+      expect(fetchCount).toBe(1);
+      expect(window.localStorage.getItem(leaseKey)).toBeNull();
+
+      // Simulate a crashed tab leaving an EXPIRED lease with a newly queued batch #2
+      window.localStorage.setItem(
+        leaseKey,
+        JSON.stringify({ owner: 'crashed_tab', expiresAt: Date.now() - 1_000 })
+      );
+
+      rows.set(2, {
+        id: 2,
+        createdAt: Date.now(),
+        payload: {
+          api_key: 'pk_lease_fallback',
+          sent_at: Date.now() - 10_000,
+          context: { anonymous_id: 'a1', session_id: 's1', tab_id: 't1' },
+          events: [
+            {
+              event_id: 'ev_lease_2',
+              seq_id: 2,
+              event_type: 'custom',
+              event_name: 'lease_ev_2',
+              client_ts: Date.now() - 10_000,
+              url: 'https://app.test/',
+            },
+          ],
+        },
+      });
+      window.dispatchEvent(new Event('online'));
+      await vi.waitFor(() => {
+        expect(fetchCount).toBe(2);
+        expect(rows.size).toBe(0);
+      });
+      expect(window.localStorage.getItem(leaseKey)).toBeNull();
+    });
+  });
 });

@@ -1,59 +1,24 @@
 import {
   DEFAULT_HTTP_BUCKETS_SEC,
   MetricsRegistry,
+  SlidingWindowCounter,
   type CounterMetric,
   type GaugeMetric,
   type HistogramMetric,
   type ProjectMetricsSignal,
+  type RateLimitDimension,
 } from '@prooftrace/storage';
 
 const SAFE_SDK_VERSION_RE = /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-[a-zA-Z0-9.-]{1,20})?$/;
 const ALERT_WINDOW_MS = 5 * 60_000;
+const ALERT_BUCKET_MS = 15_000;
+const RATE_LIMIT_DIMENSIONS: readonly RateLimitDimension[] = ['project', 'session', 'ip', 'replay'];
 
 function normalizeSdkVersionLabel(raw?: string): string {
   if (!raw) return 'unknown';
   const trimmed = raw.trim();
   if (!trimmed) return 'unknown';
   return SAFE_SDK_VERSION_RE.test(trimmed) ? trimmed : 'other';
-}
-
-interface RollingWindowEntry {
-  windowStartMs: number;
-  prevCount: number;
-  curCount: number;
-}
-
-function recordRollingCount(map: Map<string, RollingWindowEntry>, key: string, delta = 1, now = Date.now()): void {
-  const existing = map.get(key);
-  if (!existing) {
-    map.set(key, { windowStartMs: now, prevCount: 0, curCount: delta });
-    return;
-  }
-  const elapsed = now - existing.windowStartMs;
-  if (elapsed >= ALERT_WINDOW_MS * 2) {
-    existing.windowStartMs = now;
-    existing.prevCount = 0;
-    existing.curCount = delta;
-  } else if (elapsed >= ALERT_WINDOW_MS) {
-    existing.windowStartMs = now;
-    existing.prevCount = existing.curCount;
-    existing.curCount = delta;
-  } else {
-    existing.curCount += delta;
-  }
-}
-
-function readRollingCount(map: Map<string, RollingWindowEntry>, key: string, now = Date.now()): number {
-  const existing = map.get(key);
-  if (!existing) return 0;
-  const elapsed = now - existing.windowStartMs;
-  if (elapsed >= ALERT_WINDOW_MS * 2) return 0;
-  if (elapsed >= ALERT_WINDOW_MS) {
-    const weight = Math.max(0, 1 - (elapsed - ALERT_WINDOW_MS) / ALERT_WINDOW_MS);
-    return Math.round(existing.curCount * weight);
-  }
-  const prevWeight = Math.max(0, 1 - elapsed / ALERT_WINDOW_MS);
-  return Math.round(existing.curCount + existing.prevCount * prevWeight);
 }
 
 export class IngestMetrics {
@@ -84,8 +49,13 @@ export class IngestMetrics {
   public readonly requestsInFlight: GaugeMetric;
   public readonly asyncErrors: CounterMetric;
 
-  private readonly rateLimitedByProject = new Map<string, RollingWindowEntry>();
-  private readonly overflowByProject = new Map<string, RollingWindowEntry>();
+  private readonly rateLimitedByDimension: Record<RateLimitDimension, SlidingWindowCounter> = {
+    project: new SlidingWindowCounter(ALERT_WINDOW_MS, ALERT_BUCKET_MS),
+    session: new SlidingWindowCounter(ALERT_WINDOW_MS, ALERT_BUCKET_MS),
+    ip: new SlidingWindowCounter(ALERT_WINDOW_MS, ALERT_BUCKET_MS),
+    replay: new SlidingWindowCounter(ALERT_WINDOW_MS, ALERT_BUCKET_MS),
+  };
+  private readonly overflowByProject = new SlidingWindowCounter(ALERT_WINDOW_MS, ALERT_BUCKET_MS);
   private readonly schemaNamesByProject = new Map<string, number>();
 
   constructor(registry?: MetricsRegistry) {
@@ -275,25 +245,26 @@ export class IngestMetrics {
 
   recordRateLimited(
     projectId: string,
-    dimension: 'project' | 'session' | 'ip' | 'replay',
-    droppedEvents = 0
+    dimension: RateLimitDimension,
+    droppedEvents = 0,
+    now = Date.now()
   ): void {
     this.cRateLimitedRequests.inc();
     this.projectRateLimited.inc({ project_id: projectId, dimension });
-    recordRollingCount(this.rateLimitedByProject, projectId, 1);
+    this.rateLimitedByDimension[dimension].inc(projectId, 1, now);
     if (droppedEvents > 0) {
       this.recordEventsDropped(projectId, droppedEvents, `rate_limit_${dimension}`);
     }
   }
 
-  recordOverflowEvent(projectId: string): void {
+  recordOverflowEvent(projectId: string, now = Date.now()): void {
     this.cOverflowEventsCapped.inc();
     this.projectEvents.inc({
       project_id: projectId,
       outcome: 'overflow',
       reason: 'cardinality_limit',
     });
-    recordRollingCount(this.overflowByProject, projectId, 1);
+    this.overflowByProject.inc(projectId, 1, now);
   }
 
   recordSchemaCount(projectId: string, count: number): void {
@@ -321,23 +292,48 @@ export class IngestMetrics {
     this.asyncErrors.inc({ route });
   }
 
-  getProjectAlertSignals(maxDistinctNames: number): ProjectMetricsSignal[] {
-    const now = Date.now();
-    const projectIds = new Set<string>([
-      ...this.rateLimitedByProject.keys(),
-      ...this.overflowByProject.keys(),
-      ...this.schemaNamesByProject.keys(),
-    ]);
+  getProjectAlertSignals(maxDistinctNames: number, now = Date.now()): ProjectMetricsSignal[] {
+    const projectIds = new Set<string>(this.schemaNamesByProject.keys());
+    const dimMaps: Record<RateLimitDimension, Map<string, number>> = {
+      project: new Map(),
+      session: new Map(),
+      ip: new Map(),
+      replay: new Map(),
+    };
+    for (const dim of RATE_LIMIT_DIMENSIONS) {
+      for (const [pid, count] of this.rateLimitedByDimension[dim].entries(now)) {
+        dimMaps[dim].set(pid, count);
+        projectIds.add(pid);
+      }
+    }
+    const overflowMap = new Map<string, number>();
+    for (const [pid, count] of this.overflowByProject.entries(now)) {
+      overflowMap.set(pid, count);
+      projectIds.add(pid);
+    }
+
     return Array.from(projectIds)
       .filter((pid) => pid && pid !== 'unknown')
-      .map((pid) => ({
-        project_id: pid,
-        rate_limited_total: readRollingCount(this.rateLimitedByProject, pid, now),
-        overflow_total: readRollingCount(this.overflowByProject, pid, now),
-        schema_names_count: this.schemaNamesByProject.get(pid),
-        schema_names_limit: maxDistinctNames,
-        window_minutes: Math.round(ALERT_WINDOW_MS / 60_000),
-      }));
+      .map((pid) => {
+        const byDim: Partial<Record<RateLimitDimension, number>> = {};
+        let rateLimitedTotal = 0;
+        for (const dim of RATE_LIMIT_DIMENSIONS) {
+          const count = dimMaps[dim].get(pid) ?? 0;
+          if (count > 0) {
+            byDim[dim] = count;
+            rateLimitedTotal += count;
+          }
+        }
+        return {
+          project_id: pid,
+          rate_limited_total: rateLimitedTotal,
+          ...(rateLimitedTotal > 0 ? { rate_limited_by_dimension: byDim } : {}),
+          overflow_total: overflowMap.get(pid) ?? 0,
+          schema_names_count: this.schemaNamesByProject.get(pid),
+          schema_names_limit: maxDistinctNames,
+          window_minutes: Math.round(ALERT_WINDOW_MS / 60_000),
+        };
+      });
   }
 
   renderPrometheus(): string {

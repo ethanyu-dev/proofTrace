@@ -533,6 +533,7 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       'Access-Control-Allow-Headers',
       'Content-Type, Content-Encoding, X-Api-Key, X-Secret-Key, X-Session-Id, X-Tab-Id, X-Chunk-Index, X-Start-Client-Ts, X-End-Client-Ts, X-Has-Full-Snapshot, X-Events-Count, X-Request-Id, traceparent'
     );
+    c.header('Access-Control-Expose-Headers', 'Retry-After, X-Request-Id');
     c.header('Access-Control-Max-Age', '86400');
 
     if (c.req.method === 'OPTIONS') {
@@ -693,7 +694,8 @@ export function createIngestGatewayApp(options: IngestGatewayOptions) {
       if (!options.disableRateLimit) {
         const rawIp = extractRequestClientIp((n) => c.req.header(n));
         const maskedIp = maskIpAddress(rawIp);
-        if (!limiter.consume(`cfg:${maskedIp}`, 1, 30, 100)) {
+        const cfgAllowed = await limiter.consume(`cfg:${maskedIp}`, 1, 30, 100);
+        if (!cfgAllowed) {
           statusCode = 429;
           metrics.recordRateLimited(project.id, 'ip');
           c.header('Retry-After', '2');

@@ -72,10 +72,14 @@ export interface EngineDiagnostics {
   };
 }
 
+export type RateLimitDimension = 'project' | 'session' | 'ip' | 'replay';
+
 export interface ProjectMetricsSignal {
   project_id: string;
   /** Rate-limited requests observed within the recent sliding window */
   rate_limited_total: number;
+  /** Optional breakdown of rate-limited requests by limiter dimension */
+  rate_limited_by_dimension?: Partial<Record<RateLimitDimension, number>>;
   /** Cardinality overflow events observed within the recent sliding window */
   overflow_total: number;
   schema_names_count?: number;
@@ -512,17 +516,53 @@ export function evaluateOperationalAlerts(input: AlertEvaluationInput): OpsAlert
     }
 
     if (sig.rate_limited_total >= 50) {
+      const dimEntries = Object.entries(sig.rate_limited_by_dimension ?? {})
+        .filter((entry): entry is [RateLimitDimension, number] =>
+          typeof entry[1] === 'number' && Number.isFinite(entry[1]) && entry[1] > 0
+        )
+        .sort((a, b) => b[1] - a[1]);
+
+      const breakdownSuffix =
+        dimEntries.length > 0
+          ? `（${dimEntries.map(([dim, cnt]) => `${dim}: ${cnt}`).join(', ')}）`
+          : '';
+
+      const projectDimCount = sig.rate_limited_by_dimension?.project ?? 0;
+      const topDim = dimEntries[0]?.[0];
+
+      let title = `项目频繁触发写入限流 (429): ${sig.project_id}`;
+      let hint = '确认是业务正常增长（需调高 rate_limit_qps）还是前端死循环异常上报';
+
+      if (dimEntries.length > 0) {
+        if (projectDimCount > 0 && projectDimCount >= sig.rate_limited_total * 0.5) {
+          title = `项目频繁触发写入限流 (429): ${sig.project_id}`;
+          hint = '命中项目级配额，确认是业务正常增长（需调高 rate_limit_qps）还是异常流量突增';
+        } else if (topDim === 'session') {
+          title = `项目触发单会话写入限流 (429): ${sig.project_id}`;
+          hint =
+            '命中单会话配额（25 events/s，突发 100），调高 rate_limit_qps 无效；排查单用户多标签页离线队列集中补发或前端报错死循环';
+        } else if (topDim === 'ip') {
+          title = `项目触发单 IP 写入限流 (429): ${sig.project_id}`;
+          hint =
+            '命中单 IP 配额，调高 rate_limit_qps 无效；排查单一来源刷量、企业 NAT 出口集中上报或脚本重试风暴';
+        } else if (topDim === 'replay') {
+          title = `项目触发录像分片限流 (429): ${sig.project_id}`;
+          hint =
+            '命中录像分片限流，调高 rate_limit_qps 无效；排查前端 rrweb 录像分片频率过高、多标签页并发上传或异常重试';
+        }
+      }
+
       alerts.push({
         code: 'PROJECT_RATE_LIMITED',
         fingerprint: `PROJECT_RATE_LIMITED:${sig.project_id}`,
         severity: sig.rate_limited_total >= 500 ? 'critical' : 'warning',
         service: input.service,
         project_id: sig.project_id,
-        title: `项目频繁触发写入限流 (429): ${sig.project_id}`,
-        message: `项目 ${sig.project_id} ${windowPrefix}触发 ${sig.rate_limited_total} 次限流拒收`,
+        title,
+        message: `项目 ${sig.project_id} ${windowPrefix}触发 ${sig.rate_limited_total} 次限流拒收${breakdownSuffix}`,
         metric_value: sig.rate_limited_total,
         threshold: 50,
-        hint: '确认是业务正常增长（需调高 rate_limit_qps）还是前端死循环异常上报',
+        hint,
         detected_at: nowIso,
       });
     }
@@ -716,7 +756,8 @@ export function isClusterWideAlertFingerprint(fingerprint: string): boolean {
   return (
     fingerprint.endsWith(':global') ||
     fingerprint.endsWith(':identity_dict') ||
-    fingerprint.startsWith('DEPENDENCY_UNHEALTHY:')
+    fingerprint.startsWith('DEPENDENCY_UNHEALTHY:') ||
+    fingerprint.startsWith('PROJECT_RATE_LIMITED:')
   );
 }
 

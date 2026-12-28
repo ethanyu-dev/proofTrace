@@ -387,6 +387,8 @@ export interface TrackerConfig {
   maxInFlightRequests?: number;
   /** Maximum in-memory queued events before evicting oldest (default 500). */
   maxQueueSize?: number;
+  /** Minimum delay in ms between consecutive IndexedDB offline batches during replay (default 800; 0 disables pacing). */
+  offlineDrainIntervalMs?: number;
   /** Circuit breaker configuration to shed load cleanly during ingest outages. */
   circuitBreaker?: CircuitBreakerConfig;
   sessionTimeoutMs?: number; // default 30 * 60 * 1000

@@ -474,20 +474,23 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
 
   /**
    * Atomic distributed Token Bucket rate limiter backed by Redis Lua script.
-   * Ensures multi-replica Kubernetes gateways share per-project, per-IP, and per-session quotas.
+   * Ensures multi-replica gateways share per-project, per-IP, and per-session quotas
+   * using Redis server TIME (immune to cross-replica clock skew) and monotonic timestamps.
    */
   async consumeRateLimit(
     key: string,
     cost: number,
     ratePerSec: number,
     burstCapacity: number,
-    nowMs = Date.now()
+    nowMs?: number
   ): Promise<boolean> {
     const safeCost = Math.max(0, cost);
     const safeRate = Math.max(0.01, ratePerSec);
     const safeBurst = Math.max(1, burstCapacity);
     const ttlMs = Math.max(10_000, Math.min(600_000, Math.ceil((safeBurst / safeRate) * 2000)));
     const redisKey = `prooftrace:rl:${key}`;
+    const explicitNowArg =
+      nowMs !== undefined && Number.isFinite(nowMs) ? String(Math.floor(nowMs)) : '-1';
 
     const lua = `
       local data = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
@@ -499,18 +502,24 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
       local now = tonumber(ARGV[4])
       local ttl = tonumber(ARGV[5])
 
+      if not now or now < 0 then
+        if redis.replicate_commands then
+          redis.replicate_commands()
+        end
+        local t = redis.call('TIME')
+        now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+      end
+
       if not tokens or not ts then
         tokens = burst
         ts = now
-      else
-        local elapsed = math.max(0, now - ts) / 1000.0
+      elseif now > ts then
+        local elapsed = (now - ts) / 1000.0
         tokens = math.min(burst, tokens + elapsed * rate)
         ts = now
       end
 
       if tokens < cost then
-        redis.call('HMSET', KEYS[1], 'tokens', tokens, 'ts', ts)
-        redis.call('PEXPIRE', KEYS[1], ttl)
         return 0
       end
 
@@ -527,7 +536,7 @@ export class RedisStreamQueueAdapter implements IngestQueueAdapter {
       String(safeCost),
       String(safeRate),
       String(safeBurst),
-      String(Math.floor(nowMs)),
+      explicitNowArg,
       String(ttlMs)
     );
     return Number(res) === 1;
