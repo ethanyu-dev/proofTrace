@@ -443,3 +443,61 @@ export const ProjectSemanticCatalogInputSchema = z.object({
   metrics_glossary: z.array(MetricGlossaryItemSchema).max(100).optional(),
   notes: z.string().max(8000).optional(),
 });
+
+export const FunnelPropFilterSchema = z.object({
+  key: z.string().min(1).max(64),
+  op: z.enum(['eq', 'neq', 'contains']).default('eq'),
+  value: z.string().max(256),
+});
+
+export const FunnelStepInputSchema = z.object({
+  label: z.string().max(128).optional(),
+  event_type: EventTypeSchema,
+  event_name: z.string().max(128).optional(),
+  url_path: z.string().max(512).optional(),
+  url_path_prefix: z.string().max(512).optional(),
+  prop_filters: z.array(FunnelPropFilterSchema).max(8).optional(),
+});
+
+export const FunnelRequestSchema = z.object({
+  project_id: z.string().min(1),
+  window_seconds: z.number().int().min(10).max(86_400 * 30).default(1800),
+  from_ts_ms: z.number().finite().optional(),
+  to_ts_ms: z.number().finite().optional(),
+  steps: z.array(FunnelStepInputSchema).min(1).max(10),
+  brand: z.string().max(128).optional(),
+  runtime_mode: z.string().max(64).optional(),
+});
+
+export const FunnelStepSessionsRequestSchema = FunnelRequestSchema.extend({
+  step_index: z.number().int().min(1).max(10),
+  outcome: z.enum(['dropped', 'converted']).default('dropped'),
+  limit: z.number().int().min(1).max(50).optional(),
+});
+
+export const SavedAnalysisKindSchema = z.enum(['funnel', 'module_usage', 'cohort', 'sql']);
+
+export const SavedAnalysisInputSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  description: z.string().max(500).optional(),
+  kind: SavedAnalysisKindSchema,
+  spec: z.record(z.string(), z.unknown()),
+  source_thread_id: z.string().max(64).optional(),
+  pinned: z.boolean().optional(),
+});
+
+export const SavedAnalysisUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().max(500).optional(),
+  spec: z.record(z.string(), z.unknown()).optional(),
+  pinned: z.boolean().optional(),
+});
+
+export const AgentThreadCreateSchema = z.object({
+  title: z.string().trim().max(160).optional(),
+});
+
+export const AgentMessageSendSchema = z.object({
+  content: z.string().trim().min(1).max(4000),
+  stream: z.boolean().optional(),
+});

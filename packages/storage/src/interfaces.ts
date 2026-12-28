@@ -4,6 +4,10 @@ import type {
   AccessAuditOutcome,
   AdminUserApiTokenRecord,
   AdminUserSummary,
+  AgentMessageBlock,
+  AgentMessageRecord,
+  AgentThreadRecord,
+  AgentThreadSource,
   ApiHealthDetailResult,
   ApiHealthSortBy,
   ApiHealthSummary,
@@ -21,6 +25,7 @@ import type {
   ErrorIssueUpdateInput,
   ErrorStackFrameSourceContext,
   EventSchemaEntry,
+  FeishuUserContextRecord,
   FrustrationSummaryResult,
   FunnelRequest,
   FunnelResult,
@@ -48,9 +53,13 @@ import type {
   ReplayChunkMeta,
   ReplayMode,
   RoutePerfSummaryResult,
+  SavedAnalysisInput,
+  SavedAnalysisKind,
+  SavedAnalysisRecord,
   SecurityActorRiskProfile,
   SecurityAgentInvestigationInput,
   SecurityAgentInvestigationRecord,
+  SecurityAgentToolTraceStep,
   SecurityAutomationClustersReport,
   SecurityCategory,
   SecurityEnforcementLogRecord,
@@ -505,6 +514,29 @@ export interface RedeemInviteResult {
   invite_id: string;
 }
 
+export interface CreateAgentThreadInput {
+  id?: string;
+  project_id: string;
+  user_id: string;
+  user_name: string;
+  source?: AgentThreadSource;
+  feishu_chat_id?: string;
+  title?: string;
+}
+
+export interface AppendAgentMessageInput {
+  id?: string;
+  thread_id: string;
+  project_id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  blocks?: AgentMessageBlock[];
+  tool_trace?: SecurityAgentToolTraceStep[];
+  model_name?: string;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+}
+
 export interface AnalyticsStore {
   init(): Promise<void>;
   insertEvents(events: NormalizedEvent[], options?: { asyncInsert?: boolean }): Promise<void>;
@@ -626,6 +658,11 @@ export interface ControlPlaneStore {
   // Users, Sessions & OAuth Login States
   upsertUser(input: UpsertUserInput): Promise<ConsoleUser>;
   getUserById(userId: string): Promise<ConsoleUser | null>;
+  getUserByProviderSubject(
+    provider: string,
+    subject: string,
+    tenantKey: string
+  ): Promise<ConsoleUser | null>;
   listUsers(): Promise<ConsoleUser[]>;
   listAdminUserSummaries(): Promise<AdminUserSummary[]>;
   updateUserRole(userId: string, role: UserRole): Promise<ConsoleUser | null>;
@@ -837,6 +874,54 @@ export interface ControlPlaneStore {
   // Access & MCP Request IP Audit Logs
   recordAccessAuditLog(input: CreateAccessAuditLogInput): Promise<AccessAuditLogRecord>;
   listAccessAuditLogs(filter: AccessAuditQueryFilter): Promise<AccessAuditLogRecord[]>;
+
+  // Ops Analyst Agent Threads, Messages, Saved Analyses & Feishu DM Bot State
+  createAgentThread(input: CreateAgentThreadInput): Promise<AgentThreadRecord>;
+  getAgentThread(projectId: string, threadId: string): Promise<AgentThreadRecord | null>;
+  listAgentThreads(
+    projectId: string,
+    options?: { userId?: string; source?: AgentThreadSource; limit?: number }
+  ): Promise<AgentThreadRecord[]>;
+  updateAgentThreadTitle(
+    projectId: string,
+    threadId: string,
+    title: string
+  ): Promise<AgentThreadRecord | null>;
+  deleteAgentThread(projectId: string, threadId: string): Promise<boolean>;
+  appendAgentMessage(input: AppendAgentMessageInput): Promise<AgentMessageRecord>;
+  listAgentMessages(threadId: string, limit?: number): Promise<AgentMessageRecord[]>;
+
+  listSavedAnalyses(
+    projectId: string,
+    options?: { kind?: SavedAnalysisKind }
+  ): Promise<SavedAnalysisRecord[]>;
+  getSavedAnalysis(projectId: string, analysisId: string): Promise<SavedAnalysisRecord | null>;
+  createSavedAnalysis(
+    projectId: string,
+    input: SavedAnalysisInput,
+    createdBy: { userId: string; userName: string }
+  ): Promise<SavedAnalysisRecord>;
+  updateSavedAnalysis(
+    projectId: string,
+    analysisId: string,
+    patch: {
+      name?: string;
+      description?: string;
+      spec?: Record<string, unknown>;
+      pinned?: boolean;
+    }
+  ): Promise<SavedAnalysisRecord | null>;
+  deleteSavedAnalysis(projectId: string, analysisId: string): Promise<boolean>;
+
+  getFeishuUserContext(openId: string, tenantKey: string): Promise<FeishuUserContextRecord | null>;
+  upsertFeishuUserContext(input: {
+    open_id: string;
+    tenant_key: string;
+    active_project_id?: string;
+    active_thread_id?: string;
+    pending_question?: string;
+  }): Promise<FeishuUserContextRecord>;
+  claimFeishuEventId(eventId: string, ttlSeconds?: number): Promise<boolean>;
 
   ping?(): Promise<DependencyHealth>;
   getPoolStats?(): PgPoolStats;

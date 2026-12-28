@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, BookOpen, RefreshCw } from 'lucide-react';
+import { AlertCircle, RefreshCw, Sparkles } from 'lucide-react';
 import type { OverviewMetrics } from '@prooftrace/protocol';
 import { consoleApi } from './api';
 import { EventThroughputChart } from './EventThroughputChart';
@@ -7,7 +7,7 @@ import { EventThroughputChart } from './EventThroughputChart';
 interface OverviewViewProps {
   projectId: string;
   refreshVersion?: number;
-  onStartIntro: () => void;
+  onOpenAgent?: () => void;
   onSelectEvent: (eventName: string) => void;
   onSelectErrors: () => void;
   onSelectIssue?: (fingerprint: string) => void;
@@ -19,7 +19,7 @@ interface OverviewViewProps {
 export const OverviewView: React.FC<OverviewViewProps> = ({
   projectId,
   refreshVersion = 0,
-  onStartIntro,
+  onOpenAgent,
   onSelectEvent,
   onSelectErrors,
   onSelectIssue,
@@ -109,9 +109,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <span className="g-dot g-dot-green" />
             Live · Last 24h
           </span>
-          <button type="button" className="g-btn" onClick={onStartIntro}>
-            <BookOpen size={14} />分析入门
-          </button>
+          {onOpenAgent && (
+            <button type="button" className="g-btn" onClick={onOpenAgent}>
+              <Sparkles size={14} />AI 问答分析
+            </button>
+          )}
           <button
             type="button"
             className="g-btn g-btn-ghost v-icon-btn"

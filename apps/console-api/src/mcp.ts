@@ -22,6 +22,8 @@ function getSymbolicator(storage: StorageRuntime): SourceMapSymbolicator {
   return sym;
 }
 import {
+  FunnelRequestSchema,
+  FunnelStepSessionsRequestSchema,
   SecurityAgentInvestigationInputSchema,
   sanitizeUntrustedTelemetryText,
   type ApiHealthSortBy,
@@ -34,6 +36,7 @@ import {
   type SecurityIncidentStatus,
   type SecuritySeverity,
   type SecurityTrustTier,
+  type SessionSortBy,
 } from '@prooftrace/protocol';
 import { buildMergedSemanticCatalog, buildMetricsGuideMarkdown } from './catalog.js';
 
@@ -87,6 +90,129 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+      },
+    },
+  },
+  {
+    name: 'get_overview_metrics',
+    description:
+      'Fetch high-level project KPI snapshot over a lookback window: unique stitched actors, total sessions, sessions with replay, pageviews, custom events, JS/API error totals, average active duration, top custom events, top error fingerprints, and hourly throughput timeseries.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+        hours: { type: 'number', description: 'Lookback window in hours (default: 168 = 7 days, max: 2160)' },
+      },
+    },
+  },
+  {
+    name: 'run_funnel',
+    description:
+      'Run a deterministic identity-stitched conversion funnel with ordered window conversion, per-step drop-off counts/rates, and automatic JS/API drop-off error attribution. Supports exact url_path, url_path_prefix, custom event_name, $identify, props_str filters, and global brand/runtime_mode scoping.',
+    inputSchema: {
+      type: 'object',
+      required: ['steps'],
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+        hours: { type: 'number', description: 'Lookback window in hours (default: 168 = 7 days, max: 2160)' },
+        window_seconds: { type: 'number', description: 'Conversion window from step 1 in seconds (default: 1800 = 30m, range 10..2592000)' },
+        brand: { type: 'string', description: 'Optional brand filter (e.g. novita, ppio, jiekou)' },
+        runtime_mode: { type: 'string', description: 'Optional runtime_mode filter (standalone | wujie)' },
+        steps: {
+          type: 'array',
+          description: '1 to 10 ordered funnel steps',
+          items: {
+            type: 'object',
+            required: ['event_type'],
+            properties: {
+              label: { type: 'string', description: 'Human-readable step label' },
+              event_type: { type: 'string', enum: ['$pageview', 'custom', '$identify'], description: 'Event type' },
+              event_name: { type: 'string', description: 'Required when event_type is custom (e.g. submit_order, $api_action)' },
+              url_path: { type: 'string', description: 'Exact url_path match (e.g. /pricing)' },
+              url_path_prefix: { type: 'string', description: 'Prefix match on url_path (e.g. /pricing)' },
+              prop_filters: {
+                type: 'array',
+                description: 'Optional props_str filters (all must match)',
+                items: {
+                  type: 'object',
+                  required: ['key', 'value'],
+                  properties: {
+                    key: { type: 'string' },
+                    op: { type: 'string', enum: ['eq', 'neq', 'contains'] },
+                    value: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    name: 'get_funnel_step_sessions',
+    description:
+      'Drill down into concrete user sessions that either dropped off at or converted through a specific funnel step (using identical window & identity-stitching rules as run_funnel). Returns replayable session summaries with entry/exit paths, actor IDs, error counts, and has_replay flags.',
+    inputSchema: {
+      type: 'object',
+      required: ['steps', 'step_index'],
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+        hours: { type: 'number', description: 'Lookback window in hours (default: 168 = 7 days)' },
+        window_seconds: { type: 'number', description: 'Conversion window in seconds (default: 1800)' },
+        brand: { type: 'string' },
+        runtime_mode: { type: 'string' },
+        steps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['event_type'],
+            properties: {
+              label: { type: 'string' },
+              event_type: { type: 'string', enum: ['$pageview', 'custom', '$identify'] },
+              event_name: { type: 'string' },
+              url_path: { type: 'string' },
+              url_path_prefix: { type: 'string' },
+              prop_filters: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  required: ['key', 'value'],
+                  properties: {
+                    key: { type: 'string' },
+                    op: { type: 'string', enum: ['eq', 'neq', 'contains'] },
+                    value: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+        },
+        step_index: { type: 'number', description: '1-based target step index (must be >= 2 when outcome is dropped)' },
+        outcome: { type: 'string', enum: ['dropped', 'converted'], description: 'Target cohort (default: dropped)' },
+        limit: { type: 'number', description: 'Max sessions returned (default: 15, max: 50)' },
+      },
+    },
+  },
+  {
+    name: 'search_sessions',
+    description:
+      'Search concrete user sessions by time window, event name, URL path, brand, runtime_mode, actor ID/name, error presence, or playable replay availability. Use this to surface verifiable user sessions and rrweb replay links.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string', description: 'ProofTrace project ID (default: proj_demo)' },
+        hours: { type: 'number', description: 'Lookback window in hours (default: 168 = 7 days)' },
+        event_name: { type: 'string', description: 'Filter sessions containing this event_name' },
+        url_path: { type: 'string', description: 'Filter sessions visiting this url_path' },
+        brand: { type: 'string' },
+        runtime_mode: { type: 'string', enum: ['standalone', 'wujie'] },
+        actor_query: { type: 'string', description: 'Filter by user_id, anonymous_id, or display_name' },
+        has_errors: { type: 'boolean', description: 'Only return sessions with JS or API errors' },
+        has_replay: { type: 'boolean', description: 'Only return sessions with rrweb replay chunks' },
+        meaningful_replay: { type: 'boolean', description: 'Only return meaningful playable replays (non-bot, non-idle-only)' },
+        sort_by: { type: 'string', enum: ['recent', 'active_ms', 'errors'], description: 'Sort order (default: recent)' },
+        limit: { type: 'number', description: 'Max sessions returned (default: 15, max: 50)' },
       },
     },
   },
@@ -529,6 +655,135 @@ export async function executeMcpTool(
       case 'get_semantic_catalog': {
         const catalog = await buildMergedSemanticCatalog(storage, projectId);
         return finish('ok', { data: catalog });
+      }
+
+      case 'get_overview_metrics': {
+        const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24 * 7);
+        const overview = await storage.analytics.getOverviewMetrics(projectId, fromTsMs, toTsMs);
+        return finish('ok', {
+          data: {
+            project_id: projectId,
+            from_ts_ms: fromTsMs,
+            to_ts_ms: toTsMs,
+            ...overview,
+          },
+        });
+      }
+
+      case 'run_funnel': {
+        const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24 * 7);
+        const parsed = FunnelRequestSchema.safeParse({
+          project_id: projectId,
+          window_seconds: args.window_seconds !== undefined ? Number(args.window_seconds) : 1800,
+          from_ts_ms: args.from_ts_ms !== undefined ? Number(args.from_ts_ms) : fromTsMs,
+          to_ts_ms: args.to_ts_ms !== undefined ? Number(args.to_ts_ms) : toTsMs,
+          steps: args.steps,
+          brand: args.brand ? String(args.brand) : undefined,
+          runtime_mode: args.runtime_mode ? String(args.runtime_mode) : undefined,
+        });
+        if (!parsed.success) {
+          return finish('error', {
+            isError: true,
+            data: { error: 'Invalid funnel parameters', details: parsed.error.issues },
+          });
+        }
+        const request = {
+          project_id: parsed.data.project_id,
+          window_seconds: parsed.data.window_seconds,
+          from_ts_ms: parsed.data.from_ts_ms ?? fromTsMs,
+          to_ts_ms: parsed.data.to_ts_ms ?? toTsMs,
+          steps: parsed.data.steps,
+          brand: parsed.data.brand,
+          runtime_mode: parsed.data.runtime_mode,
+        };
+        const result = await storage.analytics.runFunnel(request);
+        return finish('ok', {
+          data: {
+            request,
+            result,
+          },
+        });
+      }
+
+      case 'get_funnel_step_sessions': {
+        const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24 * 7);
+        const parsed = FunnelStepSessionsRequestSchema.safeParse({
+          project_id: projectId,
+          window_seconds: args.window_seconds !== undefined ? Number(args.window_seconds) : 1800,
+          from_ts_ms: args.from_ts_ms !== undefined ? Number(args.from_ts_ms) : fromTsMs,
+          to_ts_ms: args.to_ts_ms !== undefined ? Number(args.to_ts_ms) : toTsMs,
+          steps: args.steps,
+          brand: args.brand ? String(args.brand) : undefined,
+          runtime_mode: args.runtime_mode ? String(args.runtime_mode) : undefined,
+          step_index: Number(args.step_index),
+          outcome: args.outcome ? String(args.outcome) : 'dropped',
+          limit: args.limit !== undefined ? Number(args.limit) : 15,
+        });
+        if (!parsed.success) {
+          return finish('error', {
+            isError: true,
+            data: { error: 'Invalid funnel step sessions parameters', details: parsed.error.issues },
+          });
+        }
+        if (parsed.data.step_index > parsed.data.steps.length) {
+          return finish('error', {
+            isError: true,
+            data: { error: 'step_index exceeds funnel steps length' },
+          });
+        }
+        if (parsed.data.outcome === 'dropped' && parsed.data.step_index < 2) {
+          return finish('error', {
+            isError: true,
+            data: { error: 'step_index must be >= 2 when outcome is dropped' },
+          });
+        }
+        const res = await storage.analytics.getFunnelStepSessions({
+          project_id: parsed.data.project_id,
+          window_seconds: parsed.data.window_seconds,
+          from_ts_ms: parsed.data.from_ts_ms ?? fromTsMs,
+          to_ts_ms: parsed.data.to_ts_ms ?? toTsMs,
+          steps: parsed.data.steps,
+          brand: parsed.data.brand,
+          runtime_mode: parsed.data.runtime_mode,
+          step_index: parsed.data.step_index,
+          outcome: parsed.data.outcome,
+          limit: parsed.data.limit ?? 15,
+        });
+        return finish('ok', { data: res });
+      }
+
+      case 'search_sessions': {
+        const { fromTsMs, toTsMs } = resolveTimeWindow(args.hours, 24 * 7);
+        const rawSort = args.sort_by ? String(args.sort_by) : 'recent';
+        const sortBy = (['recent', 'active_ms', 'errors'].includes(rawSort)
+          ? rawSort
+          : 'recent') as SessionSortBy;
+        const limit = Math.min(50, Math.max(1, Number(args.limit ?? 15) || 15));
+        const sessions = await storage.analytics.listSessions({
+          projectId,
+          fromTsMs,
+          toTsMs,
+          eventName: args.event_name ? String(args.event_name) : undefined,
+          urlPath: args.url_path ? String(args.url_path) : undefined,
+          brand: args.brand ? String(args.brand) : undefined,
+          runtimeMode: args.runtime_mode ? String(args.runtime_mode) : undefined,
+          actorQuery: args.actor_query ? String(args.actor_query) : undefined,
+          hasErrors: typeof args.has_errors === 'boolean' ? args.has_errors : undefined,
+          hasReplay: typeof args.has_replay === 'boolean' ? args.has_replay : undefined,
+          meaningfulReplay:
+            typeof args.meaningful_replay === 'boolean' ? args.meaningful_replay : undefined,
+          sortBy,
+          limit,
+        });
+        return finish('ok', {
+          data: {
+            project_id: projectId,
+            from_ts_ms: fromTsMs,
+            to_ts_ms: toTsMs,
+            count: sessions.length,
+            sessions,
+          },
+        });
       }
 
       case 'get_user_activity_summary': {

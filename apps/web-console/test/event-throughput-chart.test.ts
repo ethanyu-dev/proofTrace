@@ -527,7 +527,7 @@ describe('Chart.js hourly bar charts across Overview, ErrorIssueDetail, and ApiH
       root.render(
         createElement(OverviewView, {
           projectId: PROJECT.id,
-          onStartIntro: vi.fn(),
+          onOpenAgent: vi.fn(),
           onSelectEvent: vi.fn(),
           onSelectErrors: vi.fn(),
           onAuthExpired: vi.fn(),

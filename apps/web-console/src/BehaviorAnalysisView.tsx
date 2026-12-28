@@ -1,9 +1,8 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { NavLink, useSearchParams } from 'react-router';
-import { BookOpen, GitBranch, Play, UserCheck } from 'lucide-react';
+import { BookOpen, GitBranch, Sparkles, UserCheck } from 'lucide-react';
 import type { SessionSummary, TimelineEvent } from '@prooftrace/protocol';
 import type { SchemaResponse } from './api';
-import { AnalysisIntro, type IntroNavigation } from './AnalysisIntro';
 import { BEHAVIOR_ROUTE_TABS, type BehaviorMode } from './routes';
 
 const LazyFunnelView = lazy(() =>
@@ -21,8 +20,6 @@ function preloadBehaviorSubtab(mode: BehaviorMode) {
   }
 }
 
-// Delay the first query and lazy chunk load until the panel is opened.
-// Keep the draft and selection while inspecting a session, and discard them when the project changes.
 function AnalysisPanel({
   active,
   loadingLabel,
@@ -56,9 +53,7 @@ interface BehaviorAnalysisViewProps {
   refreshVersions: { user: number; funnel: number };
   showGuide: boolean;
   onToggleGuide: () => void;
-  introStep: 1 | 2;
-  introNav?: IntroNavigation;
-  onStartIntro: () => void;
+  onOpenAgent: () => void;
   onInspectActor: (actorId: string) => void;
   onInspectSession: (
     session: Pick<SessionSummary, 'project_id' | 'session_id' | 'resolved_actor_id'>,
@@ -82,9 +77,7 @@ export const BehaviorAnalysisView: React.FC<BehaviorAnalysisViewProps> = ({
   refreshVersions,
   showGuide,
   onToggleGuide,
-  introStep,
-  introNav,
-  onStartIntro,
+  onOpenAgent,
   onInspectActor,
   onInspectSession,
   onNarrative,
@@ -94,7 +87,9 @@ export const BehaviorAnalysisView: React.FC<BehaviorAnalysisViewProps> = ({
 }) => {
   const [searchParams, setSearchParams] = useSearchParams();
   const isJourneyActive = active && mode === 'user';
+  const isFunnelActive = active && mode === 'funnel';
   const urlActorId = isJourneyActive ? searchParams.get('actor')?.trim() ?? '' : '';
+  const urlDraftParam = isFunnelActive ? searchParams.get('f') : undefined;
   const [lastActorId, setLastActorId] = useState(urlActorId);
 
   useEffect(() => {
@@ -147,7 +142,7 @@ export const BehaviorAnalysisView: React.FC<BehaviorAnalysisViewProps> = ({
   return (
     <div className="v-behavior" hidden={!active}>
       <div className="v-analysis-head">
-        <h1 className="v-page-title">行为分析</h1>
+        <h1 className="v-page-title">漏斗与旅程</h1>
         <nav className="g-segmented" aria-label="分析视图">
           {BEHAVIOR_ROUTE_TABS.map((item) => {
             const Icon = item.mode === 'funnel' ? GitBranch : UserCheck;
@@ -165,14 +160,19 @@ export const BehaviorAnalysisView: React.FC<BehaviorAnalysisViewProps> = ({
             );
           })}
         </nav>
+        <button type="button" className="g-btn" onClick={onOpenAgent}>
+          <Sparkles size={14} />
+          AI 问答分析
+        </button>
         <button
           type="button"
-          className="g-btn"
+          className="g-btn g-btn-ghost"
           aria-expanded={showGuide}
           aria-controls="analysis-guide"
           onClick={onToggleGuide}
         >
-          <BookOpen size={14} />使用说明
+          <BookOpen size={14} />
+          口径说明
         </button>
       </div>
 
@@ -180,22 +180,21 @@ export const BehaviorAnalysisView: React.FC<BehaviorAnalysisViewProps> = ({
         {mode === 'funnel' ? (
           <>
             <div>
-              <strong>01　选一条路径</strong>
+              <strong>01　优先用 AI 生成或加载已存漏斗</strong>
               <p>
-                选择模板，展开步骤编辑。页面路径精确匹配，留空表示任意页面。自定义事件名要与{' '}
-                <code>tracker.track()</code> 一致。
+                无需手动对照固定模板改事件名：可在「AI 分析」中直接用自然语言提问生成漏斗并保存到项目，或在此处微调路径前缀、<code>props_str</code> 属性过滤与品牌范围。
               </p>
             </div>
             <div>
-              <strong>02　运行分析</strong>
+              <strong>02　有序时间窗与身份缝合</strong>
               <p>
-                统计范围决定取哪些事件。转化窗口从首步算起，同一用户须在窗口内按顺序完成，允许中间出现其他事件。
+                转化窗口从首步算起，同一归并用户（自动打通登录前后匿名访问）须在窗口内按顺序完成，允许中间出现其他事件与跨会话完成。
               </p>
             </div>
             <div>
-              <strong>03　查找流失线索</strong>
+              <strong>03　流失异常归因与录屏现场</strong>
               <p>
-                点击柱形查看相邻两步的人数差。上一步为自定义事件时，可查触发过它的会话，再点击用户 ID 查看旅程。相关会话可能包含已转化用户。
+                点击柱形查看流失人数与关联 JS/API 异常，并可下钻精准流失/转化人群会话，一键观看 <code>rrweb</code> 回放或进入用户旅程。
               </p>
             </div>
           </>
@@ -221,26 +220,22 @@ export const BehaviorAnalysisView: React.FC<BehaviorAnalysisViewProps> = ({
             </div>
           </>
         )}
-        <button type="button" className="g-btn g-btn-sm" onClick={onStartIntro}>
-          <Play size={12} />重新开始引导
-        </button>
       </section>
 
-      {introNav && mode === 'user' && <AnalysisIntro step={3} {...introNav} />}
-
-      <AnalysisPanel active={active && mode === 'funnel'} loadingLabel="正在加载转化漏斗模块...">
+      <AnalysisPanel active={isFunnelActive} loadingLabel="正在加载转化漏斗模块...">
         <LazyFunnelView
           projectId={projectId}
           schema={schema}
           refreshVersion={refreshVersions.funnel}
-          intro={introNav && mode === 'funnel' ? { ...introNav, step: introStep } : undefined}
+          urlDraftParam={urlDraftParam}
+          onOpenAgent={onOpenAgent}
           onInspectActor={onInspectActor}
           onInspectSession={(s) => onInspectSession(s, 'funnel')}
           onAuthExpired={onAuthExpired}
         />
       </AnalysisPanel>
 
-      <AnalysisPanel active={active && mode === 'user'} loadingLabel="正在加载用户旅程模块...">
+      <AnalysisPanel active={isJourneyActive} loadingLabel="正在加载用户旅程模块...">
         <LazyUserJourneyView
           projectId={projectId}
           refreshVersion={refreshVersions.user}

@@ -541,6 +541,25 @@ export class AuthService {
     };
   }
 
+  /**
+   * Builds an AuthPrincipal for a verified ConsoleUser (used by trusted internal adapters
+   * such as the Feishu enterprise DM bot after signature & tenant_key verification).
+   */
+  createPrincipalForUser(user: ConsoleUser): AuthPrincipal {
+    return {
+      kind: 'user',
+      userId: user.id,
+      user,
+      csrf: '',
+      authMethod: 'session_cookie',
+      scopes: user.role === 'admin' ? ['read', 'write', 'admin'] : ['read', 'write'],
+    };
+  }
+
+  getFeishuSsoConfig(): FeishuSsoConfig | undefined {
+    return this.feishuSso;
+  }
+
   private async issueSession(c: Context, user: ConsoleUser): Promise<{ csrf: string }> {
     const rawSession = randomToken(32);
     const csrf = randomToken(24);

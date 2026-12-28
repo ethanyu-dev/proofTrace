@@ -68,7 +68,6 @@ interface ConsoleHeaderProps {
   onCreateProject: () => void;
   onPreloadProjectTab: (tabKey: ProjectTabKey) => void;
   onPreloadWorkspaceTab?: (tabKey: WorkspaceTabKey) => void;
-  onStartIntro?: () => void;
   onLogout: () => void;
 }
 
@@ -88,7 +87,6 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
   onCreateProject,
   onPreloadProjectTab,
   onPreloadWorkspaceTab,
-  onStartIntro,
   onLogout,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -121,7 +119,7 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
     if (tabItem.key === 'audit') return isAdmin;
     return true;
   });
-  const showUtilityMenu = Boolean(currentUser || demoSiteUrl || onStartIntro);
+  const showUtilityMenu = Boolean(currentUser || demoSiteUrl);
 
   return (
     <header className="v-header">
@@ -319,21 +317,6 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
                     <BookOpen size={13} />
                     <span>接入说明</span>
                   </Link>
-
-                  {onStartIntro && activeProject && (
-                    <button
-                      type="button"
-                      className="v-dropdown-item"
-                      role="menuitem"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onStartIntro();
-                      }}
-                    >
-                      <BookOpen size={13} />
-                      <span>行为分析引导</span>
-                    </button>
-                  )}
 
                   {demoSiteUrl && (
                     <>

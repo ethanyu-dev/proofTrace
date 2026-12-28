@@ -19,6 +19,10 @@ import {
   type AccessAuditOutcome,
   type AdminUserApiTokenRecord,
   type AdminUserSummary,
+  type AgentMessageBlock,
+  type AgentMessageRecord,
+  type AgentThreadRecord,
+  type AgentThreadSource,
   type ApiHealthDetailResult,
   type ApiHealthEndpointRow,
   type ApiHealthSample,
@@ -35,6 +39,7 @@ import {
   type ErrorIssueUpdateInput,
   type ErrorStackFrameSourceContext,
   type EventSchemaEntry,
+  type FeishuUserContextRecord,
   type FrustrationHotspotRow,
   type FrustrationSummaryResult,
   type FunnelDropoffError,
@@ -68,6 +73,9 @@ import {
   type ReplayMode,
   type RoutePerfRow,
   type RoutePerfSummaryResult,
+  type SavedAnalysisInput,
+  type SavedAnalysisKind,
+  type SavedAnalysisRecord,
   type SecurityActorRiskProfile,
   type SecurityAgentInvestigationInput,
   type SecurityAgentInvestigationRecord,
@@ -146,8 +154,10 @@ import type {
   AnalyticsStore,
   ApiHealthDetailFilter,
   ApiHealthQueryFilter,
+  AppendAgentMessageInput,
   ControlPlaneStore,
   CreateAccessAuditLogInput,
+  CreateAgentThreadInput,
   CreateControlPlaneAuditLogInput,
   CreateLoginStateInput,
   CreateProjectAlertEventInput,
@@ -658,6 +668,71 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         ON security_agent_investigations (project_id, cluster_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_sec_agent_inv_project_trigger_time
         ON security_agent_investigations (project_id, trigger_source, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS agent_threads (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL DEFAULT '',
+        user_name TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'web',
+        feishu_chat_id TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '新分析对话',
+        message_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_threads_project_user_updated
+        ON agent_threads (project_id, user_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS agent_messages (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES agent_threads(id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL DEFAULT '',
+        blocks_json TEXT NOT NULL DEFAULT '[]',
+        tool_trace_json TEXT NOT NULL DEFAULT '[]',
+        model_name TEXT NOT NULL DEFAULT '',
+        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_messages_thread_time
+        ON agent_messages (thread_id, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS saved_analyses (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL,
+        spec_json TEXT NOT NULL DEFAULT '{}',
+        source_thread_id TEXT NOT NULL DEFAULT '',
+        pinned INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT NOT NULL DEFAULT '',
+        created_by_name TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_saved_analyses_project_pinned
+        ON saved_analyses (project_id, pinned DESC, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS feishu_user_contexts (
+        open_id TEXT NOT NULL,
+        tenant_key TEXT NOT NULL,
+        active_project_id TEXT NOT NULL DEFAULT '',
+        active_thread_id TEXT NOT NULL DEFAULT '',
+        pending_question TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (open_id, tenant_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS feishu_processed_events (
+        event_id TEXT PRIMARY KEY,
+        processed_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_feishu_processed_events_time
+        ON feishu_processed_events (processed_at_ms);
     `);
 
     // Backward-compatible schema upgrade for pre-existing local SQLite databases
@@ -1009,6 +1084,17 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     const row = this.db
       .prepare('SELECT * FROM users WHERE id = ? LIMIT 1')
       .get(userId) as Record<string, unknown> | undefined;
+    return row ? this.mapUser(row) : null;
+  }
+
+  async getUserByProviderSubject(
+    provider: string,
+    subject: string,
+    tenantKey: string
+  ): Promise<ConsoleUser | null> {
+    const row = this.db
+      .prepare('SELECT * FROM users WHERE provider = ? AND subject = ? AND tenant_key = ? LIMIT 1')
+      .get(provider, subject, tenantKey) as Record<string, unknown> | undefined;
     return row ? this.mapUser(row) : null;
   }
 
@@ -2188,8 +2274,33 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       )
       .all(req.project_id, req.from_ts_ms, req.to_ts_ms) as Array<Record<string, unknown>>;
 
+    const brandFilter = req.brand?.trim() || '';
+    const runtimeFilter = req.runtime_mode?.trim() || '';
+
+    const parseRowProps = (row: Record<string, unknown>): Record<string, string> => {
+      if (row._parsed_props_str) {
+        return row._parsed_props_str as Record<string, string>;
+      }
+      let parsed: Record<string, string> = {};
+      if (typeof row.props_str === 'string' && row.props_str) {
+        try {
+          const obj = JSON.parse(row.props_str);
+          if (obj && typeof obj === 'object') parsed = obj as Record<string, string>;
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+      row._parsed_props_str = parsed;
+      return parsed;
+    };
+
     const eventsByActor = new Map<string, Array<Record<string, unknown>>>();
     for (const r of rows) {
+      if (brandFilter || runtimeFilter) {
+        const props = parseRowProps(r);
+        if (brandFilter && (props.brand || '') !== brandFilter) continue;
+        if (runtimeFilter && (props.runtime_mode || '') !== runtimeFilter) continue;
+      }
       const actor = String(r.resolved_actor_id);
       const list = eventsByActor.get(actor) ?? [];
       list.push(r);
@@ -2202,6 +2313,22 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       if (String(row.event_type) !== s.event_type) return false;
       if (s.event_name && String(row.event_name) !== s.event_name) return false;
       if (s.url_path && String(row.url_path) !== s.url_path) return false;
+      if (s.url_path_prefix && !String(row.url_path || '').startsWith(s.url_path_prefix)) {
+        return false;
+      }
+      if (s.prop_filters && s.prop_filters.length > 0) {
+        const props = parseRowProps(row);
+        for (const pf of s.prop_filters) {
+          const actual = String(props[pf.key] ?? '');
+          if (pf.op === 'neq') {
+            if (actual === pf.value) return false;
+          } else if (pf.op === 'contains') {
+            if (!actual.toLowerCase().includes(pf.value.toLowerCase())) return false;
+          } else {
+            if (actual !== pf.value) return false;
+          }
+        }
+      }
       return true;
     };
 
@@ -2309,7 +2436,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
 
       return {
         step: idx + 1,
-        label: s.label || s.event_name || s.url_path || s.event_type,
+        label: s.label || s.event_name || s.url_path || s.url_path_prefix || s.event_type,
         actors_reached: reached,
         conversion_from_start_pct:
           firstCount > 0 ? Number(((reached / firstCount) * 100).toFixed(2)) : 0,
@@ -6275,5 +6402,372 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       )
       .get(projectId, sinceIso) as { cnt?: number } | undefined;
     return Number(row?.cnt ?? 0);
+  }
+
+  // ==================== Ops Analyst Agent Threads, Messages, Saved Analyses & Feishu DM ====================
+
+  private mapAgentThread(row: Record<string, unknown>): AgentThreadRecord {
+    return {
+      id: String(row.id),
+      project_id: String(row.project_id),
+      user_id: String(row.user_id ?? ''),
+      user_name: String(row.user_name ?? ''),
+      source: String(row.source || 'web') as AgentThreadSource,
+      feishu_chat_id: String(row.feishu_chat_id ?? ''),
+      title: String(row.title || '新分析对话'),
+      message_count: Number(row.message_count ?? 0),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  private mapAgentMessage(row: Record<string, unknown>): AgentMessageRecord {
+    const parseArr = <T>(raw: unknown): T[] => {
+      try {
+        const parsed = JSON.parse(String(raw || '[]'));
+        return Array.isArray(parsed) ? (parsed as T[]) : [];
+      } catch {
+        return [];
+      }
+    };
+    return {
+      id: String(row.id),
+      thread_id: String(row.thread_id),
+      project_id: String(row.project_id),
+      role: String(row.role) === 'assistant' ? 'assistant' : 'user',
+      content: String(row.content ?? ''),
+      blocks: parseArr<AgentMessageBlock>(row.blocks_json),
+      tool_trace: parseArr<SecurityAgentToolTraceStep>(row.tool_trace_json),
+      model_name: String(row.model_name ?? ''),
+      prompt_tokens: Number(row.prompt_tokens ?? 0),
+      completion_tokens: Number(row.completion_tokens ?? 0),
+      created_at: String(row.created_at),
+    };
+  }
+
+  private mapSavedAnalysis(row: Record<string, unknown>): SavedAnalysisRecord {
+    let spec: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(String(row.spec_json || '{}'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        spec = parsed as Record<string, unknown>;
+      }
+    } catch {
+      spec = {};
+    }
+    return {
+      id: String(row.id),
+      project_id: String(row.project_id),
+      name: String(row.name),
+      description: String(row.description ?? ''),
+      kind: String(row.kind) as SavedAnalysisKind,
+      spec,
+      source_thread_id: String(row.source_thread_id ?? ''),
+      pinned: Boolean(Number(row.pinned ?? 0)),
+      created_by: String(row.created_by ?? ''),
+      created_by_name: String(row.created_by_name ?? ''),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  async createAgentThread(input: CreateAgentThreadInput): Promise<AgentThreadRecord> {
+    const id = input.id ?? `thr_${crypto.randomBytes(8).toString('hex')}`;
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO agent_threads (
+          id, project_id, user_id, user_name, source, feishu_chat_id, title, message_count, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+      )
+      .run(
+        id,
+        input.project_id,
+        (input.user_id ?? '').slice(0, 64),
+        (input.user_name ?? '').slice(0, 128),
+        input.source ?? 'web',
+        (input.feishu_chat_id ?? '').slice(0, 128),
+        (input.title?.trim() || '新分析对话').slice(0, 160),
+        nowIso,
+        nowIso
+      );
+    const row = this.db
+      .prepare('SELECT * FROM agent_threads WHERE id = ?')
+      .get(id) as Record<string, unknown>;
+    return this.mapAgentThread(row);
+  }
+
+  async getAgentThread(projectId: string, threadId: string): Promise<AgentThreadRecord | null> {
+    const row = this.db
+      .prepare('SELECT * FROM agent_threads WHERE project_id = ? AND id = ? LIMIT 1')
+      .get(projectId, threadId) as Record<string, unknown> | undefined;
+    return row ? this.mapAgentThread(row) : null;
+  }
+
+  async listAgentThreads(
+    projectId: string,
+    options?: { userId?: string; source?: AgentThreadSource; limit?: number }
+  ): Promise<AgentThreadRecord[]> {
+    const conds = ['project_id = ?'];
+    const params: Array<string | number> = [projectId];
+    if (options?.userId !== undefined) {
+      conds.push('user_id = ?');
+      params.push(options.userId);
+    }
+    if (options?.source) {
+      conds.push('source = ?');
+      params.push(options.source);
+    }
+    const safeLimit = Math.max(1, Math.min(100, options?.limit ?? 40));
+    params.push(safeLimit);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM agent_threads
+         WHERE ${conds.join(' AND ')}
+         ORDER BY updated_at DESC LIMIT ?`
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapAgentThread(r));
+  }
+
+  async updateAgentThreadTitle(
+    projectId: string,
+    threadId: string,
+    title: string
+  ): Promise<AgentThreadRecord | null> {
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        'UPDATE agent_threads SET title = ?, updated_at = ? WHERE project_id = ? AND id = ?'
+      )
+      .run(title.trim().slice(0, 160) || '新分析对话', nowIso, projectId, threadId);
+    return this.getAgentThread(projectId, threadId);
+  }
+
+  async deleteAgentThread(projectId: string, threadId: string): Promise<boolean> {
+    const res = this.db
+      .prepare('DELETE FROM agent_threads WHERE project_id = ? AND id = ?')
+      .run(projectId, threadId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  async appendAgentMessage(input: AppendAgentMessageInput): Promise<AgentMessageRecord> {
+    const id = input.id ?? `msg_${crypto.randomBytes(8).toString('hex')}`;
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO agent_messages (
+          id, thread_id, project_id, role, content, blocks_json, tool_trace_json,
+          model_name, prompt_tokens, completion_tokens, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.thread_id,
+        input.project_id,
+        input.role,
+        input.content.slice(0, 32_000),
+        JSON.stringify(input.blocks ?? []),
+        JSON.stringify(input.tool_trace ?? []),
+        (input.model_name ?? '').slice(0, 128),
+        Math.max(0, Math.trunc(Number(input.prompt_tokens ?? 0))),
+        Math.max(0, Math.trunc(Number(input.completion_tokens ?? 0))),
+        nowIso
+      );
+    this.db
+      .prepare(
+        'UPDATE agent_threads SET message_count = message_count + 1, updated_at = ? WHERE id = ?'
+      )
+      .run(nowIso, input.thread_id);
+    const row = this.db
+      .prepare('SELECT * FROM agent_messages WHERE id = ?')
+      .get(id) as Record<string, unknown>;
+    return this.mapAgentMessage(row);
+  }
+
+  async listAgentMessages(threadId: string, limit = 100): Promise<AgentMessageRecord[]> {
+    const safeLimit = Math.max(1, Math.min(200, limit));
+    const rows = this.db
+      .prepare(
+        `SELECT id, thread_id, project_id, role, content, blocks_json, tool_trace_json,
+                model_name, prompt_tokens, completion_tokens, created_at
+         FROM (
+           SELECT *, rowid AS _rowid FROM agent_messages WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+         ) sub ORDER BY created_at ASC, _rowid ASC`
+      )
+      .all(threadId, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapAgentMessage(r));
+  }
+
+  async listSavedAnalyses(
+    projectId: string,
+    options?: { kind?: SavedAnalysisKind }
+  ): Promise<SavedAnalysisRecord[]> {
+    const params: string[] = [projectId];
+    let sql = 'SELECT * FROM saved_analyses WHERE project_id = ?';
+    if (options?.kind) {
+      sql += ' AND kind = ?';
+      params.push(options.kind);
+    }
+    sql += ' ORDER BY pinned DESC, updated_at DESC LIMIT 100';
+    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSavedAnalysis(r));
+  }
+
+  async getSavedAnalysis(
+    projectId: string,
+    analysisId: string
+  ): Promise<SavedAnalysisRecord | null> {
+    const row = this.db
+      .prepare('SELECT * FROM saved_analyses WHERE project_id = ? AND id = ? LIMIT 1')
+      .get(projectId, analysisId) as Record<string, unknown> | undefined;
+    return row ? this.mapSavedAnalysis(row) : null;
+  }
+
+  async createSavedAnalysis(
+    projectId: string,
+    input: SavedAnalysisInput,
+    createdBy: { userId: string; userName: string }
+  ): Promise<SavedAnalysisRecord> {
+    const id = `ana_${crypto.randomBytes(8).toString('hex')}`;
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO saved_analyses (
+          id, project_id, name, description, kind, spec_json, source_thread_id,
+          pinned, created_by, created_by_name, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        projectId,
+        input.name.trim().slice(0, 128),
+        (input.description ?? '').trim().slice(0, 500),
+        input.kind,
+        JSON.stringify(input.spec ?? {}),
+        (input.source_thread_id ?? '').slice(0, 64),
+        input.pinned ? 1 : 0,
+        (createdBy.userId ?? '').slice(0, 64),
+        (createdBy.userName ?? '').slice(0, 128),
+        nowIso,
+        nowIso
+      );
+    const row = this.db
+      .prepare('SELECT * FROM saved_analyses WHERE id = ?')
+      .get(id) as Record<string, unknown>;
+    return this.mapSavedAnalysis(row);
+  }
+
+  async updateSavedAnalysis(
+    projectId: string,
+    analysisId: string,
+    patch: {
+      name?: string;
+      description?: string;
+      spec?: Record<string, unknown>;
+      pinned?: boolean;
+    }
+  ): Promise<SavedAnalysisRecord | null> {
+    const existing = await this.getSavedAnalysis(projectId, analysisId);
+    if (!existing) return null;
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE saved_analyses
+         SET name = ?, description = ?, spec_json = ?, pinned = ?, updated_at = ?
+         WHERE project_id = ? AND id = ?`
+      )
+      .run(
+        (patch.name?.trim() || existing.name).slice(0, 128),
+        (patch.description !== undefined ? patch.description.trim() : existing.description).slice(0, 500),
+        JSON.stringify(patch.spec ?? existing.spec),
+        (patch.pinned !== undefined ? patch.pinned : existing.pinned) ? 1 : 0,
+        nowIso,
+        projectId,
+        analysisId
+      );
+    return this.getSavedAnalysis(projectId, analysisId);
+  }
+
+  async deleteSavedAnalysis(projectId: string, analysisId: string): Promise<boolean> {
+    const res = this.db
+      .prepare('DELETE FROM saved_analyses WHERE project_id = ? AND id = ?')
+      .run(projectId, analysisId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  async getFeishuUserContext(
+    openId: string,
+    tenantKey: string
+  ): Promise<FeishuUserContextRecord | null> {
+    const row = this.db
+      .prepare('SELECT * FROM feishu_user_contexts WHERE open_id = ? AND tenant_key = ? LIMIT 1')
+      .get(openId, tenantKey) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      open_id: String(row.open_id),
+      tenant_key: String(row.tenant_key),
+      active_project_id: String(row.active_project_id ?? ''),
+      active_thread_id: String(row.active_thread_id ?? ''),
+      pending_question: String(row.pending_question ?? ''),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  async upsertFeishuUserContext(input: {
+    open_id: string;
+    tenant_key: string;
+    active_project_id?: string;
+    active_thread_id?: string;
+    pending_question?: string;
+  }): Promise<FeishuUserContextRecord> {
+    const existing = await this.getFeishuUserContext(input.open_id, input.tenant_key);
+    const activeProjectId =
+      input.active_project_id !== undefined
+        ? input.active_project_id
+        : (existing?.active_project_id ?? '');
+    const activeThreadId =
+      input.active_thread_id !== undefined
+        ? input.active_thread_id
+        : (existing?.active_thread_id ?? '');
+    const pendingQuestion =
+      input.pending_question !== undefined
+        ? input.pending_question
+        : (existing?.pending_question ?? '');
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO feishu_user_contexts (
+          open_id, tenant_key, active_project_id, active_thread_id, pending_question, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(open_id, tenant_key) DO UPDATE SET
+          active_project_id = excluded.active_project_id,
+          active_thread_id = excluded.active_thread_id,
+          pending_question = excluded.pending_question,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        input.open_id.slice(0, 128),
+        input.tenant_key.slice(0, 128),
+        activeProjectId.slice(0, 64),
+        activeThreadId.slice(0, 64),
+        pendingQuestion.slice(0, 4000),
+        nowIso
+      );
+    return (await this.getFeishuUserContext(input.open_id, input.tenant_key))!;
+  }
+
+  async claimFeishuEventId(eventId: string, ttlSeconds = 86_400): Promise<boolean> {
+    const nowMs = Date.now();
+    const safeTtlMs = Math.max(60, Math.min(86_400 * 7, Math.trunc(ttlSeconds))) * 1000;
+    this.db
+      .prepare('DELETE FROM feishu_processed_events WHERE processed_at_ms < ?')
+      .run(nowMs - safeTtlMs);
+    const res = this.db
+      .prepare(
+        'INSERT OR IGNORE INTO feishu_processed_events (event_id, processed_at_ms) VALUES (?, ?)'
+      )
+      .run(eventId.slice(0, 128), nowMs);
+    return Number(res.changes ?? 0) > 0;
   }
 }

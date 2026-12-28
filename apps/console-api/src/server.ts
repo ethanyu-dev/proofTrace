@@ -16,6 +16,8 @@ import {
   startSecurityAgentScheduler,
   type SecurityAgentSchedulerHandle,
 } from './security-agent.js';
+import { OpsAnalystAgent, resolveOpsAgentConfigFromEnv } from './ops-agent.js';
+import { resolveFeishuBotConfigFromEnv } from './feishu-bot.js';
 
 async function main() {
   const port = Number(process.env.PORT ?? 4000);
@@ -52,6 +54,9 @@ async function main() {
   }
   const securityAgentConfig = resolveSecurityAgentConfigFromEnv(process.env);
   const securityAgent = new SecurityInvestigationAgent(storage, securityAgentConfig);
+  const opsAgentConfig = resolveOpsAgentConfigFromEnv(process.env);
+  const opsAgent = new OpsAnalystAgent(storage, opsAgentConfig);
+  const feishuBotConfig = resolveFeishuBotConfigFromEnv(process.env);
 
   const consoleApp = createConsoleApiApp({
     storage,
@@ -62,6 +67,8 @@ async function main() {
     isDraining: () => draining,
     disableMetricsRoute: unifiedMode,
     securityAgent,
+    opsAgent,
+    feishuBotConfig,
   });
   rootApp.route('/', consoleApp);
 
@@ -166,6 +173,9 @@ async function main() {
       security_agent_provider: securityAgentConfig.provider,
       security_agent_model: securityAgentConfig.model || undefined,
       security_agent_scheduler: securityAgentSchedulerEnabled,
+      ops_agent_provider: opsAgentConfig.provider,
+      ops_agent_model: opsAgentConfig.model || undefined,
+      feishu_dm_bot_enabled: feishuBotConfig.enabled,
     });
   });
 
