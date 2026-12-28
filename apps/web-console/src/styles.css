@@ -1194,35 +1194,12 @@
   flex-shrink: 0;
 }
 
-/* ==================== Personal MCP / API Tokens Form ==================== */
-.v-pat-form {
-  display: grid;
-  grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
-  column-gap: 12px;
-  row-gap: 6px;
-  align-items: center;
-}
-
-.v-pat-name-label {
-  grid-column: 1;
-  grid-row: 1;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--ds-gray-900);
-}
-
-.v-pat-name-input {
-  grid-column: 1;
-  grid-row: 2;
-  width: 100%;
-}
-
-.v-pat-form-actions {
-  grid-column: 2;
-  grid-row: 2;
+/* ==================== Personal MCP / API Tokens ==================== */
+.v-pat-field-head {
   display: flex;
   align-items: center;
-  gap: 12px;
+  justify-content: space-between;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
@@ -1233,24 +1210,6 @@
   align-items: center;
   gap: 6px;
   cursor: pointer;
-}
-
-.v-pat-name-error {
-  grid-column: 1 / -1;
-  grid-row: 3;
-}
-
-@media (max-width: 860px) {
-  .v-pat-form {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
-  }
-
-  .v-pat-form-actions {
-    margin-top: 4px;
-  }
 }
 
 .v-textarea {
