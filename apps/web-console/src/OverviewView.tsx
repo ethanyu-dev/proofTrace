@@ -210,7 +210,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
       {/* Two-Column Breakdown */}
       <div className="v-grid-2">
-        <section className="g-card">
+        <section className="g-card v-overview-card">
           <div className="v-card-head">
             <span className="v-card-title">热门自定义事件</span>
             <span style={{ fontSize: 12, color: 'var(--ds-gray-700)' }}>点击查看关联会话</span>
@@ -229,7 +229,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     className="v-bar-bg"
                     style={{ width: `${Math.max(6, (ev.count / maxCustomCount) * 100)}%` }}
                   />
-                  <span className="geist-mono" style={{ fontSize: 13, fontWeight: 500 }}>
+                  <span className="geist-mono v-bar-row-label" title={ev.event_name}>
                     {ev.event_name}
                   </span>
                   <div
@@ -253,7 +253,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
         </section>
 
-        <section className="g-card">
+        <section className="g-card v-overview-card">
           <div className="v-card-head">
             <span className="v-card-title">高频 JS 与 API 异常指纹</span>
             <span style={{ fontSize: 12, color: 'var(--ds-gray-700)' }}>按影响频次排序</span>
@@ -262,59 +262,73 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             {overview.top_errors.length === 0 ? (
               <div className="v-empty">当前时间窗口无异常报错。</div>
             ) : (
-              <table className="v-table">
-                <thead>
-                  <tr>
-                    <th>异常信息</th>
-                    <th style={{ textAlign: 'right' }}>次数</th>
-                    <th style={{ textAlign: 'right' }}>会话</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {overview.top_errors.map((err) => (
-                    <tr
-                      key={err.error_fingerprint}
-                      className="clickable"
-                      onClick={() => {
-                        if (err.error_fingerprint.startsWith('net_') && onSelectApiHealth) {
-                          onSelectApiHealth();
-                        } else if (onSelectIssue && err.error_fingerprint) {
-                          onSelectIssue(err.error_fingerprint);
-                        } else {
-                          onSelectErrors();
-                        }
-                      }}
-                    >
-                      <td>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <AlertCircle size={14} color="var(--ds-red-900)" style={{ flexShrink: 0 }} />
-                          <span style={{ fontWeight: 500 }}>{err.error_message.slice(0, 68)}</span>
-                        </div>
-                        <div
-                          className="geist-mono"
-                          style={{
-                            fontSize: 11,
-                            color: 'var(--ds-gray-700)',
-                            marginTop: 2,
-                            paddingLeft: 22,
-                          }}
-                        >
-                          {err.error_fingerprint}
-                        </div>
-                      </td>
-                      <td className="geist-mono" style={{ textAlign: 'right', fontWeight: 600 }}>
-                        {err.count}
-                      </td>
-                      <td
-                        className="geist-mono"
-                        style={{ textAlign: 'right', color: 'var(--ds-gray-900)' }}
-                      >
-                        {err.affected_sessions}
-                      </td>
+              <div className="v-table-scroll">
+                <table
+                  className="v-table v-overview-errors-table"
+                  data-testid="overview-top-errors-table"
+                >
+                  <colgroup>
+                    <col className="v-overview-err-col-info" />
+                    <col className="v-overview-err-col-count" />
+                    <col className="v-overview-err-col-sessions" />
+                  </colgroup>
+                  <thead>
+                    <tr>
+                      <th>异常信息</th>
+                      <th className="v-overview-err-num-col">次数</th>
+                      <th className="v-overview-err-num-col">会话</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {overview.top_errors.map((err) => (
+                      <tr
+                        key={err.error_fingerprint}
+                        className="clickable"
+                        onClick={() => {
+                          if (err.error_fingerprint.startsWith('net_') && onSelectApiHealth) {
+                            onSelectApiHealth();
+                          } else if (onSelectIssue && err.error_fingerprint) {
+                            onSelectIssue(err.error_fingerprint);
+                          } else {
+                            onSelectErrors();
+                          }
+                        }}
+                      >
+                        <td className="v-overview-err-info-cell">
+                          <div className="v-overview-err-title">
+                            <AlertCircle
+                              size={14}
+                              color="var(--ds-red-900)"
+                              style={{ flexShrink: 0 }}
+                            />
+                            <span className="v-overview-err-msg" title={err.error_message}>
+                              {err.error_message}
+                            </span>
+                          </div>
+                          <div
+                            className="geist-mono v-overview-err-fp"
+                            title={err.error_fingerprint}
+                          >
+                            {err.error_fingerprint}
+                          </div>
+                        </td>
+                        <td
+                          className="geist-mono v-overview-err-num-cell"
+                          style={{ fontWeight: 600 }}
+                        >
+                          {err.count}
+                        </td>
+                        <td
+                          className="geist-mono v-overview-err-num-cell"
+                          style={{ color: 'var(--ds-gray-900)' }}
+                        >
+                          {err.affected_sessions}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
           </div>
         </section>

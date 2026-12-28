@@ -381,7 +381,7 @@
 
 @media (max-width: 1024px) {
   .v-detail-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .v-issue-row {

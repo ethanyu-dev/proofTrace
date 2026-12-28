@@ -1,16 +1,20 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter, useLocation } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   ModuleUsageReport,
+  OverviewMetrics,
   ProjectConfig,
   SessionSummary,
   UserActivitySummary,
 } from '@prooftrace/protocol';
 import { App } from '../src/App';
 import { ModuleAnalyticsView, safeDecodeDisplayPath } from '../src/ModuleAnalyticsView';
+import { OverviewView } from '../src/OverviewView';
 import { SessionsListView } from '../src/SessionsListView';
 import { consoleApi } from '../src/api';
 
@@ -793,5 +797,98 @@ describe('dashboard layout & tabs optimizations', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('contains long error fingerprints and messages inside the OverviewView top-errors card without horizontal blowout', async () => {
+    const longFingerprint =
+      '$unhandled_rejection:AbortError:/_next/static/chunks/4fd46462.a4e3ba1e277eca1f.js:1:13937';
+    const longMessage =
+      'AbortError: The user aborted a request to /api/v1/models-console/llm-playground/completions?stream=true';
+    const longEventName =
+      'models_console_llm_playground_streaming_response_completed_with_long_identifier';
+
+    const mockOverview: OverviewMetrics = {
+      total_events: 1500,
+      total_pageviews: 420,
+      total_custom_events: 180,
+      total_errors: 1296,
+      total_api_errors: 14,
+      unique_actors: 88,
+      total_sessions: 192,
+      sessions_with_replay: 45,
+      avg_active_duration_ms: 42_000,
+      timeseries: [],
+      top_custom_events: [
+        { event_name: longEventName, count: 64, unique_actors: 22 },
+      ],
+      top_errors: [
+        {
+          error_fingerprint: '$resource_error:ResourceLoadError:/:0:0',
+          error_message: 'ResourceLoadError',
+          count: 899,
+          affected_sessions: 33,
+        },
+        {
+          error_fingerprint: longFingerprint,
+          error_message: longMessage,
+          count: 34,
+          affected_sessions: 2,
+        },
+      ],
+    };
+
+    vi.spyOn(consoleApi, 'getOverview').mockResolvedValue(mockOverview);
+    const onSelectIssue = vi.fn();
+
+    await act(async () => {
+      root.render(
+        createElement(OverviewView, {
+          projectId: 'proj_a',
+          onStartIntro: vi.fn(),
+          onSelectEvent: vi.fn(),
+          onSelectErrors: vi.fn(),
+          onSelectIssue,
+          onAuthExpired: vi.fn(),
+        })
+      );
+    });
+    await flushLazy();
+
+    const errorsTable = host.querySelector<HTMLTableElement>(
+      '[data-testid="overview-top-errors-table"]'
+    )!;
+    expect(errorsTable).not.toBeNull();
+    expect(errorsTable.className).toContain('v-overview-errors-table');
+    expect(errorsTable.closest('.v-table-scroll')).not.toBeNull();
+    expect(errorsTable.closest('.g-card.v-overview-card')).not.toBeNull();
+    expect(errorsTable.querySelectorAll('colgroup col')).toHaveLength(3);
+
+    const rows = Array.from(errorsTable.querySelectorAll('tbody tr'));
+    expect(rows).toHaveLength(2);
+
+    const msgEl = rows[1].querySelector<HTMLElement>('.v-overview-err-msg')!;
+    const fpEl = rows[1].querySelector<HTMLElement>('.v-overview-err-fp')!;
+    expect(msgEl.textContent).toBe(longMessage);
+    expect(msgEl.getAttribute('title')).toBe(longMessage);
+    expect(fpEl.textContent).toBe(longFingerprint);
+    expect(fpEl.getAttribute('title')).toBe(longFingerprint);
+
+    const numCells = rows[1].querySelectorAll<HTMLElement>('.v-overview-err-num-cell');
+    expect(numCells).toHaveLength(2);
+    expect(numCells[0].textContent).toBe('34');
+    expect(numCells[1].textContent).toBe('2');
+
+    await act(async () => rows[1].click());
+    expect(onSelectIssue).toHaveBeenCalledWith(longFingerprint);
+
+    const customEventLabel = host.querySelector<HTMLElement>('.v-bar-row-label')!;
+    expect(customEventLabel.textContent).toBe(longEventName);
+    expect(customEventLabel.getAttribute('title')).toBe(longEventName);
+
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    expect(css).toMatch(/\.v-overview-card\s*\{[^}]*overflow:\s*hidden;/);
+    expect(css).toMatch(/\.v-overview-errors-table\s*\{[^}]*table-layout:\s*fixed;/);
+    expect(css).toMatch(/\.v-overview-err-fp\s*\{[^}]*text-overflow:\s*ellipsis;/);
+    expect(css).toMatch(/\.v-overview-err-msg\s*\{[^}]*text-overflow:\s*ellipsis;/);
   });
 });

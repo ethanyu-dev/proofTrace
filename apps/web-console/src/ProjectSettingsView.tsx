@@ -1003,7 +1003,7 @@ export const tracker = createTracker({
                 </div>
               </section>
 
-              <section className="g-card">
+              <section className="g-card" style={{ overflow: 'hidden' }}>
                 <div className="v-card-head">
                   <span className="v-card-title">
                     已上传版本制品 ({smReleases.length} 个 Release)
@@ -1023,82 +1023,84 @@ export const tracker = createTracker({
                       {smLoading ? '正在加载 SourceMap 制品...' : '尚未上传任何版本的 SourceMap 文件。'}
                     </div>
                   ) : (
-                    <table className="v-table">
-                      <thead>
-                        <tr>
-                          <th>发布版本 (Release)</th>
-                          <th style={{ textAlign: 'right' }}>文件数</th>
-                          <th style={{ textAlign: 'right' }}>压缩体积</th>
-                          <th>最近上传</th>
-                          {canEdit && <th style={{ textAlign: 'right' }}>操作</th>}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {smReleases.map((rel) => (
-                          <tr key={rel.release_version}>
-                            <td>
-                              <div className="geist-mono" style={{ fontWeight: 600 }}>
-                                v{rel.release_version}
-                              </div>
-                              <div
-                                className="geist-mono"
-                                style={{ fontSize: 11, color: 'var(--ds-gray-700)', marginTop: 2 }}
-                              >
-                                {rel.files
-                                  .slice(0, 3)
-                                  .map((f) => f.url_path)
-                                  .join(' · ')}
-                                {rel.files.length > 3 ? ` 等 ${rel.files.length} 个文件` : ''}
-                              </div>
-                            </td>
-                            <td className="geist-mono" style={{ textAlign: 'right' }}>
-                              {rel.file_count}
-                            </td>
-                            <td className="geist-mono" style={{ textAlign: 'right' }}>
-                              {(rel.total_bytes / 1024).toFixed(1)} KB
-                            </td>
-                            <td className="geist-mono" style={{ fontSize: 11.5 }}>
-                              {rel.latest_uploaded_at.slice(0, 19).replace('T', ' ')}
-                            </td>
-                            {canEdit && (
-                              <td style={{ textAlign: 'right' }}>
-                                <button
-                                  type="button"
-                                  className="g-btn g-btn-sm"
-                                  onClick={async () => {
-                                    if (
-                                      !window.confirm(
-                                        `确认删除版本 v${rel.release_version} 的全部 ${rel.file_count} 个 SourceMap 文件？`
-                                      )
-                                    ) {
-                                      return;
-                                    }
-                                    try {
-                                      await consoleApi.deleteReleaseSourceMaps(
-                                        project.id,
-                                        rel.release_version
-                                      );
-                                      setNotice({
-                                        kind: 'ok',
-                                        text: `已清理版本 v${rel.release_version} 的 SourceMap 制品`,
-                                      });
-                                      await loadSourceMaps();
-                                    } catch (err) {
-                                      setNotice({
-                                        kind: 'err',
-                                        text: err instanceof Error ? err.message : '删除失败',
-                                      });
-                                    }
-                                  }}
-                                >
-                                  <Trash2 size={12} /> 删除
-                                </button>
-                              </td>
-                            )}
+                    <div className="v-table-scroll">
+                      <table className="v-table">
+                        <thead>
+                          <tr>
+                            <th>发布版本 (Release)</th>
+                            <th style={{ textAlign: 'right' }}>文件数</th>
+                            <th style={{ textAlign: 'right' }}>压缩体积</th>
+                            <th>最近上传</th>
+                            {canEdit && <th style={{ textAlign: 'right' }}>操作</th>}
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody>
+                          {smReleases.map((rel) => (
+                            <tr key={rel.release_version}>
+                              <td>
+                                <div className="geist-mono" style={{ fontWeight: 600 }}>
+                                  v{rel.release_version}
+                                </div>
+                                <div
+                                  className="geist-mono"
+                                  style={{ fontSize: 11, color: 'var(--ds-gray-700)', marginTop: 2 }}
+                                >
+                                  {rel.files
+                                    .slice(0, 3)
+                                    .map((f) => f.url_path)
+                                    .join(' · ')}
+                                  {rel.files.length > 3 ? ` 等 ${rel.files.length} 个文件` : ''}
+                                </div>
+                              </td>
+                              <td className="geist-mono" style={{ textAlign: 'right' }}>
+                                {rel.file_count}
+                              </td>
+                              <td className="geist-mono" style={{ textAlign: 'right' }}>
+                                {(rel.total_bytes / 1024).toFixed(1)} KB
+                              </td>
+                              <td className="geist-mono" style={{ fontSize: 11.5 }}>
+                                {rel.latest_uploaded_at.slice(0, 19).replace('T', ' ')}
+                              </td>
+                              {canEdit && (
+                                <td style={{ textAlign: 'right' }}>
+                                  <button
+                                    type="button"
+                                    className="g-btn g-btn-sm"
+                                    onClick={async () => {
+                                      if (
+                                        !window.confirm(
+                                          `确认删除版本 v${rel.release_version} 的全部 ${rel.file_count} 个 SourceMap 文件？`
+                                        )
+                                      ) {
+                                        return;
+                                      }
+                                      try {
+                                        await consoleApi.deleteReleaseSourceMaps(
+                                          project.id,
+                                          rel.release_version
+                                        );
+                                        setNotice({
+                                          kind: 'ok',
+                                          text: `已清理版本 v${rel.release_version} 的 SourceMap 制品`,
+                                        });
+                                        await loadSourceMaps();
+                                      } catch (err) {
+                                        setNotice({
+                                          kind: 'err',
+                                          text: err instanceof Error ? err.message : '删除失败',
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    <Trash2 size={12} /> 删除
+                                  </button>
+                                </td>
+                              )}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   )}
                 </div>
               </section>
