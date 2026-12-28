@@ -1,4 +1,9 @@
 import type {
+  AccessAuditChannel,
+  AccessAuditLogRecord,
+  AccessAuditOutcome,
+  AdminUserApiTokenRecord,
+  AdminUserSummary,
   ApiHealthDetailResult,
   ApiHealthSortBy,
   ApiHealthSummary,
@@ -72,6 +77,7 @@ import type {
   UserApiTokenRecord,
   UserRole,
   WebVitalsSummaryResult,
+  WorkspaceInviteRecord,
 } from '@prooftrace/protocol';
 import type { ModuleUsageQueryFilter, UserActivityQueryFilter } from './analytics-compute.js';
 import type {
@@ -412,12 +418,74 @@ export interface CreateUserApiTokenInput {
   prefix: string;
   token_digest: string;
   scopes: ApiTokenScope[];
+  allowed_ips?: string[];
+  allowed_project_ids?: string[];
   expires_at: string | null;
+}
+
+export interface UpdateUserApiTokenInput {
+  name?: string;
+  allowed_ips?: string[];
+  allowed_project_ids?: string[];
 }
 
 export interface UserApiTokenWithUser {
   token: UserApiTokenRecord;
   user: ConsoleUser;
+}
+
+export interface CreateWorkspaceInviteInput {
+  id: string;
+  token_digest: string;
+  role: UserRole;
+  note?: string;
+  created_by: string;
+  created_by_name: string;
+  max_uses: number;
+  expires_at: string;
+}
+
+export interface RedeemWorkspaceInviteResult {
+  invite_id: string;
+  role: UserRole;
+  previous_role: UserRole;
+  upgraded: boolean;
+}
+
+export interface CreateAccessAuditLogInput {
+  id?: string;
+  project_id?: string;
+  actor_user_id?: string;
+  actor_name?: string;
+  actor_role?: string;
+  auth_method?: string;
+  token_id?: string;
+  token_name?: string;
+  token_prefix?: string;
+  client_ip?: string;
+  user_agent?: string;
+  channel: AccessAuditChannel;
+  action: string;
+  method?: string;
+  route?: string;
+  status_code?: number;
+  outcome?: AccessAuditOutcome;
+  deny_reason?: string;
+  duration_ms?: number;
+  detail_json?: Record<string, unknown>;
+  created_at?: string;
+}
+
+export interface AccessAuditQueryFilter {
+  fromIso: string;
+  toIso: string;
+  projectId?: string;
+  channel?: AccessAuditChannel;
+  outcome?: AccessAuditOutcome;
+  clientIp?: string;
+  actorUserId?: string;
+  tokenId?: string;
+  limit?: number;
 }
 
 export interface CreateProjectInviteInput {
@@ -559,6 +627,7 @@ export interface ControlPlaneStore {
   upsertUser(input: UpsertUserInput): Promise<ConsoleUser>;
   getUserById(userId: string): Promise<ConsoleUser | null>;
   listUsers(): Promise<ConsoleUser[]>;
+  listAdminUserSummaries(): Promise<AdminUserSummary[]>;
   updateUserRole(userId: string, role: UserRole): Promise<ConsoleUser | null>;
   updateUserEnabled(userId: string, enabled: boolean): Promise<ConsoleUser | null>;
   createSession(input: CreateSessionInput): Promise<void>;
@@ -569,11 +638,26 @@ export interface ControlPlaneStore {
   consumeLoginState(digest: string, browserDigest: string): Promise<{ return_to: string | null } | null>;
   purgeExpiredAuthRecords(): Promise<void>;
 
+  // Workspace Invites (Admin-managed role onboarding)
+  createWorkspaceInvite(input: CreateWorkspaceInviteInput): Promise<WorkspaceInviteRecord>;
+  listWorkspaceInvites(): Promise<WorkspaceInviteRecord[]>;
+  revokeWorkspaceInvite(inviteId: string): Promise<boolean>;
+  redeemWorkspaceInvite(
+    tokenDigest: string,
+    userId: string
+  ): Promise<RedeemWorkspaceInviteResult | null>;
+
   // Personal API / MCP Bearer Tokens
   createUserApiToken(input: CreateUserApiTokenInput): Promise<UserApiTokenRecord>;
   listUserApiTokens(userId: string): Promise<UserApiTokenRecord[]>;
+  listAllUserApiTokens(limit?: number): Promise<AdminUserApiTokenRecord[]>;
   getUserApiTokenByDigest(digest: string): Promise<UserApiTokenWithUser | null>;
-  touchUserApiToken(tokenId: string): Promise<void>;
+  touchUserApiToken(tokenId: string, clientIp?: string): Promise<void>;
+  updateUserApiToken(
+    tokenId: string,
+    patch: UpdateUserApiTokenInput,
+    userId?: string
+  ): Promise<UserApiTokenRecord | null>;
   revokeUserApiToken(tokenId: string, userId?: string): Promise<boolean>;
 
   // Project Members & Shareable Invite Links
@@ -749,6 +833,10 @@ export interface ControlPlaneStore {
     projectId?: string,
     limit?: number
   ): Promise<ControlPlaneAuditLogRecord[]>;
+
+  // Access & MCP Request IP Audit Logs
+  recordAccessAuditLog(input: CreateAccessAuditLogInput): Promise<AccessAuditLogRecord>;
+  listAccessAuditLogs(filter: AccessAuditQueryFilter): Promise<AccessAuditLogRecord[]>;
 
   ping?(): Promise<DependencyHealth>;
   getPoolStats?(): PgPoolStats;

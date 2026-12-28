@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   BookOpen,
   ChevronDown,
+  ClipboardList,
   Clock,
   FolderKanban,
   GitBranch,
@@ -16,6 +17,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Users,
   Video,
 } from 'lucide-react';
 import type { CurrentUser, ProjectConfig } from '@prooftrace/protocol';
@@ -44,7 +46,9 @@ const PROJECT_TAB_ICONS: Record<ProjectTabKey, React.ComponentType<{ size?: numb
 
 const WORKSPACE_TAB_ICONS: Record<WorkspaceTabKey, React.ComponentType<{ size?: number }>> = {
   projects: FolderKanban,
+  members: Users,
   tokens: KeyRound,
+  audit: ClipboardList,
   guide: BookOpen,
 };
 
@@ -56,6 +60,7 @@ interface ConsoleHeaderProps {
   sessionsCount: number;
   currentUser: CurrentUser | null;
   authRequired: boolean;
+  canCreateProject?: boolean;
   demoSiteUrl?: string;
   themeState: ReturnType<typeof useTheme>;
   onSelectProject: (projectId: string) => void;
@@ -75,6 +80,7 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
   sessionsCount,
   currentUser,
   authRequired,
+  canCreateProject = true,
   demoSiteUrl,
   themeState,
   onSelectProject,
@@ -108,9 +114,13 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
 
   const showProjectSubnav = scope === 'project' && Boolean(activeProject);
   const showWorkspaceSubnav = scope === 'workspace';
-  const visibleWorkspaceTabs = WORKSPACE_ROUTE_TABS.filter(
-    (tabItem) => tabItem.key !== 'tokens' || (authRequired && Boolean(currentUser))
-  );
+  const isAdmin = !authRequired || currentUser?.role === 'admin';
+  const visibleWorkspaceTabs = WORKSPACE_ROUTE_TABS.filter((tabItem) => {
+    if (tabItem.key === 'tokens') return authRequired && Boolean(currentUser);
+    if (tabItem.key === 'members') return authRequired && currentUser?.role === 'admin';
+    if (tabItem.key === 'audit') return isAdmin;
+    return true;
+  });
   const showUtilityMenu = Boolean(currentUser || demoSiteUrl || onStartIntro);
 
   return (
@@ -138,10 +148,21 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
             <ProjectSwitcher
               projects={projects}
               activeProject={activeProject}
+              canCreateProject={canCreateProject}
               onSelectProject={onSelectProject}
               onOpenProjectsPanel={onOpenProjectsPanel}
               onCreateProject={onCreateProject}
             />
+          ) : activeTab === 'members' ? (
+            <div className="v-crumb-trail">
+              <Link to={ROUTES.projects} className="v-crumb-link">
+                项目工作台
+              </Link>
+              <span className="v-slash" aria-hidden="true">
+                /
+              </span>
+              <span className="v-crumb-current">成员管理</span>
+            </div>
           ) : activeTab === 'tokens' ? (
             <div className="v-crumb-trail">
               <Link to={ROUTES.projects} className="v-crumb-link">
@@ -151,6 +172,16 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
                 /
               </span>
               <span className="v-crumb-current">个人 MCP 令牌</span>
+            </div>
+          ) : activeTab === 'audit' ? (
+            <div className="v-crumb-trail">
+              <Link to={ROUTES.projects} className="v-crumb-link">
+                项目工作台
+              </Link>
+              <span className="v-slash" aria-hidden="true">
+                /
+              </span>
+              <span className="v-crumb-current">审计中心</span>
             </div>
           ) : activeTab === 'guide' ? (
             <div className="v-crumb-trail">
@@ -243,6 +274,18 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
                     <span>项目工作台</span>
                   </Link>
 
+                  {authRequired && currentUser?.role === 'admin' && (
+                    <Link
+                      to={ROUTES.members}
+                      className="v-dropdown-item"
+                      role="menuitem"
+                      onClick={() => setMenuOpen(false)}
+                    >
+                      <Users size={13} />
+                      <span>成员管理</span>
+                    </Link>
+                  )}
+
                   {authRequired && currentUser && (
                     <Link
                       to={ROUTES.tokens}
@@ -252,6 +295,18 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
                     >
                       <KeyRound size={13} />
                       <span>个人 MCP 令牌</span>
+                    </Link>
+                  )}
+
+                  {isAdmin && (
+                    <Link
+                      to={ROUTES.audit}
+                      className="v-dropdown-item"
+                      role="menuitem"
+                      onClick={() => setMenuOpen(false)}
+                    >
+                      <ClipboardList size={13} />
+                      <span>审计中心</span>
                     </Link>
                   )}
 

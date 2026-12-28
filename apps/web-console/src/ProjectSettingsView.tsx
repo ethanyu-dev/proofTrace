@@ -24,7 +24,6 @@ import type {
   ProjectInviteRecord,
   ProjectMemberRecord,
   ProjectMemberRole,
-  ProjectVisibility,
   ReleaseSourceMapSummary,
   ReplayMode,
 } from '@prooftrace/protocol';
@@ -44,6 +43,8 @@ type SettingsSection = 'general' | 'sdk' | 'sourcemaps' | 'alerts' | 'members' |
 interface ProjectSettingsViewProps {
   project: ProjectConfig;
   authRequired: boolean;
+  isGlobalAdmin?: boolean;
+  adminAuditPath?: string;
   demoSiteUrl?: string;
   onProjectsChanged: () => Promise<void>;
   onProjectDeleted: (deletedProjectId: string) => Promise<void>;
@@ -60,6 +61,8 @@ function parseOrigins(raw: string): string[] {
 export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
   project,
   authRequired,
+  isGlobalAdmin = false,
+  adminAuditPath,
   demoSiteUrl,
   onProjectsChanged,
   onProjectDeleted,
@@ -105,7 +108,6 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
   // Edit Project Form
   const [editName, setEditName] = useState(project.name);
   const [editEnv, setEditEnv] = useState<ProjectEnvironment>(project.environment);
-  const [editVis, setEditVis] = useState<ProjectVisibility>(project.visibility);
   const [editOrigins, setEditOrigins] = useState(project.allowed_origins.join('\n'));
   const [editReplay, setEditReplay] = useState<ReplayMode>(project.replay_mode);
   const [editSamplePct, setEditSamplePct] = useState<number>(() =>
@@ -142,7 +144,6 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
   useEffect(() => {
     setEditName(project.name);
     setEditEnv(project.environment);
-    setEditVis(project.visibility);
     setEditOrigins(project.allowed_origins.join('\n'));
     setEditReplay(project.replay_mode);
     setEditSamplePct(
@@ -240,7 +241,7 @@ export const ProjectSettingsView: React.FC<ProjectSettingsViewProps> = ({
       await consoleApi.updateProject(project.id, {
         name: editName.trim(),
         environment: editEnv,
-        visibility: editVis,
+        visibility: 'private',
         allowed_origins: parseOrigins(editOrigins),
         replay_mode: editReplay,
         replay_sample_rate: effectiveSampleRate,
@@ -390,13 +391,7 @@ export const tracker = createTracker({
           <p className="v-page-subtitle v-settings-subtitle">
             <span className="geist-mono">{project.id}</span>
             <span className={`g-badge ${envMeta.badgeClass} geist-mono`}>{envMeta.label}</span>
-            <span
-              className={`g-badge ${
-                project.visibility === 'private' ? 'g-badge-purple' : 'g-badge-green'
-              }`}
-            >
-              {project.visibility === 'private' ? 'Private' : 'Team'}
-            </span>
+            <span className="g-badge g-badge-purple">Private</span>
             {!canEdit && (
               <span className="g-badge g-badge-gray">
                 <Lock size={11} /> 只读权限
@@ -404,6 +399,11 @@ export const tracker = createTracker({
             )}
           </p>
         </div>
+        {isGlobalAdmin && adminAuditPath && (
+          <Link to={adminAuditPath} className="g-btn g-btn-sm">
+            本项目访问 IP 与 MCP 审计 <ArrowUpRight size={12} />
+          </Link>
+        )}
       </div>
 
       {notice && (
@@ -507,17 +507,19 @@ export const tracker = createTracker({
                       </select>
                     </div>
                     <div className="v-form-field">
-                      <label htmlFor="edit-project-vis">可见性</label>
-                      <select
-                        id="edit-project-vis"
-                        className="g-select"
-                        value={editVis}
-                        disabled={!canEdit}
-                        onChange={(e) => setEditVis(e.target.value as ProjectVisibility)}
+                      <label>可见范围</label>
+                      <div
+                        className="g-input"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          color: 'var(--ds-gray-900)',
+                          background: 'var(--ds-gray-alpha-100)',
+                        }}
                       >
-                        <option value="private">private（仅自己与成员）</option>
-                        <option value="team">team（全企业只读）</option>
-                      </select>
+                        <Lock size={12} /> 私有（仅创建者、受邀成员与 Admin 可见）
+                      </div>
                     </div>
                     <div className="v-form-field">
                       <label htmlFor="edit-project-replay">录屏采集策略</label>
@@ -792,10 +794,7 @@ export const tracker = createTracker({
               <div className="v-card-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
                 {members.length === 0 ? (
                   <div style={{ fontSize: 13, color: 'var(--ds-gray-800)' }}>
-                    暂无额外协作成员。
-                    {project.visibility === 'private'
-                      ? '当前为 Private，仅创建者与管理员可见。'
-                      : '当前为 Team，企业内同事默认只读可见。'}
+                    暂无额外协作成员。当前项目仅创建者、受邀成员与管理员可见。
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>

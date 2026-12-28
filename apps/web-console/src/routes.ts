@@ -10,7 +10,7 @@ export type ProjectTabKey =
   | 'agent'
   | 'settings';
 
-export type WorkspaceTabKey = 'projects' | 'tokens' | 'guide';
+export type WorkspaceTabKey = 'projects' | 'members' | 'tokens' | 'audit' | 'guide';
 export type TabKey = ProjectTabKey | WorkspaceTabKey | 'login';
 export type BehaviorMode = 'funnel' | 'user';
 export type StabilityMode = 'vitals' | 'issues' | 'api';
@@ -19,7 +19,9 @@ export type SecurityMode = 'posture' | 'incidents' | 'policies' | 'audit';
 export const ROUTES = {
   login: '/login',
   projects: '/projects',
+  members: '/members',
   tokens: '/tokens',
+  audit: '/audit',
   guide: '/guide',
   projectBase: '/projects/:projectId',
   projectOverview: '/projects/:projectId/overview',
@@ -145,6 +147,27 @@ export function extractInviteTokenFromPath(pathOrSearch: string | null | undefin
   const rawQuery = qIdx >= 0 ? pathOrSearch.slice(qIdx + 1) : pathOrSearch;
   const token = new URLSearchParams(rawQuery).get('invite')?.trim();
   return token || null;
+}
+
+export function extractWorkspaceInviteTokenFromPath(
+  pathOrSearch: string | null | undefined
+): string | null {
+  if (!pathOrSearch) return null;
+  const qIdx = pathOrSearch.indexOf('?');
+  const rawQuery = qIdx >= 0 ? pathOrSearch.slice(qIdx + 1) : pathOrSearch;
+  const token = new URLSearchParams(rawQuery).get('ws_invite')?.trim();
+  return token || null;
+}
+
+export function buildAdminAuditPath(opts?: {
+  projectId?: string;
+  tab?: 'access' | 'tokens' | 'control_plane' | 'ops';
+}): string {
+  const sp = new URLSearchParams();
+  if (opts?.projectId?.trim()) sp.set('project', opts.projectId.trim());
+  if (opts?.tab && opts.tab !== 'access') sp.set('tab', opts.tab);
+  const qs = sp.toString();
+  return qs ? `${ROUTES.audit}?${qs}` : ROUTES.audit;
 }
 
 function normalizePathname(pathname: string): string {
@@ -355,10 +378,22 @@ export const WORKSPACE_ROUTE_TABS: readonly WorkspaceRouteTab[] = [
     testId: 'tab-projects',
   },
   {
+    key: 'members',
+    label: '成员',
+    to: ROUTES.members,
+    testId: 'tab-members',
+  },
+  {
     key: 'tokens',
     label: '个人 MCP 令牌',
     to: ROUTES.tokens,
     testId: 'tab-tokens',
+  },
+  {
+    key: 'audit',
+    label: '审计中心',
+    to: ROUTES.audit,
+    testId: 'tab-audit',
   },
   {
     key: 'guide',
@@ -437,11 +472,35 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
     };
   }
 
+  if (normalized === ROUTES.members || normalized.startsWith(`${ROUTES.members}/`)) {
+    return {
+      scope: 'workspace',
+      projectId: null,
+      tab: 'members',
+      behaviorMode: null,
+      stabilityMode: null,
+      issueFingerprint: null,
+      sessionId: null,
+    };
+  }
+
   if (normalized === ROUTES.tokens || normalized.startsWith(`${ROUTES.tokens}/`)) {
     return {
       scope: 'workspace',
       projectId: null,
       tab: 'tokens',
+      behaviorMode: null,
+      stabilityMode: null,
+      issueFingerprint: null,
+      sessionId: null,
+    };
+  }
+
+  if (normalized === ROUTES.audit || normalized.startsWith(`${ROUTES.audit}/`)) {
+    return {
+      scope: 'workspace',
+      projectId: null,
+      tab: 'audit',
       behaviorMode: null,
       stabilityMode: null,
       issueFingerprint: null,
@@ -740,7 +799,9 @@ export function getPageTitleForPathname(pathname: string, projectName?: string):
     return '登录 · ProofTrace';
   }
   if (parsed.scope === 'workspace') {
+    if (parsed.tab === 'members') return '成员管理 · ProofTrace';
     if (parsed.tab === 'tokens') return '个人 MCP 令牌 · ProofTrace';
+    if (parsed.tab === 'audit') return '审计中心 · ProofTrace';
     if (parsed.tab === 'guide') return '接入说明 · ProofTrace';
     return '项目工作台 · ProofTrace';
   }

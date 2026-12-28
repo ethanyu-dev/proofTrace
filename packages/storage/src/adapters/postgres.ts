@@ -2,6 +2,11 @@ import crypto from 'node:crypto';
 import { Pool, type QueryResult, type QueryResultRow } from 'pg';
 import {
   SECURITY_SEVERITY_RANK,
+  type AccessAuditChannel,
+  type AccessAuditLogRecord,
+  type AccessAuditOutcome,
+  type AdminUserApiTokenRecord,
+  type AdminUserSummary,
   type ApiTokenScope,
   type ConsoleUser,
   type ControlPlaneAuditLogRecord,
@@ -51,9 +56,12 @@ import {
   type SecurityTrustTier,
   type UserApiTokenRecord,
   type UserRole,
+  type WorkspaceInviteRecord,
 } from '@prooftrace/protocol';
 import type {
+  AccessAuditQueryFilter,
   ControlPlaneStore,
+  CreateAccessAuditLogInput,
   CreateControlPlaneAuditLogInput,
   CreateLoginStateInput,
   CreateProjectAlertEventInput,
@@ -62,13 +70,16 @@ import type {
   CreateSecurityEnforcementLogInput,
   CreateSessionInput,
   CreateUserApiTokenInput,
+  CreateWorkspaceInviteInput,
   ErrorIssueUpsertInput,
   ErrorIssueUpsertResult,
   RedeemInviteResult,
+  RedeemWorkspaceInviteResult,
   SecurityIncidentUpsertInput,
   SessionWithUser,
   SymbolicatedFrameCacheEntry,
   UpdateProjectInput,
+  UpdateUserApiTokenInput,
   UpsertSourceMapInput,
   UpsertUserInput,
   UserApiTokenWithUser,
@@ -276,13 +287,35 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         tenant_key         VARCHAR(128) NOT NULL,
         name               VARCHAR(128) NOT NULL,
         avatar_url         TEXT NOT NULL DEFAULT '',
-        role               VARCHAR(16) NOT NULL DEFAULT 'member' CHECK (role IN ('member', 'admin')),
+        role               VARCHAR(16) NOT NULL DEFAULT 'viewer' CHECK (role IN ('viewer', 'member', 'admin')),
         enabled            BOOLEAN NOT NULL DEFAULT true,
         last_login_at      TIMESTAMPTZ,
         created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
         updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
         UNIQUE (provider, subject, tenant_key)
       );
+    `);
+
+    await this.pool.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1
+          FROM pg_constraint c
+          JOIN pg_class t ON t.oid = c.conrelid
+          WHERE t.relname = 'users'
+            AND c.conname = 'users_role_check'
+            AND pg_get_constraintdef(c.oid) LIKE '%viewer%'
+        ) THEN
+          ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
+          ALTER TABLE users
+            ADD CONSTRAINT users_role_check
+            CHECK (role IN ('viewer', 'member', 'admin'));
+          ALTER TABLE users ALTER COLUMN role SET DEFAULT 'viewer';
+        END IF;
+      EXCEPTION
+        WHEN duplicate_object THEN NULL;
+      END $$;
     `);
 
     await this.pool.query(`
@@ -315,20 +348,51 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
     await this.pool.query(`
       CREATE TABLE IF NOT EXISTS user_api_tokens (
-        id                 VARCHAR(64) PRIMARY KEY,
-        user_id            VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        name               VARCHAR(128) NOT NULL,
-        prefix             VARCHAR(32) NOT NULL,
-        token_digest       VARCHAR(64) UNIQUE NOT NULL,
-        scopes             TEXT[] NOT NULL DEFAULT ARRAY['read', 'write'],
-        created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-        last_used_at       TIMESTAMPTZ,
-        expires_at         TIMESTAMPTZ,
-        revoked_at         TIMESTAMPTZ
+        id                  VARCHAR(64) PRIMARY KEY,
+        user_id             VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name                VARCHAR(128) NOT NULL,
+        prefix              VARCHAR(32) NOT NULL,
+        token_digest        VARCHAR(64) UNIQUE NOT NULL,
+        scopes              TEXT[] NOT NULL DEFAULT ARRAY['read', 'write'],
+        allowed_ips         TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+        allowed_project_ids TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+        last_used_ip        VARCHAR(64) NOT NULL DEFAULT '',
+        created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+        last_used_at        TIMESTAMPTZ,
+        expires_at          TIMESTAMPTZ,
+        revoked_at          TIMESTAMPTZ
       );
     `);
     await this.pool.query(
       `CREATE INDEX IF NOT EXISTS idx_user_api_tokens_user ON user_api_tokens (user_id);`
+    );
+    await this.pool.query(
+      `ALTER TABLE user_api_tokens ADD COLUMN IF NOT EXISTS allowed_ips TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];`
+    );
+    await this.pool.query(
+      `ALTER TABLE user_api_tokens ADD COLUMN IF NOT EXISTS allowed_project_ids TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];`
+    );
+    await this.pool.query(
+      `ALTER TABLE user_api_tokens ADD COLUMN IF NOT EXISTS last_used_ip VARCHAR(64) NOT NULL DEFAULT '';`
+    );
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS workspace_invites (
+        id                 VARCHAR(64) PRIMARY KEY,
+        token_digest       VARCHAR(64) UNIQUE NOT NULL,
+        role               VARCHAR(16) NOT NULL DEFAULT 'member' CHECK (role IN ('viewer', 'member', 'admin')),
+        note               VARCHAR(256) NOT NULL DEFAULT '',
+        created_by         VARCHAR(64) NOT NULL DEFAULT '',
+        created_by_name    VARCHAR(128) NOT NULL DEFAULT '',
+        max_uses           INT NOT NULL DEFAULT 1,
+        use_count          INT NOT NULL DEFAULT 0,
+        expires_at         TIMESTAMPTZ NOT NULL,
+        revoked_at         TIMESTAMPTZ,
+        created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+    `);
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_workspace_invites_created ON workspace_invites (created_at DESC);`
     );
 
     await this.pool.query(`
@@ -645,6 +709,44 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     );
 
     await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS access_audit_logs (
+        id            VARCHAR(64) PRIMARY KEY,
+        project_id    VARCHAR(64) NOT NULL DEFAULT '',
+        actor_user_id VARCHAR(64) NOT NULL DEFAULT '',
+        actor_name    VARCHAR(128) NOT NULL DEFAULT '',
+        actor_role    VARCHAR(16) NOT NULL DEFAULT '',
+        auth_method   VARCHAR(24) NOT NULL DEFAULT '',
+        token_id      VARCHAR(64) NOT NULL DEFAULT '',
+        token_name    VARCHAR(128) NOT NULL DEFAULT '',
+        token_prefix  VARCHAR(32) NOT NULL DEFAULT '',
+        client_ip     VARCHAR(64) NOT NULL DEFAULT '',
+        user_agent    VARCHAR(256) NOT NULL DEFAULT '',
+        channel       VARCHAR(24) NOT NULL DEFAULT 'api',
+        action        VARCHAR(128) NOT NULL DEFAULT '',
+        method        VARCHAR(16) NOT NULL DEFAULT '',
+        route         VARCHAR(128) NOT NULL DEFAULT '',
+        status_code   INT NOT NULL DEFAULT 200,
+        outcome       VARCHAR(16) NOT NULL DEFAULT 'allowed',
+        deny_reason   VARCHAR(128) NOT NULL DEFAULT '',
+        duration_ms   INT NOT NULL DEFAULT 0,
+        detail_json   JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+    `);
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_access_audit_time ON access_audit_logs (created_at DESC);`
+    );
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_access_audit_project_time ON access_audit_logs (project_id, created_at DESC);`
+    );
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_access_audit_ip_time ON access_audit_logs (client_ip, created_at DESC);`
+    );
+    await this.pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_access_audit_token_time ON access_audit_logs (token_id, created_at DESC);`
+    );
+
+    await this.pool.query(`
       CREATE TABLE IF NOT EXISTS security_agent_investigations (
         id                   VARCHAR(64) PRIMARY KEY,
         project_id           VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -688,7 +790,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
           DEFAULT_DEMO_PROJECT_ID,
           'Demo SaaS Storefront',
           'dev',
-          'team',
+          'private',
           '',
           'System',
           DEFAULT_DEMO_API_KEY,
@@ -971,6 +1073,28 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     return res.rows.map((r) => this.mapUser(r));
   }
 
+  async listAdminUserSummaries(): Promise<AdminUserSummary[]> {
+    const res = await this.queryObserved(
+      'list_admin_user_summaries',
+      `SELECT u.*,
+              (SELECT COUNT(*) FROM projects p WHERE p.owner_user_id = u.id) AS owned_project_count,
+              (SELECT COUNT(*) FROM project_members pm WHERE pm.user_id = u.id) AS member_project_count,
+              (SELECT COUNT(*) FROM user_api_tokens t
+               WHERE t.user_id = u.id
+                 AND t.revoked_at IS NULL
+                 AND (t.expires_at IS NULL OR t.expires_at > now())) AS active_token_count
+       FROM users u
+       ORDER BY u.created_at ASC, u.id ASC
+       LIMIT 500`
+    );
+    return res.rows.map((r) => ({
+      ...this.mapUser(r),
+      owned_project_count: Number(r.owned_project_count ?? 0),
+      member_project_count: Number(r.member_project_count ?? 0),
+      active_token_count: Number(r.active_token_count ?? 0),
+    }));
+  }
+
   async updateUserRole(userId: string, role: UserRole): Promise<ConsoleUser | null> {
     const res = await this.queryObserved(
       'update_user_role',
@@ -1088,14 +1212,136 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       'purge_expired_login_states',
       'DELETE FROM login_states WHERE expires_at <= now()'
     );
+    const retentionDays = Math.max(
+      7,
+      Math.min(365, Number(process.env.ACCESS_AUDIT_RETENTION_DAYS ?? 90) || 90)
+    );
+    const cutoffIso = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
+    await this.queryObserved(
+      'purge_expired_access_audit_logs',
+      'DELETE FROM access_audit_logs WHERE created_at < $1',
+      [cutoffIso]
+    );
+  }
+
+  async createWorkspaceInvite(input: CreateWorkspaceInviteInput): Promise<WorkspaceInviteRecord> {
+    const res = await this.queryObserved(
+      'create_workspace_invite',
+      `INSERT INTO workspace_invites (
+        id, token_digest, role, note, created_by, created_by_name,
+        max_uses, use_count, expires_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
+      RETURNING *`,
+      [
+        input.id,
+        input.token_digest,
+        input.role,
+        (input.note ?? '').slice(0, 256),
+        input.created_by,
+        input.created_by_name,
+        input.max_uses,
+        input.expires_at,
+      ]
+    );
+    return this.mapWorkspaceInvite(res.rows[0]);
+  }
+
+  async listWorkspaceInvites(): Promise<WorkspaceInviteRecord[]> {
+    const res = await this.queryObserved(
+      'list_workspace_invites',
+      'SELECT * FROM workspace_invites ORDER BY created_at DESC LIMIT 100'
+    );
+    return res.rows.map((r) => this.mapWorkspaceInvite(r));
+  }
+
+  async revokeWorkspaceInvite(inviteId: string): Promise<boolean> {
+    const res = await this.queryObserved(
+      'revoke_workspace_invite',
+      'UPDATE workspace_invites SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL',
+      [inviteId]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async redeemWorkspaceInvite(
+    tokenDigest: string,
+    userId: string
+  ): Promise<RedeemWorkspaceInviteResult | null> {
+    const roleRank: Record<UserRole, number> = { viewer: 1, member: 2, admin: 3 };
+    const start = performance.now();
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const invRes = await client.query(
+        `SELECT * FROM workspace_invites
+         WHERE token_digest = $1
+           AND revoked_at IS NULL
+           AND expires_at > now()
+           AND use_count < max_uses
+         FOR UPDATE`,
+        [tokenDigest]
+      );
+      const invite = invRes.rows[0];
+      if (!invite) {
+        await client.query('ROLLBACK');
+        this.observeOp('redeem_workspace_invite', start, 'ok');
+        return null;
+      }
+
+      const userRes = await client.query('SELECT role FROM users WHERE id = $1 FOR UPDATE', [userId]);
+      const userRow = userRes.rows[0];
+      if (!userRow) {
+        await client.query('ROLLBACK');
+        this.observeOp('redeem_workspace_invite', start, 'ok');
+        return null;
+      }
+
+      const inviteId = String(invite.id);
+      const targetRole = String(invite.role) as UserRole;
+      const previousRole = String(userRow.role) as UserRole;
+
+      if (roleRank[previousRole] >= roleRank[targetRole]) {
+        await client.query('COMMIT');
+        this.observeOp('redeem_workspace_invite', start, 'ok');
+        return {
+          invite_id: inviteId,
+          role: previousRole,
+          previous_role: previousRole,
+          upgraded: false,
+        };
+      }
+
+      await client.query('UPDATE users SET role = $2, updated_at = now() WHERE id = $1', [
+        userId,
+        targetRole,
+      ]);
+      await client.query('UPDATE workspace_invites SET use_count = use_count + 1 WHERE id = $1', [
+        inviteId,
+      ]);
+      await client.query('COMMIT');
+      this.observeOp('redeem_workspace_invite', start, 'ok');
+      return {
+        invite_id: inviteId,
+        role: targetRole,
+        previous_role: previousRole,
+        upgraded: true,
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      this.observeOp('redeem_workspace_invite', start, 'error');
+      this.logger?.error('PostgreSQL redeemWorkspaceInvite transaction failed', { err });
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async createUserApiToken(input: CreateUserApiTokenInput): Promise<UserApiTokenRecord> {
     const res = await this.queryObserved(
       'create_user_api_token',
       `INSERT INTO user_api_tokens (
-        id, user_id, name, prefix, token_digest, scopes, expires_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        id, user_id, name, prefix, token_digest, scopes, allowed_ips, allowed_project_ids, expires_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
       RETURNING *`,
       [
         input.id,
@@ -1104,6 +1350,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         input.prefix,
         input.token_digest,
         input.scopes,
+        input.allowed_ips ?? [],
+        input.allowed_project_ids ?? [],
         input.expires_at,
       ]
     );
@@ -1117,6 +1365,28 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       [userId]
     );
     return res.rows.map((r) => this.mapApiToken(r));
+  }
+
+  async listAllUserApiTokens(limit = 300): Promise<AdminUserApiTokenRecord[]> {
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    const res = await this.queryObserved(
+      'list_all_user_api_tokens',
+      `SELECT t.*,
+              u.name AS u_name, u.avatar_url AS u_avatar_url,
+              u.role AS u_role, u.enabled AS u_enabled
+       FROM user_api_tokens t
+       JOIN users u ON u.id = t.user_id
+       ORDER BY t.created_at DESC
+       LIMIT $1`,
+      [safeLimit]
+    );
+    return res.rows.map((r) => ({
+      ...this.mapApiToken(r),
+      user_name: String(r.u_name ?? ''),
+      user_avatar_url: String(r.u_avatar_url ?? ''),
+      user_role: String(r.u_role) as UserRole,
+      user_enabled: Boolean(r.u_enabled),
+    }));
   }
 
   async getUserApiTokenByDigest(digest: string): Promise<UserApiTokenWithUser | null> {
@@ -1157,12 +1427,69 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     };
   }
 
-  async touchUserApiToken(tokenId: string): Promise<void> {
+  async touchUserApiToken(tokenId: string, clientIp?: string): Promise<void> {
+    if (clientIp) {
+      await this.queryObserved(
+        'touch_user_api_token',
+        'UPDATE user_api_tokens SET last_used_at = now(), last_used_ip = $2 WHERE id = $1',
+        [tokenId, clientIp.slice(0, 64)]
+      );
+      return;
+    }
     await this.queryObserved(
       'touch_user_api_token',
       'UPDATE user_api_tokens SET last_used_at = now() WHERE id = $1',
       [tokenId]
     );
+  }
+
+  async updateUserApiToken(
+    tokenId: string,
+    patch: UpdateUserApiTokenInput,
+    userId?: string
+  ): Promise<UserApiTokenRecord | null> {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (patch.name !== undefined) {
+      params.push(patch.name.slice(0, 128));
+      sets.push(`name = $${params.length}`);
+    }
+    if (patch.allowed_ips !== undefined) {
+      params.push(patch.allowed_ips);
+      sets.push(`allowed_ips = $${params.length}`);
+    }
+    if (patch.allowed_project_ids !== undefined) {
+      params.push(patch.allowed_project_ids);
+      sets.push(`allowed_project_ids = $${params.length}`);
+    }
+    if (sets.length === 0) {
+      const existing = userId
+        ? await this.queryObserved(
+            'get_user_api_token',
+            'SELECT * FROM user_api_tokens WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL LIMIT 1',
+            [tokenId, userId]
+          )
+        : await this.queryObserved(
+            'get_user_api_token',
+            'SELECT * FROM user_api_tokens WHERE id = $1 AND revoked_at IS NULL LIMIT 1',
+            [tokenId]
+          );
+      return existing.rows[0] ? this.mapApiToken(existing.rows[0]) : null;
+    }
+
+    params.push(tokenId);
+    const idIdx = params.length;
+    let whereClause = `id = $${idIdx} AND revoked_at IS NULL`;
+    if (userId) {
+      params.push(userId);
+      whereClause += ` AND user_id = $${params.length}`;
+    }
+    const res = await this.queryObserved(
+      'update_user_api_token',
+      `UPDATE user_api_tokens SET ${sets.join(', ')} WHERE ${whereClause} RETURNING *`,
+      params
+    );
+    return res.rows[0] ? this.mapApiToken(res.rows[0]) : null;
   }
 
   async revokeUserApiToken(tokenId: string, userId?: string): Promise<boolean> {
@@ -2143,10 +2470,30 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       scopes: Array.isArray(row.scopes)
         ? (row.scopes.map(String) as ApiTokenScope[])
         : ['read', 'write'],
+      allowed_ips: Array.isArray(row.allowed_ips) ? row.allowed_ips.map(String) : [],
+      allowed_project_ids: Array.isArray(row.allowed_project_ids)
+        ? row.allowed_project_ids.map(String)
+        : [],
+      last_used_ip: String(row.last_used_ip ?? ''),
       created_at: new Date(String(row.created_at)).toISOString(),
       last_used_at: row.last_used_at ? new Date(String(row.last_used_at)).toISOString() : null,
       expires_at: row.expires_at ? new Date(String(row.expires_at)).toISOString() : null,
       revoked_at: row.revoked_at ? new Date(String(row.revoked_at)).toISOString() : null,
+    };
+  }
+
+  private mapWorkspaceInvite(row: Record<string, unknown>): WorkspaceInviteRecord {
+    return {
+      id: String(row.id),
+      role: String(row.role) as UserRole,
+      note: String(row.note ?? ''),
+      created_by: String(row.created_by ?? ''),
+      created_by_name: String(row.created_by_name ?? ''),
+      max_uses: Number(row.max_uses),
+      use_count: Number(row.use_count),
+      expires_at: new Date(String(row.expires_at)).toISOString(),
+      revoked_at: row.revoked_at ? new Date(String(row.revoked_at)).toISOString() : null,
+      created_at: new Date(String(row.created_at)).toISOString(),
     };
   }
 
@@ -2843,6 +3190,138 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       action: String(r.action),
       resource_type: String(r.resource_type),
       resource_id: String(r.resource_id ?? ''),
+      detail_json:
+        typeof r.detail_json === 'string'
+          ? (JSON.parse(r.detail_json) as Record<string, unknown>)
+          : ((r.detail_json ?? {}) as Record<string, unknown>),
+      created_at: new Date(String(r.created_at)).toISOString(),
+    }));
+  }
+
+  async recordAccessAuditLog(input: CreateAccessAuditLogInput): Promise<AccessAuditLogRecord> {
+    const id = input.id ?? `aaud_${crypto.randomBytes(8).toString('hex')}`;
+    const createdAt = input.created_at ?? new Date().toISOString();
+    const record: AccessAuditLogRecord = {
+      id,
+      project_id: (input.project_id ?? '').slice(0, 64),
+      actor_user_id: (input.actor_user_id ?? '').slice(0, 64),
+      actor_name: (input.actor_name ?? '').slice(0, 128),
+      actor_role: (input.actor_role ?? '').slice(0, 16),
+      auth_method: (input.auth_method ?? '').slice(0, 24),
+      token_id: (input.token_id ?? '').slice(0, 64),
+      token_name: (input.token_name ?? '').slice(0, 128),
+      token_prefix: (input.token_prefix ?? '').slice(0, 32),
+      client_ip: (input.client_ip ?? '').slice(0, 64),
+      user_agent: (input.user_agent ?? '').slice(0, 256),
+      channel: input.channel,
+      action: input.action.slice(0, 128),
+      method: (input.method ?? '').slice(0, 16),
+      route: (input.route ?? '').slice(0, 128),
+      status_code: Number.isFinite(input.status_code) ? Math.floor(Number(input.status_code)) : 200,
+      outcome: input.outcome ?? 'allowed',
+      deny_reason: (input.deny_reason ?? '').slice(0, 128),
+      duration_ms: Number.isFinite(input.duration_ms)
+        ? Math.max(0, Math.round(Number(input.duration_ms)))
+        : 0,
+      detail_json: input.detail_json ?? {},
+      created_at: createdAt,
+    };
+    await this.queryObserved(
+      'record_access_audit_log',
+      `INSERT INTO access_audit_logs (
+        id, project_id, actor_user_id, actor_name, actor_role, auth_method,
+        token_id, token_name, token_prefix, client_ip, user_agent,
+        channel, action, method, route, status_code, outcome, deny_reason,
+        duration_ms, detail_json, created_at
+      ) VALUES (
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21
+      )`,
+      [
+        record.id,
+        record.project_id,
+        record.actor_user_id,
+        record.actor_name,
+        record.actor_role,
+        record.auth_method,
+        record.token_id,
+        record.token_name,
+        record.token_prefix,
+        record.client_ip,
+        record.user_agent,
+        record.channel,
+        record.action,
+        record.method,
+        record.route,
+        record.status_code,
+        record.outcome,
+        record.deny_reason,
+        record.duration_ms,
+        JSON.stringify(record.detail_json),
+        record.created_at,
+      ]
+    );
+    return record;
+  }
+
+  async listAccessAuditLogs(filter: AccessAuditQueryFilter): Promise<AccessAuditLogRecord[]> {
+    const safeLimit = Math.max(1, Math.min(20_000, filter.limit ?? 200));
+    const where: string[] = ['created_at >= $1', 'created_at <= $2'];
+    const params: unknown[] = [filter.fromIso, filter.toIso];
+
+    if (filter.projectId) {
+      params.push(filter.projectId);
+      where.push(`project_id = $${params.length}`);
+    }
+    if (filter.channel) {
+      params.push(filter.channel);
+      where.push(`channel = $${params.length}`);
+    }
+    if (filter.outcome) {
+      params.push(filter.outcome);
+      where.push(`outcome = $${params.length}`);
+    }
+    if (filter.clientIp) {
+      params.push(`%${filter.clientIp.trim().toLowerCase()}%`);
+      where.push(`LOWER(client_ip) LIKE $${params.length}`);
+    }
+    if (filter.actorUserId) {
+      params.push(filter.actorUserId);
+      where.push(`actor_user_id = $${params.length}`);
+    }
+    if (filter.tokenId) {
+      params.push(filter.tokenId);
+      where.push(`token_id = $${params.length}`);
+    }
+
+    params.push(safeLimit);
+    const res = await this.queryObserved(
+      'list_access_audit_logs',
+      `SELECT * FROM access_audit_logs
+       WHERE ${where.join(' AND ')}
+       ORDER BY created_at DESC
+       LIMIT $${params.length}`,
+      params
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      project_id: String(r.project_id ?? ''),
+      actor_user_id: String(r.actor_user_id ?? ''),
+      actor_name: String(r.actor_name ?? ''),
+      actor_role: String(r.actor_role ?? ''),
+      auth_method: String(r.auth_method ?? ''),
+      token_id: String(r.token_id ?? ''),
+      token_name: String(r.token_name ?? ''),
+      token_prefix: String(r.token_prefix ?? ''),
+      client_ip: String(r.client_ip ?? ''),
+      user_agent: String(r.user_agent ?? ''),
+      channel: String(r.channel) as AccessAuditChannel,
+      action: String(r.action ?? ''),
+      method: String(r.method ?? ''),
+      route: String(r.route ?? ''),
+      status_code: Number(r.status_code ?? 200),
+      outcome: String(r.outcome ?? 'allowed') as AccessAuditOutcome,
+      deny_reason: String(r.deny_reason ?? ''),
+      duration_ms: Number(r.duration_ms ?? 0),
       detail_json:
         typeof r.detail_json === 'string'
           ? (JSON.parse(r.detail_json) as Record<string, unknown>)

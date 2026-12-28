@@ -1,6 +1,7 @@
 export * from './interfaces.js';
 export * from './factory.js';
 export * from './analytics-compute.js';
+export * from './audit-compute.js';
 export * from './stability-compute.js';
 export * from './security-compute.js';
 export * from './security-risk-engine.js';

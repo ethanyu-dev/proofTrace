@@ -7,6 +7,7 @@ import type { ProjectConfig, TimelineEvent } from '@prooftrace/protocol';
 import { App } from '../src/App';
 import { consoleApi } from '../src/api';
 import {
+  buildAdminAuditPath,
   buildLegacyRedirectPath,
   buildLoginPath,
   buildProjectAgentPath,
@@ -22,6 +23,7 @@ import {
   buildProjectStabilityIssuesPath,
   buildProjectStabilityVitalsPath,
   buildSwitchProjectPath,
+  extractWorkspaceInviteTokenFromPath,
   getPageTitleForPathname,
   parseConsolePathname,
   resolveBehaviorModeFromPathname,
@@ -87,8 +89,16 @@ describe('console route helpers', () => {
       sessionId: null,
     });
     expect(parseConsolePathname('/projects')).toMatchObject({ scope: 'workspace', tab: 'projects' });
+    expect(parseConsolePathname('/members')).toMatchObject({ scope: 'workspace', tab: 'members' });
     expect(parseConsolePathname('/tokens')).toMatchObject({ scope: 'workspace', tab: 'tokens' });
+    expect(parseConsolePathname('/audit')).toMatchObject({ scope: 'workspace', tab: 'audit' });
     expect(parseConsolePathname('/guide')).toMatchObject({ scope: 'workspace', tab: 'guide' });
+    expect(getPageTitleForPathname('/members')).toBe('成员管理 · ProofTrace');
+    expect(getPageTitleForPathname('/audit')).toBe('审计中心 · ProofTrace');
+    expect(buildAdminAuditPath({ projectId: 'proj_a', tab: 'control_plane' })).toBe(
+      '/audit?project=proj_a&tab=control_plane'
+    );
+    expect(extractWorkspaceInviteTokenFromPath('/?ws_invite=winv_abc')).toBe('winv_abc');
 
     expect(resolveProjectIdFromPathname('/projects/proj_a/overview')).toBe('proj_a');
     expect(resolveTabFromPathname('/projects/proj_a/overview')).toBe('overview');
@@ -702,17 +712,20 @@ describe('console frontend router integration', () => {
     );
     expect(workspaceTabs.map((el) => el.dataset.testid)).toEqual([
       'tab-projects',
+      'tab-members',
       'tab-tokens',
+      'tab-audit',
       'tab-guide',
     ]);
-    expect(workspaceTabs[2].textContent).toContain('接入说明');
+    const guideTab = workspaceTabs.find((el) => el.dataset.testid === 'tab-guide')!;
+    expect(guideTab.textContent).toContain('接入说明');
 
     // Click 接入说明 tab
-    await act(async () => workspaceTabs[2].click());
+    await act(async () => guideTab.click());
     await flushLazy();
     expect(currentPath).toBe('/guide');
     expect(document.title).toBe('接入说明 · ProofTrace');
-    expect(workspaceTabs[2].getAttribute('aria-current')).toBe('page');
+    expect(guideTab.getAttribute('aria-current')).toBe('page');
     expect(host.textContent).toContain('新项目接入四步走');
 
     // Switch to 普通 HTML 接入 section and verify selected project's API Key is auto-filled

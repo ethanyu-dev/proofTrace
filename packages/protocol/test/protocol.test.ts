@@ -5,11 +5,15 @@ import {
   computePercentile,
   computeReplaySeekOffsetMs,
   deriveDefaultModuleFromPath,
+  isIpAllowedByWhitelist,
+  isValidIpOrCidr,
   isValidTraceUrlTemplate,
   maskIpAddress,
   MAX_PROPS_KEYS,
   mergeActiveIntervals,
   normalizeApiRoute,
+  normalizeIpAddress,
+  normalizeIpOrCidr,
   sanitizeProperties,
   sanitizeUrl,
   stripRouterBasename,
@@ -192,5 +196,44 @@ describe('@prooftrace/protocol', () => {
     );
     expect(isValidTraceUrlTemplate('javascript:alert(1)')).toBe(false);
     expect(isValidTraceUrlTemplate('data:text/html,<script>alert(1)</script>')).toBe(false);
+  });
+
+  it('normalizes IPv4/IPv6 addresses, validates CIDR entries, and matches IP whitelists strictly', () => {
+    expect(normalizeIpAddress('203.0.113.10')).toBe('203.0.113.10');
+    expect(normalizeIpAddress('203.0.113.10:54321')).toBe('203.0.113.10');
+    expect(normalizeIpAddress('::ffff:203.0.113.10')).toBe('203.0.113.10');
+    expect(normalizeIpAddress('203.0.113.10, 10.0.0.1')).toBe('203.0.113.10');
+    expect(normalizeIpAddress('[2001:db8::1]:443')).toBe('2001:db8::1');
+    expect(normalizeIpAddress('not-an-ip')).toBe('');
+
+    expect(isValidIpOrCidr('203.0.113.10')).toBe(true);
+    expect(isValidIpOrCidr('10.0.0.0/8')).toBe(true);
+    expect(isValidIpOrCidr('2001:db8::/32')).toBe(true);
+    expect(isValidIpOrCidr('203.0.113.10/33')).toBe(false);
+    expect(isValidIpOrCidr('2001:db8::/129')).toBe(false);
+    expect(isValidIpOrCidr('999.1.1.1')).toBe(false);
+    expect(normalizeIpOrCidr('::ffff:192.168.1.5')).toBe('192.168.1.5');
+
+    // Empty allowlist allows any IP
+    expect(isIpAllowedByWhitelist('198.51.100.7', [])).toBe(true);
+    expect(isIpAllowedByWhitelist('', [])).toBe(true);
+
+    // Non-empty allowlist fails closed on empty/invalid IP
+    expect(isIpAllowedByWhitelist('', ['203.0.113.10'])).toBe(false);
+    expect(isIpAllowedByWhitelist('invalid', ['203.0.113.10'])).toBe(false);
+
+    // IPv4 exact & CIDR matching (including IPv4-mapped IPv6 client sockets)
+    const allowlist = ['203.0.113.10', '10.20.0.0/16', '2001:db8:abcd::/48'];
+    expect(isIpAllowedByWhitelist('203.0.113.10', allowlist)).toBe(true);
+    expect(isIpAllowedByWhitelist('::ffff:203.0.113.10', allowlist)).toBe(true);
+    expect(isIpAllowedByWhitelist('10.20.99.42', allowlist)).toBe(true);
+    expect(isIpAllowedByWhitelist('10.21.0.1', allowlist)).toBe(false);
+    expect(isIpAllowedByWhitelist('2001:db8:abcd:1234::5', allowlist)).toBe(true);
+    expect(isIpAllowedByWhitelist('2001:db8:9999::5', allowlist)).toBe(false);
+
+    // ws_invite is redacted by sanitizeUrl just like invite
+    const cleanWs = sanitizeUrl('https://prooftrace.dev/?ws_invite=winv_secret123&tab=1');
+    expect(cleanWs.url).not.toContain('winv_secret123');
+    expect(cleanWs.url).toContain('tab=1');
   });
 });

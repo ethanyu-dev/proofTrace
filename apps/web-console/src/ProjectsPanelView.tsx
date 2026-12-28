@@ -18,9 +18,9 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  CurrentUser,
   ProjectConfig,
   ProjectEnvironment,
-  ProjectVisibility,
   ReplayMode,
 } from '@prooftrace/protocol';
 import { consoleApi } from './api';
@@ -44,6 +44,8 @@ interface ProjectsPanelViewProps {
   projects: ProjectConfig[];
   lastProjectId: string;
   projectsLoaded: boolean;
+  canCreateProject?: boolean;
+  currentUser?: CurrentUser | null;
   onProjectsChanged: () => Promise<void>;
 }
 
@@ -59,6 +61,8 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
   projects,
   lastProjectId,
   projectsLoaded,
+  canCreateProject = true,
+  currentUser,
   onProjectsChanged,
 }) => {
   const navigate = useNavigate();
@@ -68,10 +72,11 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
   const [copiedKeyId, setCopiedKeyId] = useState('');
 
   // Create modal state
-  const [createOpen, setCreateOpen] = useState(() => searchParams.get('create') === '1');
+  const [createOpen, setCreateOpen] = useState(
+    () => canCreateProject && searchParams.get('create') === '1'
+  );
   const [newName, setNewName] = useState('');
   const [newEnv, setNewEnv] = useState<ProjectEnvironment>('test');
-  const [newVis, setNewVis] = useState<ProjectVisibility>('private');
   const [newOrigins, setNewOrigins] = useState('*');
   const [newReplay, setNewReplay] = useState<ReplayMode>('sample');
   const [newSamplePct, setNewSamplePct] = useState(20);
@@ -82,7 +87,9 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
 
   useEffect(() => {
     if (searchParams.get('create') === '1') {
-      setCreateOpen(true);
+      if (canCreateProject) {
+        setCreateOpen(true);
+      }
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
@@ -92,7 +99,7 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
         { replace: true }
       );
     }
-  }, [searchParams, setSearchParams]);
+  }, [canCreateProject, searchParams, setSearchParams]);
 
   useEffect(() => {
     if (!createOpen) return;
@@ -162,7 +169,7 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
       const { project } = await consoleApi.createProject({
         name: newName.trim(),
         environment: newEnv,
-        visibility: newVis,
+        visibility: 'private',
         allowed_origins: parseOrigins(newOrigins),
         replay_mode: newReplay,
         replay_sample_rate: effectiveSampleRate,
@@ -190,21 +197,31 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
         <div>
           <h1 className="v-page-title">项目工作台</h1>
           <p className="v-page-subtitle">
-            选择一个项目进入独立监控空间，每个项目的各功能模块均拥有独立 URL、上报密钥与协作权限
+            选择一个项目进入独立监控空间，所有项目均按成员隔离（仅创建者、受邀成员与管理员可见）
           </p>
         </div>
-        <button
-          type="button"
-          className="g-btn g-btn-primary"
-          onClick={() => {
-            setFormError('');
-            setCreateOpen(true);
-          }}
-          data-testid="open-create-project-btn"
-        >
-          <Plus size={14} />
-          新建项目
-        </button>
+        {canCreateProject ? (
+          <button
+            type="button"
+            className="g-btn g-btn-primary"
+            onClick={() => {
+              setFormError('');
+              setCreateOpen(true);
+            }}
+            data-testid="open-create-project-btn"
+          >
+            <Plus size={14} />
+            新建项目
+          </button>
+        ) : (
+          <span
+            className="g-badge g-badge-gray"
+            title="仅 member 与 admin 可创建项目，请联系管理员调整角色"
+            data-testid="viewer-no-create-badge"
+          >
+            <Lock size={11} /> {currentUser?.role ?? 'viewer'} 只读角色（不可新建项目）
+          </span>
+        )}
       </div>
 
       {createdProject && (
@@ -318,15 +335,19 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
           <FolderPlus size={28} className="v-empty-panel-icon" />
           <div className="v-empty-panel-title">还没有可访问的项目</div>
           <p className="v-empty-panel-desc">
-            创建你的第一个监控项目（如 test / prod 环境），系统将自动分配独立的模块路径与上报 API Key；或通过同事分享的邀请链接加入已有项目。
+            {canCreateProject
+              ? '创建你的第一个监控项目（如 test / prod 环境），系统将自动分配独立的模块路径与上报 API Key；或通过同事分享的邀请链接加入已有项目。'
+              : '当前账号角色为 viewer（无法创建项目），请通过同事分享的项目邀请链接加入已有项目，或联系管理员升级为 member 权限。'}
           </p>
-          <button
-            type="button"
-            className="g-btn g-btn-primary"
-            onClick={() => setCreateOpen(true)}
-          >
-            <Plus size={14} /> 创建第一个项目
-          </button>
+          {canCreateProject && (
+            <button
+              type="button"
+              className="g-btn g-btn-primary"
+              onClick={() => setCreateOpen(true)}
+            >
+              <Plus size={14} /> 创建第一个项目
+            </button>
+          )}
         </section>
       ) : filteredProjects.length === 0 ? (
         <section className="g-card v-empty-panel">
@@ -389,12 +410,8 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
                       <span className={`g-badge ${envMeta.badgeClass} geist-mono`}>
                         {envMeta.label}
                       </span>
-                      <span
-                        className={`g-badge ${
-                          project.visibility === 'private' ? 'g-badge-purple' : 'g-badge-green'
-                        }`}
-                      >
-                        {project.visibility === 'private' ? 'Private' : 'Team'}
+                      <span className="g-badge g-badge-purple">
+                        Private
                       </span>
                     </div>
                   </div>
@@ -567,16 +584,19 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
                 </div>
 
                 <div className="v-form-field">
-                  <label htmlFor="new-project-vis">可见性</label>
-                  <select
-                    id="new-project-vis"
-                    className="g-select"
-                    value={newVis}
-                    onChange={(e) => setNewVis(e.target.value as ProjectVisibility)}
+                  <label>可见范围</label>
+                  <div
+                    className="g-input"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      color: 'var(--ds-gray-900)',
+                      background: 'var(--ds-gray-alpha-100)',
+                    }}
                   >
-                    <option value="private">private（仅自己与受邀成员）</option>
-                    <option value="team">team（同企业同事只读可见）</option>
-                  </select>
+                    <Lock size={12} /> 私有（仅自己、受邀成员与 Admin 可见）
+                  </div>
                 </div>
 
                 <div className="v-form-field">

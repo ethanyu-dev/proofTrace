@@ -1,4 +1,9 @@
 import type {
+  AccessAuditChannel,
+  AccessAuditOutcome,
+  AdminAuditOverviewResponse,
+  AdminUserApiTokenRecord,
+  AdminUserSummary,
   ApiHealthDetailResult,
   ApiHealthSortBy,
   ApiHealthSummary,
@@ -68,7 +73,9 @@ import type {
   TimelineEvent,
   UserActivitySummary,
   UserApiTokenRecord,
+  UserRole,
   WebVitalsSummaryResult,
+  WorkspaceInviteRecord,
 } from '@prooftrace/protocol';
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || '';
@@ -221,21 +228,144 @@ export const consoleApi = {
 
   // Personal API / MCP Tokens
   listTokens: () =>
-    requestJson<{ tokens: UserApiTokenRecord[]; auth_required: boolean }>('/api/auth/tokens'),
+    requestJson<{ tokens: UserApiTokenRecord[]; auth_required: boolean; client_ip?: string }>(
+      '/api/auth/tokens'
+    ),
   createToken: (payload: {
     name: string;
     scopes: ApiTokenScope[];
-    expires_in_days?: number;
+    expires_in_days?: number | null;
+    allowed_ips?: string[];
+    allowed_project_ids?: string[];
   }) =>
     requestJson<{ token: UserApiTokenRecord; plaintext_token: string }>('/api/auth/tokens', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  updateToken: (
+    tokenId: string,
+    payload: {
+      name?: string;
+      allowed_ips?: string[];
+      allowed_project_ids?: string[];
+    }
+  ) =>
+    requestJson<{ token: UserApiTokenRecord }>(
+      `/api/auth/tokens/${encodeURIComponent(tokenId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
   revokeToken: (tokenId: string) =>
     requestJson<{ revoked: boolean; id: string }>(
       `/api/auth/tokens/${encodeURIComponent(tokenId)}/revoke`,
       { method: 'POST', body: JSON.stringify({}) }
     ),
+
+  // Admin: Members, Workspace Invites, Token Governance, Audit Center & Ops Health
+  listAdminUsers: () => requestJson<{ users: AdminUserSummary[] }>('/api/admin/users'),
+  updateAdminUserRole: (userId: string, role: UserRole) =>
+    requestJson<{ user: AdminUserSummary }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/role`,
+      { method: 'POST', body: JSON.stringify({ role }) }
+    ),
+  updateAdminUserStatus: (userId: string, enabled: boolean) =>
+    requestJson<{ user: AdminUserSummary }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/status`,
+      { method: 'POST', body: JSON.stringify({ enabled }) }
+    ),
+  listAdminInvites: () => requestJson<{ invites: WorkspaceInviteRecord[] }>('/api/admin/invites'),
+  createAdminInvite: (payload: {
+    role: UserRole;
+    note?: string;
+    expires_in_hours?: number;
+    max_uses?: number;
+  }) =>
+    requestJson<{ invite: WorkspaceInviteRecord; invite_token: string; invite_url: string }>(
+      '/api/admin/invites',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  revokeAdminInvite: (inviteId: string) =>
+    requestJson<{ revoked: boolean; id: string }>(
+      `/api/admin/invites/${encodeURIComponent(inviteId)}`,
+      { method: 'DELETE' }
+    ),
+  redeemWorkspaceInvite: (token: string) =>
+    requestJson<{
+      joined: boolean;
+      role: UserRole;
+      previous_role: UserRole;
+      upgraded: boolean;
+    }>('/api/workspace-invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
+  listAdminTokens: (limit = 300) =>
+    requestJson<{ tokens: AdminUserApiTokenRecord[] }>(`/api/admin/tokens?limit=${limit}`),
+  getAdminAuditOverview: (params: {
+    projectId?: string;
+    hours?: number;
+    channel?: AccessAuditChannel;
+    outcome?: AccessAuditOutcome;
+    ip?: string;
+    userId?: string;
+    tokenId?: string;
+    limit?: number;
+  } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.projectId) sp.set('projectId', params.projectId);
+    if (params.hours) sp.set('hours', String(params.hours));
+    if (params.channel) sp.set('channel', params.channel);
+    if (params.outcome) sp.set('outcome', params.outcome);
+    if (params.ip?.trim()) sp.set('ip', params.ip.trim());
+    if (params.userId) sp.set('userId', params.userId);
+    if (params.tokenId) sp.set('tokenId', params.tokenId);
+    if (params.limit) sp.set('limit', String(params.limit));
+    const qs = sp.toString();
+    return requestJson<AdminAuditOverviewResponse>(
+      `/api/admin/audit/overview${qs ? `?${qs}` : ''}`
+    );
+  },
+  listAdminControlPlaneAuditLogs: (projectId?: string, limit = 150) => {
+    const sp = new URLSearchParams({ limit: String(limit) });
+    if (projectId) sp.set('projectId', projectId);
+    return requestJson<{ logs: ControlPlaneAuditLogRecord[] }>(
+      `/api/admin/audit/control-plane?${sp.toString()}`
+    );
+  },
+  getAdminOpsHealth: () =>
+    requestJson<{
+      status: 'ok' | 'warning' | 'critical';
+      alerts: Array<{
+        code: string;
+        fingerprint: string;
+        severity: 'warning' | 'critical';
+        service: string;
+        title: string;
+        message: string;
+        hint?: string;
+        detected_at: string;
+      }>;
+      alert_count: number;
+      webhook_configured: boolean;
+      runtime: {
+        uptimeSeconds: number;
+        rssBytes: number;
+        heapUsedBytes: number;
+        heapTotalBytes: number;
+        heapSizeLimitBytes?: number;
+        eventLoopLagP99Ms: number;
+        eventLoopLagMaxMs: number;
+      };
+      dependencies: Record<string, { ok: boolean; latency_ms: number; error?: string }>;
+      timestamp: string;
+    }>('/api/admin/ops/health'),
+  triggerAdminOpsAlertsCheck: () =>
+    requestJson<{
+      status: string;
+      alert_count: number;
+      dispatched: { sent: number; resolved: number };
+      webhook_configured: boolean;
+      timestamp: string;
+    }>('/api/admin/ops/alerts/check', { method: 'POST', body: JSON.stringify({}) }),
 
   // Enterprise Teammate Directory
   searchDirectory: (q = '') =>

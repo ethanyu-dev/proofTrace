@@ -151,6 +151,7 @@ PROOFTRACE_FEISHU_APP_ID=cli_xxxxxxxxxxxxxxxx
 PROOFTRACE_FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxx
 PROOFTRACE_FEISHU_TENANT_KEY=xxxxxxxxxxxxxxxx   # 强制锁定允许登录的企业租户
 PROOFTRACE_ADMIN_OPEN_IDS=ou_xxx,ou_yyy         # 管理员 open_id / union_id（逗号分隔）
+PROOFTRACE_DEFAULT_USER_ROLE=viewer             # 新用户首次登录默认角色（viewer | member，默认 viewer）
 # 项目级稳定性告警后台巡检（默认开启，每 60s 巡检一次）
 PROJECT_ALERT_SCHEDULER_ENABLED=true
 PROJECT_ALERT_CHECK_INTERVAL_MS=60000
@@ -161,10 +162,11 @@ PROJECT_ALERT_CHECK_INTERVAL_MS=60000
 在飞书开放平台「安全设置 → 重定向 URL」中登记回调地址：
 `https://<your-prooftrace-domain>/api/auth/feishu/callback`
 
-登录后，任意企业成员均可在控制台「项目管理与密钥」中：
-1. 自助创建 `dev / test / staging / prod` 多环境 Project，自动生成对应环境前缀的上报 Key（`pk_test_*` / `pk_live_*`），并可一键复制 SDK 接入代码或轮换 Key；
-2. 默认 `private` 私有可见，也可切换为 `team` 全员只读；支持直接添加已登录同事或生成可过期的分享邀请链接（`/?invite=inv_...`）发至飞书群，同事登录后自动入组；
-3. 签发个人 MCP / API Bearer Token（`pt_pat_*`），供 Cursor / Claude / Antigravity 等外部 AI Agent 安全调用 `/mcp`（权限与签发者可访问的 Project 自动对齐）。
+登录后，基于全局三级角色（`admin` / `member` / `viewer`）隔离权限：
+1. **Admin（管理员）**：可查看全部项目，访问专属「成员」Tab 调整他人权限/启用状态并签发工作区角色邀请链接（`/?ws_invite=winv_...`），并在「审计中心」查看各项目的请求来源 IP 审计、全员 MCP 令牌治理、控制面变更审计与系统运行健康；
+2. **Member（成员）**：可自助创建 `dev / test / staging / prod` 多环境私有项目（自动生成 `pk_test_*` / `pk_live_*` 上报 Key），仅自己、受邀项目成员与 Admin 可见，支持直接添加同事或生成项目邀请链接（`/?invite=inv_...`）；
+3. **Viewer（只读成员）**：无法创建项目，仅可访问受邀加入的项目；
+4. **个人 MCP / API 令牌（`pt_pat_*`）**：支持配置 IP / CIDR 白名单、项目范围限定与自定义过期时间，供 Cursor / Claude / Antigravity 等外部 AI Agent 安全调用 `/mcp`。
 
 ## CI/CD 流水线
 

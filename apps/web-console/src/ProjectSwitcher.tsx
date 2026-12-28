@@ -13,6 +13,7 @@ import { ENV_META, ENV_ORDER } from './projectMeta';
 interface ProjectSwitcherProps {
   projects: ProjectConfig[];
   activeProject: ProjectConfig | null;
+  canCreateProject?: boolean;
   onSelectProject: (projectId: string) => void;
   onOpenProjectsPanel: () => void;
   onCreateProject: () => void;
@@ -21,6 +22,7 @@ interface ProjectSwitcherProps {
 export const ProjectSwitcher: React.FC<ProjectSwitcherProps> = ({
   projects,
   activeProject,
+  canCreateProject = true,
   onSelectProject,
   onOpenProjectsPanel,
   onCreateProject,
@@ -254,18 +256,20 @@ export const ProjectSwitcher: React.FC<ProjectSwitcherProps> = ({
               <LayoutGrid size={13} />
               <span>全部项目面板</span>
             </button>
-            <button
-              type="button"
-              className="v-switcher-footer-btn v-switcher-footer-primary"
-              onClick={() => {
-                closeAndReset();
-                onCreateProject();
-              }}
-              data-testid="switcher-create-project-btn"
-            >
-              <Plus size={13} />
-              <span>新建项目</span>
-            </button>
+            {canCreateProject && (
+              <button
+                type="button"
+                className="v-switcher-footer-btn v-switcher-footer-primary"
+                onClick={() => {
+                  closeAndReset();
+                  onCreateProject();
+                }}
+                data-testid="switcher-create-project-btn"
+              >
+                <Plus size={13} />
+                <span>新建项目</span>
+              </button>
+            )}
           </div>
         </div>
       )}
