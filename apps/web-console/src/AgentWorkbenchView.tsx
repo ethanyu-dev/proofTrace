@@ -504,32 +504,34 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
               <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 8 }}>
                 已同步宿主模块与 Route Spec ({catalog.modules.length})
               </div>
-              <table className="v-table">
-                <thead>
-                  <tr>
-                    <th>模块 Key</th>
-                    <th>名称</th>
-                    <th>路由</th>
-                    <th>Route Spec 语义摘要</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {catalog.modules.map((m) => (
-                    <tr key={m.module_key}>
-                      <td className="geist-mono" style={{ fontSize: 12 }}>
-                        {m.module_key}
-                      </td>
-                      <td>{m.label}</td>
-                      <td className="geist-mono" style={{ fontSize: 12 }}>
-                        {m.path}
-                      </td>
-                      <td style={{ fontSize: 12, color: 'var(--ds-gray-900)' }}>
-                        {m.spec_summary || '—'}
-                      </td>
+              <div className="v-table-scroll">
+                <table className="v-table">
+                  <thead>
+                    <tr>
+                      <th>模块 Key</th>
+                      <th>名称</th>
+                      <th>路由</th>
+                      <th>Route Spec 语义摘要</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {catalog.modules.map((m) => (
+                      <tr key={m.module_key}>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>
+                          {m.module_key}
+                        </td>
+                        <td>{m.label}</td>
+                        <td className="geist-mono" style={{ fontSize: 12 }}>
+                          {m.path}
+                        </td>
+                        <td style={{ fontSize: 12, color: 'var(--ds-gray-900)' }}>
+                          {m.spec_summary || '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </div>

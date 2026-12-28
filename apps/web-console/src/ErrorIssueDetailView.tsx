@@ -739,7 +739,7 @@ export const ErrorIssueDetailView: React.FC<ErrorIssueDetailViewProps> = ({
         </div>
 
         {/* Right: Multi-Dimensional Breakdowns + Affected Sessions */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>
           <section className="g-card">
             <div className="v-card-head">
               <span className="v-card-title">影响维度分布</span>
@@ -753,7 +753,7 @@ export const ErrorIssueDetailView: React.FC<ErrorIssueDetailViewProps> = ({
             </div>
           </section>
 
-          <section className="g-card">
+          <section className="g-card" style={{ overflow: 'hidden' }}>
             <div className="v-card-head">
               <span className="v-card-title">关联会话与回放 ({samples.length})</span>
             </div>
@@ -761,56 +761,58 @@ export const ErrorIssueDetailView: React.FC<ErrorIssueDetailViewProps> = ({
               {samples.length === 0 ? (
                 <div className="v-empty">暂无样本会话。</div>
               ) : (
-                <table className="v-table">
-                  <thead>
-                    <tr>
-                      <th>用户 / 时间</th>
-                      <th>版本</th>
-                      <th style={{ textAlign: 'right' }}>现场</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {samples.slice(0, 12).map((s) => (
-                      <tr key={s.event_id}>
-                        <td>
-                          <Link
-                            to={buildProjectJourneyPath(project.id, s.resolved_actor_id)}
-                            className="geist-mono"
-                            style={{ fontSize: 12, fontWeight: 500 }}
-                          >
-                            {s.resolved_actor_id.slice(0, 20)}
-                          </Link>
-                          <div className="geist-mono" style={{ fontSize: 11, color: 'var(--ds-gray-700)' }}>
-                            {formatDateTime(s.event_time)}
-                          </div>
-                        </td>
-                        <td className="geist-mono" style={{ fontSize: 11.5 }}>
-                          {s.release_version ? `v${s.release_version}` : '—'}
-                        </td>
-                        <td style={{ textAlign: 'right' }}>
-                          <button
-                            type="button"
-                            className="g-btn g-btn-sm"
-                            onClick={() =>
-                              navigate(
-                                buildProjectSessionDetailPath(project.id, s.session_id, {
-                                  tabId: s.tab_id,
-                                  eventId: s.event_id,
-                                  offsetMs:
-                                    s.seek_replay_offset_ms >= 0
-                                      ? s.seek_replay_offset_ms
-                                      : undefined,
-                                })
-                              )
-                            }
-                          >
-                            <Video size={12} /> {s.has_replay ? '回放' : '时间轴'}
-                          </button>
-                        </td>
+                <div className="v-table-scroll">
+                  <table className="v-table">
+                    <thead>
+                      <tr>
+                        <th>用户 / 时间</th>
+                        <th>版本</th>
+                        <th style={{ textAlign: 'right' }}>现场</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {samples.slice(0, 12).map((s) => (
+                        <tr key={s.event_id}>
+                          <td>
+                            <Link
+                              to={buildProjectJourneyPath(project.id, s.resolved_actor_id)}
+                              className="geist-mono"
+                              style={{ fontSize: 12, fontWeight: 500 }}
+                            >
+                              {s.resolved_actor_id.slice(0, 20)}
+                            </Link>
+                            <div className="geist-mono" style={{ fontSize: 11, color: 'var(--ds-gray-700)' }}>
+                              {formatDateTime(s.event_time)}
+                            </div>
+                          </td>
+                          <td className="geist-mono" style={{ fontSize: 11.5 }}>
+                            {s.release_version ? `v${s.release_version}` : '—'}
+                          </td>
+                          <td style={{ textAlign: 'right' }}>
+                            <button
+                              type="button"
+                              className="g-btn g-btn-sm"
+                              onClick={() =>
+                                navigate(
+                                  buildProjectSessionDetailPath(project.id, s.session_id, {
+                                    tabId: s.tab_id,
+                                    eventId: s.event_id,
+                                    offsetMs:
+                                      s.seek_replay_offset_ms >= 0
+                                        ? s.seek_replay_offset_ms
+                                        : undefined,
+                                  })
+                                )
+                              }
+                            >
+                              <Video size={12} /> {s.has_replay ? '回放' : '时间轴'}
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               )}
             </div>
           </section>

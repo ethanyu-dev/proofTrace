@@ -1289,6 +1289,7 @@
   display: flex;
   flex-direction: column;
   gap: 18px;
+  min-width: 0;
   max-width: 860px;
 }
 
@@ -1432,7 +1433,7 @@
 
 @media (max-width: 960px) {
   .v-grid-2 {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -1675,6 +1676,69 @@
 .v-table-scroll {
   width: 100%;
   overflow-x: auto;
+}
+
+/* Overview breakdown cards & fixed-column top errors table */
+.v-overview-card {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.v-overview-errors-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.v-overview-err-col-count {
+  width: 84px;
+}
+
+.v-overview-err-col-sessions {
+  width: 80px;
+}
+
+.v-overview-errors-table th.v-overview-err-num-col,
+.v-overview-errors-table td.v-overview-err-num-cell {
+  text-align: right;
+  white-space: nowrap;
+  padding-left: 8px;
+  padding-right: 12px;
+}
+
+.v-overview-errors-table th:last-child,
+.v-overview-errors-table td:last-child {
+  padding-right: 16px;
+}
+
+.v-overview-err-info-cell {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.v-overview-err-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.v-overview-err-msg {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v-overview-err-fp {
+  font-size: 11px;
+  color: var(--ds-gray-700);
+  margin-top: 2px;
+  padding-left: 22px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .v-table-pagination {
@@ -2078,6 +2142,16 @@
   z-index: 1;
 }
 
+.v-bar-row-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ==================== Filter Toolbar ==================== */
 .v-filter-bar {
   display: flex;
@@ -2382,7 +2456,7 @@
   .v-header-top { padding-inline: 14px; }
   .v-guide:not([hidden]) { grid-template-columns: minmax(0, 1fr); }
   .v-subnav-wrap { padding-inline: 10px; }
-  .v-settings-layout { grid-template-columns: 1fr; gap: 16px; }
+  .v-settings-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }
   .v-settings-nav {
     position: static;
     flex-direction: row;
