@@ -138,7 +138,8 @@ export interface ReplayChunkMeta {
 
 export type ProjectEnvironment = 'dev' | 'test' | 'staging' | 'prod';
 export type ProjectVisibility = 'private' | 'team';
-export type UserRole = 'member' | 'admin';
+export type UserRole = 'viewer' | 'member' | 'admin';
+export type DefaultUserRole = 'viewer' | 'member';
 export type ProjectMemberRole = 'viewer' | 'editor';
 export type EffectiveProjectRole = 'owner' | 'admin' | 'editor' | 'viewer';
 export type ApiTokenScope = 'read' | 'write' | 'admin';
@@ -240,16 +241,133 @@ export interface DirectoryUser {
   role: UserRole;
 }
 
+export interface AdminUserSummary extends ConsoleUser {
+  owned_project_count: number;
+  member_project_count: number;
+  active_token_count: number;
+}
+
 export interface UserApiTokenRecord {
   id: string;
   user_id: string;
   name: string;
   prefix: string;
   scopes: ApiTokenScope[];
+  allowed_ips?: string[];
+  allowed_project_ids?: string[];
+  last_used_ip?: string;
   created_at: string;
   last_used_at: string | null;
   expires_at: string | null;
   revoked_at: string | null;
+}
+
+export interface AdminUserApiTokenRecord extends UserApiTokenRecord {
+  user_name: string;
+  user_avatar_url: string;
+  user_role: UserRole;
+  user_enabled: boolean;
+}
+
+export interface WorkspaceInviteRecord {
+  id: string;
+  role: UserRole;
+  note: string;
+  created_by: string;
+  created_by_name: string;
+  max_uses: number;
+  use_count: number;
+  expires_at: string;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export type AccessAuditChannel = 'mcp' | 'api' | 'auth' | 'admin';
+export type AccessAuditOutcome = 'allowed' | 'denied' | 'error';
+
+export interface AccessAuditLogRecord {
+  id: string;
+  project_id: string;
+  actor_user_id: string;
+  actor_name: string;
+  actor_role: string;
+  auth_method: string;
+  token_id: string;
+  token_name: string;
+  token_prefix: string;
+  client_ip: string;
+  user_agent: string;
+  channel: AccessAuditChannel;
+  action: string;
+  method: string;
+  route: string;
+  status_code: number;
+  outcome: AccessAuditOutcome;
+  deny_reason: string;
+  duration_ms: number;
+  detail_json: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AccessAuditIpSummary {
+  client_ip: string;
+  request_count: number;
+  mcp_count: number;
+  api_count: number;
+  auth_count: number;
+  denied_count: number;
+  projects: string[];
+  actors: string[];
+  token_names: string[];
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
+export interface AccessAuditProjectSummary {
+  project_id: string;
+  project_name: string;
+  request_count: number;
+  mcp_count: number;
+  unique_ips: number;
+  denied_count: number;
+  last_seen_at: string;
+}
+
+export interface AccessAuditTokenSummary {
+  token_id: string;
+  token_name: string;
+  token_prefix: string;
+  actor_user_id: string;
+  actor_name: string;
+  request_count: number;
+  unique_ips: number;
+  denied_count: number;
+  last_seen_ip: string;
+  last_seen_at: string;
+}
+
+export interface AdminAuditOverviewResponse {
+  from_ts: string;
+  to_ts: string;
+  hours: number;
+  project_id: string | null;
+  summary: {
+    total_requests: number;
+    mcp_requests: number;
+    api_requests: number;
+    auth_requests: number;
+    admin_requests: number;
+    denied_requests: number;
+    error_requests: number;
+    unique_ips: number;
+    unique_actors: number;
+    unique_tokens: number;
+    unique_projects: number;
+  };
+  by_ip: AccessAuditIpSummary[];
+  by_project: AccessAuditProjectSummary[];
+  by_token: AccessAuditTokenSummary[];
+  logs: AccessAuditLogRecord[];
 }
 
 export interface ProjectMemberRecord {

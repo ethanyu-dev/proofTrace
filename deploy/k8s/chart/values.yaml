@@ -56,7 +56,9 @@ consoleApi:
   trustProxy: true
   allowInsecureOpenAuth: false
   feishuAppId: ""
-  feishuAllowedTenants: ""
+  feishuTenantKey: ""
+  adminOpenIds: ""
+  defaultUserRole: "viewer"
   trustedReplayStyleOrigins: ""
   alertMonitorEnabled: true
   autoscaling:

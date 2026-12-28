@@ -47,13 +47,33 @@ CREATE TABLE IF NOT EXISTS users (
     tenant_key         VARCHAR(128) NOT NULL,
     name               VARCHAR(128) NOT NULL,
     avatar_url         TEXT NOT NULL DEFAULT '',
-    role               VARCHAR(16) NOT NULL DEFAULT 'member' CHECK (role IN ('member', 'admin')),
+    role               VARCHAR(16) NOT NULL DEFAULT 'viewer' CHECK (role IN ('viewer', 'member', 'admin')),
     enabled            BOOLEAN NOT NULL DEFAULT true,
     last_login_at      TIMESTAMPTZ,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (provider, subject, tenant_key)
 );
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        WHERE t.relname = 'users'
+          AND c.conname = 'users_role_check'
+          AND pg_get_constraintdef(c.oid) LIKE '%viewer%'
+    ) THEN
+        ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
+        ALTER TABLE users
+            ADD CONSTRAINT users_role_check
+            CHECK (role IN ('viewer', 'member', 'admin'));
+        ALTER TABLE users ALTER COLUMN role SET DEFAULT 'viewer';
+    END IF;
+EXCEPTION
+    WHEN duplicate_object THEN NULL;
+END $$;
 
 CREATE TABLE IF NOT EXISTS user_sessions (
     digest             VARCHAR(64) PRIMARY KEY,
@@ -74,18 +94,39 @@ CREATE TABLE IF NOT EXISTS login_states (
 CREATE INDEX IF NOT EXISTS idx_login_states_expires ON login_states (expires_at);
 
 CREATE TABLE IF NOT EXISTS user_api_tokens (
-    id                 VARCHAR(64) PRIMARY KEY,
-    user_id            VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    name               VARCHAR(128) NOT NULL,
-    prefix             VARCHAR(32) NOT NULL,
-    token_digest       VARCHAR(64) UNIQUE NOT NULL,
-    scopes             TEXT[] NOT NULL DEFAULT ARRAY['read', 'write'],
-    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-    last_used_at       TIMESTAMPTZ,
-    expires_at         TIMESTAMPTZ,
-    revoked_at         TIMESTAMPTZ
+    id                  VARCHAR(64) PRIMARY KEY,
+    user_id             VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name                VARCHAR(128) NOT NULL,
+    prefix              VARCHAR(32) NOT NULL,
+    token_digest        VARCHAR(64) UNIQUE NOT NULL,
+    scopes              TEXT[] NOT NULL DEFAULT ARRAY['read', 'write'],
+    allowed_ips         TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    allowed_project_ids TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    last_used_ip        VARCHAR(64) NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at        TIMESTAMPTZ,
+    expires_at          TIMESTAMPTZ,
+    revoked_at          TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_user_api_tokens_user ON user_api_tokens (user_id);
+ALTER TABLE user_api_tokens ADD COLUMN IF NOT EXISTS allowed_ips TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
+ALTER TABLE user_api_tokens ADD COLUMN IF NOT EXISTS allowed_project_ids TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
+ALTER TABLE user_api_tokens ADD COLUMN IF NOT EXISTS last_used_ip VARCHAR(64) NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS workspace_invites (
+    id                 VARCHAR(64) PRIMARY KEY,
+    token_digest       VARCHAR(64) UNIQUE NOT NULL,
+    role               VARCHAR(16) NOT NULL DEFAULT 'member' CHECK (role IN ('viewer', 'member', 'admin')),
+    note               VARCHAR(256) NOT NULL DEFAULT '',
+    created_by         VARCHAR(64) NOT NULL DEFAULT '',
+    created_by_name    VARCHAR(128) NOT NULL DEFAULT '',
+    max_uses           INT NOT NULL DEFAULT 1,
+    use_count          INT NOT NULL DEFAULT 0,
+    expires_at         TIMESTAMPTZ NOT NULL,
+    revoked_at         TIMESTAMPTZ,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_invites_created ON workspace_invites (created_at DESC);
 
 CREATE TABLE IF NOT EXISTS project_members (
     project_id         VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -357,6 +398,38 @@ CREATE TABLE IF NOT EXISTS control_plane_audit_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_control_plane_audit_project_time
     ON control_plane_audit_logs (project_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS access_audit_logs (
+    id            VARCHAR(64) PRIMARY KEY,
+    project_id    VARCHAR(64) NOT NULL DEFAULT '',
+    actor_user_id VARCHAR(64) NOT NULL DEFAULT '',
+    actor_name    VARCHAR(128) NOT NULL DEFAULT '',
+    actor_role    VARCHAR(16) NOT NULL DEFAULT '',
+    auth_method   VARCHAR(24) NOT NULL DEFAULT '',
+    token_id      VARCHAR(64) NOT NULL DEFAULT '',
+    token_name    VARCHAR(128) NOT NULL DEFAULT '',
+    token_prefix  VARCHAR(32) NOT NULL DEFAULT '',
+    client_ip     VARCHAR(64) NOT NULL DEFAULT '',
+    user_agent    VARCHAR(256) NOT NULL DEFAULT '',
+    channel       VARCHAR(24) NOT NULL DEFAULT 'api',
+    action        VARCHAR(128) NOT NULL DEFAULT '',
+    method        VARCHAR(16) NOT NULL DEFAULT '',
+    route         VARCHAR(128) NOT NULL DEFAULT '',
+    status_code   INT NOT NULL DEFAULT 200,
+    outcome       VARCHAR(16) NOT NULL DEFAULT 'allowed',
+    deny_reason   VARCHAR(128) NOT NULL DEFAULT '',
+    duration_ms   INT NOT NULL DEFAULT 0,
+    detail_json   JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_access_audit_time
+    ON access_audit_logs (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_access_audit_project_time
+    ON access_audit_logs (project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_access_audit_ip_time
+    ON access_audit_logs (client_ip, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_access_audit_token_time
+    ON access_audit_logs (token_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS security_agent_investigations (
     id                   VARCHAR(64) PRIMARY KEY,

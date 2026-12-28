@@ -23,6 +23,7 @@ const DEFAULT_SENSITIVE_QUERY_KEYS = new Set([
   'tel',
   'email',
   'invite',
+  'ws_invite',
   'jwt',
   'bearer',
   'signature',

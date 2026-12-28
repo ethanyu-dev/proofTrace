@@ -1,14 +1,17 @@
 import crypto from 'node:crypto';
 import type { Context } from 'hono';
-import type {
-  ApiTokenScope,
-  AuthConfig,
-  ConsoleUser,
-  CurrentUser,
-  EffectiveProjectRole,
-  ProjectConfig,
-  ProjectMemberRole,
-  UserApiTokenRecord,
+import {
+  isIpAllowedByWhitelist,
+  normalizeIpAddress,
+  type ApiTokenScope,
+  type AuthConfig,
+  type ConsoleUser,
+  type CurrentUser,
+  type DefaultUserRole,
+  type EffectiveProjectRole,
+  type ProjectConfig,
+  type ProjectMemberRole,
+  type UserApiTokenRecord,
 } from '@prooftrace/protocol';
 import { updateRequestContext, type StorageRuntime } from '@prooftrace/storage';
 
@@ -31,6 +34,19 @@ export interface FeishuSsoConfig {
   appSecret: string;
   tenantKey: string;
   adminOpenIds: string[];
+  defaultUserRole?: DefaultUserRole;
+}
+
+export interface AuthErrorAuditContext {
+  projectId?: string;
+  actorUserId?: string;
+  actorName?: string;
+  actorRole?: string;
+  authMethod?: string;
+  tokenId?: string;
+  tokenName?: string;
+  tokenPrefix?: string;
+  detail?: Record<string, unknown>;
 }
 
 export interface AuthServiceOptions {
@@ -71,7 +87,8 @@ export class AuthHttpError extends Error {
   constructor(
     public readonly status: 400 | 401 | 403 | 404 | 409 | 429 | 503,
     public readonly code: string,
-    message: string
+    message: string,
+    public readonly auditContext?: AuthErrorAuditContext
   ) {
     super(message);
     this.name = 'AuthHttpError';
@@ -140,6 +157,8 @@ export function parseAuthOptionsFromEnv(
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+  const rawDefaultRole = (env.PROOFTRACE_DEFAULT_USER_ROLE || '').trim().toLowerCase();
+  const defaultUserRole: DefaultUserRole = rawDefaultRole === 'member' ? 'member' : 'viewer';
   const localAdminToken = env.PROOFTRACE_LOCAL_ADMIN_TOKEN?.trim() || undefined;
   const publicUrl = env.PROOFTRACE_PUBLIC_URL?.trim() || undefined;
   const trustProxy =
@@ -154,7 +173,7 @@ export function parseAuthOptionsFromEnv(
         'Feishu SSO requires PROOFTRACE_FEISHU_APP_ID, PROOFTRACE_FEISHU_APP_SECRET, and PROOFTRACE_FEISHU_TENANT_KEY together'
       );
     }
-    feishuSso = { appId, appSecret, tenantKey, adminOpenIds };
+    feishuSso = { appId, appSecret, tenantKey, adminOpenIds, defaultUserRole };
   }
 
   // Fail closed in production environments unless explicitly opted into open local mode
@@ -181,12 +200,13 @@ export class AuthService {
   private readonly fetcher: typeof fetch;
   private lastCleanupAt = 0;
   private readonly localLoginAttempts = new Map<string, { count: number; resetAt: number }>();
-  private readonly tokenTouchAt = new Map<string, number>();
+  private readonly tokenTouchMeta = new Map<string, { at: number; ip: string }>();
   private readonly projectCache = new Map<string, { value: ProjectConfig | null; expiresAt: number }>();
   private readonly membershipCache = new Map<
     string,
     { value: Array<{ project_id: string; role: ProjectMemberRole }>; expiresAt: number }
   >();
+  private readonly requestPrincipals = new WeakMap<Request, AuthPrincipal>();
 
   private static readonly TOKEN_TOUCH_INTERVAL_MS = 5 * 60_000;
   private static readonly ACCESS_CACHE_TTL_MS = 15_000;
@@ -218,15 +238,35 @@ export class AuthService {
     }
   }
 
-  private maybeTouchApiToken(tokenId: string): void {
+  private maybeTouchApiToken(tokenId: string, clientIp: string): void {
     const now = Date.now();
-    const last = this.tokenTouchAt.get(tokenId) ?? 0;
-    if (now - last < AuthService.TOKEN_TOUCH_INTERVAL_MS) return;
-    if (this.tokenTouchAt.size > 10_000) {
-      this.tokenTouchAt.clear();
+    const last = this.tokenTouchMeta.get(tokenId);
+    const ipChanged = Boolean(clientIp && last && last.ip !== clientIp);
+    if (last && !ipChanged && now - last.at < AuthService.TOKEN_TOUCH_INTERVAL_MS) return;
+    if (this.tokenTouchMeta.size > 10_000) {
+      this.tokenTouchMeta.clear();
     }
-    this.tokenTouchAt.set(tokenId, now);
-    void this.storage.controlPlane.touchUserApiToken(tokenId).catch(() => {});
+    this.tokenTouchMeta.set(tokenId, { at: now, ip: clientIp });
+    void this.storage.controlPlane.touchUserApiToken(tokenId, clientIp || undefined).catch(() => {});
+  }
+
+  resolveClientIp(c: Context): string {
+    if (this.trustProxy) {
+      const candidates = [
+        c.req.header('cf-connecting-ip'),
+        c.req.header('eo-connecting-ip'),
+        c.req.header('x-forwarded-for'),
+        c.req.header('x-real-ip'),
+      ];
+      for (const raw of candidates) {
+        const normalized = normalizeIpAddress(raw);
+        if (normalized) return normalized;
+      }
+    }
+    const envIncoming = (
+      c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined
+    )?.incoming;
+    return normalizeIpAddress(envIncoming?.socket?.remoteAddress);
   }
 
   private async getCachedProject(projectId: string): Promise<ProjectConfig | null> {
@@ -328,6 +368,15 @@ export class AuthService {
     void this.storage.controlPlane.purgeExpiredAuthRecords().catch(() => {});
   }
 
+  getRequestPrincipal(c: Context): AuthPrincipal | undefined {
+    return this.requestPrincipals.get(c.req.raw);
+  }
+
+  private rememberPrincipal(c: Context, principal: AuthPrincipal): AuthPrincipal {
+    this.requestPrincipals.set(c.req.raw, principal);
+    return principal;
+  }
+
   /**
    * Authenticates the incoming request via Bearer Personal API Token (`pt_pat_...`)
    * or HttpOnly Session Cookie (`pt_session`). When auth is disabled (local zero-config mode),
@@ -340,14 +389,14 @@ export class AuthService {
     this.maybePurgeExpired();
 
     if (!this.isAuthRequired()) {
-      return {
+      return this.rememberPrincipal(c, {
         kind: 'open_local',
         userId: '',
         name: 'Local Mode',
         role: 'admin',
         authMethod: 'open',
         scopes: ['read', 'write', 'admin'],
-      };
+      });
     }
 
     const authHeader = c.req.header('authorization');
@@ -362,18 +411,41 @@ export class AuthService {
       }
       const found = await this.storage.controlPlane.getUserApiTokenByDigest(sha256Hex(rawToken));
       if (!found) {
-        throw new AuthHttpError(401, 'UNAUTHORIZED', 'Invalid or expired API token');
+        throw new AuthHttpError(401, 'UNAUTHORIZED', 'Invalid or expired API token', {
+          authMethod: 'api_token',
+        });
       }
       this.assertUserProviderStillValid(found.user);
-      this.maybeTouchApiToken(found.token.id);
-      return {
+
+      const clientIp = this.resolveClientIp(c);
+      const allowedIps = found.token.allowed_ips ?? [];
+      if (allowedIps.length > 0 && !isIpAllowedByWhitelist(clientIp, allowedIps)) {
+        throw new AuthHttpError(
+          403,
+          'TOKEN_IP_FORBIDDEN',
+          'Request IP is not allowed for this API token',
+          {
+            actorUserId: found.user.id,
+            actorName: found.user.name,
+            actorRole: found.user.role,
+            authMethod: 'api_token',
+            tokenId: found.token.id,
+            tokenName: found.token.name,
+            tokenPrefix: found.token.prefix,
+            detail: { allowed_ips: allowedIps, client_ip: clientIp || 'unknown' },
+          }
+        );
+      }
+
+      this.maybeTouchApiToken(found.token.id, clientIp);
+      return this.rememberPrincipal(c, {
         kind: 'api_token',
         userId: found.user.id,
         user: found.user,
         token: found.token,
         authMethod: 'api_token',
         scopes: found.token.scopes,
-      };
+      });
     }
 
     const cookies = parseCookieHeader(c.req.header('cookie'));
@@ -397,14 +469,14 @@ export class AuthService {
       }
     }
 
-    return {
+    return this.rememberPrincipal(c, {
       kind: 'user',
       userId: session.user.id,
       user: session.user,
       csrf: session.csrf_token,
       authMethod: 'session_cookie',
       scopes: session.user.role === 'admin' ? ['read', 'write', 'admin'] : ['read', 'write'],
-    };
+    });
   }
 
   isActiveTenantUser(user: ConsoleUser): boolean {
@@ -479,9 +551,7 @@ export class AuthService {
     }
 
     // Per-client brute-force rate limit for local admin token login
-    const clientKey = this.trustProxy
-      ? (c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || c.req.header('x-real-ip') || 'direct')
-      : 'direct';
+    const clientKey = this.resolveClientIp(c) || 'direct';
     const now = Date.now();
     const rec = this.localLoginAttempts.get(clientKey);
     if (rec && rec.resetAt > now && rec.count >= LOCAL_LOGIN_MAX_ATTEMPTS) {
@@ -552,7 +622,7 @@ export class AuthService {
     return url.toString();
   }
 
-  async completeFeishuLogin(c: Context): Promise<string> {
+  async completeFeishuLogin(c: Context): Promise<{ redirectTo: string; user: ConsoleUser }> {
     const secure = this.isSecureOrigin(c);
     c.header('Set-Cookie', serializeCookie(LOGIN_COOKIE, '', { maxAge: 0, secure }), {
       append: true,
@@ -635,7 +705,7 @@ export class AuthService {
       tenant_key: this.feishuSso.tenantKey,
       name: displayName,
       avatar_url: avatarUrl,
-      initial_role: isConfiguredAdmin ? 'admin' : 'member',
+      initial_role: isConfiguredAdmin ? 'admin' : (this.feishuSso.defaultUserRole ?? 'viewer'),
       promote_to_admin: isConfiguredAdmin,
     });
 
@@ -644,7 +714,7 @@ export class AuthService {
     }
 
     await this.issueSession(c, user);
-    return sanitizeReturnTo(consumed.return_to) || '/projects';
+    return { redirectTo: sanitizeReturnTo(consumed.return_to) || '/projects', user };
   }
 
   async logout(c: Context): Promise<void> {
@@ -709,17 +779,38 @@ export class AuthService {
     }
   }
 
+  assertCanCreateProject(principal: AuthPrincipal): void {
+    this.assertScope(principal, 'write');
+    if (principal.kind === 'open_local') return;
+    if (principal.user.role === 'viewer') {
+      throw new AuthHttpError(
+        403,
+        'PROJECT_CREATE_FORBIDDEN',
+        'Only members and admins can create projects'
+      );
+    }
+  }
+
   async listAccessibleProjects(principal: AuthPrincipal): Promise<ProjectConfig[]> {
     this.assertScope(principal, 'read');
     const allProjects = await this.storage.controlPlane.listProjects();
+    const tokenProjectAllowlist =
+      principal.kind === 'api_token' &&
+      principal.token.allowed_project_ids &&
+      principal.token.allowed_project_ids.length > 0
+        ? new Set(principal.token.allowed_project_ids)
+        : null;
+
     if (principal.kind === 'open_local') {
       return allProjects.map((p) => ({ ...p, effective_role: 'admin' }));
     }
     if (principal.user.role === 'admin') {
-      return allProjects.map((p) => ({
-        ...p,
-        effective_role: p.owner_user_id === principal.user.id ? 'owner' : 'admin',
-      }));
+      return allProjects
+        .filter((p) => !tokenProjectAllowlist || tokenProjectAllowlist.has(p.id))
+        .map((p) => ({
+          ...p,
+          effective_role: p.owner_user_id === principal.user.id ? 'owner' : 'admin',
+        }));
     }
 
     const memberships = await this.storage.controlPlane.listMembershipsForUser(principal.user.id);
@@ -729,6 +820,7 @@ export class AuthService {
 
     const visible: ProjectConfig[] = [];
     for (const p of allProjects) {
+      if (tokenProjectAllowlist && !tokenProjectAllowlist.has(p.id)) continue;
       const role = this.computeEffectiveRole(principal, p, memberMap.get(p.id));
       if (!role) continue;
       const canSeeFullKey = role === 'owner' || role === 'admin' || role === 'editor';
@@ -755,7 +847,6 @@ export class AuthService {
     }
     if (membershipRole === 'editor') return 'editor';
     if (membershipRole === 'viewer') return 'viewer';
-    if (project.visibility === 'team') return 'viewer';
     return null;
   }
 
@@ -764,18 +855,36 @@ export class AuthService {
     projectId: string,
     level: 'read' | 'edit' | 'delete'
   ): Promise<{ project: ProjectConfig; effectiveRole: EffectiveProjectRole }> {
+    updateRequestContext({ projectId });
     const requiredScope = level === 'read' ? 'read' : 'write';
     if (!this.hasScope(principal, requiredScope)) {
       throw new AuthHttpError(
         403,
         'INSUFFICIENT_SCOPE',
-        `API token lacks required "${requiredScope}" scope`
+        `API token lacks required "${requiredScope}" scope`,
+        { projectId }
+      );
+    }
+
+    if (
+      principal.kind === 'api_token' &&
+      principal.token.allowed_project_ids &&
+      principal.token.allowed_project_ids.length > 0 &&
+      !principal.token.allowed_project_ids.includes(projectId)
+    ) {
+      throw new AuthHttpError(
+        403,
+        'TOKEN_PROJECT_FORBIDDEN',
+        'API token is not authorized for this project',
+        { projectId }
       );
     }
 
     const project = await this.getCachedProject(projectId);
     if (!project) {
-      throw new AuthHttpError(404, 'PROJECT_NOT_FOUND', `Project not found: ${projectId}`);
+      throw new AuthHttpError(404, 'PROJECT_NOT_FOUND', `Project not found: ${projectId}`, {
+        projectId,
+      });
     }
 
     let membershipRole: ProjectMemberRole | undefined;
@@ -786,25 +895,28 @@ export class AuthService {
 
     const effectiveRole = this.computeEffectiveRole(principal, project, membershipRole);
     if (!effectiveRole) {
-      throw new AuthHttpError(403, 'PROJECT_FORBIDDEN', 'You do not have access to this project');
+      throw new AuthHttpError(403, 'PROJECT_FORBIDDEN', 'You do not have access to this project', {
+        projectId,
+      });
     }
 
     if (level === 'edit' && effectiveRole === 'viewer') {
       throw new AuthHttpError(
         403,
         'PROJECT_EDIT_FORBIDDEN',
-        'Only project owners, editors, or admins can modify this project'
+        'Only project owners, editors, or admins can modify this project',
+        { projectId }
       );
     }
     if (level === 'delete' && effectiveRole !== 'owner' && effectiveRole !== 'admin') {
       throw new AuthHttpError(
         403,
         'PROJECT_DELETE_FORBIDDEN',
-        'Only the project owner or an admin can perform this action'
+        'Only the project owner or an admin can perform this action',
+        { projectId }
       );
     }
 
-    updateRequestContext({ projectId });
     return { project, effectiveRole };
   }
 

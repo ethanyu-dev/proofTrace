@@ -22,6 +22,8 @@ const RESERVED_PHYSICAL_TABLES = new Set([
   'user_api_tokens',
   'project_members',
   'project_invites',
+  'workspace_invites',
+  'access_audit_logs',
   'oauth_login_states',
   'event_schema_registry',
   'project_semantic_catalogs',

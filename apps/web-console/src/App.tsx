@@ -25,6 +25,7 @@ import { readLastProjectId, writeLastProjectId } from './projectMeta';
 import { useTheme } from './ThemeSwitcher';
 import { useAnalysisIntro, type IntroNavigation } from './useAnalysisIntro';
 import {
+  buildAdminAuditPath,
   buildLegacyRedirectPath,
   buildLoginPath,
   buildProjectAgentPath,
@@ -53,8 +54,12 @@ import {
 const loadLoginGate = () => import('./LoginGate').then((m) => ({ default: m.LoginGate }));
 const loadProjectsPanelView = () =>
   import('./ProjectsPanelView').then((m) => ({ default: m.ProjectsPanelView }));
+const loadMembersView = () =>
+  import('./MembersView').then((m) => ({ default: m.MembersView }));
 const loadPersonalTokensView = () =>
   import('./PersonalTokensView').then((m) => ({ default: m.PersonalTokensView }));
+const loadAdminAuditView = () =>
+  import('./AdminAuditView').then((m) => ({ default: m.AdminAuditView }));
 const loadIntegrationGuideView = () =>
   import('./IntegrationGuideView').then((m) => ({ default: m.IntegrationGuideView }));
 const loadOverviewView = () => import('./OverviewView').then((m) => ({ default: m.OverviewView }));
@@ -77,7 +82,9 @@ const loadProjectSettingsView = () =>
 
 const LazyLoginGate = lazy(loadLoginGate);
 const LazyProjectsPanelView = lazy(loadProjectsPanelView);
+const LazyMembersView = lazy(loadMembersView);
 const LazyPersonalTokensView = lazy(loadPersonalTokensView);
+const LazyAdminAuditView = lazy(loadAdminAuditView);
 const LazyIntegrationGuideView = lazy(loadIntegrationGuideView);
 const LazyOverviewView = lazy(loadOverviewView);
 const LazyModuleAnalyticsView = lazy(loadModuleAnalyticsView);
@@ -125,8 +132,14 @@ function preloadWorkspaceTab(tabKey: WorkspaceTabKey): void {
     case 'projects':
       void loadProjectsPanelView();
       break;
+    case 'members':
+      void loadMembersView();
+      break;
     case 'tokens':
       void loadPersonalTokensView();
+      break;
+    case 'audit':
+      void loadAdminAuditView();
       break;
     case 'guide':
       void loadIntegrationGuideView();
@@ -275,15 +288,24 @@ const ConsoleApp: React.FC = () => {
   const [pendingInviteToken, setPendingInviteToken] = useState<string | null>(() =>
     new URLSearchParams(location.search).get('invite')
   );
+  const [pendingWorkspaceInviteToken, setPendingWorkspaceInviteToken] = useState<string | null>(
+    () => new URLSearchParams(location.search).get('ws_invite')
+  );
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const redeemingInviteRef = useRef(false);
+  const redeemingWsInviteRef = useRef(false);
   const manualLogoutRef = useRef(false);
 
-  // Pick up ?invite=... whenever the user lands on an authenticated route with an invite param
+  // Pick up ?invite=... or ?ws_invite=... whenever the user lands on an authenticated route
   useEffect(() => {
-    const token = new URLSearchParams(location.search).get('invite')?.trim();
+    const sp = new URLSearchParams(location.search);
+    const token = sp.get('invite')?.trim();
     if (token && !redeemingInviteRef.current) {
       setPendingInviteToken(token);
+    }
+    const wsToken = sp.get('ws_invite')?.trim();
+    if (wsToken && !redeemingWsInviteRef.current) {
+      setPendingWorkspaceInviteToken(wsToken);
     }
   }, [location.search]);
 
@@ -445,6 +467,54 @@ const ConsoleApp: React.FC = () => {
   }, [
     isAuthenticated,
     pendingInviteToken,
+    location.pathname,
+    location.search,
+    loadProjects,
+    handleAuthExpired,
+    navigate,
+  ]);
+
+  // Auto-redeem workspace role invite link (?ws_invite=winv_...) once authenticated
+  useEffect(() => {
+    if (!isAuthenticated || !pendingWorkspaceInviteToken || redeemingWsInviteRef.current) return;
+    redeemingWsInviteRef.current = true;
+    const token = pendingWorkspaceInviteToken;
+    setPendingWorkspaceInviteToken(null);
+
+    const nextSearch = new URLSearchParams(location.search);
+    nextSearch.delete('ws_invite');
+    nextSearch.delete('auth_error');
+    const qs = nextSearch.toString();
+    navigate(`${location.pathname}${qs ? `?${qs}` : ''}`, { replace: true });
+
+    void (async () => {
+      try {
+        const res = await consoleApi.redeemWorkspaceInvite(token);
+        const meRes = await consoleApi.getMe().catch(() => ({ user: null }));
+        if (meRes.user) {
+          setApiCsrfToken(meRes.user.csrf);
+          setCurrentUser(meRes.user);
+        }
+        await loadProjects();
+        setBanner({
+          kind: 'ok',
+          text: res.upgraded
+            ? `已接受工作区邀请，全局权限已更新为 ${res.role}。`
+            : `邀请链接已确认，当前已拥有 ${res.role} 权限。`,
+        });
+      } catch (err) {
+        handleAuthExpired(err);
+        setBanner({
+          kind: 'err',
+          text: `工作区邀请兑换失败：${err instanceof Error ? err.message : String(err)}`,
+        });
+      } finally {
+        redeemingWsInviteRef.current = false;
+      }
+    })();
+  }, [
+    isAuthenticated,
+    pendingWorkspaceInviteToken,
     location.pathname,
     location.search,
     loadProjects,
@@ -642,6 +712,14 @@ const ConsoleApp: React.FC = () => {
     return render(activeProject);
   };
 
+  const authRequired = Boolean(authConfig?.auth_required);
+  const isGlobalAdmin = !authRequired || currentUser?.role === 'admin';
+  const canCreateProject =
+    !authRequired ||
+    !currentUser ||
+    currentUser.role === 'admin' ||
+    currentUser.role === 'member';
+
   return (
     <div className="v-shell">
       <AmbientBackdrop variant="console" />
@@ -652,12 +730,15 @@ const ConsoleApp: React.FC = () => {
         activeProject={activeProject}
         sessionsCount={sessionsCount}
         currentUser={currentUser}
-        authRequired={Boolean(authConfig?.auth_required)}
+        authRequired={authRequired}
+        canCreateProject={canCreateProject}
         demoSiteUrl={demoSiteUrl || undefined}
         themeState={themeState}
         onSelectProject={handleSelectProject}
         onOpenProjectsPanel={() => navigate(ROUTES.projects)}
-        onCreateProject={() => navigate(`${ROUTES.projects}?create=1`)}
+        onCreateProject={() => {
+          if (canCreateProject) navigate(`${ROUTES.projects}?create=1`);
+        }}
         onPreloadProjectTab={preloadProjectTab}
         onPreloadWorkspaceTab={preloadWorkspaceTab}
         onStartIntro={activeProject ? startIntro : undefined}
@@ -699,7 +780,19 @@ const ConsoleApp: React.FC = () => {
                     projects={projects}
                     lastProjectId={lastProjectId}
                     projectsLoaded={projectsLoaded}
+                    canCreateProject={canCreateProject}
+                    currentUser={currentUser}
                     onProjectsChanged={loadProjects}
+                  />
+                }
+              />
+              <Route
+                path={ROUTES.members}
+                element={
+                  <LazyMembersView
+                    currentUser={currentUser}
+                    authRequired={authRequired}
+                    onAuthExpired={handleAuthExpired}
                   />
                 }
               />
@@ -708,7 +801,19 @@ const ConsoleApp: React.FC = () => {
                 element={
                   <LazyPersonalTokensView
                     currentUser={currentUser}
-                    authRequired={Boolean(authConfig?.auth_required)}
+                    authRequired={authRequired}
+                    projects={projects}
+                  />
+                }
+              />
+              <Route
+                path={ROUTES.audit}
+                element={
+                  <LazyAdminAuditView
+                    currentUser={currentUser}
+                    authRequired={authRequired}
+                    projects={projects}
+                    onAuthExpired={handleAuthExpired}
                   />
                 }
               />
@@ -718,7 +823,7 @@ const ConsoleApp: React.FC = () => {
                   <LazyIntegrationGuideView
                     projects={projects}
                     lastProjectId={lastProjectId}
-                    authRequired={Boolean(authConfig?.auth_required)}
+                    authRequired={authRequired}
                     demoSiteUrl={demoSiteUrl || undefined}
                   />
                 }
@@ -887,6 +992,7 @@ const ConsoleApp: React.FC = () => {
                     project={proj}
                     mode="audit"
                     incidentFingerprint={null}
+                    isGlobalAdmin={isGlobalAdmin}
                     onAuthExpired={handleAuthExpired}
                   />
                 ))}
@@ -947,7 +1053,9 @@ const ConsoleApp: React.FC = () => {
                   <LazyProjectSettingsView
                     key={proj.id}
                     project={proj}
-                    authRequired={Boolean(authConfig?.auth_required)}
+                    authRequired={authRequired}
+                    isGlobalAdmin={isGlobalAdmin}
+                    adminAuditPath={buildAdminAuditPath({ projectId: proj.id })}
                     demoSiteUrl={demoSiteUrl || undefined}
                     onProjectsChanged={loadProjects}
                     onProjectDeleted={handleProjectDeleted}

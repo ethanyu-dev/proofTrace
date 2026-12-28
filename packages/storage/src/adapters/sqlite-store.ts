@@ -14,6 +14,11 @@ import {
   computeReplaySeekOffsetMs,
   isMeaningfulReplaySession,
   normalizeApiRoute,
+  type AccessAuditChannel,
+  type AccessAuditLogRecord,
+  type AccessAuditOutcome,
+  type AdminUserApiTokenRecord,
+  type AdminUserSummary,
   type ApiHealthDetailResult,
   type ApiHealthEndpointRow,
   type ApiHealthSample,
@@ -99,6 +104,7 @@ import {
   type WebVitalMetricSummary,
   type WebVitalsBreakdownRow,
   type WebVitalsSummaryResult,
+  type WorkspaceInviteRecord,
   SECURITY_SEVERITY_RANK,
 } from '@prooftrace/protocol';
 import {
@@ -136,10 +142,12 @@ import {
   type WriteActionSessionRow,
 } from '../security-compute.js';
 import type {
+  AccessAuditQueryFilter,
   AnalyticsStore,
   ApiHealthDetailFilter,
   ApiHealthQueryFilter,
   ControlPlaneStore,
+  CreateAccessAuditLogInput,
   CreateControlPlaneAuditLogInput,
   CreateLoginStateInput,
   CreateProjectAlertEventInput,
@@ -148,6 +156,7 @@ import type {
   CreateSecurityEnforcementLogInput,
   CreateSessionInput,
   CreateUserApiTokenInput,
+  CreateWorkspaceInviteInput,
   ErrorIssueAggregateRow,
   ErrorIssueDetailAnalytics,
   ErrorIssueQueryFilter,
@@ -155,6 +164,7 @@ import type {
   ErrorIssueUpsertResult,
   FrustrationQueryFilter,
   RedeemInviteResult,
+  RedeemWorkspaceInviteResult,
   SecurityIncidentAggregateRow,
   SecurityIncidentDetailAnalytics,
   SecurityIncidentQueryFilter,
@@ -163,6 +173,7 @@ import type {
   SessionWithUser,
   SymbolicatedFrameCacheEntry,
   UpdateProjectInput,
+  UpdateUserApiTokenInput,
   UpsertSourceMapInput,
   UpsertUserInput,
   UserApiTokenWithUser,
@@ -236,7 +247,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         tenant_key TEXT NOT NULL,
         name TEXT NOT NULL,
         avatar_url TEXT NOT NULL DEFAULT '',
-        role TEXT NOT NULL DEFAULT 'member',
+        role TEXT NOT NULL DEFAULT 'viewer',
         enabled INTEGER NOT NULL DEFAULT 1,
         last_login_at TEXT,
         created_at TEXT NOT NULL,
@@ -267,12 +278,30 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         prefix TEXT NOT NULL,
         token_digest TEXT UNIQUE NOT NULL,
         scopes TEXT NOT NULL DEFAULT '["read","write"]',
+        allowed_ips TEXT NOT NULL DEFAULT '[]',
+        allowed_project_ids TEXT NOT NULL DEFAULT '[]',
+        last_used_ip TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
         last_used_at TEXT,
         expires_at TEXT,
         revoked_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_user_api_tokens_user ON user_api_tokens (user_id);
+
+      CREATE TABLE IF NOT EXISTS workspace_invites (
+        id TEXT PRIMARY KEY,
+        token_digest TEXT UNIQUE NOT NULL,
+        role TEXT NOT NULL DEFAULT 'member',
+        note TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT '',
+        created_by_name TEXT NOT NULL DEFAULT '',
+        max_uses INTEGER NOT NULL DEFAULT 1,
+        use_count INTEGER NOT NULL DEFAULT 0,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_workspace_invites_created ON workspace_invites (created_at DESC);
 
       CREATE TABLE IF NOT EXISTS project_members (
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -574,6 +603,34 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       );
       CREATE INDEX IF NOT EXISTS idx_cp_audit_project_time ON control_plane_audit_logs (project_id, created_at DESC);
 
+      CREATE TABLE IF NOT EXISTS access_audit_logs (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL DEFAULT '',
+        actor_user_id TEXT NOT NULL DEFAULT '',
+        actor_name TEXT NOT NULL DEFAULT '',
+        actor_role TEXT NOT NULL DEFAULT '',
+        auth_method TEXT NOT NULL DEFAULT '',
+        token_id TEXT NOT NULL DEFAULT '',
+        token_name TEXT NOT NULL DEFAULT '',
+        token_prefix TEXT NOT NULL DEFAULT '',
+        client_ip TEXT NOT NULL DEFAULT '',
+        user_agent TEXT NOT NULL DEFAULT '',
+        channel TEXT NOT NULL DEFAULT 'api',
+        action TEXT NOT NULL DEFAULT '',
+        method TEXT NOT NULL DEFAULT '',
+        route TEXT NOT NULL DEFAULT '',
+        status_code INTEGER NOT NULL DEFAULT 200,
+        outcome TEXT NOT NULL DEFAULT 'allowed',
+        deny_reason TEXT NOT NULL DEFAULT '',
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        detail_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_access_audit_time ON access_audit_logs (created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_access_audit_project_time ON access_audit_logs (project_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_access_audit_ip_time ON access_audit_logs (client_ip, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_access_audit_token_time ON access_audit_logs (token_id, created_at DESC);
+
       CREATE TABLE IF NOT EXISTS security_agent_investigations (
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -625,6 +682,23 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       this.db.exec(`ALTER TABLE projects ADD COLUMN trace_url_template TEXT NOT NULL DEFAULT ''`);
     }
 
+    const tokenCols = new Set(
+      (this.db.prepare('PRAGMA table_info(user_api_tokens)').all() as Array<{ name: string }>).map(
+        (c) => c.name
+      )
+    );
+    if (!tokenCols.has('allowed_ips')) {
+      this.db.exec(`ALTER TABLE user_api_tokens ADD COLUMN allowed_ips TEXT NOT NULL DEFAULT '[]'`);
+    }
+    if (!tokenCols.has('allowed_project_ids')) {
+      this.db.exec(
+        `ALTER TABLE user_api_tokens ADD COLUMN allowed_project_ids TEXT NOT NULL DEFAULT '[]'`
+      );
+    }
+    if (!tokenCols.has('last_used_ip')) {
+      this.db.exec(`ALTER TABLE user_api_tokens ADD COLUMN last_used_ip TEXT NOT NULL DEFAULT ''`);
+    }
+
     if (this.seedDemoProject) {
       const existing = await this.getProjectByApiKey(DEFAULT_DEMO_API_KEY);
       if (!existing) {
@@ -632,7 +706,7 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
           id: DEFAULT_DEMO_PROJECT_ID,
           name: 'Demo SaaS Storefront',
           environment: 'dev',
-          visibility: 'team',
+          visibility: 'private',
           owner_user_id: '',
           owner_name: 'System',
           public_api_key: DEFAULT_DEMO_API_KEY,
@@ -945,6 +1019,30 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     return rows.map((r) => this.mapUser(r));
   }
 
+  async listAdminUserSummaries(): Promise<AdminUserSummary[]> {
+    const now = new Date().toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT u.*,
+                (SELECT COUNT(*) FROM projects p WHERE p.owner_user_id = u.id) AS owned_project_count,
+                (SELECT COUNT(*) FROM project_members pm WHERE pm.user_id = u.id) AS member_project_count,
+                (SELECT COUNT(*) FROM user_api_tokens t
+                 WHERE t.user_id = u.id
+                   AND t.revoked_at IS NULL
+                   AND (t.expires_at IS NULL OR t.expires_at > ?)) AS active_token_count
+         FROM users u
+         ORDER BY u.created_at ASC, u.id ASC
+         LIMIT 500`
+      )
+      .all(now) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      ...this.mapUser(r),
+      owned_project_count: Number(r.owned_project_count ?? 0),
+      member_project_count: Number(r.member_project_count ?? 0),
+      active_token_count: Number(r.active_token_count ?? 0),
+    }));
+  }
+
   async updateUserRole(userId: string, role: UserRole): Promise<ConsoleUser | null> {
     const now = new Date().toISOString();
     const res = this.db
@@ -1056,15 +1154,149 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     const now = new Date().toISOString();
     this.db.prepare('DELETE FROM user_sessions WHERE expires_at <= ?').run(now);
     this.db.prepare('DELETE FROM login_states WHERE expires_at <= ?').run(now);
+    const retentionDays = Math.max(
+      7,
+      Math.min(365, Number(process.env.ACCESS_AUDIT_RETENTION_DAYS ?? 90) || 90)
+    );
+    const cutoffIso = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
+    this.db.prepare('DELETE FROM access_audit_logs WHERE created_at < ?').run(cutoffIso);
+  }
+
+  async createWorkspaceInvite(input: CreateWorkspaceInviteInput): Promise<WorkspaceInviteRecord> {
+    const now = new Date().toISOString();
+    const note = (input.note ?? '').slice(0, 256);
+    this.db
+      .prepare(
+        `INSERT INTO workspace_invites (
+          id, token_digest, role, note, created_by, created_by_name,
+          max_uses, use_count, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.token_digest,
+        input.role,
+        note,
+        input.created_by,
+        input.created_by_name,
+        input.max_uses,
+        input.expires_at,
+        now
+      );
+    return {
+      id: input.id,
+      role: input.role,
+      note,
+      created_by: input.created_by,
+      created_by_name: input.created_by_name,
+      max_uses: input.max_uses,
+      use_count: 0,
+      expires_at: input.expires_at,
+      revoked_at: null,
+      created_at: now,
+    };
+  }
+
+  async listWorkspaceInvites(): Promise<WorkspaceInviteRecord[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM workspace_invites ORDER BY created_at DESC LIMIT 100')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      role: String(r.role) as UserRole,
+      note: String(r.note ?? ''),
+      created_by: String(r.created_by ?? ''),
+      created_by_name: String(r.created_by_name ?? ''),
+      max_uses: Number(r.max_uses),
+      use_count: Number(r.use_count),
+      expires_at: String(r.expires_at),
+      revoked_at: r.revoked_at ? String(r.revoked_at) : null,
+      created_at: String(r.created_at),
+    }));
+  }
+
+  async revokeWorkspaceInvite(inviteId: string): Promise<boolean> {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare('UPDATE workspace_invites SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+      .run(now, inviteId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  async redeemWorkspaceInvite(
+    tokenDigest: string,
+    userId: string
+  ): Promise<RedeemWorkspaceInviteResult | null> {
+    const roleRank: Record<UserRole, number> = { viewer: 1, member: 2, admin: 3 };
+    const now = new Date().toISOString();
+    this.db.exec('BEGIN');
+    try {
+      const invite = this.db
+        .prepare(
+          `SELECT * FROM workspace_invites
+           WHERE token_digest = ?
+             AND revoked_at IS NULL
+             AND expires_at > ?
+             AND use_count < max_uses
+           LIMIT 1`
+        )
+        .get(tokenDigest, now) as Record<string, unknown> | undefined;
+      if (!invite) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+
+      const userRow = this.db
+        .prepare('SELECT role FROM users WHERE id = ? LIMIT 1')
+        .get(userId) as { role?: string } | undefined;
+      if (!userRow?.role) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+
+      const inviteId = String(invite.id);
+      const targetRole = String(invite.role) as UserRole;
+      const previousRole = String(userRow.role) as UserRole;
+
+      if (roleRank[previousRole] >= roleRank[targetRole]) {
+        this.db.exec('COMMIT');
+        return {
+          invite_id: inviteId,
+          role: previousRole,
+          previous_role: previousRole,
+          upgraded: false,
+        };
+      }
+
+      this.db
+        .prepare('UPDATE users SET role = ?, updated_at = ? WHERE id = ?')
+        .run(targetRole, now, userId);
+      this.db
+        .prepare('UPDATE workspace_invites SET use_count = use_count + 1 WHERE id = ?')
+        .run(inviteId);
+
+      this.db.exec('COMMIT');
+      return {
+        invite_id: inviteId,
+        role: targetRole,
+        previous_role: previousRole,
+        upgraded: true,
+      };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   async createUserApiToken(input: CreateUserApiTokenInput): Promise<UserApiTokenRecord> {
     const now = new Date().toISOString();
+    const allowedIps = input.allowed_ips ?? [];
+    const allowedProjectIds = input.allowed_project_ids ?? [];
     this.db
       .prepare(
         `INSERT INTO user_api_tokens (
-          id, user_id, name, prefix, token_digest, scopes, created_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          id, user_id, name, prefix, token_digest, scopes, allowed_ips, allowed_project_ids, last_used_ip, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`
       )
       .run(
         input.id,
@@ -1073,6 +1305,8 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         input.prefix,
         input.token_digest,
         JSON.stringify(input.scopes),
+        JSON.stringify(allowedIps),
+        JSON.stringify(allowedProjectIds),
         now,
         input.expires_at
       );
@@ -1082,6 +1316,9 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       name: input.name,
       prefix: input.prefix,
       scopes: input.scopes,
+      allowed_ips: allowedIps,
+      allowed_project_ids: allowedProjectIds,
+      last_used_ip: '',
       created_at: now,
       last_used_at: null,
       expires_at: input.expires_at,
@@ -1096,6 +1333,28 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
       )
       .all(userId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapApiToken(r));
+  }
+
+  async listAllUserApiTokens(limit = 300): Promise<AdminUserApiTokenRecord[]> {
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    const rows = this.db
+      .prepare(
+        `SELECT t.*,
+                u.name AS u_name, u.avatar_url AS u_avatar_url,
+                u.role AS u_role, u.enabled AS u_enabled
+         FROM user_api_tokens t
+         JOIN users u ON u.id = t.user_id
+         ORDER BY t.created_at DESC
+         LIMIT ?`
+      )
+      .all(safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      ...this.mapApiToken(r),
+      user_name: String(r.u_name ?? ''),
+      user_avatar_url: String(r.u_avatar_url ?? ''),
+      user_role: String(r.u_role) as UserRole,
+      user_enabled: Number(r.u_enabled) === 1,
+    }));
   }
 
   async getUserApiTokenByDigest(digest: string): Promise<UserApiTokenWithUser | null> {
@@ -1134,10 +1393,57 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     };
   }
 
-  async touchUserApiToken(tokenId: string): Promise<void> {
+  async touchUserApiToken(tokenId: string, clientIp?: string): Promise<void> {
+    if (clientIp) {
+      this.db
+        .prepare('UPDATE user_api_tokens SET last_used_at = ?, last_used_ip = ? WHERE id = ?')
+        .run(new Date().toISOString(), clientIp.slice(0, 64), tokenId);
+      return;
+    }
     this.db
       .prepare('UPDATE user_api_tokens SET last_used_at = ? WHERE id = ?')
       .run(new Date().toISOString(), tokenId);
+  }
+
+  async updateUserApiToken(
+    tokenId: string,
+    patch: UpdateUserApiTokenInput,
+    userId?: string
+  ): Promise<UserApiTokenRecord | null> {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (patch.name !== undefined) {
+      sets.push('name = ?');
+      params.push(patch.name.slice(0, 128));
+    }
+    if (patch.allowed_ips !== undefined) {
+      sets.push('allowed_ips = ?');
+      params.push(JSON.stringify(patch.allowed_ips));
+    }
+    if (patch.allowed_project_ids !== undefined) {
+      sets.push('allowed_project_ids = ?');
+      params.push(JSON.stringify(patch.allowed_project_ids));
+    }
+    if (sets.length > 0) {
+      let sql = `UPDATE user_api_tokens SET ${sets.join(', ')} WHERE id = ? AND revoked_at IS NULL`;
+      params.push(tokenId);
+      if (userId) {
+        sql += ' AND user_id = ?';
+        params.push(userId);
+      }
+      const res = this.db.prepare(sql).run(...(params as string[]));
+      if (Number(res.changes ?? 0) === 0) return null;
+    }
+    const row = (
+      userId
+        ? this.db
+            .prepare('SELECT * FROM user_api_tokens WHERE id = ? AND user_id = ? AND revoked_at IS NULL LIMIT 1')
+            .get(tokenId, userId)
+        : this.db
+            .prepare('SELECT * FROM user_api_tokens WHERE id = ? AND revoked_at IS NULL LIMIT 1')
+            .get(tokenId)
+    ) as Record<string, unknown> | undefined;
+    return row ? this.mapApiToken(row) : null;
   }
 
   async revokeUserApiToken(tokenId: string, userId?: string): Promise<boolean> {
@@ -4471,12 +4777,29 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     } catch {
       scopes = ['read', 'write'];
     }
+    let allowedIps: string[] = [];
+    try {
+      const parsed = JSON.parse(String(row.allowed_ips || '[]'));
+      if (Array.isArray(parsed)) allowedIps = parsed.map(String);
+    } catch {
+      allowedIps = [];
+    }
+    let allowedProjectIds: string[] = [];
+    try {
+      const parsed = JSON.parse(String(row.allowed_project_ids || '[]'));
+      if (Array.isArray(parsed)) allowedProjectIds = parsed.map(String);
+    } catch {
+      allowedProjectIds = [];
+    }
     return {
       id: String(row.id),
       user_id: String(row.user_id),
       name: String(row.name),
       prefix: String(row.prefix),
       scopes,
+      allowed_ips: allowedIps,
+      allowed_project_ids: allowedProjectIds,
+      last_used_ip: String(row.last_used_ip ?? ''),
       created_at: String(row.created_at),
       last_used_at: row.last_used_at ? String(row.last_used_at) : null,
       expires_at: row.expires_at ? String(row.expires_at) : null,
@@ -5616,6 +5939,142 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
         action: String(r.action),
         resource_type: String(r.resource_type),
         resource_id: String(r.resource_id ?? ''),
+        detail_json: detail,
+        created_at: String(r.created_at),
+      };
+    });
+  }
+
+  async recordAccessAuditLog(input: CreateAccessAuditLogInput): Promise<AccessAuditLogRecord> {
+    const id = input.id ?? `aaud_${crypto.randomBytes(8).toString('hex')}`;
+    const createdAt = input.created_at ?? new Date().toISOString();
+    const record: AccessAuditLogRecord = {
+      id,
+      project_id: (input.project_id ?? '').slice(0, 64),
+      actor_user_id: (input.actor_user_id ?? '').slice(0, 64),
+      actor_name: (input.actor_name ?? '').slice(0, 128),
+      actor_role: (input.actor_role ?? '').slice(0, 16),
+      auth_method: (input.auth_method ?? '').slice(0, 24),
+      token_id: (input.token_id ?? '').slice(0, 64),
+      token_name: (input.token_name ?? '').slice(0, 128),
+      token_prefix: (input.token_prefix ?? '').slice(0, 32),
+      client_ip: (input.client_ip ?? '').slice(0, 64),
+      user_agent: (input.user_agent ?? '').slice(0, 256),
+      channel: input.channel,
+      action: input.action.slice(0, 128),
+      method: (input.method ?? '').slice(0, 16),
+      route: (input.route ?? '').slice(0, 128),
+      status_code: Number.isFinite(input.status_code) ? Math.floor(Number(input.status_code)) : 200,
+      outcome: input.outcome ?? 'allowed',
+      deny_reason: (input.deny_reason ?? '').slice(0, 128),
+      duration_ms: Number.isFinite(input.duration_ms)
+        ? Math.max(0, Math.round(Number(input.duration_ms)))
+        : 0,
+      detail_json: input.detail_json ?? {},
+      created_at: createdAt,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO access_audit_logs (
+          id, project_id, actor_user_id, actor_name, actor_role, auth_method,
+          token_id, token_name, token_prefix, client_ip, user_agent,
+          channel, action, method, route, status_code, outcome, deny_reason,
+          duration_ms, detail_json, created_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      )
+      .run(
+        record.id,
+        record.project_id,
+        record.actor_user_id,
+        record.actor_name,
+        record.actor_role,
+        record.auth_method,
+        record.token_id,
+        record.token_name,
+        record.token_prefix,
+        record.client_ip,
+        record.user_agent,
+        record.channel,
+        record.action,
+        record.method,
+        record.route,
+        record.status_code,
+        record.outcome,
+        record.deny_reason,
+        record.duration_ms,
+        JSON.stringify(record.detail_json),
+        record.created_at
+      );
+    return record;
+  }
+
+  async listAccessAuditLogs(filter: AccessAuditQueryFilter): Promise<AccessAuditLogRecord[]> {
+    const safeLimit = Math.max(1, Math.min(20_000, filter.limit ?? 200));
+    const where: string[] = ['created_at >= ?', 'created_at <= ?'];
+    const params: Array<string | number> = [filter.fromIso, filter.toIso];
+
+    if (filter.projectId) {
+      where.push('project_id = ?');
+      params.push(filter.projectId);
+    }
+    if (filter.channel) {
+      where.push('channel = ?');
+      params.push(filter.channel);
+    }
+    if (filter.outcome) {
+      where.push('outcome = ?');
+      params.push(filter.outcome);
+    }
+    if (filter.clientIp) {
+      where.push('LOWER(client_ip) LIKE ?');
+      params.push(`%${filter.clientIp.trim().toLowerCase()}%`);
+    }
+    if (filter.actorUserId) {
+      where.push('actor_user_id = ?');
+      params.push(filter.actorUserId);
+    }
+    if (filter.tokenId) {
+      where.push('token_id = ?');
+      params.push(filter.tokenId);
+    }
+    params.push(safeLimit);
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM access_audit_logs
+         WHERE ${where.join(' AND ')}
+         ORDER BY created_at DESC
+         LIMIT ?`
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => {
+      let detail: Record<string, unknown> = {};
+      try {
+        detail = JSON.parse(String(r.detail_json || '{}')) as Record<string, unknown>;
+      } catch {
+        detail = {};
+      }
+      return {
+        id: String(r.id),
+        project_id: String(r.project_id ?? ''),
+        actor_user_id: String(r.actor_user_id ?? ''),
+        actor_name: String(r.actor_name ?? ''),
+        actor_role: String(r.actor_role ?? ''),
+        auth_method: String(r.auth_method ?? ''),
+        token_id: String(r.token_id ?? ''),
+        token_name: String(r.token_name ?? ''),
+        token_prefix: String(r.token_prefix ?? ''),
+        client_ip: String(r.client_ip ?? ''),
+        user_agent: String(r.user_agent ?? ''),
+        channel: String(r.channel) as AccessAuditChannel,
+        action: String(r.action ?? ''),
+        method: String(r.method ?? ''),
+        route: String(r.route ?? ''),
+        status_code: Number(r.status_code ?? 200),
+        outcome: String(r.outcome ?? 'allowed') as AccessAuditOutcome,
+        deny_reason: String(r.deny_reason ?? ''),
+        duration_ms: Number(r.duration_ms ?? 0),
         detail_json: detail,
         created_at: String(r.created_at),
       };

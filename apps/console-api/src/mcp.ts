@@ -37,11 +37,21 @@ import {
 } from '@prooftrace/protocol';
 import { buildMergedSemanticCatalog, buildMetricsGuideMarkdown } from './catalog.js';
 
+export interface McpAuditEvent {
+  projectId: string;
+  action: string;
+  outcome: 'allowed' | 'denied' | 'error';
+  denyReason?: string;
+  durationMs: number;
+  detail?: Record<string, unknown>;
+}
+
 export interface McpAccessContext {
   assertProjectRead: (projectId: string) => Promise<void>;
   assertProjectWrite?: (projectId: string) => Promise<void>;
   actorName?: string;
   listAccessibleProjects: () => Promise<ProjectConfig[]>;
+  onAudit?: (event: McpAuditEvent) => void;
 }
 
 export interface McpToolDefinition {
@@ -465,6 +475,28 @@ export async function executeMcpTool(
     const durMs = performance.now() - start;
     callsCounter.inc({ tool: metricToolName, project_id: projectId, status });
     durHist.observe(durMs / 1000, { tool: metricToolName });
+    const errCode =
+      err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+    const errStatus =
+      err && typeof err === 'object' && 'status' in err ? Number((err as { status?: unknown }).status) : 0;
+    const isDenied = errStatus === 401 || errStatus === 403 || status === 'sql_guard_blocked';
+    access?.onAudit?.({
+      projectId,
+      action: `mcp.tool:${toolName || 'unknown'}`,
+      outcome: status === 'ok' ? 'allowed' : isDenied ? 'denied' : 'error',
+      denyReason:
+        status === 'sql_guard_blocked'
+          ? 'SQL_GUARD_BLOCKED'
+          : isDenied
+            ? errCode || 'FORBIDDEN'
+            : undefined,
+      durationMs: Math.round(durMs),
+      detail: {
+        tool: toolName,
+        ...(args.hours !== undefined ? { hours: Number(args.hours) } : {}),
+        ...(args.actor_id ? { actor_id: String(args.actor_id).slice(0, 64) } : {}),
+      },
+    });
     if (status === 'sql_guard_blocked') {
       logger.warn('MCP SQL Guard blocked query', {
         tool: toolName,
@@ -1079,6 +1111,12 @@ export async function handleMcpJsonRpc(
   }
 
   if (method === 'tools/list') {
+    access?.onAudit?.({
+      projectId: '',
+      action: 'mcp.tools/list',
+      outcome: 'allowed',
+      durationMs: 0,
+    });
     return {
       jsonrpc: '2.0',
       id,
@@ -1113,12 +1151,23 @@ export async function handleMcpJsonRpc(
   }
 
   if (method === 'resources/list') {
+    const started = performance.now();
     let projects: ProjectConfig[];
     try {
       projects = access
         ? await access.listAccessibleProjects()
         : await storage.controlPlane.listProjects();
     } catch (err) {
+      access?.onAudit?.({
+        projectId: '',
+        action: 'mcp.resources/list',
+        outcome: 'denied',
+        denyReason:
+          err && typeof err === 'object' && 'code' in err
+            ? String((err as { code?: unknown }).code || 'FORBIDDEN')
+            : 'FORBIDDEN',
+        durationMs: Math.round(performance.now() - started),
+      });
       return {
         jsonrpc: '2.0',
         id,
@@ -1128,6 +1177,13 @@ export async function handleMcpJsonRpc(
         },
       };
     }
+    access?.onAudit?.({
+      projectId: '',
+      action: 'mcp.resources/list',
+      outcome: 'allowed',
+      durationMs: Math.round(performance.now() - started),
+      detail: { project_count: projects.length },
+    });
     const resources = projects.flatMap((p) => [
       {
         uri: `prooftrace://projects/${p.id}/catalog`,
@@ -1146,6 +1202,7 @@ export async function handleMcpJsonRpc(
   }
 
   if (method === 'resources/read') {
+    const started = performance.now();
     const uri = String(params.uri || '');
     const match = uri.match(/^prooftrace:\/\/projects\/([^/]+)\/(catalog|metrics-guide)$/);
     if (!match) {
@@ -1160,6 +1217,16 @@ export async function handleMcpJsonRpc(
       try {
         await access.assertProjectRead(projectId);
       } catch (err) {
+        access.onAudit?.({
+          projectId,
+          action: `mcp.resources/read:${kind}`,
+          outcome: 'denied',
+          denyReason:
+            err && typeof err === 'object' && 'code' in err
+              ? String((err as { code?: unknown }).code || 'FORBIDDEN')
+              : 'FORBIDDEN',
+          durationMs: Math.round(performance.now() - started),
+        });
         return {
           jsonrpc: '2.0',
           id,
@@ -1170,6 +1237,12 @@ export async function handleMcpJsonRpc(
         };
       }
     }
+    access?.onAudit?.({
+      projectId,
+      action: `mcp.resources/read:${kind}`,
+      outcome: 'allowed',
+      durationMs: Math.round(performance.now() - started),
+    });
     if (kind === 'catalog') {
       const catalog = await buildMergedSemanticCatalog(storage, projectId);
       return {

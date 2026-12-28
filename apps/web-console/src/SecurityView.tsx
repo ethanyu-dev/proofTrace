@@ -4,10 +4,12 @@ import {
   Activity,
   AlertTriangle,
   ArrowLeft,
+  ArrowUpRight,
   Bot,
   Check,
   Copy,
   FileCode2,
+  Globe,
   KeyRound,
   Lock,
   Play,
@@ -21,6 +23,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  AdminAuditOverviewResponse,
   BuiltinSecurityRuleTemplate,
   ControlPlaneAuditLogRecord,
   CspSuggestionResult,
@@ -44,6 +47,7 @@ import type {
 import { consoleApi } from './api';
 import { formatDateTime } from './format';
 import {
+  buildAdminAuditPath,
   buildProjectSecurityIncidentDetailPath,
   buildProjectSecurityIncidentsPath,
   buildProjectSessionDetailPath,
@@ -56,6 +60,7 @@ interface SecurityViewProps {
   project: ProjectConfig;
   mode: SecurityMode;
   incidentFingerprint: string | null;
+  isGlobalAdmin?: boolean;
   onAuthExpired: (err: unknown) => void;
 }
 
@@ -162,6 +167,7 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
   project,
   mode,
   incidentFingerprint,
+  isGlobalAdmin = false,
   onAuthExpired,
 }) => {
   const navigate = useNavigate();
@@ -209,6 +215,9 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
   // Audit state
   const [enforcements, setEnforcements] = useState<SecurityEnforcementLogRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<ControlPlaneAuditLogRecord[]>([]);
+  const [projectAccessAudit, setProjectAccessAudit] = useState<AdminAuditOverviewResponse | null>(
+    null
+  );
 
   const hydrateConfigForm = useCallback((cfg: ProjectSecurityConfig) => {
     setSecConfig(cfg);
@@ -271,6 +280,14 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
         } else {
           setAuditLogs([]);
         }
+        if (isGlobalAdmin) {
+          const accRes = await consoleApi
+            .getAdminAuditOverview({ projectId: project.id, hours: 168, limit: 20 })
+            .catch(() => null);
+          setProjectAccessAudit(accRes);
+        } else {
+          setProjectAccessAudit(null);
+        }
       }
     } catch (err) {
       onAuthExpired(err);
@@ -290,6 +307,7 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
     hydrateConfigForm,
     onAuthExpired,
     isOwnerOrAdmin,
+    isGlobalAdmin,
   ]);
 
   useEffect(() => {
@@ -1821,7 +1839,70 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
 
       {/* ==================== 4. 审计与处置日志 ==================== */}
       {mode === 'audit' && (
-        <div className="v-sec-two-col">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          {isGlobalAdmin && (
+            <section className="g-card" data-testid="project-ip-audit-preview">
+              <div className="v-sec-card-head" style={{ justifyContent: 'space-between' }}>
+                <div className="v-sec-card-title">
+                  <Globe size={15} />
+                  本项目访问来源 IP 与 MCP 审计（近 7 天 · 仅管理员可见）
+                </div>
+                <Link
+                  to={buildAdminAuditPath({ projectId: project.id })}
+                  className="g-btn g-btn-sm"
+                >
+                  打开完整审计中心 <ArrowUpRight size={12} />
+                </Link>
+              </div>
+              <div className="v-sec-card-body">
+                {!projectAccessAudit || projectAccessAudit.by_ip.length === 0 ? (
+                  <div className="v-empty">近 7 天暂无该项目的 API / MCP 访问 IP 记录。</div>
+                ) : (
+                  <div className="v-table-scroll">
+                    <table className="g-table">
+                      <thead>
+                        <tr>
+                          <th>来源 IP</th>
+                          <th style={{ textAlign: 'right' }}>总请求</th>
+                          <th style={{ textAlign: 'right' }}>MCP 调用</th>
+                          <th style={{ textAlign: 'right' }}>拦截拒绝</th>
+                          <th>关联用户 / 令牌</th>
+                          <th>最近活跃</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {projectAccessAudit.by_ip.slice(0, 10).map((row) => (
+                          <tr key={row.client_ip}>
+                            <td className="geist-mono" style={{ fontWeight: 500 }}>
+                              {row.client_ip}
+                            </td>
+                            <td className="geist-mono" style={{ textAlign: 'right' }}>
+                              {row.request_count}
+                            </td>
+                            <td className="geist-mono" style={{ textAlign: 'right' }}>
+                              {row.mcp_count}
+                            </td>
+                            <td className="geist-mono" style={{ textAlign: 'right' }}>
+                              {row.denied_count}
+                            </td>
+                            <td style={{ fontSize: 12 }}>
+                              {row.actors.join(', ') || '匿名'}
+                              {row.token_names.length > 0 ? ` (${row.token_names.join(', ')})` : ''}
+                            </td>
+                            <td style={{ whiteSpace: 'nowrap', fontSize: 12 }}>
+                              {formatDateTime(row.last_seen_at)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          <div className="v-sec-two-col">
           <section className="g-card">
             <div className="v-sec-card-head">
               <div className="v-sec-card-title">
@@ -1914,6 +1995,7 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
               )}
             </div>
           </section>
+        </div>
         </div>
       )}
     </div>

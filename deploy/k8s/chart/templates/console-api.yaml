@@ -63,12 +63,20 @@ spec:
               value: "{{ .Values.consoleApi.publicUrl }}"
             {{- end }}
             {{- if .Values.consoleApi.feishuAppId }}
-            - name: FEISHU_APP_ID
+            - name: PROOFTRACE_FEISHU_APP_ID
               value: "{{ .Values.consoleApi.feishuAppId }}"
             {{- end }}
-            {{- if .Values.consoleApi.feishuAllowedTenants }}
-            - name: FEISHU_ALLOWED_TENANTS
-              value: "{{ .Values.consoleApi.feishuAllowedTenants }}"
+            {{- if .Values.consoleApi.feishuTenantKey }}
+            - name: PROOFTRACE_FEISHU_TENANT_KEY
+              value: "{{ .Values.consoleApi.feishuTenantKey }}"
+            {{- end }}
+            {{- if .Values.consoleApi.adminOpenIds }}
+            - name: PROOFTRACE_ADMIN_OPEN_IDS
+              value: "{{ .Values.consoleApi.adminOpenIds }}"
+            {{- end }}
+            {{- if .Values.consoleApi.defaultUserRole }}
+            - name: PROOFTRACE_DEFAULT_USER_ROLE
+              value: "{{ .Values.consoleApi.defaultUserRole }}"
             {{- end }}
             {{- if .Values.consoleApi.trustedReplayStyleOrigins }}
             - name: TRUSTED_REPLAY_STYLE_ORIGINS
@@ -125,13 +133,13 @@ spec:
                   name: {{ include "prooftrace.secretName" . }}
                   key: clickhousePassword
                   optional: true
-            - name: CONSOLE_AUTH_TOKEN
+            - name: PROOFTRACE_LOCAL_ADMIN_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ include "prooftrace.secretName" . }}
                   key: consoleAuthToken
                   optional: true
-            - name: FEISHU_APP_SECRET
+            - name: PROOFTRACE_FEISHU_APP_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ include "prooftrace.secretName" . }}

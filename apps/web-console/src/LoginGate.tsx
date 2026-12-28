@@ -5,7 +5,12 @@ import type { AuthConfig, CurrentUser } from '@prooftrace/protocol';
 import { BrandLogo } from './BrandLogo';
 import { AmbientBackdrop } from './AmbientBackdrop';
 import { consoleApi, setApiCsrfToken } from './api';
-import { extractInviteTokenFromPath, ROUTES, sanitizeLoginNext } from './routes';
+import {
+  extractInviteTokenFromPath,
+  extractWorkspaceInviteTokenFromPath,
+  ROUTES,
+  sanitizeLoginNext,
+} from './routes';
 import { ThemeSwitcher, type useTheme } from './ThemeSwitcher';
 
 interface LoginGateProps {
@@ -23,8 +28,11 @@ export const LoginGate: React.FC<LoginGateProps> = ({
   const safeNext = sanitizeLoginNext(searchParams.get('next'));
   const targetPath = safeNext || ROUTES.projects;
   const authError = searchParams.get('auth_error');
-  const pendingInvite = Boolean(
+  const pendingProjectInvite = Boolean(
     extractInviteTokenFromPath(safeNext) || searchParams.get('invite')
+  );
+  const pendingWorkspaceInvite = Boolean(
+    extractWorkspaceInviteTokenFromPath(safeNext) || searchParams.get('ws_invite')
   );
 
   const [localToken, setLocalToken] = useState('');
@@ -101,7 +109,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
           </div>
         </div>
 
-        {pendingInvite && (
+        {(pendingProjectInvite || pendingWorkspaceInvite) && (
           <div
             style={{
               padding: '10px 12px',
@@ -111,7 +119,9 @@ export const LoginGate: React.FC<LoginGateProps> = ({
               fontSize: 12.5,
             }}
           >
-            检测到项目协作邀请链接，登录飞书账号后将自动加入对应项目。
+            {pendingWorkspaceInvite
+              ? '检测到工作区角色邀请链接，登录飞书账号后将自动授予对应权限。'
+              : '检测到项目协作邀请链接，登录飞书账号后将自动加入对应项目。'}
           </div>
         )}
 
