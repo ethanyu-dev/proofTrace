@@ -53,6 +53,7 @@ describe('prooftrace-edge-ingest Cloudflare Worker', () => {
 
     expect(res.status).toBe(204);
     expect(res.headers.get('access-control-allow-origin')).toBe('https://app.example.com');
+    expect(res.headers.get('access-control-expose-headers')).toBe('Retry-After, X-Request-Id');
     expect(res.headers.get('x-prooftrace-edge')).toBe('preflight');
     expect(fetcher).not.toHaveBeenCalled();
   });

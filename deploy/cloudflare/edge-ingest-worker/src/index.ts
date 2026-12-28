@@ -95,6 +95,7 @@ function buildCorsHeaders(origin: string | null): Headers {
   }
   headers.set('Access-Control-Allow-Methods', ALLOWED_CORS_METHODS);
   headers.set('Access-Control-Allow-Headers', ALLOWED_CORS_HEADERS);
+  headers.set('Access-Control-Expose-Headers', 'Retry-After, X-Request-Id');
   headers.set('Access-Control-Max-Age', '86400');
   return headers;
 }

@@ -939,7 +939,7 @@ export class EventTransport {
       );
       if (!hasOwnPending) return;
 
-      await this.withCrossTabOfflineLock(async (renewLease) => {
+      const acquired = await this.withCrossTabOfflineLock(async (renewLease) => {
         let deliveredInCycle = 0;
         let lastDeliveredEventCount = 0;
         const maxDeliveriesPerCycle = MAX_OFFLINE_BATCHES * 2;
@@ -967,6 +967,7 @@ export class EventTransport {
               break;
             }
             if (deliveredInCycle > 0) {
+              renewLease();
               const paceDelayMs = this.computeOfflineDrainDelayMs(lastDeliveredEventCount);
               if (paceDelayMs > 0) {
                 await this.sleepForOfflineDrain(paceDelayMs);
@@ -992,6 +993,12 @@ export class EventTransport {
           if (stoppedEarly) break;
         }
       });
+
+      if (!acquired && !this.stopped && !isBrowserOffline() && !this.isCircuitOpen()) {
+        // Another tab currently owns the offline drain lock; schedule a low-frequency
+        // standby re-check so remaining batches still drain if the leader tab closes early.
+        this.scheduleRetry(OFFLINE_LOCK_LEASE_MS);
+      }
     } catch {
       // Never surface background offline drain errors
     } finally {
