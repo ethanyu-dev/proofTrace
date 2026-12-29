@@ -114,6 +114,12 @@ export interface SessionFilter {
   offset?: number;
 }
 
+export interface SessionListPage {
+  sessions: SessionSummary[];
+  total: number;
+  has_more: boolean;
+}
+
 export interface CreateProjectInput {
   id?: string;
   name: string;
@@ -545,6 +551,7 @@ export interface AnalyticsStore {
 
   getOverviewMetrics(projectId: string, fromTsMs: number, toTsMs: number): Promise<OverviewMetrics>;
   listSessions(filter: SessionFilter): Promise<SessionSummary[]>;
+  listSessionsPage(filter: SessionFilter): Promise<SessionListPage>;
   getSessionTimeline(projectId: string, sessionId: string): Promise<TimelineEvent[]>;
   getActorTimeline(projectId: string, actorId: string, fromTsMs?: number): Promise<TimelineEvent[]>;
   runFunnel(req: FunnelRequest): Promise<FunnelResult>;

@@ -413,6 +413,21 @@ describe.skipIf(!TEST_CLICKHOUSE_URL)('ClickHouse AnalyticsStore real integratio
     expect(wujieSessions.length).toBe(2);
     expect(wujieSessions[0].session_id).toBe('sess_anon_drop');
 
+    const wujiePage = await chStore.listSessionsPage({
+      projectId,
+      fromTsMs: baseTs - 60_000,
+      toTsMs: Date.now() + 60_000,
+      brand: 'novita',
+      runtimeMode: 'wujie',
+      sortBy: 'errors',
+      limit: 1,
+      offset: 0,
+    });
+    expect(wujiePage.total).toBe(2);
+    expect(wujiePage.has_more).toBe(true);
+    expect(wujiePage.sessions).toHaveLength(1);
+    expect(wujiePage.sessions[0].session_id).toBe('sess_anon_drop');
+
     const funnelReq = {
       project_id: projectId,
       window_seconds: 1800,

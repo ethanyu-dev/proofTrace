@@ -1772,10 +1772,11 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       rawSort === 'active_ms' || rawSort === 'errors' || rawSort === 'recent'
         ? rawSort
         : undefined;
+    const maxOffset = 10_000;
     const limit = parseBoundedInt(c.req.query('limit'), 50, 1, 200);
-    const offset = parseBoundedInt(c.req.query('offset'), 0, 0, 10_000);
+    const offset = parseBoundedInt(c.req.query('offset'), 0, 0, maxOffset);
 
-    const rows = await storage.analytics.listSessions({
+    const page = await storage.analytics.listSessionsPage({
       projectId,
       fromTsMs: Date.now() - hours * 3_600_000,
       toTsMs: Date.now() + 60_000,
@@ -1788,13 +1789,13 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       meaningfulReplay: meaningfulReplay || undefined,
       actorQuery,
       sortBy,
-      limit: limit + 1,
+      limit,
       offset,
     });
-    const hasMore = rows.length > limit;
     return c.json({
-      sessions: hasMore ? rows.slice(0, limit) : rows,
-      has_more: hasMore,
+      sessions: page.sessions,
+      total: page.total,
+      has_more: page.has_more && offset + limit <= maxOffset,
       limit,
       offset,
     });

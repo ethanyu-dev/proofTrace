@@ -503,6 +503,7 @@ export const consoleApi = {
     if (params.q) sp.set('q', params.q);
     return requestJson<{
       sessions: SessionSummary[];
+      total?: number;
       has_more?: boolean;
       limit?: number;
       offset?: number;

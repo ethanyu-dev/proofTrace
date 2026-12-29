@@ -2327,4 +2327,89 @@ describe('@prooftrace/storage observability & resilience', () => {
       redisProc?.kill('SIGTERM');
     }
   });
+
+  it('returns unbounded session totals from ClickHouse listSessionsPage including out-of-range offset fallback', async () => {
+    const executed: Array<{ query: string; params: Record<string, unknown> }> = [];
+    let nextRows: Array<Record<string, unknown>> = [];
+    const mockClient = {
+      async query(args: { query: string; query_params?: Record<string, unknown> }) {
+        executed.push({ query: args.query, params: args.query_params ?? {} });
+        const rows =
+          args.query.includes('SELECT count() AS total_count')
+            ? [{ total_count: '128' }]
+            : nextRows;
+        return {
+          async json() {
+            return rows;
+          },
+        };
+      },
+      async close() {},
+    };
+
+    const chStore = new ClickHouseAnalyticsStore({
+      url: 'http://127.0.0.1:8123',
+      client: mockClient as never,
+    });
+
+    try {
+      // Page 1 returns 2 rows with total_count = "128" (ClickHouse UInt64 string)
+      nextRows = [
+        {
+          project_id: 'proj_demo',
+          session_id: 'sess_1',
+          anonymous_id: 'anon_1',
+          user_id: 'user_1',
+          resolved_actor_id: 'user_1',
+          start_time: '2026-12-28 10:00:00.000',
+          end_time: '2026-12-28 10:01:00.000',
+          entry_path: '/',
+          exit_path: '/billing',
+          country: 'CN',
+          device_type: 'desktop',
+          browser_name: 'Chrome',
+          pv_count: 2,
+          custom_event_count: 1,
+          js_error_count: 0,
+          api_error_count: 0,
+          total_active_ms: 12000,
+          triggered_events: ['$pageview'],
+          replay_chunk_count: 2,
+          replay_has_full_snapshot: 1,
+          replay_events_count: 30,
+          replay_byte_size: 4096,
+          replay_duration_ms: 20000,
+          total_count: '128',
+        },
+      ];
+
+      const page1 = await chStore.listSessionsPage({
+        projectId: 'proj_demo',
+        limit: 50,
+        offset: 0,
+      });
+      expect(page1.sessions).toHaveLength(1);
+      expect(page1.total).toBe(128);
+      expect(page1.has_more).toBe(true);
+      expect(executed).toHaveLength(1);
+      expect(executed[0].query).toContain('count() OVER () AS total_count');
+
+      // Out-of-range page (offset > 0 with empty rows) triggers fallback count query without limit/offset
+      nextRows = [];
+      const emptyPage = await chStore.listSessionsPage({
+        projectId: 'proj_demo',
+        limit: 50,
+        offset: 500,
+      });
+      expect(emptyPage.sessions).toEqual([]);
+      expect(emptyPage.total).toBe(128);
+      expect(emptyPage.has_more).toBe(false);
+      expect(executed).toHaveLength(3);
+      expect(executed[2].query).toContain('SELECT count() AS total_count');
+      expect(executed[2].params).not.toHaveProperty('limit');
+      expect(executed[2].params).not.toHaveProperty('offset');
+    } finally {
+      await chStore.close();
+    }
+  });
 });

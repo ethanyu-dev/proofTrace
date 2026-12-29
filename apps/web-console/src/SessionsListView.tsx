@@ -38,12 +38,17 @@ const SORT_OPTIONS: Array<{ value: SessionSortBy; label: string }> = [
   { value: 'errors', label: '按异常数最多' },
 ];
 
+export interface SessionsCountBadge {
+  count: number;
+  hasMore: boolean;
+}
+
 interface SessionsListViewProps {
   projectId: string;
   schema: SchemaResponse | null;
   refreshVersion?: number;
   onOpenSession: (session: SessionSummary) => void;
-  onSessionsCountChange?: (count: number) => void;
+  onSessionsCountChange?: (badge: SessionsCountBadge) => void;
   onAuthExpired: (err: unknown) => void;
   onLoadingChange?: (loading: boolean) => void;
 }
@@ -78,6 +83,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
   const [filterPath, setFilterPath] = useState(urlPathParam);
   const [filterBrand, setFilterBrand] = useState(urlBrandParam);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [totalSessions, setTotalSessions] = useState<number | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -161,6 +167,7 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
 
   useEffect(() => {
     setSessions([]);
+    setTotalSessions(null);
     setHasMore(false);
   }, [projectId]);
 
@@ -190,8 +197,21 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
       .then((res) => {
         if (!active || seq !== reqSeqRef.current) return;
         setSessions(res.sessions);
-        setHasMore(Boolean(res.has_more));
-        onSessionsCountChange?.(res.sessions.length);
+        const nextHasMore = Boolean(res.has_more);
+        setHasMore(nextHasMore);
+        const serverTotal =
+          typeof res.total === 'number' && Number.isFinite(res.total) && res.total >= 0
+            ? Math.floor(res.total)
+            : null;
+        setTotalSessions(serverTotal);
+        if (serverTotal !== null) {
+          onSessionsCountChange?.({ count: serverTotal, hasMore: false });
+        } else {
+          onSessionsCountChange?.({
+            count: (page - 1) * PAGE_SIZE + res.sessions.length,
+            hasMore: nextHasMore,
+          });
+        }
       })
       .catch((err) => {
         if (!active || seq !== reqSeqRef.current) return;
@@ -469,35 +489,49 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
         ) : sessions.length === 0 ? (
           <div className="v-empty">
             <div>
-              {filterHasReplay && filterMeaningfulReplay
-                ? '当前筛选条件下暂无有效录像会话（已自动过滤挂机、瞬时跳出与爬虫）。'
-                : filterHasReplay
-                  ? '当前筛选条件下暂无含录像的会话记录。'
-                  : '暂无匹配条件的会话记录。'}
+              {page > 1 && totalSessions !== null && totalSessions > 0
+                ? `第 ${page} 页超出范围（当前筛选条件下共 ${totalSessions.toLocaleString('en-US')} 条会话）。`
+                : filterHasReplay && filterMeaningfulReplay
+                  ? '当前筛选条件下暂无有效录像会话（已自动过滤挂机、瞬时跳出与爬虫）。'
+                  : filterHasReplay
+                    ? '当前筛选条件下暂无含录像的会话记录。'
+                    : '暂无匹配条件的会话记录。'}
             </div>
             <div style={{ display: 'inline-flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
-              {filterHasReplay && filterMeaningfulReplay && (
+              {page > 1 && totalSessions !== null && totalSessions > 0 ? (
                 <button
                   type="button"
                   className="g-btn g-btn-sm"
-                  onClick={() => updateFilter((next) => next.set('meaningful', '0'))}
+                  onClick={() => updateFilter((next) => next.delete('page'), false)}
                 >
-                  显示全部含录像会话（含挂机/短跳出）
+                  返回第 1 页
                 </button>
-              )}
-              {filterHasReplay && (
-                <button
-                  type="button"
-                  className="g-btn g-btn-sm"
-                  onClick={() =>
-                    updateFilter((next) => {
-                      next.set('replay', '0');
-                      next.delete('meaningful');
-                    })
-                  }
-                >
-                  查看全部会话（含无录像）
-                </button>
+              ) : (
+                <>
+                  {filterHasReplay && filterMeaningfulReplay && (
+                    <button
+                      type="button"
+                      className="g-btn g-btn-sm"
+                      onClick={() => updateFilter((next) => next.set('meaningful', '0'))}
+                    >
+                      显示全部含录像会话（含挂机/短跳出）
+                    </button>
+                  )}
+                  {filterHasReplay && (
+                    <button
+                      type="button"
+                      className="g-btn g-btn-sm"
+                      onClick={() =>
+                        updateFilter((next) => {
+                          next.set('replay', '0');
+                          next.delete('meaningful');
+                        })
+                      }
+                    >
+                      查看全部会话（含无录像）
+                    </button>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -703,39 +737,45 @@ export const SessionsListView: React.FC<SessionsListViewProps> = ({
               </table>
             </div>
 
-            {(page > 1 || hasMore) && (
-              <div className="v-table-pagination">
+            {(page > 1 || hasMore || totalSessions !== null) && (
+              <div className="v-table-pagination" data-testid="sessions-pagination">
                 <span className="geist-mono">
-                  第 {page} 页 · 当前展示 {sessions.length} 条{hasMore ? '（还有更多）' : ''}
+                  {totalSessions !== null
+                    ? page > 1 || hasMore
+                      ? `第 ${page} / ${Math.max(1, Math.ceil(totalSessions / PAGE_SIZE))} 页 · 显示第 ${((page - 1) * PAGE_SIZE + 1).toLocaleString('en-US')}–${((page - 1) * PAGE_SIZE + sessions.length).toLocaleString('en-US')} 条，共 ${totalSessions.toLocaleString('en-US')} 条`
+                      : `共 ${totalSessions.toLocaleString('en-US')} 条会话`
+                    : `第 ${page} 页 · 当前展示 ${sessions.length} 条${hasMore ? '（还有更多）' : ''}`}
                 </span>
-                <div className="v-table-pagination-controls">
-                  <button
-                    type="button"
-                    className="g-btn g-btn-sm"
-                    disabled={page <= 1 || loading}
-                    onClick={() =>
-                      updateFilter(
-                        (next) => {
-                          if (page - 1 <= 1) next.delete('page');
-                          else next.set('page', String(page - 1));
-                        },
-                        false
-                      )
-                    }
-                  >
-                    <ChevronLeft size={13} /> 上一页
-                  </button>
-                  <button
-                    type="button"
-                    className="g-btn g-btn-sm"
-                    disabled={!hasMore || loading}
-                    onClick={() =>
-                      updateFilter((next) => next.set('page', String(page + 1)), false)
-                    }
-                  >
-                    下一页 <ChevronRight size={13} />
-                  </button>
-                </div>
+                {(page > 1 || hasMore) && (
+                  <div className="v-table-pagination-controls">
+                    <button
+                      type="button"
+                      className="g-btn g-btn-sm"
+                      disabled={page <= 1 || loading}
+                      onClick={() =>
+                        updateFilter(
+                          (next) => {
+                            if (page - 1 <= 1) next.delete('page');
+                            else next.set('page', String(page - 1));
+                          },
+                          false
+                        )
+                      }
+                    >
+                      <ChevronLeft size={13} /> 上一页
+                    </button>
+                    <button
+                      type="button"
+                      className="g-btn g-btn-sm"
+                      disabled={!hasMore || loading}
+                      onClick={() =>
+                        updateFilter((next) => next.set('page', String(page + 1)), false)
+                      }
+                    >
+                      下一页 <ChevronRight size={13} />
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </>

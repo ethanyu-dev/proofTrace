@@ -56,6 +56,7 @@ interface ConsoleHeaderProps {
   projects: ProjectConfig[];
   activeProject: ProjectConfig | null;
   sessionsCount: number;
+  sessionsCountHasMore?: boolean;
   currentUser: CurrentUser | null;
   authRequired: boolean;
   canCreateProject?: boolean;
@@ -75,6 +76,7 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
   projects,
   activeProject,
   sessionsCount,
+  sessionsCountHasMore = false,
   currentUser,
   authRequired,
   canCreateProject = true,
@@ -376,7 +378,18 @@ export const ConsoleHeader: React.FC<ConsoleHeaderProps> = ({
                 <Icon size={14} />
                 <span>{tabItem.label}</span>
                 {tabItem.key === 'sessions' && sessionsCount > 0 && (
-                  <span className="g-badge g-badge-gray geist-mono">{sessionsCount}</span>
+                  <span
+                    className="g-badge g-badge-gray geist-mono"
+                    data-testid="tab-sessions-count"
+                    title={
+                      sessionsCountHasMore
+                        ? `当前筛选条件下至少 ${sessionsCount.toLocaleString('en-US')} 条会话`
+                        : `当前筛选条件下共 ${sessionsCount.toLocaleString('en-US')} 条会话`
+                    }
+                  >
+                    {sessionsCount.toLocaleString('en-US')}
+                    {sessionsCountHasMore ? '+' : ''}
+                  </span>
                 )}
               </Link>
             );

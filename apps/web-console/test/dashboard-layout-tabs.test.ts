@@ -891,4 +891,115 @@ describe('dashboard layout & tabs optimizations', () => {
     expect(css).toMatch(/\.v-overview-err-fp\s*\{[^}]*text-overflow:\s*ellipsis;/);
     expect(css).toMatch(/\.v-overview-err-msg\s*\{[^}]*text-overflow:\s*ellipsis;/);
   });
+
+  it('displays true unbounded total (or 50+ fallback) on the 会话回放 tab badge instead of page size 50', async () => {
+    vi.spyOn(consoleApi, 'getAuthConfig').mockResolvedValue({
+      auth_required: false,
+      local: false,
+      feishu: false,
+    });
+    vi.spyOn(consoleApi, 'getMe').mockResolvedValue({ auth_required: false, user: null });
+    vi.spyOn(consoleApi, 'listProjects').mockResolvedValue({ projects: PROJECTS });
+    vi.spyOn(consoleApi, 'getSchema').mockResolvedValue({ project_id: 'proj_a', events: [] });
+
+    const makeMockSessions = (count: number, prefix: string): SessionSummary[] =>
+      Array.from({ length: count }, (_, idx) => ({
+        project_id: 'proj_a',
+        session_id: `${prefix}_${idx + 1}`,
+        anonymous_id: `anon_${prefix}_${idx + 1}`,
+        user_id: '',
+        resolved_actor_id: `anon_${prefix}_${idx + 1}`,
+        start_time: '2026-12-28T09:00:00.000Z',
+        end_time: '2026-12-28T09:02:00.000Z',
+        entry_path: '/pricing',
+        exit_path: '/billing',
+        country: 'CN',
+        device_type: 'desktop',
+        browser_name: 'Chrome',
+        pv_count: 2,
+        custom_event_count: 1,
+        js_error_count: 0,
+        api_error_count: 0,
+        total_active_ms: 15_000,
+        triggered_events: [],
+        has_replay: true,
+        replay_chunk_count: 2,
+      }));
+
+    const listSpy = vi
+      .spyOn(consoleApi, 'listSessions')
+      .mockImplementation(async ({ offset = 0 }) => {
+        if (offset === 0) {
+          return {
+            sessions: makeMockSessions(50, 'p1'),
+            total: 128,
+            has_more: true,
+            limit: 50,
+            offset: 0,
+          };
+        }
+        return {
+          sessions: makeMockSessions(28, 'p3'),
+          total: 128,
+          has_more: false,
+          limit: 50,
+          offset,
+        };
+      });
+
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ['/projects/proj_a/sessions'] },
+          createElement(LocationObserver),
+          createElement(App)
+        )
+      );
+    });
+    await flushLazy();
+
+    // Tab badge displays true total 128 rather than page size 50
+    const badge = host.querySelector<HTMLElement>('[data-testid="tab-sessions-count"]');
+    expect(badge?.textContent).toBe('128');
+    expect(badge?.getAttribute('title')).toContain('128');
+
+    // Pagination footer displays page ratio, slice range, and true total
+    const pagination = host.querySelector<HTMLElement>('[data-testid="sessions-pagination"]');
+    expect(pagination?.textContent).toContain('第 1 / 3 页');
+    expect(pagination?.textContent).toContain('1–50');
+    expect(pagination?.textContent).toContain('共 128 条');
+
+    // Navigating to next page keeps the tab badge at 128 even when the page returns fewer rows
+    const nextBtn = Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('下一页')
+    )!;
+    await act(async () => nextBtn.click());
+    await flushLazy();
+    expect(host.querySelector<HTMLElement>('[data-testid="tab-sessions-count"]')?.textContent).toBe(
+      '128'
+    );
+
+    // Fallback when server omits `total` but sets `has_more: true`: renders "50+" instead of misleading "50"
+    listSpy.mockResolvedValueOnce({
+      sessions: makeMockSessions(50, 'legacy'),
+      has_more: true,
+      limit: 50,
+      offset: 0,
+    });
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { key: 'legacy-sessions-badge', initialEntries: ['/projects/proj_a/sessions'] },
+          createElement(LocationObserver),
+          createElement(App)
+        )
+      );
+    });
+    await flushLazy();
+    expect(host.querySelector<HTMLElement>('[data-testid="tab-sessions-count"]')?.textContent).toBe(
+      '50+'
+    );
+  });
 });
