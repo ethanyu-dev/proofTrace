@@ -91,6 +91,7 @@ import type {
   SecurityIncidentDetailAnalytics,
   SecurityIncidentQueryFilter,
   SessionFilter,
+  SessionListPage,
   VitalsQueryFilter,
 } from '../interfaces.js';
 import {
@@ -984,6 +985,11 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
   }
 
   async listSessions(filter: SessionFilter): Promise<SessionSummary[]> {
+    const page = await this.listSessionsPage(filter);
+    return page.sessions;
+  }
+
+  async listSessionsPage(filter: SessionFilter): Promise<SessionListPage> {
     const limit = Math.min(Math.max(1, filter.limit ?? 50), 201);
     const offset = Math.max(0, Math.floor(filter.offset ?? 0));
     const fromMs = filter.fromTsMs ?? Date.now() - 7 * 86_400_000;
@@ -997,19 +1003,17 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       `start_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')`,
     ];
     const eventFilterClauses: string[] = [];
-    const params: Record<string, unknown> = {
+    const baseParams: Record<string, unknown> = {
       projectId: filter.projectId,
       fromDate,
       toDate,
       fromIso,
       toIso,
-      limit,
-      offset,
     };
 
     if (filter.eventName) {
       havingClauses.push(`has(triggered_events, {eventName:String})`);
-      params.eventName = filter.eventName;
+      baseParams.eventName = filter.eventName;
     }
     if (filter.hasErrors) {
       havingClauses.push(`(js_error_count > 0 OR api_error_count > 0)`);
@@ -1042,19 +1046,19 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       havingClauses.push(
         `(positionCaseInsensitive(resolved_actor_id, {actorQuery:String}) > 0 OR positionCaseInsensitive(user_id, {actorQuery:String}) > 0 OR positionCaseInsensitive(anonymous_id, {actorQuery:String}) > 0 OR positionCaseInsensitive(session_id, {actorQuery:String}) > 0)`
       );
-      params.actorQuery = filter.actorQuery;
+      baseParams.actorQuery = filter.actorQuery;
     }
     if (filter.urlPath?.trim()) {
       eventFilterClauses.push(`positionCaseInsensitive(url_path, {urlPath:String}) > 0`);
-      params.urlPath = filter.urlPath.trim();
+      baseParams.urlPath = filter.urlPath.trim();
     }
     if (filter.brand?.trim()) {
       eventFilterClauses.push(`props_str['brand'] = {brand:String}`);
-      params.brand = filter.brand.trim();
+      baseParams.brand = filter.brand.trim();
     }
     if (filter.runtimeMode?.trim()) {
       eventFilterClauses.push(`props_str['runtime_mode'] = {runtimeMode:String}`);
-      params.runtimeMode = filter.runtimeMode.trim();
+      baseParams.runtimeMode = filter.runtimeMode.trim();
     }
 
     const eventSubquerySql =
@@ -1079,68 +1083,138 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
           : 'ORDER BY start_time DESC';
 
     const havingSql = havingClauses.length > 0 ? `HAVING ${havingClauses.join(' AND ')}` : '';
+    const innerQuery = `
+      SELECT
+        s.project_id AS project_id,
+        s.session_id AS session_id,
+        any(s.anonymous_id) AS anonymous_id,
+        max(s.user_id) AS user_id,
+        coalesce(
+          nullIf(max(s.user_id), ''),
+          nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (s.project_id, any(s.anonymous_id)), ''), ''),
+          any(s.anonymous_id)
+        ) AS resolved_actor_id,
+        min(s.start_time) AS start_time,
+        max(s.end_time) AS end_time,
+        argMinMerge(s.entry_path) AS entry_path,
+        argMaxMerge(s.exit_path) AS exit_path,
+        any(s.country) AS country,
+        any(s.device_type) AS device_type,
+        any(s.browser_name) AS browser_name,
+        sum(s.pv_count) AS pv_count,
+        sum(s.custom_event_count) AS custom_event_count,
+        sum(s.js_error_count) AS js_error_count,
+        sum(s.api_error_count) AS api_error_count,
+        sum(s.total_active_ms) AS total_active_ms,
+        groupUniqArrayMerge(100)(s.triggered_events) AS triggered_events,
+        ifNull(any(r.chunk_count), 0) AS replay_chunk_count,
+        ifNull(any(r.has_full_snapshot), 0) AS replay_has_full_snapshot,
+        ifNull(any(r.replay_events_count), 0) AS replay_events_count,
+        ifNull(any(r.replay_byte_size), 0) AS replay_byte_size,
+        ifNull(any(r.replay_duration_ms), 0) AS replay_duration_ms
+      FROM sessions_agg AS s
+      LEFT JOIN (
+        SELECT
+          session_id,
+          uniqExact(tuple(tab_id, chunk_index)) AS chunk_count,
+          max(has_full_snapshot) AS has_full_snapshot,
+          sum(events_count) AS replay_events_count,
+          sum(byte_size) AS replay_byte_size,
+          greatest(0, max(end_client_ts) - min(start_client_ts)) AS replay_duration_ms
+        FROM replay_chunks_meta
+        WHERE project_id = {projectId:String}
+          AND created_at >= toDateTime({fromDate:String}) - INTERVAL 1 DAY
+        GROUP BY session_id
+      ) AS r ON s.session_id = r.session_id
+      WHERE s.project_id = {projectId:String}
+        AND s.session_date >= toDate({fromDate:String})
+        AND s.session_date <= toDate({toDate:String})
+        ${eventSubquerySql}
+      GROUP BY s.project_id, s.session_id
+      ${havingSql}
+    `;
+
     const rows = await this.queryJsonRows<Record<string, unknown>>(
       'list_sessions',
       filter.projectId,
       {
         query: `
           SELECT
-            s.project_id AS project_id,
-            s.session_id AS session_id,
-            any(s.anonymous_id) AS anonymous_id,
-            max(s.user_id) AS user_id,
-            coalesce(
-              nullIf(max(s.user_id), ''),
-              nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (s.project_id, any(s.anonymous_id)), ''), ''),
-              any(s.anonymous_id)
-            ) AS resolved_actor_id,
-            min(s.start_time) AS start_time,
-            max(s.end_time) AS end_time,
-            argMinMerge(s.entry_path) AS entry_path,
-            argMaxMerge(s.exit_path) AS exit_path,
-            any(s.country) AS country,
-            any(s.device_type) AS device_type,
-            any(s.browser_name) AS browser_name,
-            sum(s.pv_count) AS pv_count,
-            sum(s.custom_event_count) AS custom_event_count,
-            sum(s.js_error_count) AS js_error_count,
-            sum(s.api_error_count) AS api_error_count,
-            sum(s.total_active_ms) AS total_active_ms,
-            groupUniqArrayMerge(100)(s.triggered_events) AS triggered_events,
-            ifNull(any(r.chunk_count), 0) AS replay_chunk_count,
-            ifNull(any(r.has_full_snapshot), 0) AS replay_has_full_snapshot,
-            ifNull(any(r.replay_events_count), 0) AS replay_events_count,
-            ifNull(any(r.replay_byte_size), 0) AS replay_byte_size,
-            ifNull(any(r.replay_duration_ms), 0) AS replay_duration_ms
-          FROM sessions_agg AS s
-          LEFT JOIN (
-            SELECT
-              session_id,
-              uniqExact(tuple(tab_id, chunk_index)) AS chunk_count,
-              max(has_full_snapshot) AS has_full_snapshot,
-              sum(events_count) AS replay_events_count,
-              sum(byte_size) AS replay_byte_size,
-              greatest(0, max(end_client_ts) - min(start_client_ts)) AS replay_duration_ms
-            FROM replay_chunks_meta
-            WHERE project_id = {projectId:String}
-              AND created_at >= toDateTime({fromDate:String}) - INTERVAL 1 DAY
-            GROUP BY session_id
-          ) AS r ON s.session_id = r.session_id
-          WHERE s.project_id = {projectId:String}
-            AND s.session_date >= toDate({fromDate:String})
-            AND s.session_date <= toDate({toDate:String})
-            ${eventSubquerySql}
-          GROUP BY s.project_id, s.session_id
-          ${havingSql}
+            project_id,
+            session_id,
+            anonymous_id,
+            user_id,
+            resolved_actor_id,
+            start_time,
+            end_time,
+            entry_path,
+            exit_path,
+            country,
+            device_type,
+            browser_name,
+            pv_count,
+            custom_event_count,
+            js_error_count,
+            api_error_count,
+            total_active_ms,
+            triggered_events,
+            replay_chunk_count,
+            replay_has_full_snapshot,
+            replay_events_count,
+            replay_byte_size,
+            replay_duration_ms,
+            count() OVER () AS total_count
+          FROM (
+            ${innerQuery}
+          )
           ${orderBySql}
           LIMIT {limit:UInt32}
           OFFSET {offset:UInt32}
         `,
-        query_params: params,
+        query_params: {
+          ...baseParams,
+          limit,
+          offset,
+        },
       }
     );
 
-    return rows.map((r) => this.mapSessionRow(r));
+    const sessions = rows.map((r) => this.mapSessionRow(r));
+    let total: number;
+    if (rows.length > 0) {
+      const rawTotal = rows[0]?.total_count;
+      total =
+        rawTotal !== undefined && rawTotal !== null && Number.isFinite(Number(rawTotal))
+          ? Number(rawTotal)
+          : offset + sessions.length;
+    } else if (offset > 0) {
+      const countRows = await this.queryJsonRows<{ total_count: string | number }>(
+        'list_sessions_count',
+        filter.projectId,
+        {
+          query: `
+            SELECT count() AS total_count
+            FROM (
+              ${innerQuery}
+            )
+          `,
+          query_params: baseParams,
+        }
+      );
+      const rawTotal = countRows[0]?.total_count;
+      total =
+        rawTotal !== undefined && rawTotal !== null && Number.isFinite(Number(rawTotal))
+          ? Number(rawTotal)
+          : 0;
+    } else {
+      total = 0;
+    }
+
+    return {
+      sessions,
+      total,
+      has_more: offset + sessions.length < total,
+    };
   }
 
   private mapSessionRow(r: Record<string, unknown>): SessionSummary {

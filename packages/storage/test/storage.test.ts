@@ -1015,6 +1015,45 @@ describe('@prooftrace/storage', () => {
       offset: 1,
     });
     expect(paged.map((s) => s.session_id)).toEqual(['sess_fn_drop']);
+
+    const page1 = await store.listSessionsPage({
+      projectId: 'proj_demo',
+      fromTsMs: base - 10_000,
+      toTsMs: base + 60_000,
+      urlPath: '/billing',
+      sortBy: 'active_ms',
+      limit: 1,
+      offset: 0,
+    });
+    expect(page1.total).toBe(2);
+    expect(page1.has_more).toBe(true);
+    expect(page1.sessions.map((s) => s.session_id)).toEqual(['sess_fn_conv']);
+
+    const page2 = await store.listSessionsPage({
+      projectId: 'proj_demo',
+      fromTsMs: base - 10_000,
+      toTsMs: base + 60_000,
+      urlPath: '/billing',
+      sortBy: 'active_ms',
+      limit: 1,
+      offset: 1,
+    });
+    expect(page2.total).toBe(2);
+    expect(page2.has_more).toBe(false);
+    expect(page2.sessions.map((s) => s.session_id)).toEqual(['sess_fn_drop']);
+
+    const outOfRange = await store.listSessionsPage({
+      projectId: 'proj_demo',
+      fromTsMs: base - 10_000,
+      toTsMs: base + 60_000,
+      urlPath: '/billing',
+      sortBy: 'active_ms',
+      limit: 1,
+      offset: 5,
+    });
+    expect(outOfRange.total).toBe(2);
+    expect(outOfRange.has_more).toBe(false);
+    expect(outOfRange.sessions).toEqual([]);
   });
 
   it('filters out unplayable, bot, instant static bounce, and pure long-idle replays when meaningfulReplay is enabled', async () => {

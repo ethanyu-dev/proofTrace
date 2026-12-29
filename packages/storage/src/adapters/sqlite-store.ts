@@ -180,6 +180,7 @@ import type {
   SecurityIncidentQueryFilter,
   SecurityIncidentUpsertInput,
   SessionFilter,
+  SessionListPage,
   SessionWithUser,
   SymbolicatedFrameCacheEntry,
   UpdateProjectInput,
@@ -2000,6 +2001,11 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
   }
 
   async listSessions(filter: SessionFilter): Promise<SessionSummary[]> {
+    const page = await this.listSessionsPage(filter);
+    return page.sessions;
+  }
+
+  async listSessionsPage(filter: SessionFilter): Promise<SessionListPage> {
     const fromMs = filter.fromTsMs ?? Date.now() - 30 * 86_400_000;
     const toMs = filter.toTsMs ?? Date.now() + 86_400_000;
     const limit = Math.min(Math.max(1, filter.limit ?? 50), 201);
@@ -2211,7 +2217,13 @@ export class SqliteUnifiedStore implements AnalyticsStore, ControlPlaneStore {
     } else {
       results.sort((a, b) => b.start_time.localeCompare(a.start_time));
     }
-    return results.slice(offset, offset + limit);
+    const total = results.length;
+    const sessions = results.slice(offset, offset + limit);
+    return {
+      sessions,
+      total,
+      has_more: offset + sessions.length < total,
+    };
   }
 
   async getSessionTimeline(projectId: string, sessionId: string): Promise<TimelineEvent[]> {

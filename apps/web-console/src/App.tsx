@@ -311,7 +311,10 @@ const ConsoleApp: React.FC = () => {
   const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [lastProjectId, setLastProjectId] = useState<string>(() => readLastProjectId());
   const [schema, setSchema] = useState<SchemaResponse | null>(null);
-  const [sessionsCount, setSessionsCount] = useState(0);
+  const [sessionsBadge, setSessionsBadge] = useState<{ count: number; hasMore: boolean }>({
+    count: 0,
+    hasMore: false,
+  });
 
   const activeProject = routeProjectId
     ? projects.find((p) => p.id === routeProjectId) ?? null
@@ -513,7 +516,7 @@ const ConsoleApp: React.FC = () => {
     prevProjectIdRef.current = activeProjectId;
     schemaReqSeqRef.current++;
     setSchema(null);
-    setSessionsCount(0);
+    setSessionsBadge({ count: 0, hasMore: false });
   }, [activeProjectId]);
 
   const handleSelectProject = useCallback(
@@ -592,7 +595,7 @@ const ConsoleApp: React.FC = () => {
     setProjects([]);
     setProjectsLoaded(false);
     setSchema(null);
-    setSessionsCount(0);
+    setSessionsBadge({ count: 0, hasMore: false });
     navigate(ROUTES.login, { replace: true });
   };
 
@@ -681,7 +684,8 @@ const ConsoleApp: React.FC = () => {
         activeTab={activeTab}
         projects={projects}
         activeProject={activeProject}
-        sessionsCount={sessionsCount}
+        sessionsCount={sessionsBadge.count}
+        sessionsCountHasMore={sessionsBadge.hasMore}
         currentUser={currentUser}
         authRequired={authRequired}
         canCreateProject={canCreateProject}
@@ -954,7 +958,7 @@ const ConsoleApp: React.FC = () => {
                     projectId={proj.id}
                     schema={schema}
                     onOpenSession={(s) => openSessionDetail(s)}
-                    onSessionsCountChange={setSessionsCount}
+                    onSessionsCountChange={setSessionsBadge}
                     onAuthExpired={handleAuthExpired}
                   />
                 ))}

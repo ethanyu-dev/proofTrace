@@ -521,14 +521,85 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
     expect(filteredSessRes.status).toBe(200);
     const filteredSessJson = (await filteredSessRes.json()) as {
       sessions: Array<{ session_id: string }>;
+      total: number;
       has_more: boolean;
       limit: number;
       offset: number;
     };
     expect(filteredSessJson.sessions.length).toBe(1);
     expect(filteredSessJson.sessions[0].session_id).toBe('sess_ops_1');
+    expect(filteredSessJson.total).toBe(1);
+    expect(filteredSessJson.has_more).toBe(false);
     expect(filteredSessJson.limit).toBe(1);
     expect(filteredSessJson.offset).toBe(0);
+
+    // Insert a second session so pagination returns total > limit and has_more toggles across pages
+    await storage.analytics.insertEvents([
+      {
+        project_id: 'proj_demo',
+        event_time: new Date(t0 + 60_000).toISOString(),
+        event_time_ms: t0 + 60_000,
+        client_ts: t0 + 60_000,
+        ingested_at: new Date(t0 + 60_500).toISOString(),
+        event_id: '0193ce92-0200-7000-b001-000000000099',
+        seq_id: 1,
+        event_type: '$pageview',
+        event_name: '$pageview',
+        session_id: 'sess_ops_2',
+        tab_id: 'tab_ops_2',
+        anonymous_id: 'anon_ops_2',
+        user_id: 'ops_lisi',
+        url: 'https://console.novita.test/billing',
+        url_path: '/billing',
+        referrer_domain: '',
+        utm_source: '',
+        utm_medium: '',
+        utm_campaign: '',
+        country: 'CN',
+        region: '',
+        device_type: 'desktop',
+        os_name: 'macOS',
+        browser_name: 'Chrome',
+        release_version: '1.0.0',
+        active_duration_ms: 5_000,
+        max_scroll_pct: 50,
+        http_status: 0,
+        net_duration_ms: 0,
+        trace_id: '',
+        error_fingerprint: '',
+        error_message: '',
+        props_str: { brand: 'novita', runtime_mode: 'standalone' },
+        props_num: {},
+      },
+    ]);
+
+    const allPagedSessRes = await app.request('/api/sessions?projectId=proj_demo&limit=1&offset=0');
+    expect(allPagedSessRes.status).toBe(200);
+    const allPagedSessJson = (await allPagedSessRes.json()) as {
+      sessions: Array<{ session_id: string }>;
+      total: number;
+      has_more: boolean;
+      limit: number;
+      offset: number;
+    };
+    expect(allPagedSessJson.sessions.length).toBe(1);
+    expect(allPagedSessJson.total).toBe(2);
+    expect(allPagedSessJson.has_more).toBe(true);
+
+    const allPagedSessPage2Res = await app.request(
+      '/api/sessions?projectId=proj_demo&limit=1&offset=1'
+    );
+    expect(allPagedSessPage2Res.status).toBe(200);
+    const allPagedSessPage2Json = (await allPagedSessPage2Res.json()) as {
+      sessions: Array<{ session_id: string }>;
+      total: number;
+      has_more: boolean;
+      limit: number;
+      offset: number;
+    };
+    expect(allPagedSessPage2Json.sessions.length).toBe(1);
+    expect(allPagedSessPage2Json.total).toBe(2);
+    expect(allPagedSessPage2Json.has_more).toBe(false);
   });
 
   it('serves Error Issues triage, API Health endpoints, trace_url_template validation, and Route B1 MCP tools', async () => {
