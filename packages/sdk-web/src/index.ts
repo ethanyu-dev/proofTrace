@@ -5,6 +5,7 @@ export * from './core.js';
 export * from './plugins/console.js';
 export * from './plugins/lifecycle.js';
 export * from './plugins/error.js';
+export * from './plugins/network-ignore-presets.js';
 export * from './plugins/network.js';
 export * from './plugins/dom-selector.js';
 export * from './plugins/vitals.js';

@@ -41,9 +41,13 @@ export type {
   UseTrackReturn,
 } from './types.js';
 export {
+  ALL_NETWORK_IGNORE_PRESET_NAMES,
   CN_INGEST_ENDPOINT,
   DEFAULT_INGEST_ENDPOINT,
+  DEFAULT_THIRD_PARTY_IGNORE_URLS,
+  NETWORK_IGNORE_PRESETS,
   resolveIngestEndpoints,
+  resolveNetworkIgnorePatterns,
 } from '@prooftrace/sdk-web';
 export type {
   ApiActionInput,
@@ -52,6 +56,7 @@ export type {
   FlushOptions,
   IngestRegion,
   ModuleResolution,
+  NetworkIgnorePresetName,
   RawTelemetryEvent,
   RemoteSdkConfig,
   ReplayMaskInputFn,

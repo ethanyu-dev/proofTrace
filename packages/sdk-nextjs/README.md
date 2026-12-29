@@ -40,7 +40,11 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body>
         <ProofTraceNextProvider
           config={{
-            network: { healthSampleRate: 0.1 },
+            network: {
+              healthSampleRate: 0.1,
+              // Common third-party marketing/analytics/CRM platforms are ignored by default; append custom rules here:
+              ignoreUrls: ['/health'],
+            },
             vitals: { enabled: true },
             frustration: { enabled: true },
             replay: { triggerOnFrustration: true },

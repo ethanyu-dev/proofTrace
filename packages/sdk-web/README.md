@@ -33,6 +33,10 @@ export const tracker = createTracker({
     slowThresholdMs: 2_000,
     // 10% unbiased sampling of healthy fast requests for API Health error-rate & P50/P95/P99
     healthSampleRate: 0.1,
+    // Built-in presets ignore common third-party marketing/analytics/CRM platforms by default
+    // (Google GA4/GTM/Ads, Meta, TikTok, Clarity, Baidu, OceanEngine, Tencent, Amplitude, Brevo, Intercom, etc.).
+    // Customize via `ignoreDefaultAnalytics: false | ['google', 'cn_platforms', ...]` and `ignoreUrls`:
+    ignoreUrls: ['/health', '*.my-analytics-vendor.com'],
   },
   vitals: { enabled: true, sampleRate: 1 },
   frustration: { enabled: true },
@@ -71,7 +75,7 @@ await tracker.reset();
 
 ## Stability, Web Vitals & Frustration Signals (v0.4.0)
 
-- **API Health & Business Errors**: Set `network.healthSampleRate` (e.g. `0.1`) to sample healthy fast requests alongside 100% error/slow capture so ProofTrace can compute unbiased API error rates and P50/P95/P99 latencies. Use `network.inspectJsonError` to classify HTTP-200 business errors (`$api_biz_error`) and `network.normalizeEndpoint` for custom route grouping (such as GraphQL operations).
+- **API Health, Third-Party Platform Presets & Custom Ignore Allowlist**: Set `network.healthSampleRate` (e.g. `0.1`) to sample healthy fast requests alongside 100% error/slow capture so ProofTrace can compute unbiased API error rates and P50/P95/P99 latencies. Common third-party marketing, ad-attribution, product-analytics, and CRM beacons (`google`, `global_ads`, `cn_platforms`, `product_analytics`, `marketing_crm`) are ignored automatically by default (`network.ignoreDefaultAnalytics`, set `false` or a preset subset to customize). Merge your own allowlist via `network.ignoreUrls` (substrings, `*.domain.com` wildcards, or `RegExp`), `tracker.addNetworkIgnoreUrls(...)`, or remote `network_ignore_urls`. Use `network.inspectJsonError` to classify HTTP-200 business errors (`$api_biz_error`) and `network.normalizeEndpoint` for custom route grouping (such as GraphQL operations).
 - **Console Breadcrumbs & Error Filtering**: Captures `console.warn` / `console.error` into the local 15-item breadcrumb ring buffer (`console.levels`), and supports `error.ignoreErrors`, `error.denyUrls`, and `error.beforeFingerprint`.
 - **Core Web Vitals, LoAF & Soft Routes**: `VitalsPlugin` is enabled by default and reports `LCP`, `INP`, `CLS`, `FCP`, `TTFB`, Long Animation Frames (`$long_task`), and SPA/Wujie `$route_perf` timings (optionally finalized with `tracker.markRouteReady()`).
 - **Frustration Signals & Replay Linkage**: `FrustrationPlugin` automatically reports `$rage_click` and `$dead_click`, and triggers retroactive replay upload in `on_error` mode (`replay.triggerOnFrustration`, default `true`). Add `data-pt-no-frustration` to high-frequency interactive controls (such as steppers or canvas buttons) to opt out.

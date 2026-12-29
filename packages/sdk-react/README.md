@@ -38,6 +38,9 @@ export function App({ user }: { user: { id: string; name: string } | null }) {
       config={{
         network: {
           healthSampleRate: 0.1,
+          // Built-in presets ignore GA4/GTM/Meta/TikTok/Baidu/OceanEngine/Amplitude/Brevo/Intercom etc. by default.
+          // Append your own path substrings, '*.domain.com' wildcards, or RegExp patterns:
+          ignoreUrls: ['/health'],
         },
         vitals: { enabled: true },
         frustration: { enabled: true },

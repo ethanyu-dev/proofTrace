@@ -21,7 +21,7 @@ import {
   Sparkles,
   Terminal,
 } from 'lucide-react';
-import type { ProjectConfig, ReplayMode } from '@prooftrace/protocol';
+import type { NetworkIgnorePresetName, ProjectConfig, ReplayMode } from '@prooftrace/protocol';
 import { HighlightedCode, type CodeLanguage } from './codeHighlight';
 import { ENV_META } from './projectMeta';
 import {
@@ -45,6 +45,88 @@ type PkgManager = 'pnpm' | 'npm' | 'yarn';
 type ReactCustomDemoTab = 'checkout' | 'exposure' | 'mutation';
 type NextCustomDemoTab = 'rsc' | 'client' | 'server';
 type SourceMapDemoTab = 'vite' | 'cli';
+
+interface NetworkIgnorePresetOption {
+  key: NetworkIgnorePresetName;
+  label: string;
+  examples: string;
+}
+
+const NETWORK_IGNORE_PRESET_OPTIONS: ReadonlyArray<NetworkIgnorePresetOption> = [
+  {
+    key: 'google',
+    label: 'Google 生态',
+    examples: 'GA4 (analytics.google.com)、UA、GTM、Google Ads、DoubleClick',
+  },
+  {
+    key: 'global_ads',
+    label: '海外广告与社媒',
+    examples: 'Meta/Facebook、TikTok、Clarity、Bing、LinkedIn、X、Reddit、Pinterest',
+  },
+  {
+    key: 'cn_platforms',
+    label: '国内运营与投放',
+    examples: '百度统计/推广、巨量引擎/火山 DataFinder、腾讯广点通/Aegis、友盟/CNZZ、阿里 ARMS、神策、GrowingIO',
+  },
+  {
+    key: 'product_analytics',
+    label: '产品分析与平台',
+    examples: 'Amplitude、Mixpanel、PostHog、Segment、Hotjar、Heap、FullStory、Vercel Analytics',
+  },
+  {
+    key: 'marketing_crm',
+    label: '营销自动化与客服',
+    examples: 'Brevo/Sendinblue、HubSpot、Intercom、Crisp、Zendesk、AppsFlyer、Adjust、Braze',
+  },
+];
+
+const ALL_NETWORK_IGNORE_PRESETS: ReadonlyArray<NetworkIgnorePresetName> =
+  NETWORK_IGNORE_PRESET_OPTIONS.map((item) => item.key);
+
+function parseCustomIgnoreUrlsInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of raw.split(/[\n,]/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+function escapeJsSingleQuoted(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function formatNetworkIgnoreConfigLines(
+  indent: string,
+  presets: ReadonlyArray<NetworkIgnorePresetName>,
+  customUrls: ReadonlyArray<string>,
+  options: { includeDefaultComment?: boolean } = {}
+): string {
+  const lines: string[] = [];
+  const allSelected = presets.length === ALL_NETWORK_IGNORE_PRESETS.length;
+  if (allSelected) {
+    if (options.includeDefaultComment) {
+      lines.push(
+        `${indent}// 默认已内置过滤 GA4/GTM、Meta/TikTok/Clarity、百度/巨量/腾讯/神策、Amplitude/Brevo/Intercom 等第三方运营平台`
+      );
+    }
+  } else if (presets.length === 0) {
+    lines.push(`${indent}ignoreDefaultAnalytics: false,`);
+  } else {
+    const presetList = presets.map((p) => `'${p}'`).join(', ');
+    lines.push(`${indent}ignoreDefaultAnalytics: [${presetList}],`);
+  }
+
+  if (customUrls.length > 0) {
+    const urlList = customUrls.map((u) => `'${escapeJsSingleQuoted(u)}'`).join(', ');
+    lines.push(`${indent}ignoreUrls: [${urlList}],`);
+  }
+
+  return lines.join('\n');
+}
 
 interface IntegrationGuideViewProps {
   projects: ProjectConfig[];
@@ -245,7 +327,25 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
   const [nextCustomTab, setNextCustomTab] = useState<NextCustomDemoTab>('rsc');
   const [sourceMapTab, setSourceMapTab] = useState<SourceMapDemoTab>('vite');
   const [ingestRoute, setIngestRoute] = useState<'global' | 'cn' | 'auto'>('global');
+  const [selectedIgnorePresets, setSelectedIgnorePresets] = useState<NetworkIgnorePresetName[]>(
+    () => [...ALL_NETWORK_IGNORE_PRESETS]
+  );
+  const [customIgnoreInput, setCustomIgnoreInput] = useState('/health');
+  const [ignoreConfigOpen, setIgnoreConfigOpen] = useState(false);
   const [copiedId, setCopiedId] = useState('');
+
+  const customIgnoreUrls = useMemo(
+    () => parseCustomIgnoreUrlsInput(customIgnoreInput),
+    [customIgnoreInput]
+  );
+
+  const toggleIgnorePreset = (preset: NetworkIgnorePresetName) => {
+    setSelectedIgnorePresets((prev) =>
+      prev.includes(preset)
+        ? prev.filter((item) => item !== preset)
+        : ALL_NETWORK_IGNORE_PRESETS.filter((item) => item === preset || prev.includes(item))
+    );
+  };
 
   const rawSection = searchParams.get('section') as GuideSection | null;
   const activeSection: GuideSection =
@@ -347,6 +447,32 @@ export const IntegrationGuideView: React.FC<IntegrationGuideViewProps> = ({
     snippetReplayMode === 'sample'
       ? `\nNEXT_PUBLIC_PROOFTRACE_REPLAY_SAMPLE_RATE=${snippetReplaySampleRate}`
       : '';
+  const htmlNetworkIgnoreBlock = formatNetworkIgnoreConfigLines(
+    '      ',
+    selectedIgnorePresets,
+    customIgnoreUrls,
+    { includeDefaultComment: true }
+  );
+  const reactNetworkIgnoreBlock = formatNetworkIgnoreConfigLines(
+    '          ',
+    selectedIgnorePresets,
+    customIgnoreUrls,
+    { includeDefaultComment: true }
+  );
+  const nextNetworkIgnoreBlock = formatNetworkIgnoreConfigLines(
+    '              ',
+    selectedIgnorePresets,
+    customIgnoreUrls
+  );
+  const stabilityNetworkIgnoreBlock = formatNetworkIgnoreConfigLines(
+    '    ',
+    selectedIgnorePresets,
+    customIgnoreUrls,
+    { includeDefaultComment: true }
+  );
+  const nextNetworkSnippetBlock = nextNetworkIgnoreBlock
+    ? `network: {\n              healthSampleRate: 0.1,\n${nextNetworkIgnoreBlock}\n            },`
+    : `network: { healthSampleRate: 0.1 },`;
 
   // ==================== Code Snippets ====================
   const htmlEsmSnippet = `<!-- 建议放在 <head> 底部或 </body> 前；无需 Vite / Webpack 等构建工具 -->
@@ -367,7 +493,7 @@ ${htmlRegionOrEndpointLines}
       enabled: true,
       slowThresholdMs: 2_000,
       // 按 10% 无偏采样健康请求，用于 API 健康度面板精确计算错误率与 P50/P95/P99
-      healthSampleRate: 0.1,
+      healthSampleRate: 0.1,${htmlNetworkIgnoreBlock ? `\n${htmlNetworkIgnoreBlock}` : ''}
     },
     // Core Web Vitals (LCP/INP/CLS/FCP/TTFB) + LoAF 长任务 + 挫败点击（v0.4.0 默认开启）
     vitals: { enabled: true },
@@ -538,8 +664,7 @@ ${reactEndpointPropLine}
           enabled: true,
           slowThresholdMs: 2_000,
           // 10% 无偏采样健康请求，点亮「稳定性与性能 → API 健康度」错误率与 P50/P95/P99
-          healthSampleRate: 0.1,
-          ignoreUrls: ['/health'],
+          healthSampleRate: 0.1,${reactNetworkIgnoreBlock ? `\n${reactNetworkIgnoreBlock}` : ''}
         },
         vitals: { enabled: true, sampleRate: 1 },
         frustration: { enabled: true },
@@ -697,7 +822,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         <ProofTraceNextProvider
           globalProperties={{ site: '${slugifyReleaseName(selectedProject?.name ?? 'official-site')}' }}
           config={{
-            network: { healthSampleRate: 0.1 },
+            ${nextNetworkSnippetBlock}
             vitals: { enabled: true },
             frustration: { enabled: true },
             replay: {
@@ -752,7 +877,8 @@ npx @prooftrace/cli sourcemaps upload \\
     // 1) 对成功且快速的健康请求做 10% 无偏采样（失败/慢请求/业务错误始终 100% 采集）
     //    后端按 sample_weight 自动还原真实请求量、接口错误率与 P50/P95/P99
     healthSampleRate: 0.1,
-    // 2) 可选：自定义路由归并（例如将 GraphQL 按 operationName 拆分统计）
+    // 2) 第三方运营/埋点平台与自定义忽略白名单（支持路径子串、*.domain.com 通配符与 RegExp）${stabilityNetworkIgnoreBlock ? `\n${stabilityNetworkIgnoreBlock}` : ''}
+    // 3) 可选：自定义路由归并（例如将 GraphQL 按 operationName 拆分统计）
     normalizeEndpoint: ({ defaultRoute, url }) => {
       if (defaultRoute === '/graphql') {
         const op = new URL(url, location.origin).searchParams.get('op');
@@ -760,7 +886,7 @@ npx @prooftrace/cli sourcemaps upload \\
       }
       return defaultRoute;
     },
-    // 3) 可选：识别 HTTP 200 但返回业务错误码的接口，归入 $api_biz_error
+    // 4) 可选：识别 HTTP 200 但返回业务错误码的接口，归入 $api_biz_error
     inspectJsonError: (body) => {
       if (body && typeof body === 'object' && 'code' in body) {
         const res = body as { code?: number; message?: string };
@@ -1460,6 +1586,18 @@ curl -X POST '${ingestEndpoint.replace(/\/+$/, '')}/v1/risk/evaluate' \\
               )}
             </div>
 
+            <button
+              type="button"
+              data-testid="guide-toggle-ignore-config"
+              className={`g-btn g-btn-sm ${ignoreConfigOpen ? 'g-btn-primary' : ''}`}
+              onClick={() => setIgnoreConfigOpen((open) => !open)}
+              title="配置接入代码中的第三方运营平台预设与自定义网络忽略白名单"
+            >
+              <SlidersHorizontal size={12} /> 网络白名单 ({selectedIgnorePresets.length}/
+              {ALL_NETWORK_IGNORE_PRESETS.length}
+              {customIgnoreUrls.length > 0 ? ` +${customIgnoreUrls.length}` : ''})
+            </button>
+
             {selectedProject && (
               <Link
                 to={buildProjectSettingsPath(selectedProject.id)}
@@ -1471,6 +1609,79 @@ curl -X POST '${ingestEndpoint.replace(/\/+$/, '')}/v1/risk/evaluate' \\
             )}
           </div>
         </div>
+
+        {ignoreConfigOpen && (
+          <div className="v-guide-ignore-panel" data-testid="guide-ignore-config-panel">
+            <div className="v-guide-ignore-header">
+              <div>
+                <div className="v-guide-ignore-title">
+                  网络监控忽略白名单（实时同步至下方所有接入代码片段）
+                </div>
+                <p className="v-guide-ignore-desc">
+                  SDK 默认自动忽略以下 5 类常见运营/埋点/广告平台域名，避免因广告拦截或网络策略产生{' '}
+                  <code className="geist-mono">status=0</code> 噪音；同时故意保留支付（Stripe）与人机校验（Turnstile）监控。
+                </p>
+              </div>
+              <div className="v-guide-ignore-actions">
+                <button
+                  type="button"
+                  className="g-btn g-btn-sm"
+                  data-testid="guide-ignore-select-all"
+                  onClick={() => setSelectedIgnorePresets([...ALL_NETWORK_IGNORE_PRESETS])}
+                >
+                  全部启用
+                </button>
+                <button
+                  type="button"
+                  className="g-btn g-btn-sm"
+                  data-testid="guide-ignore-clear-presets"
+                  onClick={() => setSelectedIgnorePresets([])}
+                >
+                  仅用自定义
+                </button>
+              </div>
+            </div>
+
+            <div className="v-guide-preset-grid">
+              {NETWORK_IGNORE_PRESET_OPTIONS.map((opt) => {
+                const active = selectedIgnorePresets.includes(opt.key);
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    role="switch"
+                    aria-checked={active}
+                    data-testid={`guide-ignore-preset-${opt.key}`}
+                    className={`v-guide-preset-chip ${active ? 'active' : ''}`}
+                    onClick={() => toggleIgnorePreset(opt.key)}
+                  >
+                    <span className="v-guide-preset-chip-title">
+                      {active ? <Check size={12} /> : <Plus size={12} />}
+                      {opt.label}
+                    </span>
+                    <span className="v-guide-preset-chip-desc">{opt.examples}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="v-guide-ignore-custom">
+              <label htmlFor="guide-custom-ignore-urls" className="v-guide-context-label">
+                自定义忽略白名单（逗号或换行分隔，支持路径子串、域名或{' '}
+                <code className="geist-mono">*.vendor.com</code> 通配符）
+              </label>
+              <input
+                id="guide-custom-ignore-urls"
+                data-testid="guide-custom-ignore-input"
+                type="text"
+                className="g-input geist-mono"
+                value={customIgnoreInput}
+                onChange={(e) => setCustomIgnoreInput(e.target.value)}
+                placeholder="/health, *.my-tracker.com, metrics.internal.cn"
+              />
+            </div>
+          </div>
+        )}
 
         {selectedProject && isMaskedKey && (
           <div className="v-guide-context-note">
@@ -2469,13 +2680,15 @@ curl -X POST '${ingestEndpoint.replace(/\/+$/, '')}/v1/risk/evaluate' \\
 
               <section className="g-card">
                 <div className="v-card-head">
-                  <span className="v-card-title">2. API 健康度无偏采样、业务错误与 Trace 穿透</span>
+                  <span className="v-card-title">2. API 健康度无偏采样、第三方运营平台白名单与 Trace 穿透</span>
                   <span className="g-badge g-badge-blue geist-mono">P50 / P95 / P99</span>
                 </div>
                 <div className="v-card-body v-guide-stack">
                   <p className="v-guide-text">
-                    默认情况下 SDK 会 100% 采集接口异常（4xx/5xx、断网）与慢请求；开启{' '}
-                    <code className="geist-mono">network.healthSampleRate</code>（如 <code className="geist-mono">0.1</code>）后，将对正常快速请求做低开销无偏采样，从而在「稳定性与性能 → API 健康度」中准确计算每个归一化路由的真实请求量、错误率及 P50/P95/P99 延迟。
+                    默认情况下 SDK 会 100% 采集接口异常（4xx/5xx、断网）与慢请求，并<strong>默认自动忽略 5 大类常见第三方运营/埋点/广告/客服平台</strong>（Google GA4/GTM/Ads、Meta/TikTok/Clarity/Bing/LinkedIn/X/Reddit、百度/巨量引擎/火山/腾讯广点通/友盟/神策/GrowingIO、Amplitude/Mixpanel/PostHog/Segment/Vercel Analytics、Brevo/HubSpot/Intercom/Crisp/AppsFlyer）。你可以通过{' '}
+                    <code className="geist-mono">network.ignoreDefaultAnalytics</code>（<code className="geist-mono">boolean | preset[]</code>）与{' '}
+                    <code className="geist-mono">network.ignoreUrls</code>（支持子串、<code className="geist-mono">*.domain.com</code> 通配符与正则），或运行时调用{' '}
+                    <code className="geist-mono">tracker.addNetworkIgnoreUrls(...)</code> 自定义白名单；也可点击上方「网络白名单」按钮可视化生成配置。
                   </p>
                   <CodeBlock
                     id="stability-network"

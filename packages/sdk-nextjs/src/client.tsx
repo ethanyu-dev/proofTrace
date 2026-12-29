@@ -290,9 +290,13 @@ export const ProofTraceNextProvider: React.FC<ProofTraceNextProviderProps> = ({
 };
 
 export {
+  ALL_NETWORK_IGNORE_PRESET_NAMES,
   CN_INGEST_ENDPOINT,
   DEFAULT_INGEST_ENDPOINT,
+  DEFAULT_THIRD_PARTY_IGNORE_URLS,
+  NETWORK_IGNORE_PRESETS,
   resolveIngestEndpoints,
+  resolveNetworkIgnorePatterns,
   ProofTraceContext,
   ProofTraceProvider,
   ProofTraceErrorBoundary,
@@ -314,6 +318,7 @@ export type {
   FlushOptions,
   IngestRegion,
   ModuleResolution,
+  NetworkIgnorePresetName,
   ProofTraceContextValue,
   ProofTraceErrorBoundaryFallbackProps,
   ProofTraceErrorBoundaryProps,

@@ -37,6 +37,13 @@ function parseRemoteSdkConfig(payload: unknown): RemoteSdkConfig | null {
   if (typeof rawNetSample === 'number' && Number.isFinite(rawNetSample)) {
     result.network_health_sample_rate = Math.max(0, Math.min(1, rawNetSample));
   }
+  const rawNetIgnore = (raw as { network_ignore_urls?: unknown }).network_ignore_urls;
+  if (Array.isArray(rawNetIgnore)) {
+    result.network_ignore_urls = rawNetIgnore
+      .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      .map((p) => p.trim())
+      .slice(0, 100);
+  }
   const rawTriggerFrust = (raw as { replay_trigger_on_frustration?: unknown }).replay_trigger_on_frustration;
   if (typeof rawTriggerFrust === 'boolean') {
     result.replay_trigger_on_frustration = rawTriggerFrust;
