@@ -3642,6 +3642,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
           if (ac.signal.aborted) return;
           void stream.write(': keepalive\n\n').catch(() => {});
         }, 12_000);
+        keepalive.unref?.();
         try {
           const result = await opsAgent.replyToThread({
             projectId,

@@ -355,7 +355,11 @@ describe('AgentWorkbenchView & SafeMarkdown', () => {
       '',
       '访问 [安全链接](https://example.com) 或 [危险链接](javascript:alert(1))',
       '',
-      '**加粗** *斜体* ~~删除~~ `inline_code`',
+      '**加粗** *斜体* ~~删除~~ `inline_code` 与公式 2 * 3 * 4',
+      '',
+      '| 表达式 | 说明 |',
+      '| --- | --- |',
+      '| a \\| b | 管道转义 |',
     ].join('\n');
 
     await act(async () => {
@@ -367,8 +371,10 @@ describe('AgentWorkbenchView & SafeMarkdown', () => {
     expect(links).toHaveLength(1);
     expect(links[0].getAttribute('href')).toBe('https://example.com');
     expect(host.querySelector('strong')?.textContent).toBe('加粗');
-    expect(host.querySelector('em')?.textContent).toBe('斜体');
+    expect(Array.from(host.querySelectorAll('em')).map((e) => e.textContent)).toEqual(['斜体']);
+    expect(host.textContent).toContain('2 * 3 * 4');
     expect(host.querySelector('del')?.textContent).toBe('删除');
     expect(host.querySelector('code')?.textContent).toBe('inline_code');
+    expect(host.querySelector('.ag-md-table tbody td')?.textContent).toBe('a | b');
   });
 });

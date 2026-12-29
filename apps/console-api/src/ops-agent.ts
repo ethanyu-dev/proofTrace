@@ -1015,6 +1015,12 @@ export class OpsAnalystAgent {
         ? '已完成数据查询，请查看下方结果卡片。'
         : '已完成分析，但模型未返回正文内容，请尝试更具体的问题。');
 
+    if (signal?.aborted) {
+      const abortErr = new Error('Request aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
     // Persist user + assistant messages together only after the LLM turn completes so failed turns
     // never leave dangling unanswered user messages that break alternating turn history.
     const userMessageRecord = await this.storage.controlPlane.appendAgentMessage({

@@ -671,6 +671,7 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
   const skipThreadFetchForIdRef = useRef<string>('');
   const streamAbortRef = useRef<AbortController | null>(null);
   const toolCallSeqRef = useRef(0);
+  const renameHandledRef = useRef(false);
 
   // Saved analyses state
   const [savedItems, setSavedItems] = useState<SavedAnalysisRecord[]>([]);
@@ -734,7 +735,7 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
     const el = composerRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(160, Math.max(44, el.scrollHeight))}px`;
+    el.style.height = `${Math.min(160, Math.max(34, el.scrollHeight))}px`;
   }, [input, subtab]);
 
   // Load threads, suggestions, and saved analyses
@@ -806,6 +807,9 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
         if (!active) return;
         onAuthExpired?.(err);
         setMessages([]);
+        if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+          setChatError('无法访问该对话（可能已删除或无权查看）');
+        }
       })
       .finally(() => {
         if (active) setLoadingThread(false);
@@ -928,6 +932,8 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
   };
 
   const handleCommitRename = async (threadId: string) => {
+    if (renameHandledRef.current) return;
+    renameHandledRef.current = true;
     const nextTitle = renameDraft.trim();
     setRenamingThreadId(null);
     if (!nextTitle) return;
@@ -1010,7 +1016,12 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
           onToolEnd: (step) => {
             if (ac.signal.aborted) return;
             setLiveActiveTools((prev) => {
-              const idx = prev.findIndex((item) => item.tool === step.tool);
+              let idx = prev.findIndex(
+                (item) => item.tool === step.tool && item.argsSummary === step.args_summary
+              );
+              if (idx === -1) {
+                idx = prev.findIndex((item) => item.tool === step.tool);
+              }
               if (idx === -1) return prev;
               return [...prev.slice(0, idx), ...prev.slice(idx + 1)];
             });
@@ -1401,6 +1412,7 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
                                   e.preventDefault();
                                   void handleCommitRename(thr.id);
                                 } else if (e.key === 'Escape') {
+                                  renameHandledRef.current = true;
                                   setRenamingThreadId(null);
                                 }
                               }}
@@ -1459,6 +1471,7 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
                                   title="重命名"
                                   onClick={() => {
                                     setConfirmDeleteThreadId(null);
+                                    renameHandledRef.current = false;
                                     setRenamingThreadId(thr.id);
                                     setRenameDraft(thr.title);
                                   }}
@@ -1827,19 +1840,20 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
                             收起结果
                           </button>
                         )}
-                        {item.source_thread_id && (
-                          <button
-                            type="button"
-                            className="g-btn g-btn-ghost g-btn-sm"
-                            onClick={() => {
-                              setSubtab('chat');
-                              handleSelectThread(item.source_thread_id!);
-                            }}
-                          >
-                            <ExternalLink size={12} />
-                            原对话
-                          </button>
-                        )}
+                        {item.source_thread_id &&
+                          threads.some((t) => t.id === item.source_thread_id) && (
+                            <button
+                              type="button"
+                              className="g-btn g-btn-ghost g-btn-sm"
+                              onClick={() => {
+                                setSubtab('chat');
+                                handleSelectThread(item.source_thread_id!);
+                              }}
+                            >
+                              <ExternalLink size={12} />
+                              原对话
+                            </button>
+                          )}
                         <button
                           type="button"
                           className="g-btn g-btn-ghost g-btn-sm"

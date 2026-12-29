@@ -41,8 +41,8 @@
   grid-template-columns: 260px minmax(0, 1fr);
   gap: 14px;
   align-items: stretch;
-  height: calc(100vh - 164px);
-  min-height: 540px;
+  height: calc(100vh - 204px);
+  min-height: 520px;
 }
 
 .ag-chat-shell.sidebar-collapsed {
