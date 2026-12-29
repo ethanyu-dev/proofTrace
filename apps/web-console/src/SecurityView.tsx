@@ -7,6 +7,7 @@ import {
   ArrowUpRight,
   Bot,
   Check,
+  ChevronRight,
   Copy,
   FileCode2,
   Globe,
@@ -45,7 +46,8 @@ import type {
   SecurityTrustTier,
 } from '@prooftrace/protocol';
 import { consoleApi } from './api';
-import { formatDateTime } from './format';
+import { formatDateTime, formatDuration } from './format';
+import { TOOL_DISPLAY_LABELS } from './ToolTracePanel';
 import {
   buildAdminAuditPath,
   buildProjectSecurityIncidentDetailPath,
@@ -961,29 +963,39 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
                             )}
 
                             {inv.tool_trace.length > 0 && (
-                              <details style={{ fontSize: 11, color: 'var(--ds-gray-700)' }}>
-                                <summary style={{ cursor: 'pointer' }}>
-                                  查看 Agent 取证工具调用链路（共 {inv.tool_trace.length} 步
-                                  {inv.prompt_tokens > 0
-                                    ? ` · ${inv.prompt_tokens + inv.completion_tokens} tokens`
-                                    : ''}
-                                  ）
+                              <details className="v-sec-trace" data-testid={`sec-tool-trace-${cls.cluster_id}`}>
+                                <summary className="v-sec-trace-summary">
+                                  <ChevronRight size={13} className="v-sec-trace-chevron" />
+                                  <span>
+                                    取证工具调用记录（{inv.tool_trace.length} 步
+                                    {inv.prompt_tokens > 0
+                                      ? ` · ${(inv.prompt_tokens + inv.completion_tokens).toLocaleString()} tokens`
+                                      : ''}
+                                    ）
+                                  </span>
                                 </summary>
-                                <div
-                                  style={{
-                                    marginTop: 6,
-                                    display: 'flex',
-                                    flexDirection: 'column',
-                                    gap: 4,
-                                  }}
-                                >
-                                  {inv.tool_trace.map((step, idx) => (
-                                    <div key={idx} className="geist-mono">
-                                      {idx + 1}. {step.tool}({step.args_summary}) →{' '}
-                                      {step.ok ? 'OK' : 'ERR'} [{step.duration_ms}ms]{' '}
-                                      {step.result_summary}
-                                    </div>
-                                  ))}
+                                <div className="v-sec-trace-list">
+                                  {inv.tool_trace.map((step, idx) => {
+                                    const label = TOOL_DISPLAY_LABELS[step.tool] ?? step.tool;
+                                    return (
+                                      <div key={idx} className="v-sec-trace-step">
+                                        <div className="v-sec-trace-step-head">
+                                          <span className="v-sec-trace-step-name">
+                                            <strong>{label}</strong>
+                                            {label !== step.tool && (
+                                              <code className="geist-mono">{step.tool}</code>
+                                            )}
+                                          </span>
+                                          <span className="geist-mono">
+                                            {step.ok ? 'OK' : 'ERR'} · {formatDuration(step.duration_ms)}
+                                          </span>
+                                        </div>
+                                        <div className="geist-mono v-sec-trace-step-detail">
+                                          {step.args_summary} → {step.result_summary}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
                                 </div>
                               </details>
                             )}

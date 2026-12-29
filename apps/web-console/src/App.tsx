@@ -208,7 +208,7 @@ function AgentRouteView({
   onInspectSession: (session: Pick<SessionSummary, 'project_id' | 'session_id' | 'resolved_actor_id'>) => void;
   onAuthExpired: (err: unknown) => void;
 }) {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const actor = searchParams.get('actor') ?? '';
   const threadId = searchParams.get('thread') ?? '';
   const rawSubtab = searchParams.get('subtab');
@@ -218,6 +218,29 @@ function AgentRouteView({
       : actor
         ? 'dev'
         : 'chat';
+
+  const handleRouteStateChange = useCallback(
+    (next: { subtab: 'chat' | 'saved' | 'dev'; threadId: string }) => {
+      setSearchParams(
+        (prev) => {
+          const sp = new URLSearchParams();
+          if (next.subtab !== 'chat') {
+            sp.set('subtab', next.subtab);
+          } else if (next.threadId) {
+            sp.set('thread', next.threadId);
+          }
+          if (next.subtab === 'dev') {
+            const prevActor = prev.get('actor');
+            if (prevActor) sp.set('actor', prevActor);
+          }
+          return sp;
+        },
+        { replace: true }
+      );
+    },
+    [setSearchParams]
+  );
+
   return (
     <LazyAgentWorkbenchView
       key={projectId}
@@ -226,6 +249,7 @@ function AgentRouteView({
       initialThreadId={threadId}
       initialSubtab={initialSubtab}
       initialNarrativeActorId={actor}
+      onRouteStateChange={handleRouteStateChange}
       onNavigateTokens={onNavigateTokens}
       onInspectActor={onInspectActor}
       onInspectSession={onInspectSession}

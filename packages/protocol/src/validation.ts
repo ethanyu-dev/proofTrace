@@ -497,6 +497,10 @@ export const AgentThreadCreateSchema = z.object({
   title: z.string().trim().max(160).optional(),
 });
 
+export const AgentThreadUpdateSchema = z.object({
+  title: z.string().trim().min(1).max(160),
+});
+
 export const AgentMessageSendSchema = z.object({
   content: z.string().trim().min(1).max(4000),
   stream: z.boolean().optional(),

@@ -1090,6 +1090,15 @@ export const consoleApi = {
       `/api/projects/${encodeURIComponent(projectId)}/agent/threads/${encodeURIComponent(threadId)}`
     ),
 
+  updateAgentThreadTitle: (projectId: string, threadId: string, title: string) =>
+    requestJson<{ thread: AgentThreadRecord }>(
+      `/api/projects/${encodeURIComponent(projectId)}/agent/threads/${encodeURIComponent(threadId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ title }),
+      }
+    ),
+
   deleteAgentThread: (projectId: string, threadId: string) =>
     requestJson<{ deleted: boolean }>(
       `/api/projects/${encodeURIComponent(projectId)}/agent/threads/${encodeURIComponent(threadId)}`,

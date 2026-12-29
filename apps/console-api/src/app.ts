@@ -9,6 +9,7 @@ import {
   AccessAuditOutcomeSchema,
   AgentMessageSendSchema,
   AgentThreadCreateSchema,
+  AgentThreadUpdateSchema,
   ApiTokenScopeSchema,
   buildCspSuggestion,
   BUILTIN_SECURITY_RULE_TEMPLATES,
@@ -3548,6 +3549,35 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     return c.json({ thread, messages });
   });
 
+  app.patch('/api/projects/:projectId/agent/threads/:threadId', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    const threadId = c.req.param('threadId');
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const thread = await storage.controlPlane.getAgentThread(projectId, threadId);
+    if (!thread) {
+      return c.json({ error: 'Thread not found' }, 404);
+    }
+    const isAdmin = principal.kind === 'open_local' || principal.user.role === 'admin';
+    if (!isAdmin && thread.user_id !== principal.userId) {
+      return c.json({ error: 'Forbidden' }, 403);
+    }
+    const body = await c.req.json().catch(() => null);
+    const parsed = AgentThreadUpdateSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid thread title payload', details: parsed.error.issues }, 400);
+    }
+    const updated = await storage.controlPlane.updateAgentThreadTitle(
+      projectId,
+      threadId,
+      parsed.data.title
+    );
+    if (!updated) {
+      return c.json({ error: 'Thread not found' }, 404);
+    }
+    return c.json({ thread: updated });
+  });
+
   app.delete('/api/projects/:projectId/agent/threads/:threadId', async (c) => {
     const principal = await auth.authenticateRequest(c);
     const projectId = c.req.param('projectId');
@@ -3601,7 +3631,17 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       parsed.data.stream === true || (c.req.header('accept') || '').includes('text/event-stream');
 
     if (wantsStream) {
+      c.header('X-Accel-Buffering', 'no');
+      c.header('Cache-Control', 'no-cache, no-transform');
       return streamSSE(c, async (stream) => {
+        const ac = new AbortController();
+        stream.onAbort(() => {
+          ac.abort();
+        });
+        const keepalive = setInterval(() => {
+          if (ac.signal.aborted) return;
+          void stream.write(': keepalive\n\n').catch(() => {});
+        }, 12_000);
         try {
           const result = await opsAgent.replyToThread({
             projectId,
@@ -3609,26 +3649,31 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
             threadId,
             userContent: parsed.data.content,
             channel: 'web',
+            signal: ac.signal,
             callbacks: {
               onStatus: async (message) => {
+                if (ac.signal.aborted) return;
                 await stream.writeSSE({
                   event: 'status',
                   data: JSON.stringify({ message }),
                 });
               },
               onToolStart: async (tool, label, args) => {
+                if (ac.signal.aborted) return;
                 await stream.writeSSE({
                   event: 'tool_start',
                   data: JSON.stringify({ tool, label, args }),
                 });
               },
               onToolEnd: async (step) => {
+                if (ac.signal.aborted) return;
                 await stream.writeSSE({
                   event: 'tool_end',
                   data: JSON.stringify({ step }),
                 });
               },
               onBlock: async (block) => {
+                if (ac.signal.aborted) return;
                 await stream.writeSSE({
                   event: 'block',
                   data: JSON.stringify({ block }),
@@ -3636,17 +3681,23 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
               },
             },
           });
-          await stream.writeSSE({
-            event: 'done',
-            data: JSON.stringify(result),
-          });
+          if (!ac.signal.aborted) {
+            await stream.writeSSE({
+              event: 'done',
+              data: JSON.stringify(result),
+            });
+          }
         } catch (err) {
-          await stream.writeSSE({
-            event: 'error',
-            data: JSON.stringify({
-              error: err instanceof Error ? err.message : String(err),
-            }),
-          });
+          if (!ac.signal.aborted) {
+            await stream.writeSSE({
+              event: 'error',
+              data: JSON.stringify({
+                error: err instanceof Error ? err.message : String(err),
+              }),
+            });
+          }
+        } finally {
+          clearInterval(keepalive);
         }
       });
     }
