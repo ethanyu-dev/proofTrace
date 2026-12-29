@@ -4,6 +4,7 @@ import {
   buildContentSecurityPolicy,
   buildSecurityHeaders,
   parseCspOriginSources,
+  resolveProxyTimeoutMs,
   shouldCompressProxyResponse,
 } from '../../../deploy/docker/static-server.mjs';
 
@@ -139,5 +140,26 @@ describe('web-console static-server CSP policy', () => {
         enabled: false,
       })
     ).toBe(false);
+  });
+
+  it('extends upstream proxy timeout for Agent SSE and forensic investigation endpoints', () => {
+    expect(
+      resolveProxyTimeoutMs({
+        urlPath: '/api/projects/proj_demo/agent/threads/thr_1/messages',
+        accept: 'text/event-stream',
+      })
+    ).toBe(150_000);
+    expect(
+      resolveProxyTimeoutMs({
+        urlPath: '/api/projects/proj_demo/security/automation-clusters/cls_1/investigate',
+        accept: 'application/json',
+      })
+    ).toBe(150_000);
+    expect(
+      resolveProxyTimeoutMs({
+        urlPath: '/api/overview?projectId=proj_demo',
+        accept: 'application/json',
+      })
+    ).toBe(30_000);
   });
 });

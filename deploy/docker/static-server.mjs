@@ -14,6 +14,7 @@ const DIST_DIR = path.resolve(process.env.DIST_DIR ?? '/app/dist');
 const CONSOLE_API_URL = (process.env.CONSOLE_API_URL ?? '').replace(/\/+$/, '');
 const INGEST_GATEWAY_URL = (process.env.INGEST_GATEWAY_URL ?? CONSOLE_API_URL).replace(/\/+$/, '');
 const UPSTREAM_TIMEOUT_MS = Number(process.env.PROXY_TIMEOUT_MS ?? 30_000);
+const UPSTREAM_AGENT_TIMEOUT_MS = Number(process.env.PROXY_AGENT_TIMEOUT_MS ?? 150_000);
 const SLOW_PROXY_MS = Number(process.env.SLOW_PROXY_MS ?? 1_500);
 const MAX_PROXY_BODY_BYTES = Number(process.env.MAX_PROXY_BODY_BYTES ?? 5 * 1024 * 1024);
 const ENABLE_PROXY_GZIP = process.env.ENABLE_PROXY_GZIP !== '0';
@@ -280,6 +281,20 @@ export function shouldCompressProxyResponse({
   return true;
 }
 
+export function resolveProxyTimeoutMs({
+  urlPath = '/',
+  accept = '',
+  defaultTimeoutMs = UPSTREAM_TIMEOUT_MS,
+  agentTimeoutMs = UPSTREAM_AGENT_TIMEOUT_MS,
+}) {
+  const cleanPath = String(urlPath || '/').split('?')[0];
+  const isSse = /\btext\/event-stream\b/i.test(String(accept || ''));
+  const isLongAgentRoute =
+    /^\/api\/projects\/[^/]+\/agent\/threads\/[^/]+\/messages$/.test(cleanPath) ||
+    /^\/api\/projects\/[^/]+\/security\/automation-clusters\/[^/]+\/investigate$/.test(cleanPath);
+  return isSse || isLongAgentRoute ? Math.max(defaultTimeoutMs, agentTimeoutMs) : defaultTimeoutMs;
+}
+
 function appendVaryHeader(existing, token) {
   if (!existing) return token;
   const parts = String(existing)
@@ -345,7 +360,11 @@ async function proxyRequest(req, res, targetBase) {
   }
 
   const abortController = new AbortController();
-  const timeoutId = setTimeout(() => abortController.abort(new Error('Proxy timeout')), UPSTREAM_TIMEOUT_MS);
+  const proxyTimeoutMs = resolveProxyTimeoutMs({
+    urlPath: req.url,
+    accept: String(req.headers.accept || ''),
+  });
+  const timeoutId = setTimeout(() => abortController.abort(new Error('Proxy timeout')), proxyTimeoutMs);
   res.on('close', () => {
     if (!res.writableEnded) abortController.abort();
   });
