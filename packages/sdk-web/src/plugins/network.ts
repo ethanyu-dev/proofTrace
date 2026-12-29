@@ -5,6 +5,10 @@ import type {
   TrackerKernel,
   TrackerPlugin,
 } from '../types.js';
+import {
+  matchesIgnoreUrlPattern,
+  resolveNetworkIgnorePatterns,
+} from './network-ignore-presets.js';
 
 const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -30,7 +34,9 @@ export class NetworkPlugin implements TrackerPlugin {
   private readonly normalizeEndpoint?: NetworkPluginConfig['normalizeEndpoint'];
   private readonly captureMutations: boolean;
   private readonly inspectJsonError?: NetworkPluginConfig['inspectJsonError'];
-  private readonly ignoreUrls: Array<string | RegExp>;
+  private readonly presetIgnoreUrls: RegExp[];
+  private ignoreUrls: Array<string | RegExp>;
+  private remoteIgnoreUrls: string[] = [];
 
   private origFetch: typeof window.fetch | null = null;
   private patchedFetch: typeof window.fetch | null = null;
@@ -69,13 +75,29 @@ export class NetworkPlugin implements TrackerPlugin {
     this.normalizeEndpoint = config.normalizeEndpoint;
     this.captureMutations = config.captureMutations ?? false;
     this.inspectJsonError = config.inspectJsonError;
-    this.ignoreUrls = config.ignoreUrls ?? [];
+    this.presetIgnoreUrls = resolveNetworkIgnorePatterns(config.ignoreDefaultAnalytics ?? true);
+    this.ignoreUrls = [...(config.ignoreUrls ?? [])];
   }
 
   setRemoteHealthSampleRate(rate?: number): void {
     if (typeof rate === 'number' && Number.isFinite(rate)) {
       this.remoteHealthSampleRate = Math.min(1, Math.max(0, rate));
     }
+  }
+
+  setRemoteIgnoreUrls(patterns?: string[]): void {
+    this.remoteIgnoreUrls = Array.isArray(patterns)
+      ? patterns.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      : [];
+  }
+
+  setIgnoreUrls(patterns: Array<string | RegExp>): void {
+    this.ignoreUrls = [...patterns];
+  }
+
+  addIgnoreUrls(patterns: Array<string | RegExp>): void {
+    if (patterns.length === 0) return;
+    this.ignoreUrls = [...this.ignoreUrls, ...patterns];
   }
 
   private getEffectiveHealthSampleRate(): number {
@@ -101,9 +123,16 @@ export class NetworkPlugin implements TrackerPlugin {
       .map((ep) => ep?.trim().replace(/\/+$/, ''))
       .filter((ep): ep is string => Boolean(ep));
 
+    let resolvedUrl: URL | null = null;
+    try {
+      resolvedUrl = new URL(rawUrl, window.location.origin);
+    } catch {
+      resolvedUrl = null;
+    }
+
     for (const ingestBase of ingestBases) {
       try {
-        const resolved = new URL(rawUrl, window.location.origin);
+        const resolved = resolvedUrl ?? new URL(rawUrl, window.location.origin);
         const ingestUrl = new URL(ingestBase, window.location.origin);
         if (resolved.origin === ingestUrl.origin) {
           const ingestPrefix = ingestUrl.pathname.replace(/\/+$/, '');
@@ -125,9 +154,18 @@ export class NetworkPlugin implements TrackerPlugin {
         }
       }
     }
+
+    const resolvedHref = resolvedUrl ? resolvedUrl.href : rawUrl;
+    const resolvedHostname = resolvedUrl ? resolvedUrl.hostname : '';
+
+    for (const pattern of this.presetIgnoreUrls) {
+      if (matchesIgnoreUrlPattern(pattern, rawUrl, resolvedHref, resolvedHostname)) return true;
+    }
     for (const pattern of this.ignoreUrls) {
-      if (typeof pattern === 'string' && rawUrl.includes(pattern)) return true;
-      if (pattern instanceof RegExp && pattern.test(rawUrl)) return true;
+      if (matchesIgnoreUrlPattern(pattern, rawUrl, resolvedHref, resolvedHostname)) return true;
+    }
+    for (const pattern of this.remoteIgnoreUrls) {
+      if (matchesIgnoreUrlPattern(pattern, rawUrl, resolvedHref, resolvedHostname)) return true;
     }
     return false;
   }

@@ -356,6 +356,8 @@ export const tracker = createTracker({
     slowThresholdMs: 2_000,
     // 10% 无偏采样健康请求，点亮「API 健康度」错误率与 P50/P95/P99
     healthSampleRate: 0.1,
+    // 默认已忽略常见第三方运营/埋点平台（GA4/Meta/TikTok/百度/巨量/腾讯/Amplitude/Brevo 等），可按需追加白名单
+    ignoreUrls: ['/health'],
   },
   vitals: { enabled: true },
   frustration: { enabled: true },

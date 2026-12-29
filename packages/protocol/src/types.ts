@@ -190,10 +190,18 @@ export interface SecurityDirective {
   ttl_sec?: number;
 }
 
+export type NetworkIgnorePresetName =
+  | 'google'
+  | 'global_ads'
+  | 'cn_platforms'
+  | 'product_analytics'
+  | 'marketing_crm';
+
 export interface RemoteSdkConfig {
   replay_mode: ReplayMode;
   replay_sample_rate: number;
   network_health_sample_rate?: number;
+  network_ignore_urls?: string[];
   replay_trigger_on_frustration?: boolean;
   replay_trigger_on_security?: boolean;
   vitals_sample_rate?: number;

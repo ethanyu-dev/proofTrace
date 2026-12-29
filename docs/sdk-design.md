@@ -98,7 +98,8 @@ export interface TrackerPlugin {
 
 ### 4.2 远程配置热同步与本地覆盖锁
 
-- 初始化时（`remoteConfig !== false`）拉取 `GET /v1/config`，并在后续每次 `/v1/e` 与 `/v1/r` 响应中自动消费服务端返回的 `config` 字段（支持热更新 `replay_mode`、`replay_sample_rate`、`network_health_sample_rate`、`vitals_sample_rate`、`replay_trigger_on_frustration`、`error_ignore_patterns`）。
+- 初始化时（`remoteConfig !== false`）拉取 `GET /v1/config`，并在后续每次 `/v1/e` 与 `/v1/r` 响应中自动消费服务端返回的 `config` 字段（支持热更新 `replay_mode`、`replay_sample_rate`、`network_health_sample_rate`、`network_ignore_urls`、`vitals_sample_rate`、`replay_trigger_on_frustration`、`error_ignore_patterns`）。
+- **第三方运营/埋点平台内置忽略预设与自定义白名单**：`NetworkPlugin` 默认内置 `google`（GA4/GTM/Ads/DoubleClick）、`global_ads`（Meta/TikTok/Clarity/Bing/LinkedIn/X/Reddit 等）、`cn_platforms`（百度/巨量引擎/火山/腾讯广点通/友盟/阿里/神策/GrowingIO 等）、`product_analytics`（Amplitude/Mixpanel/PostHog/Segment/Hotjar/Vercel Analytics 等）与 `marketing_crm`（Brevo/HubSpot/Intercom/Crisp/Zendesk/AppsFlyer 等）5 类忽略预设（通过 `network.ignoreDefaultAnalytics` 支持开关或按类别按需勾选），并与客户端自定义的 `network.ignoreUrls`（支持路径子串、`*.domain.com` 通配符和正则）、运行时 `tracker.addNetworkIgnoreUrls()` 以及远端 `network_ignore_urls` 合并生效。
 - 若有效状态未变化（例如 `always` 切到已命中的 `sample`），`ReplayPlugin.setConfig` 采取**无中断原地切换**，不会重启 `rrweb` 丢帧。
 - 若业务方主动调用 `tracker.setReplayMode()` / `tracker.setReplayConfig()`，内核置位 `localReplayOverride = true`，锁定本地配置不再被远端覆盖。
 

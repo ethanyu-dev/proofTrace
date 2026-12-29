@@ -11,6 +11,9 @@ import type {
   SecurityEventName,
   SecuritySeverity,
 } from '@prooftrace/protocol';
+import type { NetworkIgnorePresetName } from './plugins/network-ignore-presets.js';
+
+export type { NetworkIgnorePresetName };
 
 export interface Breadcrumb {
   ts: number;
@@ -102,6 +105,18 @@ export interface NetworkPluginConfig {
     body: unknown,
     meta: { method: string; url: string; path: string; status: number }
   ) => JsonErrorInspectionResult | null | undefined;
+  /**
+   * Built-in third-party analytics, advertising, attribution, and marketing/CRM platform ignore presets.
+   * - `true` (default): ignore all built-in platform presets (`google`, `global_ads`, `cn_platforms`, `product_analytics`, `marketing_crm`).
+   * - `false`: disable built-in platform presets (only `ignoreUrls` and remote rules apply).
+   * - `NetworkIgnorePresetName[]`: enable only selected preset categories.
+   */
+  ignoreDefaultAnalytics?: boolean | NetworkIgnorePresetName[];
+  /**
+   * Custom URL / host ignore allowlist merged on top of enabled presets.
+   * Supports path/URL substrings (e.g. `'/health'`, `'metrics.example.com'`),
+   * wildcard hostnames (e.g. `'*.vendor.com'`), or `RegExp`.
+   */
   ignoreUrls?: Array<string | RegExp>;
 }
 

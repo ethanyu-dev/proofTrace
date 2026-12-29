@@ -560,6 +560,21 @@ export class BehaviorTracker implements TrackerKernel {
   }
 
   /**
+   * Dynamically replaces the custom network ignore allowlist (`network.ignoreUrls`).
+   * Built-in platform presets (if enabled) and remote rules continue to apply.
+   */
+  setNetworkIgnoreUrls(patterns: Array<string | RegExp>): void {
+    this.networkPlugin?.setIgnoreUrls(patterns);
+  }
+
+  /**
+   * Dynamically appends custom URL/host patterns to the network ignore allowlist.
+   */
+  addNetworkIgnoreUrls(patterns: Array<string | RegExp>): void {
+    this.networkPlugin?.addIgnoreUrls(patterns);
+  }
+
+  /**
    * Dynamically switches rrweb recording mode (and optional sample rate in `sample` mode).
    * Calling this imperatively pins the local override for the lifetime of this tracker instance.
    */
@@ -602,6 +617,9 @@ export class BehaviorTracker implements TrackerKernel {
     }
     if (this.networkPlugin && typeof remoteCfg.network_health_sample_rate === 'number') {
       this.networkPlugin.setRemoteHealthSampleRate(remoteCfg.network_health_sample_rate);
+    }
+    if (this.networkPlugin && Array.isArray(remoteCfg.network_ignore_urls)) {
+      this.networkPlugin.setRemoteIgnoreUrls(remoteCfg.network_ignore_urls);
     }
     if (this.vitalsPlugin && typeof remoteCfg.vitals_sample_rate === 'number') {
       this.vitalsPlugin.setRemoteSampleRate(remoteCfg.vitals_sample_rate);
