@@ -622,6 +622,138 @@ function buildBlockFromToolResult(
   return null;
 }
 
+export function summarizeToolResult(
+  toolName: string,
+  rawData: unknown,
+  fallbackSummary: string
+): string {
+  if (!rawData || typeof rawData !== 'object') return fallbackSummary;
+  const obj = rawData as Record<string, unknown>;
+
+  if (toolName === 'run_funnel' && obj.result && typeof obj.result === 'object') {
+    const res = obj.result as FunnelResult;
+    if (Array.isArray(res.steps) && res.steps.length > 0) {
+      const first = res.steps[0];
+      const last = res.steps[res.steps.length - 1];
+      return `${res.steps.length} 步漏斗 · 进入 ${first.actors_reached.toLocaleString()} 人 · 总转化 ${last.conversion_from_start_pct}%`;
+    }
+  }
+
+  if (toolName === 'get_funnel_step_sessions' && Array.isArray(obj.sessions)) {
+    const res = obj as unknown as FunnelStepSessionsResult;
+    const replayCount = res.sessions.filter((s) => s.has_replay).length;
+    const outcomeText = res.outcome === 'dropped' ? '流失' : '转化';
+    return `命中 ${res.sessions.length} 条会话（共 ${res.total_actors} 位${outcomeText}用户${replayCount > 0 ? ` · ${replayCount} 条含录屏` : ''}）`;
+  }
+
+  if (toolName === 'search_sessions' && Array.isArray(obj.sessions)) {
+    const sessions = obj.sessions as SessionSummary[];
+    const replayCount = sessions.filter((s) => s.has_replay).length;
+    const errCount = sessions.filter((s) => s.js_error_count + s.api_error_count > 0).length;
+    const extras = [
+      replayCount > 0 ? `${replayCount} 条含录屏` : '',
+      errCount > 0 ? `${errCount} 条含异常` : '',
+    ].filter(Boolean);
+    return `命中 ${sessions.length} 条会话${extras.length ? `（${extras.join(' · ')}）` : ''}`;
+  }
+
+  if (toolName === 'get_module_usage_breakdown' && Array.isArray(obj.rows)) {
+    const report = obj as unknown as ModuleUsageReport;
+    const writes = Number(report.total_write_actions ?? 0);
+    return `统计 ${report.rows.length} 个分组${writes > 0 ? ` · 共 ${writes.toLocaleString()} 次写操作` : ''}`;
+  }
+
+  if (toolName === 'compare_cohorts' && obj.left && obj.right) {
+    const res = obj as unknown as CohortCompareResult;
+    return `对比 ${res.left.label}（${res.left.unique_actors} 人）vs ${res.right.label}（${res.right.unique_actors} 人）`;
+  }
+
+  if (toolName === 'get_behavior_narrative' && Array.isArray(obj.steps)) {
+    const n = obj as unknown as SessionNarrativeResult;
+    return `还原 ${n.steps.length} 步轨迹（折叠 ${n.collapsed_heartbeats} 条心跳）`;
+  }
+
+  if (toolName === 'run_readonly_sql' && Array.isArray(obj.rows)) {
+    const sqlRes = obj as unknown as ReadonlyQueryResult;
+    return `返回 ${sqlRes.row_count} 行${sqlRes.truncated ? '（已截断）' : ''} · ${sqlRes.elapsed_ms}ms`;
+  }
+
+  if (toolName === 'get_overview_metrics' && typeof obj.unique_actors === 'number') {
+    const ov = obj as unknown as OverviewMetrics;
+    return `${ov.unique_actors.toLocaleString()} 位独立用户 · ${ov.total_sessions.toLocaleString()} 会话 · ${ov.total_errors + ov.total_api_errors} 异常`;
+  }
+
+  if (toolName === 'get_user_activity_summary') {
+    if (Array.isArray(obj.users)) {
+      return `获取 ${obj.users.length} 位活跃用户明细`;
+    }
+    if (obj.summary && typeof obj.summary === 'object') {
+      const s = obj.summary as { actor_id?: string; session_count?: number };
+      return `已汇总用户 ${s.actor_id || ''}（${s.session_count ?? 0} 个会话）`;
+    }
+  }
+
+  if (toolName === 'triage_error_issues') {
+    if (Array.isArray(obj.items)) {
+      return `检索到 ${obj.items.length} 个前端错误问题`;
+    }
+    if (obj.issue && typeof obj.issue === 'object') {
+      const issue = obj.issue as { occurrences?: number; affected_actors?: number };
+      return `已读取异常详情（${issue.occurrences ?? 0} 次 · 影响 ${issue.affected_actors ?? 0} 人）`;
+    }
+  }
+
+  if (toolName === 'get_api_health_report') {
+    if (Array.isArray(obj.endpoints)) {
+      const rate = typeof obj.overall_error_rate_pct === 'number' ? ` · 整体错误率 ${obj.overall_error_rate_pct}%` : '';
+      return `扫描 ${obj.endpoints.length} 个接口${rate}`;
+    }
+    if (obj.endpoint && typeof obj.endpoint === 'object') {
+      return '已获取单接口延迟与错误样本';
+    }
+  }
+
+  if (toolName === 'get_web_vitals_report') {
+    return '已获取 Web Vitals 性能指标与挫败点击分布';
+  }
+
+  if (toolName === 'get_semantic_catalog') {
+    const mods = Array.isArray(obj.modules) ? obj.modules.length : 0;
+    const evs = Array.isArray(obj.events) ? obj.events.length : 0;
+    return `已读取 ${mods} 个模块与 ${evs} 个事件定义`;
+  }
+
+  return fallbackSummary;
+}
+
+function summarizeBlockForHistory(block: AgentMessageBlock): string {
+  if (block.type === 'funnel') {
+    const compactSteps = block.request.steps.map((s) => ({
+      label: s.label,
+      event_type: s.event_type,
+      ...(s.event_name ? { event_name: s.event_name } : {}),
+      ...(s.url_path ? { url_path: s.url_path } : {}),
+      ...(s.url_path_prefix ? { url_path_prefix: s.url_path_prefix } : {}),
+    }));
+    return `funnel:${block.title} params=${JSON.stringify({
+      brand: block.request.brand,
+      runtime_mode: block.request.runtime_mode,
+      window_seconds: block.request.window_seconds,
+      steps: compactSteps,
+    }).slice(0, 380)}`;
+  }
+  if (block.type === 'table' && block.sql) {
+    return `table:${block.title} sql=${block.sql.replace(/\s+/g, ' ').slice(0, 260)}`;
+  }
+  if (block.type === 'module_usage' && block.request) {
+    return `module_usage:${block.title} params=${JSON.stringify(block.request).slice(0, 220)}`;
+  }
+  if (block.type === 'cohort' && block.request) {
+    return `cohort:${block.title} params=${JSON.stringify(block.request).slice(0, 220)}`;
+  }
+  return `${block.type}:${block.title}`;
+}
+
 export async function buildOpsSuggestionsForProject(
   storage: StorageRuntime,
   projectId: string
@@ -656,7 +788,7 @@ export async function buildOpsSuggestionsForProject(
   } else {
     suggestions.push({
       label: '访问到登录转化分析',
-      prompt: '请帮我分析近 7 天用户从访问页面到登录绑定身份（$identify）的转化漏斗，看看哪些页面流失最多。',
+      prompt: '请帮我分析近 7 天用户从访问页面到完成登录的转化漏斗，看看哪些页面流失最多。',
       category: 'funnel',
     });
   }
@@ -742,6 +874,7 @@ export class OpsAnalystAgent {
     userContent: string;
     channel?: 'web' | 'feishu_dm';
     callbacks?: OpsAgentCallbacks;
+    signal?: AbortSignal;
   }): Promise<OpsAgentSendResult> {
     if (!this.isConfigured()) {
       throw new Error(
@@ -749,7 +882,7 @@ export class OpsAnalystAgent {
       );
     }
 
-    const { projectId, threadId, userContent, channel = 'web', callbacks } = params;
+    const { projectId, threadId, userContent, channel = 'web', callbacks, signal } = params;
     const trimmedContent = userContent.trim();
     if (!trimmedContent) {
       throw new Error('提问内容不能为空');
@@ -761,11 +894,16 @@ export class OpsAnalystAgent {
     }
 
     const existingMessages = await this.storage.controlPlane.listAgentMessages(threadId, 24);
+    const recentMessages = existingMessages.slice(-12);
     const history: LlmConversationTurn[] = [];
-    for (const m of existingMessages.slice(-12)) {
+    for (let i = 0; i < recentMessages.length; i++) {
+      const m = recentMessages[i];
+      const includeBlockParams = i >= recentMessages.length - 4;
       const text =
         m.role === 'assistant' && m.blocks.length > 0
-          ? `${m.content}\n[已附带 ${m.blocks.length} 个结构化数据卡片: ${m.blocks.map((b) => `${b.type}:${b.title}`).join(', ')}]`
+          ? `${m.content}\n[已附带 ${m.blocks.length} 个结构化数据卡片: ${m.blocks
+              .map((b) => (includeBlockParams ? summarizeBlockForHistory(b) : `${b.type}:${b.title}`))
+              .join(' ; ')}]`
           : m.content;
       const prev = history[history.length - 1];
       if (prev && prev.role === m.role) {
@@ -793,7 +931,13 @@ export class OpsAnalystAgent {
       history,
       userMessage: trimmedContent,
       tools: OPS_AGENT_TOOLS,
+      signal,
       callbacks: {
+        onRoundStart: async (round) => {
+          if (round > 0) {
+            await callbacks?.onStatus?.('正在综合查询结果并生成分析结论…');
+          }
+        },
         onToolStart: async (tool, args) => {
           const label = TOOL_PROGRESS_LABELS[tool] || `正在调用 ${tool}`;
           await callbacks?.onStatus?.(label);
@@ -842,7 +986,10 @@ export class OpsAnalystAgent {
               args_summary: argsSummary,
               duration_ms: Math.round(performance.now() - t0),
               ok: true,
-              result_summary: capped.summary,
+              result_summary: sanitizeUntrustedTelemetryText(
+                summarizeToolResult(toolName, outcome.data, capped.summary),
+                240
+              ),
             },
           };
         } catch (err) {
@@ -867,6 +1014,12 @@ export class OpsAnalystAgent {
       (collectedBlocks.length > 0
         ? '已完成数据查询，请查看下方结果卡片。'
         : '已完成分析，但模型未返回正文内容，请尝试更具体的问题。');
+
+    if (signal?.aborted) {
+      const abortErr = new Error('Request aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
 
     // Persist user + assistant messages together only after the LLM turn completes so failed turns
     // never leave dangling unanswered user messages that break alternating turn history.

@@ -316,13 +316,25 @@ interface OpenAiChatResponse {
   };
 }
 
+function createAbortError(message = 'Request aborted'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
 async function fetchJsonWithTimeout<T>(
   fetchFn: typeof fetch,
   url: string,
   init: RequestInit,
-  timeoutMs: number
+  timeoutMs: number,
+  outerSignal?: AbortSignal
 ): Promise<T> {
+  if (outerSignal?.aborted) {
+    throw createAbortError();
+  }
   const controller = new AbortController();
+  const onOuterAbort = () => controller.abort();
+  outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetchFn(url, { ...init, signal: controller.signal });
@@ -341,8 +353,14 @@ async function fetchJsonWithTimeout<T>(
       throw new Error(`LLM HTTP ${res.status}: ${errDetail}`);
     }
     return parsed as T;
+  } catch (err) {
+    if (outerSignal?.aborted) {
+      throw createAbortError();
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
+    outerSignal?.removeEventListener('abort', onOuterAbort);
   }
 }
 
@@ -361,6 +379,7 @@ export interface RunAgentLoopParams<T = string> {
     rawText: string
   ) => { ok: true; value: T } | { ok: false; repairPrompt: string };
   maxToolsPerRound?: number;
+  signal?: AbortSignal;
   fetchFn?: typeof fetch;
 }
 
@@ -375,6 +394,7 @@ async function runGeminiLoop<T>(params: RunAgentLoopParams<T>): Promise<LlmLoopO
     callbacks,
     validateFinalText,
     maxToolsPerRound = 4,
+    signal,
     fetchFn = fetch,
   } = params;
 
@@ -435,11 +455,13 @@ async function runGeminiLoop<T>(params: RunAgentLoopParams<T>): Promise<LlmLoopO
         },
         body: JSON.stringify(body),
       },
-      callTimeoutMs
+      callTimeoutMs,
+      signal
     );
   };
 
   for (let round = 0; round <= config.maxToolRounds; round++) {
+    if (signal?.aborted) throw createAbortError();
     await callbacks?.onRoundStart?.(round);
     const elapsedMs = Date.now() - loopStartMs;
     const allowTools =
@@ -448,6 +470,7 @@ async function runGeminiLoop<T>(params: RunAgentLoopParams<T>): Promise<LlmLoopO
       elapsedMs < Math.max(15_000, config.totalTimeoutMs - 30_000);
 
     const resp = await callGemini(allowTools);
+    if (signal?.aborted) throw createAbortError();
     if (resp.error?.message) {
       throw new Error(`Gemini API error: ${resp.error.message}`);
     }
@@ -470,23 +493,53 @@ async function runGeminiLoop<T>(params: RunAgentLoopParams<T>): Promise<LlmLoopO
       .filter((fc): fc is NonNullable<GeminiPart['functionCall']> => Boolean(fc?.name));
 
     if (functionCalls.length > 0 && allowTools) {
-      const responseParts: GeminiPart[] = [];
-      for (const fc of functionCalls.slice(0, maxToolsPerRound)) {
-        const args = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<
-          string,
-          unknown
-        >;
-        await callbacks?.onToolStart?.(fc.name, args);
-        const exec = await executeTool(fc.name, args);
+      const scheduled = functionCalls.slice(0, maxToolsPerRound);
+      const overflow = functionCalls.slice(maxToolsPerRound);
+      const parsedScheduled = scheduled.map((fc) => ({
+        name: fc.name,
+        args: (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>,
+      }));
+
+      for (const item of parsedScheduled) {
+        if (signal?.aborted) throw createAbortError();
+        await callbacks?.onToolStart?.(item.name, item.args);
+      }
+
+      const settled = await Promise.all(
+        parsedScheduled.map(async (item) => {
+          const exec = await executeTool(item.name, item.args);
+          if (!signal?.aborted) {
+            await callbacks?.onToolEnd?.(exec.step);
+          }
+          return { name: item.name, exec };
+        })
+      );
+      if (signal?.aborted) throw createAbortError();
+
+      const responseParts: GeminiPart[] = settled.map(({ name, exec }) => {
         toolTrace.push(exec.step);
-        await callbacks?.onToolEnd?.(exec.step);
+        return {
+          functionResponse: {
+            name,
+            response: { result: exec.result },
+          },
+        };
+      });
+
+      // Always return a paired functionResponse for every overflow call to avoid Gemini HTTP 400
+      for (const extra of overflow) {
         responseParts.push({
           functionResponse: {
-            name: fc.name,
-            response: { result: exec.result },
+            name: extra.name,
+            response: {
+              result: {
+                error: `Per-round tool budget (${maxToolsPerRound}) exceeded; synthesize with available results or call this tool in the next round.`,
+              },
+            },
           },
         });
       }
+
       contents.push({
         role: 'user',
         parts: responseParts,
@@ -564,6 +617,7 @@ async function runOpenAiLoop<T>(params: RunAgentLoopParams<T>): Promise<LlmLoopO
     callbacks,
     validateFinalText,
     maxToolsPerRound = 4,
+    signal,
     fetchFn = fetch,
   } = params;
 
@@ -606,7 +660,7 @@ async function runOpenAiLoop<T>(params: RunAgentLoopParams<T>): Promise<LlmLoopO
           }
         : {}),
       temperature: config.temperature,
-      max_tokens: Math.min(config.maxOutputTokens, 4096),
+      max_tokens: config.maxOutputTokens,
     };
     return fetchJsonWithTimeout<OpenAiChatResponse>(
       fetchFn,
@@ -619,11 +673,13 @@ async function runOpenAiLoop<T>(params: RunAgentLoopParams<T>): Promise<LlmLoopO
         },
         body: JSON.stringify(body),
       },
-      callTimeoutMs
+      callTimeoutMs,
+      signal
     );
   };
 
   for (let round = 0; round <= config.maxToolRounds; round++) {
+    if (signal?.aborted) throw createAbortError();
     await callbacks?.onRoundStart?.(round);
     const elapsedMs = Date.now() - loopStartMs;
     const allowTools =
@@ -632,6 +688,7 @@ async function runOpenAiLoop<T>(params: RunAgentLoopParams<T>): Promise<LlmLoopO
       elapsedMs < Math.max(15_000, config.totalTimeoutMs - 30_000);
 
     const resp = await callOpenAi(allowTools);
+    if (signal?.aborted) throw createAbortError();
     if (resp.error?.message) {
       throw new Error(`OpenAI-compatible API error: ${resp.error.message}`);
     }
@@ -644,21 +701,51 @@ async function runOpenAiLoop<T>(params: RunAgentLoopParams<T>): Promise<LlmLoopO
 
     const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
     if (toolCalls.length > 0 && allowTools) {
-      for (const tc of toolCalls.slice(0, maxToolsPerRound)) {
+      const scheduled = toolCalls.slice(0, maxToolsPerRound);
+      const overflow = toolCalls.slice(maxToolsPerRound);
+      const parsedScheduled = scheduled.map((tc) => {
         let parsedArgs: Record<string, unknown> = {};
         try {
           parsedArgs = JSON.parse(tc.function.arguments || '{}') as Record<string, unknown>;
         } catch {
           parsedArgs = {};
         }
-        await callbacks?.onToolStart?.(tc.function.name, parsedArgs);
-        const exec = await executeTool(tc.function.name, parsedArgs);
+        return { id: tc.id, name: tc.function.name, args: parsedArgs };
+      });
+
+      for (const item of parsedScheduled) {
+        if (signal?.aborted) throw createAbortError();
+        await callbacks?.onToolStart?.(item.name, item.args);
+      }
+
+      const settled = await Promise.all(
+        parsedScheduled.map(async (item) => {
+          const exec = await executeTool(item.name, item.args);
+          if (!signal?.aborted) {
+            await callbacks?.onToolEnd?.(exec.step);
+          }
+          return { id: item.id, exec };
+        })
+      );
+      if (signal?.aborted) throw createAbortError();
+
+      for (const { id, exec } of settled) {
         toolTrace.push(exec.step);
-        await callbacks?.onToolEnd?.(exec.step);
         messages.push({
           role: 'tool',
-          tool_call_id: tc.id,
+          tool_call_id: id,
           content: JSON.stringify(exec.result),
+        });
+      }
+
+      // Always return a paired tool message for every overflow tool_call to avoid OpenAI HTTP 400
+      for (const extra of overflow) {
+        messages.push({
+          role: 'tool',
+          tool_call_id: extra.id,
+          content: JSON.stringify({
+            error: `Per-round tool budget (${maxToolsPerRound}) exceeded; synthesize with available results or call this tool in the next round.`,
+          }),
         });
       }
       continue;

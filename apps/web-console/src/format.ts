@@ -31,3 +31,25 @@ export function formatDateTime(iso: string): string {
     return iso;
   }
 }
+
+export function formatRelativeTime(iso: string, nowMs = Date.now()): string {
+  try {
+    const ts = new Date(iso).getTime();
+    if (Number.isNaN(ts)) return '';
+    const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+    if (diffSec < 60) return '刚刚';
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin} 分钟前`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr} 小时前`;
+    const diffDay = Math.floor(diffHr / 24);
+    if (diffDay === 1) return '昨天';
+    if (diffDay < 7) return `${diffDay} 天前`;
+    const d = new Date(ts);
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${mm}-${dd}`;
+  } catch {
+    return '';
+  }
+}

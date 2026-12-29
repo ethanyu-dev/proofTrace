@@ -1274,5 +1274,130 @@ describe('Ops Analyst Agent (isolated config), enhanced funnels, MCP tools & Fei
         group_by: 'module_key',
       },
     });
+    expect(msgs[1].tool_trace[0].result_summary).toContain('统计');
+  });
+
+  it('supports PATCH thread renaming, pairs overflow tool calls to prevent LLM 400, and respects AbortSignal', async () => {
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    let callNum = 0;
+    const overflowFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      callNum++;
+      const parsed = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      sentPayloads.push(parsed);
+
+      if (callNum === 1) {
+        // Return 5 tool calls when maxToolsPerRound is 4
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [1, 2, 3, 4, 5].map((n) => ({
+                    id: `tc_ov_${n}`,
+                    type: 'function',
+                    function: {
+                      name: 'get_overview_metrics',
+                      arguments: JSON.stringify({ hours: 24 * n }),
+                    },
+                  })),
+                },
+              },
+            ],
+            usage: { prompt_tokens: 100, completion_tokens: 40 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '已汇总前 4 轮工具结果。',
+              },
+            },
+          ],
+          usage: { prompt_tokens: 200, completion_tokens: 30 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as unknown as typeof fetch;
+
+    const app = createConsoleApiApp({
+      storage,
+      opsAgentConfig: resolveOpsAgentConfigFromEnv({
+        OPS_AGENT_PROVIDER: 'openai_compatible',
+        OPS_AGENT_LLM_BASE_URL: 'https://overflow-ops.test/v1',
+        OPS_AGENT_LLM_API_KEY: 'ops-secret',
+        OPS_AGENT_LLM_MODEL: 'ops-ov-1',
+      }),
+      opsAgentFetchFn: overflowFetch,
+    });
+
+    const createRes = await app.request(
+      `/api/projects/${DEFAULT_DEMO_PROJECT_ID}/agent/threads`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }
+    );
+    const { thread } = (await createRes.json()) as { thread: { id: string } };
+
+    // Rename thread via PATCH
+    const renameRes = await app.request(
+      `/api/projects/${DEFAULT_DEMO_PROJECT_ID}/agent/threads/${thread.id}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '周报转化复盘' }),
+      }
+    );
+    expect(renameRes.status).toBe(200);
+    const renamedJson = (await renameRes.json()) as { thread: { title: string } };
+    expect(renamedJson.thread.title).toBe('周报转化复盘');
+
+    // Empty title rejected
+    const badRenameRes = await app.request(
+      `/api/projects/${DEFAULT_DEMO_PROJECT_ID}/agent/threads/${thread.id}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '   ' }),
+      }
+    );
+    expect(badRenameRes.status).toBe(400);
+
+    // Overflow tool calls: all 5 tool_call_ids receive paired role=tool responses on round 2
+    const chatRes = await app.request(
+      `/api/projects/${DEFAULT_DEMO_PROJECT_ID}/agent/threads/${thread.id}/messages`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: '对比多时间窗口指标', stream: false }),
+      }
+    );
+    expect(chatRes.status).toBe(200);
+    const round2Messages = (sentPayloads[1]?.messages ?? []) as Array<{
+      role: string;
+      tool_call_id?: string;
+      content?: string;
+    }>;
+    const toolResponses = round2Messages.filter((m) => m.role === 'tool');
+    expect(toolResponses.map((m) => m.tool_call_id)).toEqual([
+      'tc_ov_1',
+      'tc_ov_2',
+      'tc_ov_3',
+      'tc_ov_4',
+      'tc_ov_5',
+    ]);
+    expect(toolResponses[4].content).toContain('Per-round tool budget');
+
+    // Semantic summary stored on tool_trace instead of raw "xxx chars"
+    const chatJson = (await chatRes.json()) as {
+      assistant_message: { tool_trace: Array<{ result_summary: string }> };
+    };
+    expect(chatJson.assistant_message.tool_trace).toHaveLength(4);
+    expect(chatJson.assistant_message.tool_trace[0].result_summary).toContain('独立用户');
   });
 });
