@@ -447,6 +447,17 @@ describe('console frontend router integration', () => {
       protocol: '2025-03-26',
       tools: [],
     });
+    vi.spyOn(consoleApi, 'listAgentThreads').mockResolvedValue({
+      threads: [],
+      ops_agent_status: {
+        configured: true,
+        provider: 'gemini',
+        model: 'gemini-helium',
+        feishu_bot_configured: false,
+      },
+    });
+    vi.spyOn(consoleApi, 'getOpsAgentSuggestions').mockResolvedValue({ suggestions: [] });
+    vi.spyOn(consoleApi, 'listSavedAnalyses').mockResolvedValue({ items: [] });
     vi.spyOn(consoleApi, 'getAgentNarrative').mockResolvedValue({
       project_id: 'proj_a',
       actor_id: 'user_42',
@@ -547,10 +558,10 @@ describe('console frontend router integration', () => {
       expect.objectContaining({ projectId: 'proj_a' })
     );
 
-    await act(async () => navLink('Agent / MCP').click());
+    await act(async () => navLink('AI 分析').click());
     await flushLazy();
     expect(currentPath).toBe('/projects/proj_a/agent');
-    expect(consoleApi.getAgentCatalog).toHaveBeenCalledWith('proj_a');
+    expect(consoleApi.listAgentThreads).toHaveBeenCalledWith('proj_a');
 
     await act(async () => navLink('项目设置').click());
     await flushLazy();

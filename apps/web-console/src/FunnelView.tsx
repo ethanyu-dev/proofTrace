@@ -1,50 +1,65 @@
 import React, { useEffect, useState } from 'react';
 import {
-  ArrowDown, ArrowRight, ArrowUp, Bookmark, Check, ChevronDown, ChevronRight, Clock, Code2,
-  FileText, LayoutTemplate, Link2, MousePointer2, Play, Plus, Trash2, UserCheck,
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  Bookmark,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Code2,
+  FileText,
+  Link2,
+  MousePointer2,
+  Play,
+  Plus,
+  Sparkles,
+  Trash2,
+  UserCheck,
+  X,
 } from 'lucide-react';
 import type {
+  FunnelPropFilter,
   FunnelRequest,
   FunnelResult,
   FunnelStepInput,
   FunnelStepOutcome,
   FunnelStepSessionsResult,
+  SavedAnalysisRecord,
   SessionSummary,
 } from '@prooftrace/protocol';
 import { consoleApi, type SchemaResponse } from './api';
+import { buildProjectFunnelPath } from './routes';
 import {
   buildFunnelRequest,
   decodeFunnelDraftParam,
-  deleteSavedFunnel,
+  defaultFunnelDraft,
+  draftFromSavedAnalysis,
   dropCount,
   encodeFunnelDraftParam,
   largestDrop,
-  loadSavedFunnels,
   MAX_STEPS,
-  saveNamedFunnel,
+  specFromFunnelDraft,
   stepDescription,
-  templateDraft,
-  templates,
   validateDraft,
   windows,
   type FunnelDraft,
-  type SavedFunnelItem,
 } from './funnel';
-import { AnalysisIntro, type IntroNavigation } from './AnalysisIntro';
-import { FunnelTemplates } from './FunnelTemplates';
 import './funnel.css';
 
 interface FunnelProps {
   projectId: string;
   schema: SchemaResponse | null;
   refreshVersion?: number;
-  intro?: IntroNavigation & { step: 1 | 2 };
+  urlDraftParam?: string | null;
+  onOpenAgent?: () => void;
   onInspectActor: (id: string) => void;
   onInspectSession: (session: SessionSummary) => void;
   onAuthExpired: (err: unknown) => void;
 }
 
-interface Report {
+export interface FunnelReportData {
   draft: FunnelDraft;
   request: FunnelRequest;
   result: FunnelResult;
@@ -52,21 +67,31 @@ interface Report {
 }
 
 const stepTypes = {
-  '$pageview': { icon: FileText, name: '访问页面' },
+  $pageview: { icon: FileText, name: '访问页面' },
   custom: { icon: MousePointer2, name: '自定义事件' },
-  '$identify': { icon: UserCheck, name: '绑定身份' },
+  $identify: { icon: UserCheck, name: '绑定身份' },
 };
 
-function readInitialDraftFromUrl(fallback: FunnelDraft): FunnelDraft {
+function readInitialDraftFromUrl(param: string | null | undefined, fallback: FunnelDraft): FunnelDraft {
   try {
-    const param = new URLSearchParams(window.location.search).get('f');
-    return decodeFunnelDraftParam(param) ?? fallback;
+    const raw =
+      param !== undefined ? param : new URLSearchParams(window.location.search).get('f');
+    return decodeFunnelDraftParam(raw) ?? fallback;
   } catch {
     return fallback;
   }
 }
 
-function StepEditor({ step, index, names, update, move, count, remove, close }: {
+function StepEditor({
+  step,
+  index,
+  names,
+  update,
+  move,
+  count,
+  remove,
+  close,
+}: {
   step: FunnelStepInput;
   index: number;
   names: string[];
@@ -77,114 +102,326 @@ function StepEditor({ step, index, names, update, move, count, remove, close }: 
   close: () => void;
 }) {
   const custom = step.event_type === 'custom';
-  const value = custom ? step.event_name : step.url_path;
-  const changeValue = (next: string) => {
-    // A template caption can become misleading when its match condition changes.
-    const label = Object.values(templates).some(t => t.steps.some(s => s === step))
-      ? undefined : step.label;
-    update(custom ? { event_type: 'custom', event_name: next, label } : { event_type: '$pageview', url_path: next, label });
+  const isPageview = step.event_type === '$pageview';
+  const isPrefixMode = isPageview && Boolean(step.url_path_prefix);
+  const pathValue = isPrefixMode ? step.url_path_prefix ?? '' : step.url_path ?? '';
+  const propFilters = step.prop_filters ?? [];
+
+  const updatePropFilters = (next: FunnelPropFilter[]) => {
+    update({
+      ...step,
+      prop_filters: next.length > 0 ? next : undefined,
+    });
   };
+
   return (
     <div className="fn-editor">
-      <label>事件类型
-        <select className="g-select" value={step.event_type}
-          onChange={e => update({ event_type: e.target.value as keyof typeof stepTypes })}>
-          {Object.entries(stepTypes).map(([value, type]) =>
-            <option key={value} value={value}>{type.name} · {value}</option>
-          )}
+      <label>
+        事件类型
+        <select
+          className="g-select"
+          value={step.event_type}
+          onChange={(e) => update({ event_type: e.target.value as keyof typeof stepTypes })}
+        >
+          {Object.entries(stepTypes).map(([val, type]) => (
+            <option key={val} value={val}>
+              {type.name} · {val}
+            </option>
+          ))}
         </select>
       </label>
+
       {step.event_type === '$identify' ? (
-        <span>匹配 SDK 调用 <code>identify()</code> 上报的身份事件。</span>
-      ) : (
-        <label>{custom ? '事件名' : '页面路径'}
-          <input className="g-input geist-mono" value={value ?? ''} maxLength={custom ? 128 : 512}
-            list={custom ? 'fn-project-events' : undefined}
-            placeholder={custom ? '选择或输入事件名' : '如 /pricing，留空匹配任意页面'}
-            onChange={e => changeValue(e.target.value)} />
-        </label>
-      )}
-      {custom && (
+        <span>
+          匹配 SDK 调用 <code>identify()</code> 上报的身份事件。
+        </span>
+      ) : custom ? (
         <>
+          <label>
+            事件名
+            <input
+              className="g-input geist-mono"
+              value={step.event_name ?? ''}
+              maxLength={128}
+              list="fn-project-events"
+              placeholder="选择或输入事件名"
+              onChange={(e) => update({ ...step, event_name: e.target.value })}
+            />
+          </label>
           <datalist id="fn-project-events">
-            {names.map(name => <option key={name} value={name} />)}
+            {names.map((name) => (
+              <option key={name} value={name} />
+            ))}
           </datalist>
           {names.length ? (
             <div className="fn-actions">
-              {names.slice(0, 3).map(name =>
-                <button type="button" key={name} className="fn-suggestion geist-mono"
-                  title={name} onClick={() => changeValue(name)}>{name}</button>
-              )}
+              {names.slice(0, 4).map((name) => (
+                <button
+                  type="button"
+                  key={name}
+                  className="fn-suggestion geist-mono"
+                  title={name}
+                  onClick={() => update({ ...step, event_name: name })}
+                >
+                  {name}
+                </button>
+              ))}
             </div>
-          ) : <span>项目暂未提供事件选项，可填写 tracker.track 的事件名。</span>}
+          ) : (
+            <span>项目暂未收录自定义事件，可手填 tracker.track 的事件名。</span>
+          )}
+        </>
+      ) : (
+        <>
+          <div className="fn-actions">
+            <span style={{ fontSize: 12 }}>路径匹配方式</span>
+            <div className="g-segmented fn-end">
+              <button
+                type="button"
+                className={!isPrefixMode ? 'active' : ''}
+                onClick={() =>
+                  update({
+                    ...step,
+                    url_path: pathValue || undefined,
+                    url_path_prefix: undefined,
+                  })
+                }
+              >
+                精确
+              </button>
+              <button
+                type="button"
+                className={isPrefixMode ? 'active' : ''}
+                onClick={() =>
+                  update({
+                    ...step,
+                    url_path: undefined,
+                    url_path_prefix: pathValue || '/',
+                  })
+                }
+              >
+                前缀
+              </button>
+            </div>
+          </div>
+          <label>
+            {isPrefixMode ? '路径前缀' : '页面路径'}
+            <input
+              className="g-input geist-mono"
+              value={pathValue}
+              maxLength={512}
+              placeholder={isPrefixMode ? '如 /pricing 匹配 /pricing/*' : '如 /pricing，留空匹配任意页面'}
+              onChange={(e) =>
+                update(
+                  isPrefixMode
+                    ? { ...step, url_path: undefined, url_path_prefix: e.target.value }
+                    : { ...step, url_path_prefix: undefined, url_path: e.target.value }
+                )
+              }
+            />
+          </label>
         </>
       )}
-      <label>显示名称（可选）
-        <input className="g-input" maxLength={128} value={step.label ?? ''} placeholder={stepDescription(step)}
-          onChange={e => update({ ...step, label: e.target.value })} />
+
+      {/* Optional props_str filters */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div className="fn-actions">
+          <span>属性筛选（props_str，可选）</span>
+          <button
+            type="button"
+            className="g-btn g-btn-ghost g-btn-sm fn-end"
+            disabled={propFilters.length >= 6}
+            onClick={() =>
+              updatePropFilters([...propFilters, { key: '', op: 'eq', value: '' }])
+            }
+          >
+            <Plus size={12} />
+            添加属性条件
+          </button>
+        </div>
+        {propFilters.map((pf, fi) => (
+          <div key={fi} style={{ display: 'grid', gridTemplateColumns: '1fr 74px 1fr auto', gap: 6 }}>
+            <input
+              className="g-input geist-mono"
+              placeholder="key (如 api_path)"
+              value={pf.key}
+              onChange={(e) =>
+                updatePropFilters(
+                  propFilters.map((old, j) => (j === fi ? { ...old, key: e.target.value } : old))
+                )
+              }
+            />
+            <select
+              className="g-select geist-mono"
+              aria-label="属性匹配操作符"
+              value={pf.op}
+              onChange={(e) =>
+                updatePropFilters(
+                  propFilters.map((old, j) =>
+                    j === fi ? { ...old, op: e.target.value as FunnelPropFilter['op'] } : old
+                  )
+                )
+              }
+            >
+              <option value="eq">=</option>
+              <option value="neq">!=</option>
+              <option value="contains">含</option>
+            </select>
+            <input
+              className="g-input geist-mono"
+              placeholder="值"
+              value={pf.value}
+              onChange={(e) =>
+                updatePropFilters(
+                  propFilters.map((old, j) => (j === fi ? { ...old, value: e.target.value } : old))
+                )
+              }
+            />
+            <button
+              type="button"
+              className="g-btn g-btn-ghost g-btn-sm"
+              aria-label="移除属性条件"
+              onClick={() => updatePropFilters(propFilters.filter((_, j) => j !== fi))}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        ))}
+      </div>
+
+      <label>
+        显示名称（可选）
+        <input
+          className="g-input"
+          maxLength={128}
+          value={step.label ?? ''}
+          placeholder={stepDescription(step)}
+          onChange={(e) => update({ ...step, label: e.target.value })}
+        />
       </label>
       <div className="fn-actions">
-        <button type="button" className="g-btn g-btn-sm" aria-label="上移步骤" title="上移步骤"
-          disabled={index === 0} onClick={() => move(index - 1)}><ArrowUp size={14} /></button>
-        <button type="button" className="g-btn g-btn-sm" aria-label="下移步骤" title="下移步骤"
-          disabled={index === count - 1} onClick={() => move(index + 1)}><ArrowDown size={14} /></button>
-        <button type="button" className="g-btn g-btn-ghost g-btn-sm" disabled={count === 1}
-          onClick={remove}><Trash2 size={13} />移除</button>
-        <button type="button" className="g-btn g-btn-sm fn-end" onClick={close}><Check size={13} />完成</button>
+        <button
+          type="button"
+          className="g-btn g-btn-sm"
+          aria-label="上移步骤"
+          title="上移步骤"
+          disabled={index === 0}
+          onClick={() => move(index - 1)}
+        >
+          <ArrowUp size={14} />
+        </button>
+        <button
+          type="button"
+          className="g-btn g-btn-sm"
+          aria-label="下移步骤"
+          title="下移步骤"
+          disabled={index === count - 1}
+          onClick={() => move(index + 1)}
+        >
+          <ArrowDown size={14} />
+        </button>
+        <button
+          type="button"
+          className="g-btn g-btn-ghost g-btn-sm"
+          disabled={count === 1}
+          onClick={remove}
+        >
+          <Trash2 size={13} />
+          移除
+        </button>
+        <button type="button" className="g-btn g-btn-sm fn-end" onClick={close}>
+          <Check size={13} />
+          完成
+        </button>
       </div>
     </div>
   );
 }
 
 export function FunnelView({
-  projectId, schema, refreshVersion = 0, onAuthExpired, intro, ...links
+  projectId,
+  schema,
+  refreshVersion = 0,
+  urlDraftParam,
+  onOpenAgent,
+  onAuthExpired,
+  ...links
 }: FunnelProps) {
-  const defaultTemplate = projectId === 'proj_demo' ? templates.checkout : templates.login;
   const [draft, setDraft] = useState<FunnelDraft>(() =>
-    readInitialDraftFromUrl(templateDraft(defaultTemplate))
+    readInitialDraftFromUrl(urlDraftParam, defaultFunnelDraft(projectId))
   );
-  const [choosing, setChoosing] = useState(false);
   const [stepsOpen, setStepsOpen] = useState(false);
   const [editing, setEditing] = useState<number | null>(null);
-  const [customWindow, setCustomWindow] = useState(
-    () => !windows.has(Number(draft.seconds))
-  );
+  const [customWindow, setCustomWindow] = useState(() => !windows.has(Number(draft.seconds)));
   const [submitted, setSubmitted] = useState<FunnelDraft>(draft);
-  const [snapshot, setReport] = useState<Report | null>(null);
+  const [snapshot, setReport] = useState<FunnelReportData | null>(null);
   const report = snapshot?.version === refreshVersion ? snapshot : null;
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
-  const [savedFunnels, setSavedFunnels] = useState<SavedFunnelItem[]>(() =>
-    loadSavedFunnels(projectId)
-  );
+  const [savedFunnels, setSavedFunnels] = useState<SavedAnalysisRecord[]>([]);
   const [savingOpen, setSavingOpen] = useState(false);
+  const [savingBusy, setSavingBusy] = useState(false);
   const [saveName, setSaveName] = useState('');
+  const [saveNotice, setSaveNotice] = useState('');
+
+  // React to deep links (`?f=...`) sent from AI Analytics funnel cards
+  useEffect(() => {
+    if (!urlDraftParam) return;
+    const decoded = decodeFunnelDraftParam(urlDraftParam);
+    if (!decoded) return;
+    setDraft(decoded);
+    setSubmitted(decoded);
+    setCustomWindow(!windows.has(Number(decoded.seconds)));
+    setEditing(null);
+  }, [urlDraftParam]);
+
+  // Load project-shared saved funnels from ControlPlane
+  useEffect(() => {
+    let active = true;
+    void consoleApi
+      .listSavedAnalyses(projectId, 'funnel')
+      .then((res) => {
+        if (active) setSavedFunnels(res.items);
+      })
+      .catch((err) => {
+        if (active) onAuthExpired(err);
+      });
+    return () => {
+      active = false;
+    };
+  }, [projectId, refreshVersion, onAuthExpired]);
 
   const { steps, days, seconds } = draft;
-  const names = schema?.project_id === projectId ? schema.events.map(e => e.event_name) : null;
-  const template = Object.values(templates).find(t => steps === t.steps);
-  const unlisted = names && steps.findIndex(s => s.event_type === 'custom' &&
-    s.event_name?.trim() && !names.includes(s.event_name.trim()));
+  const names = schema?.project_id === projectId ? schema.events.map((e) => e.event_name) : null;
+  const unlisted =
+    names &&
+    steps.findIndex(
+      (s) => s.event_type === 'custom' && s.event_name?.trim() && !names.includes(s.event_name.trim())
+    );
   const invalid = validateDraft(draft);
   const dirty = report && JSON.stringify(draft) !== JSON.stringify(report.draft);
-
-  useEffect(() => {
-    setSavedFunnels(loadSavedFunnels(projectId));
-  }, [projectId]);
 
   useEffect(() => {
     let active = true;
     const request = buildFunnelRequest(projectId, submitted, Date.now());
     setLoading(true);
     setError('');
-    consoleApi.runFunnel(request).then(result => {
-      if (active) setReport({ result, draft: submitted, request, version: refreshVersion });
-    }).catch(err => {
-      if (!active) return;
-      onAuthExpired(err);
-      setError('分析失败，请检查项目权限或网络后重新运行。');
-    }).finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
+    consoleApi
+      .runFunnel(request)
+      .then((result) => {
+        if (active) setReport({ result, draft: submitted, request, version: refreshVersion });
+      })
+      .catch((err) => {
+        if (!active) return;
+        onAuthExpired(err);
+        setError('分析失败，请检查项目权限或网络后重新运行。');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [projectId, submitted, refreshVersion, onAuthExpired]);
 
   const editSteps = (next: FunnelStepInput[], active: number | null) => {
@@ -197,79 +434,108 @@ export function FunnelView({
     setEditing(null);
     setStepsOpen(false);
     setSubmitted({ ...draft });
-    intro?.onNavigate(2);
   };
 
-  const handleSaveFunnel = () => {
-    if (invalid || !saveName.trim()) return;
-    setSavedFunnels(saveNamedFunnel(projectId, saveName, draft));
-    setSaveName('');
-    setSavingOpen(false);
+  const handleSaveFunnel = async () => {
+    if (invalid || !saveName.trim() || savingBusy) return;
+    setSavingBusy(true);
+    setSaveNotice('');
+    try {
+      const { item } = await consoleApi.createSavedAnalysis(projectId, {
+        name: saveName.trim(),
+        kind: 'funnel',
+        spec: specFromFunnelDraft(draft),
+      });
+      setSavedFunnels((prev) => [item, ...prev.filter((x) => x.id !== item.id)]);
+      setSaveName('');
+      setSavingOpen(false);
+      setSaveNotice(`已保存「${item.name}」到项目共享分析`);
+      window.setTimeout(() => setSaveNotice(''), 2500);
+    } catch (err) {
+      onAuthExpired(err);
+      setSaveNotice(err instanceof Error ? err.message : '保存漏斗失败');
+    } finally {
+      setSavingBusy(false);
+    }
+  };
+
+  const handleDeleteSavedFunnel = async (item: SavedAnalysisRecord) => {
+    try {
+      await consoleApi.deleteSavedAnalysis(projectId, item.id);
+      setSavedFunnels((prev) => prev.filter((x) => x.id !== item.id));
+    } catch (err) {
+      onAuthExpired(err);
+      setSaveNotice(err instanceof Error ? err.message : '删除失败');
+    }
   };
 
   return (
     <div className="fn-layout">
-      {intro && (
-        <AnalysisIntro {...intro} onChoose={() => setChoosing(true)}
-          pending={!report || !!dirty || !!error || loading} loading={loading} invalid={invalid} run={run} />
-      )}
-      {choosing && (
-        <FunnelTemplates initial={template ?? defaultTemplate} names={names}
-          onClose={() => setChoosing(false)}
-          onApply={next => {
-            const missing = next.steps.findIndex(s => s.event_type === 'custom' && !s.event_name?.trim());
-            setDraft(next);
-            setStepsOpen(true);
-            setCustomWindow(false);
-            setEditing(missing < 0 ? null : missing);
-            setChoosing(false);
-            intro?.onNavigate(2);
-          }} />
-      )}
-      <form className="g-card fn-builder" data-open={stepsOpen} onSubmit={e => {
-        e.preventDefault();
-        run();
-      }}>
+      <form
+        className="g-card fn-builder"
+        data-open={stepsOpen}
+        onSubmit={(e) => {
+          e.preventDefault();
+          run();
+        }}
+      >
         <div className="v-card-head">
-          <span className="v-card-title">{template?.name ?? '自定义步骤'}</span>
-          <button className="g-btn g-btn-sm fn-toggle" type="button" aria-expanded={stepsOpen}
-            onClick={() => setStepsOpen(!stepsOpen)}>
-            {stepsOpen ? '收起步骤' : `编辑 ${steps.length} 步`}<ChevronDown size={13} />
+          <span className="v-card-title">漏斗条件</span>
+          <button
+            className="g-btn g-btn-sm fn-toggle"
+            type="button"
+            aria-expanded={stepsOpen}
+            onClick={() => setStepsOpen(!stepsOpen)}
+          >
+            {stepsOpen ? '收起步骤' : `编辑 ${steps.length} 步`}
+            <ChevronDown size={13} />
           </button>
-          <button className="g-btn g-btn-sm" type="button" aria-haspopup="dialog"
-            onClick={() => setChoosing(true)}>
-            <LayoutTemplate size={14} />业务模板<ChevronDown size={13} />
-          </button>
+          {onOpenAgent && (
+            <button
+              className="g-btn g-btn-sm"
+              type="button"
+              onClick={onOpenAgent}
+              title="直接用自然语言让 AI 分析师构建并排查漏斗"
+            >
+              <Sparkles size={13} />
+              AI 生成漏斗
+            </button>
+          )}
         </div>
 
         {savedFunnels.length > 0 && (
           <div className="fn-saved-bar">
-            <span className="fn-saved-label">已存漏斗</span>
+            <span className="fn-saved-label">项目共享已存漏斗（团队可见）</span>
             <div className="fn-actions">
-              {savedFunnels.map((item) => (
-                <span key={item.id} className="fn-saved-chip">
-                  <button
-                    type="button"
-                    className="fn-saved-load"
-                    onClick={() => {
-                      setDraft(item.draft);
-                      setCustomWindow(!windows.has(Number(item.draft.seconds)));
-                      setEditing(null);
-                      setSubmitted(item.draft);
-                    }}
-                  >
-                    {item.name}
-                  </button>
-                  <button
-                    type="button"
-                    className="fn-saved-del"
-                    aria-label={`删除已存漏斗 ${item.name}`}
-                    onClick={() => setSavedFunnels(deleteSavedFunnel(projectId, item.id))}
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
+              {savedFunnels.map((item) => {
+                const parsed = draftFromSavedAnalysis(item);
+                if (!parsed) return null;
+                return (
+                  <span key={item.id} className="fn-saved-chip">
+                    <button
+                      type="button"
+                      className="fn-saved-load"
+                      title={item.description || `由 ${item.created_by_name || '成员'} 保存`}
+                      onClick={() => {
+                        setDraft(parsed);
+                        setCustomWindow(!windows.has(Number(parsed.seconds)));
+                        setEditing(null);
+                        setSubmitted(parsed);
+                      }}
+                    >
+                      {item.name}
+                    </button>
+                    <button
+                      type="button"
+                      className="fn-saved-del"
+                      aria-label={`删除已存漏斗 ${item.name}`}
+                      onClick={() => void handleDeleteSavedFunnel(item)}
+                    >
+                      ×
+                    </button>
+                  </span>
+                );
+              })}
             </div>
           </div>
         )}
@@ -280,69 +546,148 @@ export function FunnelView({
             const expanded = editing === i;
             return (
               <li key={i}>
-                <button type="button" className="fn-step" aria-expanded={expanded}
-                  onClick={() => setEditing(expanded ? null : i)}>
+                <button
+                  type="button"
+                  className="fn-step"
+                  aria-expanded={expanded}
+                  onClick={() => setEditing(expanded ? null : i)}
+                >
                   <span className="fn-index geist-mono">{i + 1}</span>
                   <span>
                     <strong>{step.label?.trim() || name}</strong>
-                    <span className="fn-key geist-mono"><Icon size={12} />{stepDescription(step)}</span>
+                    <span className="fn-key geist-mono">
+                      <Icon size={12} />
+                      {stepDescription(step)}
+                    </span>
                   </span>
                   {expanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
                 </button>
                 {expanded && (
-                  <StepEditor step={step} index={i} names={names ?? []} count={steps.length}
-                    update={s => editSteps(steps.map((old, j) => j === i ? s : old), i)}
-                    move={to => {
+                  <StepEditor
+                    step={step}
+                    index={i}
+                    names={names ?? []}
+                    count={steps.length}
+                    update={(s) => editSteps(steps.map((old, j) => (j === i ? s : old)), i)}
+                    move={(to) => {
                       const next = [...steps];
                       [next[i], next[to]] = [next[to], next[i]];
                       editSteps(next, to);
                     }}
                     remove={() => editSteps(steps.filter((_, j) => j !== i), null)}
-                    close={() => setEditing(null)} />
+                    close={() => setEditing(null)}
+                  />
                 )}
               </li>
             );
           })}
         </ol>
         <div className="fn-add">
-          <button type="button" className="g-btn g-btn-ghost" disabled={steps.length >= MAX_STEPS}
-            onClick={() => editSteps([...steps, { event_type: 'custom' }], steps.length)}>
-            <Plus size={14} />添加步骤
+          <button
+            type="button"
+            className="g-btn g-btn-ghost"
+            disabled={steps.length >= MAX_STEPS}
+            onClick={() => editSteps([...steps, { event_type: 'custom' }], steps.length)}
+          >
+            <Plus size={14} />
+            添加步骤
           </button>
-          <span className="geist-mono">{steps.length} / {MAX_STEPS}</span>
+          <span className="geist-mono">
+            {steps.length} / {MAX_STEPS}
+          </span>
         </div>
         <div className="fn-options">
-          <label>统计范围
-            <select className="g-select" value={days} onChange={e => setDraft({ ...draft, days: Number(e.target.value) })}>
-              <option value="1">近 24 小时</option><option value="7">近 7 天</option><option value="30">近 30 天</option>
+          <label>
+            统计范围
+            <select
+              className="g-select"
+              value={days}
+              onChange={(e) => setDraft({ ...draft, days: Number(e.target.value) })}
+            >
+              <option value="1">近 24 小时</option>
+              <option value="7">近 7 天</option>
+              <option value="30">近 30 天</option>
             </select>
           </label>
-          <label>转化窗口
-            <select className="g-select" value={customWindow ? 'custom' : seconds} onChange={e => {
-              setCustomWindow(e.target.value === 'custom');
-              if (e.target.value !== 'custom') setDraft({ ...draft, seconds: e.target.value });
-            }}>
-              {Array.from(windows, ([value, text]) => <option key={value} value={value}>{text}</option>)}
+          <label>
+            转化窗口
+            <select
+              className="g-select"
+              value={customWindow ? 'custom' : seconds}
+              onChange={(e) => {
+                setCustomWindow(e.target.value === 'custom');
+                if (e.target.value !== 'custom') setDraft({ ...draft, seconds: e.target.value });
+              }}
+            >
+              {Array.from(windows, ([value, text]) => (
+                <option key={value} value={value}>
+                  {text}
+                </option>
+              ))}
               <option value="custom">自定义秒数</option>
             </select>
           </label>
-          {customWindow && <label className="fn-wide">窗口秒数
-            <input className="g-input geist-mono" type="number" value={seconds} min="10" max="2592000" step="1"
-              onChange={e => setDraft({ ...draft, seconds: e.target.value })} />
-          </label>}
-          {invalid && <span className="fn-wide fn-warn" role="status">{invalid}</span>}
+          {customWindow && (
+            <label className="fn-wide">
+              窗口秒数
+              <input
+                className="g-input geist-mono"
+                type="number"
+                value={seconds}
+                min="10"
+                max="2592000"
+                step="1"
+                onChange={(e) => setDraft({ ...draft, seconds: e.target.value })}
+              />
+            </label>
+          )}
+          <label>
+            品牌筛选（可选）
+            <input
+              className="g-input geist-mono"
+              placeholder="如 novita"
+              value={draft.brand ?? ''}
+              onChange={(e) => setDraft({ ...draft, brand: e.target.value })}
+            />
+          </label>
+          <label>
+            运行模式（可选）
+            <select
+              className="g-select"
+              value={draft.runtime_mode ?? ''}
+              onChange={(e) => setDraft({ ...draft, runtime_mode: e.target.value })}
+            >
+              <option value="">全部</option>
+              <option value="standalone">standalone</option>
+              <option value="wujie">wujie</option>
+            </select>
+          </label>
+          {invalid && (
+            <span className="fn-wide fn-warn" role="status">
+              {invalid}
+            </span>
+          )}
           {!invalid && unlisted !== null && unlisted >= 0 && (
             <div className="fn-wide fn-actions">
               <span className="fn-warn">项目未收录第 {unlisted + 1} 步的事件名。</span>
-              <button type="button" className="g-btn g-btn-sm" onClick={() => {
-                setStepsOpen(true);
-                setEditing(unlisted);
-              }}>核对事件</button>
+              <button
+                type="button"
+                className="g-btn g-btn-sm"
+                onClick={() => {
+                  setStepsOpen(true);
+                  setEditing(unlisted);
+                }}
+              >
+                核对事件
+              </button>
             </div>
           )}
-          {!invalid && Number(seconds) > days * 86400 && <span className="fn-wide fn-warn">转化窗口超过统计范围，只统计范围内的事件。</span>}
+          {!invalid && Number(seconds) > days * 86400 && (
+            <span className="fn-wide fn-warn">转化窗口超过统计范围，只统计范围内的事件。</span>
+          )}
           <button className="g-btn g-btn-primary fn-wide" disabled={loading || !!invalid}>
-            <Play size={13} />{loading ? '分析中…' : '运行分析'}
+            <Play size={13} />
+            {loading ? '分析中…' : '运行分析'}
           </button>
           <div className="fn-wide fn-actions">
             {savingOpen ? (
@@ -358,15 +703,18 @@ export function FunnelView({
                 <button
                   type="button"
                   className="g-btn g-btn-sm"
-                  disabled={!saveName.trim() || !!invalid}
-                  onClick={handleSaveFunnel}
+                  disabled={!saveName.trim() || !!invalid || savingBusy}
+                  onClick={() => void handleSaveFunnel()}
                 >
-                  保存
+                  {savingBusy ? '保存中…' : '保存'}
                 </button>
                 <button
                   type="button"
                   className="g-btn g-btn-sm g-btn-ghost"
-                  onClick={() => { setSavingOpen(false); setSaveName(''); }}
+                  onClick={() => {
+                    setSavingOpen(false);
+                    setSaveName('');
+                  }}
                 >
                   取消
                 </button>
@@ -378,31 +726,58 @@ export function FunnelView({
                 disabled={!!invalid}
                 onClick={() => setSavingOpen(true)}
               >
-                <Bookmark size={13} />保存当前漏斗
+                <Bookmark size={13} />
+                保存到项目共享漏斗
               </button>
             )}
           </div>
+          {saveNotice && (
+            <span className="fn-wide" style={{ fontSize: 12, color: 'var(--ds-blue-900)' }}>
+              {saveNotice}
+            </span>
+          )}
         </div>
       </form>
       <div className="fn-output" aria-busy={loading}>
-        {error && <div className="fn-message fn-warn" role="alert">{error}{report && ' 下方保留上次成功的结果。'}</div>}
+        {error && (
+          <div className="fn-message fn-warn" role="alert">
+            {error}
+            {report && ' 下方保留上次成功的结果。'}
+          </div>
+        )}
         {dirty && !loading && (
           <div className="fn-message fn-warn" role="status">
             条件已修改，下方仍为上次结果。
-            <button className="g-btn g-btn-sm" onClick={() => {
-              setDraft(report.draft);
-              setCustomWindow(!windows.has(Number(report.draft.seconds)));
-              setEditing(null);
-            }}>还原条件</button>
+            <button
+              className="g-btn g-btn-sm"
+              onClick={() => {
+                setDraft(report.draft);
+                setCustomWindow(!windows.has(Number(report.draft.seconds)));
+                setEditing(null);
+              }}
+            >
+              还原条件
+            </button>
           </div>
         )}
         {report ? (
-          <FunnelReport key={report.request.to_ts_ms} report={report} onAuthExpired={onAuthExpired}
-            {...links} editFirst={() => {
+          <FunnelReport
+            key={report.request.to_ts_ms}
+            report={report}
+            onAuthExpired={onAuthExpired}
+            {...links}
+            editFirst={() => {
               setStepsOpen(true);
               setEditing(0);
-            }} />
-        ) : loading && <div className="g-card v-empty" role="status">正在计算转化率…</div>}
+            }}
+          />
+        ) : (
+          loading && (
+            <div className="g-card v-empty" role="status">
+              正在计算转化率…
+            </div>
+          )
+        )}
       </div>
     </div>
   );
@@ -534,10 +909,25 @@ function StepSessionsPanel({
   );
 }
 
-function FunnelReport({ report, editFirst, ...links }: InspectionProps & { report: Report; editFirst: () => void }) {
-  const { result: { steps, window_seconds }, request, draft } = report;
+export function FunnelReport({
+  report,
+  title = '转化概览',
+  editFirst,
+  extraActions,
+  ...links
+}: InspectionProps & {
+  report: FunnelReportData;
+  title?: string;
+  editFirst?: () => void;
+  extraActions?: React.ReactNode;
+}) {
+  const {
+    result: { steps, window_seconds },
+    request,
+    draft,
+  } = report;
   const biggest = largestDrop(steps);
-  const [selected, select] = useState(biggest || steps.length - 1);
+  const [selected, select] = useState(biggest || Math.max(0, steps.length - 1));
   const [showRequest, setShowRequest] = useState(false);
   const [copiedShare, setCopiedShare] = useState(false);
   const first = steps[0];
@@ -551,9 +941,11 @@ function FunnelReport({ report, editFirst, ...links }: InspectionProps & { repor
     const encoded = encodeFunnelDraftParam(draft);
     if (!encoded) return;
     try {
-      const url = new URL(window.location.href);
-      url.searchParams.set('f', encoded);
-      window.history.replaceState(null, '', url.toString());
+      const funnelBasePath = buildProjectFunnelPath(request.project_id);
+      const url = new URL(buildProjectFunnelPath(request.project_id, encoded), window.location.origin);
+      if (window.location.pathname === funnelBasePath) {
+        window.history.replaceState(null, '', url.toString());
+      }
       if (navigator.clipboard?.writeText) {
         void navigator.clipboard.writeText(url.toString());
       }
@@ -567,9 +959,14 @@ function FunnelReport({ report, editFirst, ...links }: InspectionProps & { repor
   return (
     <section className="g-card fn-report" data-testid="funnel-results">
       <div className="v-card-head">
-        <span className="v-card-title">转化概览</span>
-        <span className="fn-context"><Clock size={13} />近 {draft.days} 天 · {windowText}内完成</span>
+        <span className="v-card-title">{title}</span>
+        <span className="fn-context">
+          <Clock size={13} />近 {draft.days} 天 · {windowText}内完成
+          {draft.brand ? ` · brand=${draft.brand}` : ''}
+          {draft.runtime_mode ? ` · ${draft.runtime_mode}` : ''}
+        </span>
         <div className="fn-actions fn-end">
+          {extraActions}
           <button
             type="button"
             className="g-btn g-btn-sm g-btn-ghost"
@@ -585,28 +982,48 @@ function FunnelReport({ report, editFirst, ...links }: InspectionProps & { repor
             aria-expanded={showRequest}
             onClick={() => setShowRequest(!showRequest)}
           >
-            <Code2 size={14} />请求参数
+            <Code2 size={14} />
+            请求参数
           </button>
         </div>
       </div>
-      {showRequest && <pre className="v-log-json geist-mono">POST /api/funnel{'\n'}{JSON.stringify(request, null, 2)}</pre>}
+      {showRequest && (
+        <pre className="v-log-json geist-mono">
+          POST /api/funnel{'\n'}
+          {JSON.stringify(request, null, 2)}
+        </pre>
+      )}
       {!first?.actors_reached ? (
         <div className="fn-empty">
           <FileText size={24} />
           <h3>还没有用户进入漏斗</h3>
-          <p>近 {draft.days} 天没有匹配首步「{first?.label}」的事件。请核对页面路径、事件名或扩大统计范围。</p>
-          <button type="button" className="g-btn" onClick={editFirst}>检查第一步</button>
+          <p>
+            近 {draft.days} 天没有匹配首步「{first?.label}」的事件。请核对页面路径、事件名或扩大统计范围。
+          </p>
+          {editFirst && (
+            <button type="button" className="g-btn" onClick={editFirst}>
+              检查第一步
+            </button>
+          )}
         </div>
       ) : (
         <>
           <div className="fn-metrics">
-            <div>总转化率<strong>{last.conversion_from_start_pct}%</strong></div>
-            <div>进入用户<strong>{first.actors_reached.toLocaleString()}</strong></div>
-            <div>完成用户<strong>{last.actors_reached.toLocaleString()}</strong></div>
+            <div>
+              总转化率<strong>{last.conversion_from_start_pct}%</strong>
+            </div>
+            <div>
+              进入用户<strong>{first.actors_reached.toLocaleString()}</strong>
+            </div>
+            <div>
+              完成用户<strong>{last.actors_reached.toLocaleString()}</strong>
+            </div>
           </div>
           <div className="fn-actions fn-legend">
-            <span className="fn-solid" />累计转化率
-            <span className="fn-hatch" />较上步流失
+            <span className="fn-solid" />
+            累计转化率
+            <span className="fn-hatch" />
+            较上步流失
             <span className="fn-end">选择步骤查看详情</span>
           </div>
           <div className="fn-scroll">
@@ -615,13 +1032,24 @@ function FunnelReport({ report, editFirst, ...links }: InspectionProps & { repor
                 const pct = step.conversion_from_start_pct;
                 const loss = dropCount(steps, i);
                 return (
-                  <button key={step.step} className="fn-column" type="button" aria-pressed={selected === i}
-                    title={step.label} onClick={() => select(i)}
-                    aria-label={`第 ${step.step} 步 ${step.label}，到达 ${step.actors_reached} 人，累计转化 ${pct}%，较上步流失 ${loss} 人`}>
+                  <button
+                    key={step.step}
+                    className="fn-column"
+                    type="button"
+                    aria-pressed={selected === i}
+                    title={step.label}
+                    onClick={() => select(i)}
+                    aria-label={`第 ${step.step} 步 ${step.label}，到达 ${step.actors_reached} 人，累计转化 ${pct}%，较上步流失 ${loss} 人`}
+                  >
                     <strong className="geist-mono">{pct}%</strong>
                     <span className="fn-count tabular-nums">{step.actors_reached.toLocaleString()} 人</span>
                     <span className="fn-track" aria-hidden="true">
-                      <span className="fn-hatch" style={{ flexBasis: `${(steps[i - 1]?.conversion_from_start_pct ?? pct) - pct}%` }} />
+                      <span
+                        className="fn-hatch"
+                        style={{
+                          flexBasis: `${(steps[i - 1]?.conversion_from_start_pct ?? pct) - pct}%`,
+                        }}
+                      />
                       <span className="fn-solid" style={{ flexBasis: `${pct}%` }} />
                     </span>
                     <span className="fn-label">{step.label}</span>
@@ -632,15 +1060,23 @@ function FunnelReport({ report, editFirst, ...links }: InspectionProps & { repor
           </div>
           <div className="fn-detail" aria-live="polite">
             <div className="fn-actions">
-              {selected === biggest && biggest > 0 && <span className="g-badge g-badge-amber">流失最多</span>}
+              {selected === biggest && biggest > 0 && (
+                <span className="g-badge g-badge-amber">流失最多</span>
+              )}
               <strong>{prev ? `${prev.label} → ${current.label}` : current.label}</strong>
               <span className="fn-end tabular-nums">
-                {prev ? <>流失 <b>{losses}</b> 人 · 较上步转化 {prev.actors_reached ? current.conversion_from_prev_pct + '%' : '—'}</>
-                  : `进入漏斗 ${first.actors_reached} 人`}
+                {prev ? (
+                  <>
+                    流失 <b>{losses}</b> 人 · 较上步转化{' '}
+                    {prev.actors_reached ? current.conversion_from_prev_pct + '%' : '—'}
+                  </>
+                ) : (
+                  `进入漏斗 ${first.actors_reached} 人`
+                )}
               </span>
             </div>
-            {prev && losses > 0 && (
-              prev.dropoff_errors.length > 0 ? (
+            {prev && losses > 0 &&
+              (prev.dropoff_errors.length > 0 ? (
                 <>
                   <p>以下异常与流失用户有关，具体原因需结合会话核实。</p>
                   {prev.dropoff_errors.map((err, i) => (
@@ -650,8 +1086,9 @@ function FunnelReport({ report, editFirst, ...links }: InspectionProps & { repor
                     </div>
                   ))}
                 </>
-              ) : <p>该流失窗口内未检测到关联异常。</p>
-            )}
+              ) : (
+                <p>该流失窗口内未检测到关联异常。</p>
+              ))}
             <StepSessionsPanel
               key={`${selected}:${losses}`}
               {...links}

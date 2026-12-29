@@ -2488,35 +2488,11 @@
   font-size: 13px;
 }
 
-.v-overview-actions, .v-intro, .v-intro-actions {
+.v-overview-actions {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-}
-.v-guide > button { justify-self: start; }
-.v-intro {
-  grid-column: 1 / -1;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 16px 18px;
-  font-size: 14px;
-}
-.v-intro > div:first-child { flex: 1 1 380px; }
-.v-intro strong { display: flex; align-items: center; gap: 10px; font-weight: 600; }
-.v-intro strong span {
-  background: var(--ds-blue-100);
-  color: var(--ds-blue-900);
-  font-size: 11px;
-  font-weight: 500;
-  padding: 3px 7px;
-  border-radius: var(--ds-radius-sm);
-}
-.v-intro p { color: var(--ds-gray-900); margin: 6px 0 0; font-size: 13px; line-height: 1.6; }
-@media (max-width: 680px) {
-  .v-intro { padding: 14px; gap: 10px; }
-  .v-intro-actions { gap: 6px; }
-  .v-intro-actions button { padding-inline: 7px; }
 }
 
 /* ==================== Integration Guide View ==================== */

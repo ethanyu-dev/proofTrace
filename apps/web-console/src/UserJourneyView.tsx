@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight, ChevronRight, Fingerprint, History, Play, RefreshCw, Search,
   Sparkles, Trash2, UserRound, UsersRound,

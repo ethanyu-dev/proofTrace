@@ -23,7 +23,7 @@ import { AmbientBackdrop } from './AmbientBackdrop';
 import { ConsoleHeader } from './ConsoleHeader';
 import { readLastProjectId, writeLastProjectId } from './projectMeta';
 import { useTheme } from './ThemeSwitcher';
-import { useAnalysisIntro, type IntroNavigation } from './useAnalysisIntro';
+import { encodeFunnelDraftParam, type FunnelDraft } from './funnel';
 import {
   buildAdminAuditPath,
   buildLegacyRedirectPath,
@@ -206,24 +206,46 @@ class RouteErrorBoundary extends Component<
 
 function AgentRouteView({
   projectId,
+  projectName,
   refreshVersion,
   onNavigateTokens,
+  onInspectActor,
+  onInspectSession,
+  onOpenFunnelDraft,
   onAuthExpired,
 }: {
   projectId: string;
+  projectName: string;
   refreshVersion: number;
   onNavigateTokens: () => void;
+  onInspectActor: (actorId: string) => void;
+  onInspectSession: (session: Pick<SessionSummary, 'project_id' | 'session_id' | 'resolved_actor_id'>) => void;
+  onOpenFunnelDraft: (draft: FunnelDraft) => void;
   onAuthExpired: (err: unknown) => void;
 }) {
   const [searchParams] = useSearchParams();
   const actor = searchParams.get('actor') ?? '';
+  const threadId = searchParams.get('thread') ?? '';
+  const rawSubtab = searchParams.get('subtab');
+  const initialSubtab =
+    rawSubtab === 'saved' || rawSubtab === 'dev'
+      ? rawSubtab
+      : actor
+        ? 'dev'
+        : 'chat';
   return (
     <LazyAgentWorkbenchView
       key={projectId}
       projectId={projectId}
+      projectName={projectName}
       refreshVersion={refreshVersion}
+      initialThreadId={threadId}
+      initialSubtab={initialSubtab}
       initialNarrativeActorId={actor}
       onNavigateTokens={onNavigateTokens}
+      onInspectActor={onInspectActor}
+      onInspectSession={onInspectSession}
+      onOpenFunnelDraft={onOpenFunnelDraft}
       onAuthExpired={onAuthExpired}
     />
   );
@@ -351,28 +373,6 @@ const ConsoleApp: React.FC = () => {
   }, [isBehaviorRoute, activeProjectId]);
 
   const [showGuide, setShowGuide] = useState(false);
-  const intro = useAnalysisIntro(currentUser?.id);
-  const introNav: IntroNavigation | undefined =
-    intro.active && !showGuide && activeProjectId
-      ? {
-          onNavigate(step) {
-            if (step === 3) {
-              navigate(buildProjectJourneyPath(activeProjectId));
-            } else {
-              intro.setStep(step);
-              navigate(buildProjectFunnelPath(activeProjectId));
-            }
-          },
-          onDismiss: intro.dismiss,
-        }
-      : undefined;
-
-  const startIntro = useCallback(() => {
-    if (!activeProjectId) return;
-    setShowGuide(false);
-    intro.start();
-    navigate(buildProjectFunnelPath(activeProjectId));
-  }, [activeProjectId, intro, navigate]);
 
   const isAuthenticated = !authChecking && (!authConfig?.auth_required || Boolean(currentUser));
 
@@ -621,7 +621,21 @@ const ConsoleApp: React.FC = () => {
   const openAgentNarrative = useCallback(
     (actorId: string) => {
       if (!activeProjectId) return;
-      navigate(buildProjectAgentPath(activeProjectId, actorId));
+      navigate(buildProjectAgentPath(activeProjectId, { actorId, subtab: 'dev' }));
+    },
+    [activeProjectId, navigate]
+  );
+
+  const openAgentChat = useCallback(() => {
+    if (!activeProjectId) return;
+    navigate(buildProjectAgentPath(activeProjectId));
+  }, [activeProjectId, navigate]);
+
+  const openFunnelDraft = useCallback(
+    (draft: FunnelDraft) => {
+      if (!activeProjectId) return;
+      const encoded = encodeFunnelDraftParam(draft);
+      navigate(buildProjectFunnelPath(activeProjectId, encoded));
     },
     [activeProjectId, navigate]
   );
@@ -741,7 +755,6 @@ const ConsoleApp: React.FC = () => {
         }}
         onPreloadProjectTab={preloadProjectTab}
         onPreloadWorkspaceTab={preloadWorkspaceTab}
-        onStartIntro={activeProject ? startIntro : undefined}
         onLogout={() => void handleLogout()}
       />
 
@@ -842,7 +855,7 @@ const ConsoleApp: React.FC = () => {
                   <LazyOverviewView
                     projectId={proj.id}
                     refreshVersion={refreshVersions.overview}
-                    onStartIntro={startIntro}
+                    onOpenAgent={openAgentChat}
                     onSelectEvent={(eventName) =>
                       navigate(buildProjectSessionsPath(proj.id, { eventName }))
                     }
@@ -1041,8 +1054,12 @@ const ConsoleApp: React.FC = () => {
                   <AgentRouteView
                     key={proj.id}
                     projectId={proj.id}
+                    projectName={proj.name}
                     refreshVersion={refreshVersions.agent}
                     onNavigateTokens={() => navigate(ROUTES.tokens)}
+                    onInspectActor={openActorProfile}
+                    onInspectSession={(s) => openSessionDetail(s)}
+                    onOpenFunnelDraft={openFunnelDraft}
                     onAuthExpired={handleAuthExpired}
                   />
                 ))}
@@ -1114,9 +1131,7 @@ const ConsoleApp: React.FC = () => {
                 }}
                 showGuide={showGuide}
                 onToggleGuide={() => setShowGuide((v) => !v)}
-                introStep={intro.step}
-                introNav={introNav}
-                onStartIntro={startIntro}
+                onOpenAgent={openAgentChat}
                 onInspectActor={openActorProfile}
                 onInspectSession={(session, from, event, fromActorId) =>
                   openSessionDetail(session, { fromAnalysis: from, fromActorId, event })

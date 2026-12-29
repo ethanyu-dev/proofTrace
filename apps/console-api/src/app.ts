@@ -2,16 +2,20 @@ import crypto from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { Hono } from 'hono';
 import { compress } from 'hono/compress';
+import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import {
   AccessAuditChannelSchema,
   AccessAuditOutcomeSchema,
+  AgentMessageSendSchema,
+  AgentThreadCreateSchema,
   ApiTokenScopeSchema,
   buildCspSuggestion,
   BUILTIN_SECURITY_RULE_TEMPLATES,
   ErrorIssueLevelSchema,
   ErrorIssueStatusSchema,
-  EventTypeSchema,
+  FunnelRequestSchema,
+  FunnelStepSessionsRequestSchema,
   isValidIpOrCidr,
   isValidTraceUrlTemplate,
   isValidWebhookUrl,
@@ -26,6 +30,9 @@ import {
   ProjectSecurityConfigInputSchema,
   ProjectSemanticCatalogInputSchema,
   ProjectVisibilitySchema,
+  SavedAnalysisInputSchema,
+  SavedAnalysisKindSchema,
+  SavedAnalysisUpdateSchema,
   SecurityAgentInvestigationInputSchema,
   SecurityIncidentStatusSchema,
   SecurityPolicyListInputSchema,
@@ -98,6 +105,17 @@ import {
   SecurityInvestigationAgent,
   type SecurityAgentConfig,
 } from './security-agent.js';
+import {
+  buildOpsSuggestionsForProject,
+  OpsAnalystAgent,
+  resolveOpsAgentConfigFromEnv,
+  type OpsAgentConfig,
+} from './ops-agent.js';
+import {
+  FeishuDmBotService,
+  resolveFeishuBotConfigFromEnv,
+  type FeishuBotConfig,
+} from './feishu-bot.js';
 
 export interface ConsoleApiOptions {
   storage: StorageRuntime;
@@ -121,6 +139,16 @@ export interface ConsoleApiOptions {
   securityAgentConfig?: SecurityAgentConfig;
   /** Optional fetch implementation for Security Agent LLM calls (useful for tests) */
   agentFetchFn?: typeof fetch;
+  /** Optional pre-built OpsAnalystAgent (isolated from Security Agent config) */
+  opsAgent?: OpsAnalystAgent;
+  /** Optional explicit OpsAgentConfig override (useful for tests) */
+  opsAgentConfig?: OpsAgentConfig;
+  /** Optional fetch implementation for Ops Agent LLM calls (useful for tests) */
+  opsAgentFetchFn?: typeof fetch;
+  /** Optional explicit FeishuBotConfig override (useful for tests) */
+  feishuBotConfig?: FeishuBotConfig;
+  /** Optional fetch implementation for Feishu Open API calls (useful for tests) */
+  feishuBotFetchFn?: typeof fetch;
   /** Optional extra operator-configured trusted origins allowed for external replay CSS */
   trustedReplayStyleOrigins?: string[];
 }
@@ -157,6 +185,8 @@ const KNOWN_STATIC_API_ROUTES = new Set([
   '/api/agent/narrative',
   '/api/agent/query',
   '/api/agent/tools',
+  '/api/integrations/feishu/events',
+  '/api/integrations/feishu/card',
   '/demo-api/checkout',
   '/demo-api/checkout-fail',
   '/demo-api/slow-inventory',
@@ -210,9 +240,18 @@ function normalizeConsoleRoute(pathname: string): string {
       return rest[2] === 'routes' ? '/api/projects/:projectId/vitals/routes' : '/api/projects/:projectId/vitals/summary';
     }
     if (
-      ['members', 'invites', 'rotate-key', 'catalog', 'issues', 'api-health', 'frustrations', 'security'].includes(
-        rest[1] || ''
-      )
+      [
+        'members',
+        'invites',
+        'rotate-key',
+        'catalog',
+        'issues',
+        'api-health',
+        'frustrations',
+        'security',
+        'agent',
+        'saved-analyses',
+      ].includes(rest[1] || '')
     ) {
       return `/api/projects/:projectId/${rest[1]}`;
     }
@@ -372,30 +411,6 @@ const RedeemInviteSchema = z.object({
   token: z.string().trim().min(8).max(256),
 });
 
-const FunnelRequestSchema = z.object({
-  project_id: z.string().min(1),
-  window_seconds: z.number().int().min(10).max(86_400 * 30).default(1800),
-  from_ts_ms: z.number().finite().optional(),
-  to_ts_ms: z.number().finite().optional(),
-  steps: z
-    .array(
-      z.object({
-        label: z.string().max(128).optional(),
-        event_type: EventTypeSchema,
-        event_name: z.string().max(128).optional(),
-        url_path: z.string().max(512).optional(),
-      })
-    )
-    .min(1)
-    .max(10),
-});
-
-const FunnelStepSessionsRequestSchema = FunnelRequestSchema.extend({
-  step_index: z.number().int().min(1).max(10),
-  outcome: z.enum(['dropped', 'converted']).default('dropped'),
-  limit: z.number().int().min(1).max(50).optional(),
-});
-
 const CohortSelectorSchema = z.object({
   label: z.string().max(128).optional(),
   value: z.string().max(256).optional(),
@@ -438,6 +453,21 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       options.securityAgentConfig ?? resolveSecurityAgentConfigFromEnv(process.env),
       options.agentFetchFn ?? fetch
     );
+  const opsAgent =
+    options.opsAgent ??
+    new OpsAnalystAgent(
+      storage,
+      options.opsAgentConfig ?? resolveOpsAgentConfigFromEnv(process.env),
+      options.opsAgentFetchFn ?? fetch
+    );
+  const feishuBotConfig = options.feishuBotConfig ?? resolveFeishuBotConfigFromEnv(process.env);
+  const feishuBot = new FeishuDmBotService(
+    storage,
+    auth,
+    opsAgent,
+    feishuBotConfig,
+    options.feishuBotFetchFn ?? fetch
+  );
   const logger = storage.logger.child('console-api');
   const slowQueryMs = options.slowQueryMs ?? Number(process.env.SLOW_QUERY_MS ?? 1000);
   const extraTrustedReplayStyleOrigins =
@@ -1823,6 +1853,8 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       from_ts_ms: parsed.data.from_ts_ms ?? now - 7 * 86_400_000,
       to_ts_ms: parsed.data.to_ts_ms ?? now + 60_000,
       steps: parsed.data.steps,
+      brand: parsed.data.brand,
+      runtime_mode: parsed.data.runtime_mode,
     });
     return c.json(res);
   });
@@ -1849,6 +1881,8 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       from_ts_ms: parsed.data.from_ts_ms ?? now - 7 * 86_400_000,
       to_ts_ms: parsed.data.to_ts_ms ?? now + 60_000,
       steps: parsed.data.steps,
+      brand: parsed.data.brand,
+      runtime_mode: parsed.data.runtime_mode,
       step_index: parsed.data.step_index,
       outcome: parsed.data.outcome,
       limit: parsed.data.limit ?? 15,
@@ -3438,8 +3472,332 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       mcp_endpoint: '/mcp',
       protocol: 'JSON-RPC 2.0 (Model Context Protocol)',
       auth_required: auth.isAuthRequired(),
+      ops_agent_status: opsAgent.getRuntimeStatus(feishuBot.isConfigured()),
       tools: MCP_TOOL_DEFINITIONS,
     });
+  });
+
+  // ==================== Ops Analyst Agent Threads, Chat & Saved Analyses ====================
+
+  app.get('/api/projects/:projectId/agent/status', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    return c.json({
+      ops_agent: opsAgent.getRuntimeStatus(feishuBot.isConfigured()),
+      security_agent: securityAgent.getRuntimeStatus(),
+    });
+  });
+
+  app.get('/api/projects/:projectId/agent/suggestions', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const suggestions = await buildOpsSuggestionsForProject(storage, projectId);
+    return c.json({ suggestions });
+  });
+
+  app.get('/api/projects/:projectId/agent/threads', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const limit = parseBoundedInt(c.req.query('limit'), 40, 1, 100);
+    const threads = await storage.controlPlane.listAgentThreads(projectId, {
+      userId: principal.userId,
+      limit,
+    });
+    return c.json({
+      threads,
+      ops_agent_status: opsAgent.getRuntimeStatus(feishuBot.isConfigured()),
+    });
+  });
+
+  app.post('/api/projects/:projectId/agent/threads', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = AgentThreadCreateSchema.safeParse(body ?? {});
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid thread payload', details: parsed.error.issues }, 400);
+    }
+    const thread = await storage.controlPlane.createAgentThread({
+      project_id: projectId,
+      user_id: principal.userId,
+      user_name: getPrincipalDisplayName(principal),
+      source: 'web',
+      title: parsed.data.title || '新分析对话',
+    });
+    return c.json({ thread }, 201);
+  });
+
+  app.get('/api/projects/:projectId/agent/threads/:threadId', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    const threadId = c.req.param('threadId');
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const thread = await storage.controlPlane.getAgentThread(projectId, threadId);
+    if (!thread) {
+      return c.json({ error: 'Thread not found' }, 404);
+    }
+    const isAdmin = principal.kind === 'open_local' || principal.user.role === 'admin';
+    if (!isAdmin && thread.user_id !== principal.userId) {
+      return c.json({ error: 'Forbidden' }, 403);
+    }
+    const messages = await storage.controlPlane.listAgentMessages(threadId, 120);
+    return c.json({ thread, messages });
+  });
+
+  app.delete('/api/projects/:projectId/agent/threads/:threadId', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    const threadId = c.req.param('threadId');
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const thread = await storage.controlPlane.getAgentThread(projectId, threadId);
+    if (!thread) {
+      return c.json({ error: 'Thread not found' }, 404);
+    }
+    const isAdmin = principal.kind === 'open_local' || principal.user.role === 'admin';
+    if (!isAdmin && thread.user_id !== principal.userId) {
+      return c.json({ error: 'Forbidden' }, 403);
+    }
+    await storage.controlPlane.deleteAgentThread(projectId, threadId);
+    return c.json({ deleted: true });
+  });
+
+  app.post('/api/projects/:projectId/agent/threads/:threadId/messages', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    const threadId = c.req.param('threadId');
+    const { project } = await auth.assertProjectAccess(principal, projectId, 'read');
+    const thread = await storage.controlPlane.getAgentThread(projectId, threadId);
+    if (!thread) {
+      return c.json({ error: 'Thread not found' }, 404);
+    }
+    const isAdmin = principal.kind === 'open_local' || principal.user.role === 'admin';
+    if (!isAdmin && thread.user_id !== principal.userId) {
+      return c.json({ error: 'Forbidden' }, 403);
+    }
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = AgentMessageSendSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid message payload', details: parsed.error.issues }, 400);
+    }
+
+    if (!opsAgent.isConfigured()) {
+      return c.json(
+        {
+          code: 'OPS_AGENT_NOT_CONFIGURED',
+          error:
+            '未配置运营分析模型。请在服务端设置 OPS_AGENT_LLM_BASE_URL + OPS_AGENT_LLM_API_KEY + OPS_AGENT_LLM_MODEL（或 GEMINI_API_KEY）。',
+          ops_agent_status: opsAgent.getRuntimeStatus(feishuBot.isConfigured()),
+        },
+        503
+      );
+    }
+
+    const wantsStream =
+      parsed.data.stream === true || (c.req.header('accept') || '').includes('text/event-stream');
+
+    if (wantsStream) {
+      return streamSSE(c, async (stream) => {
+        try {
+          const result = await opsAgent.replyToThread({
+            projectId,
+            projectName: project.name,
+            threadId,
+            userContent: parsed.data.content,
+            channel: 'web',
+            callbacks: {
+              onStatus: async (message) => {
+                await stream.writeSSE({
+                  event: 'status',
+                  data: JSON.stringify({ message }),
+                });
+              },
+              onToolStart: async (tool, label, args) => {
+                await stream.writeSSE({
+                  event: 'tool_start',
+                  data: JSON.stringify({ tool, label, args }),
+                });
+              },
+              onToolEnd: async (step) => {
+                await stream.writeSSE({
+                  event: 'tool_end',
+                  data: JSON.stringify({ step }),
+                });
+              },
+              onBlock: async (block) => {
+                await stream.writeSSE({
+                  event: 'block',
+                  data: JSON.stringify({ block }),
+                });
+              },
+            },
+          });
+          await stream.writeSSE({
+            event: 'done',
+            data: JSON.stringify(result),
+          });
+        } catch (err) {
+          await stream.writeSSE({
+            event: 'error',
+            data: JSON.stringify({
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          });
+        }
+      });
+    }
+
+    try {
+      const result = await opsAgent.replyToThread({
+        projectId,
+        projectName: project.name,
+        threadId,
+        userContent: parsed.data.content,
+        channel: 'web',
+      });
+      return c.json(result);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Ops Agent execution failed' },
+        502
+      );
+    }
+  });
+
+  // Project-Shared Saved Analyses (replaces browser localStorage)
+  app.get('/api/projects/:projectId/saved-analyses', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const rawKind = c.req.query('kind');
+    const parsedKind = rawKind ? SavedAnalysisKindSchema.safeParse(rawKind) : null;
+    const items = await storage.controlPlane.listSavedAnalyses(projectId, {
+      kind: parsedKind?.success ? parsedKind.data : undefined,
+    });
+    return c.json({ items });
+  });
+
+  app.post('/api/projects/:projectId/saved-analyses', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    // Allow all project members with read access (including ops viewers) to save analyses to the project
+    await auth.assertProjectAccess(principal, projectId, 'read');
+    const body = await c.req.json().catch(() => null);
+    const parsed = SavedAnalysisInputSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid saved analysis payload', details: parsed.error.issues }, 400);
+    }
+    const item = await storage.controlPlane.createSavedAnalysis(projectId, parsed.data, {
+      userId: principal.userId,
+      userName: getPrincipalDisplayName(principal),
+    });
+    recordAudit(principal, projectId, 'saved_analysis.created', 'saved_analysis', item.id, {
+      kind: item.kind,
+      name: item.name,
+    });
+    return c.json({ item }, 201);
+  });
+
+  app.patch('/api/projects/:projectId/saved-analyses/:analysisId', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    const analysisId = c.req.param('analysisId');
+    const { effectiveRole } = await auth.assertProjectAccess(principal, projectId, 'read');
+    const existing = await storage.controlPlane.getSavedAnalysis(projectId, analysisId);
+    if (!existing) {
+      return c.json({ error: 'Saved analysis not found' }, 404);
+    }
+    const canManage =
+      effectiveRole === 'owner' ||
+      effectiveRole === 'editor' ||
+      effectiveRole === 'admin' ||
+      (Boolean(principal.userId) && existing.created_by === principal.userId);
+    if (!canManage) {
+      return c.json(
+        { error: 'Only the creator or project editors/admins can modify this saved analysis' },
+        403
+      );
+    }
+    const body = await c.req.json().catch(() => null);
+    const parsed = SavedAnalysisUpdateSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid saved analysis patch', details: parsed.error.issues }, 400);
+    }
+    const item = await storage.controlPlane.updateSavedAnalysis(projectId, analysisId, parsed.data);
+    return c.json({ item });
+  });
+
+  app.delete('/api/projects/:projectId/saved-analyses/:analysisId', async (c) => {
+    const principal = await auth.authenticateRequest(c);
+    const projectId = c.req.param('projectId');
+    const analysisId = c.req.param('analysisId');
+    const { effectiveRole } = await auth.assertProjectAccess(principal, projectId, 'read');
+    const existing = await storage.controlPlane.getSavedAnalysis(projectId, analysisId);
+    if (!existing) {
+      return c.json({ error: 'Saved analysis not found' }, 404);
+    }
+    const canDelete =
+      effectiveRole === 'owner' ||
+      effectiveRole === 'editor' ||
+      effectiveRole === 'admin' ||
+      (Boolean(principal.userId) && existing.created_by === principal.userId);
+    if (!canDelete) {
+      return c.json(
+        { error: 'Only the creator or project editors/admins can delete this saved analysis' },
+        403
+      );
+    }
+    await storage.controlPlane.deleteSavedAnalysis(projectId, analysisId);
+    recordAudit(principal, projectId, 'saved_analysis.deleted', 'saved_analysis', analysisId, {
+      name: existing.name,
+    });
+    return c.json({ deleted: true });
+  });
+
+  // ==================== Feishu Enterprise DM Bot Webhooks ====================
+
+  app.post('/api/integrations/feishu/events', async (c) => {
+    const rawBody = await c.req.text();
+    const res = await feishuBot.handleEventWebhook({
+      rawBody,
+      headers: {
+        timestamp: c.req.header('x-lark-request-timestamp'),
+        nonce: c.req.header('x-lark-request-nonce'),
+        signature: c.req.header('x-lark-signature'),
+      },
+      schedule: (promise) => {
+        try {
+          c.executionCtx.waitUntil(promise);
+        } catch {
+          void promise;
+        }
+      },
+    });
+    return c.json(res.body, res.status as 200 | 400 | 401 | 403 | 503);
+  });
+
+  app.post('/api/integrations/feishu/card', async (c) => {
+    const rawBody = await c.req.text();
+    const res = await feishuBot.handleCardActionWebhook({
+      rawBody,
+      headers: {
+        timestamp: c.req.header('x-lark-request-timestamp'),
+        nonce: c.req.header('x-lark-request-nonce'),
+        signature: c.req.header('x-lark-signature'),
+      },
+      schedule: (promise) => {
+        try {
+          c.executionCtx.waitUntil(promise);
+        } catch {
+          void promise;
+        }
+      },
+    });
+    return c.json(res.body, res.status as 200 | 400 | 401 | 403 | 503);
   });
 
   // Streamable HTTP MCP JSON-RPC 2.0 Endpoint (accepts Session Cookie or Bearer Personal API Token)

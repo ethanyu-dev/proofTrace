@@ -433,11 +433,23 @@ export interface TimelineEvent extends NormalizedEvent {
   seek_replay_offset_ms: number; // -1 if no replay exists for this session+tab
 }
 
+export type FunnelPropFilterOp = 'eq' | 'neq' | 'contains';
+
+export interface FunnelPropFilter {
+  key: string;
+  op: FunnelPropFilterOp;
+  value: string;
+}
+
 export interface FunnelStepInput {
   label?: string;
   event_type: EventType;
   event_name?: string;
   url_path?: string;
+  /** Matches any url_path starting with this prefix (e.g. '/pricing' matches '/pricing/pro'). */
+  url_path_prefix?: string;
+  /** Optional props_str match predicates (all predicates must match). */
+  prop_filters?: FunnelPropFilter[];
 }
 
 export interface FunnelRequest {
@@ -446,6 +458,10 @@ export interface FunnelRequest {
   from_ts_ms: number;
   to_ts_ms: number;
   steps: FunnelStepInput[];
+  /** Optional global brand filter (`props_str['brand']`). */
+  brand?: string;
+  /** Optional global runtime_mode filter (`props_str['runtime_mode']`). */
+  runtime_mode?: string;
 }
 
 export interface FunnelDropoffError {
@@ -1736,4 +1752,154 @@ export interface CspSuggestionResult {
   script_sources: string[];
   connect_sources: string[];
   frame_ancestors: string[];
+}
+
+// ==================== Ops Analyst Agent, Saved Analyses & Feishu DM ====================
+
+export type AgentThreadSource = 'web' | 'feishu_dm';
+
+export interface OpsAgentRuntimeStatus {
+  configured: boolean;
+  provider: 'gemini' | 'openai_compatible' | 'none';
+  model: string;
+  feishu_bot_configured: boolean;
+}
+
+export interface ModuleUsageSavedQuery {
+  hours?: number;
+  group_by?: 'module_key' | 'module_group' | 'sub_module' | 'actor';
+  actor_id?: string;
+  brand?: string;
+  runtime_mode?: string;
+  module_group?: string;
+  module_key?: string;
+}
+
+export interface CohortSavedQuery {
+  dimension: CohortCompareRequest['dimension'];
+  hours?: number;
+  from_ts_ms?: number;
+  to_ts_ms?: number;
+  module_group?: string;
+  module_key?: string;
+  left: CohortCompareRequest['left'];
+  right: CohortCompareRequest['right'];
+}
+
+export type AgentMessageBlock =
+  | {
+      type: 'funnel';
+      title: string;
+      request: FunnelRequest;
+      result: FunnelResult;
+    }
+  | {
+      type: 'table';
+      title: string;
+      columns: string[];
+      rows: Array<Record<string, unknown>>;
+      sql?: string;
+      truncated?: boolean;
+    }
+  | {
+      type: 'sessions';
+      title: string;
+      sessions: SessionSummary[];
+      total_actors?: number;
+      context?: string;
+    }
+  | {
+      type: 'module_usage';
+      title: string;
+      request?: ModuleUsageSavedQuery;
+      report: ModuleUsageReport;
+    }
+  | {
+      type: 'cohort';
+      title: string;
+      request?: CohortSavedQuery;
+      result: CohortCompareResult;
+    }
+  | {
+      type: 'narrative';
+      title: string;
+      narrative: SessionNarrativeResult;
+    }
+  | {
+      type: 'metrics';
+      title: string;
+      items: Array<{ label: string; value: string; sub?: string }>;
+    };
+
+export interface AgentThreadRecord {
+  id: string;
+  project_id: string;
+  user_id: string;
+  user_name: string;
+  source: AgentThreadSource;
+  feishu_chat_id: string;
+  title: string;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentMessageRecord {
+  id: string;
+  thread_id: string;
+  project_id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  blocks: AgentMessageBlock[];
+  tool_trace: SecurityAgentToolTraceStep[];
+  model_name: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  created_at: string;
+}
+
+export interface AgentThreadDetail {
+  thread: AgentThreadRecord;
+  messages: AgentMessageRecord[];
+}
+
+export type SavedAnalysisKind = 'funnel' | 'module_usage' | 'cohort' | 'sql';
+
+export interface SavedAnalysisRecord {
+  id: string;
+  project_id: string;
+  name: string;
+  description: string;
+  kind: SavedAnalysisKind;
+  spec: Record<string, unknown>;
+  source_thread_id: string;
+  pinned: boolean;
+  created_by: string;
+  created_by_name: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SavedAnalysisInput {
+  name: string;
+  description?: string;
+  kind: SavedAnalysisKind;
+  spec: Record<string, unknown>;
+  source_thread_id?: string;
+  pinned?: boolean;
+}
+
+export interface OpsAgentSuggestion {
+  label: string;
+  prompt: string;
+  category: 'funnel' | 'module' | 'stability' | 'users';
+}
+
+export interface FeishuUserContextRecord {
+  open_id: string;
+  tenant_key: string;
+  active_project_id: string;
+  active_thread_id: string;
+  pending_question: string;
+  updated_at: string;
 }

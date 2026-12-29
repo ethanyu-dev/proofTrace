@@ -458,3 +458,70 @@ CREATE INDEX IF NOT EXISTS idx_sec_agent_inv_project_cluster
     ON security_agent_investigations (project_id, cluster_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sec_agent_inv_project_trigger_time
     ON security_agent_investigations (project_id, trigger_source, created_at DESC);
+
+-- ==================== Ops Analyst Agent, Saved Analyses & Feishu DM ====================
+
+CREATE TABLE IF NOT EXISTS agent_threads (
+    id              VARCHAR(64) PRIMARY KEY,
+    project_id      VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    user_id         VARCHAR(64) NOT NULL DEFAULT '',
+    user_name       VARCHAR(128) NOT NULL DEFAULT '',
+    source          VARCHAR(24) NOT NULL DEFAULT 'web' CHECK (source IN ('web', 'feishu_dm')),
+    feishu_chat_id  VARCHAR(128) NOT NULL DEFAULT '',
+    title           VARCHAR(160) NOT NULL DEFAULT '新分析对话',
+    message_count   INT NOT NULL DEFAULT 0,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_agent_threads_project_user_updated
+    ON agent_threads (project_id, user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS agent_messages (
+    id                VARCHAR(64) PRIMARY KEY,
+    thread_id         VARCHAR(64) NOT NULL REFERENCES agent_threads(id) ON DELETE CASCADE,
+    project_id        VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    role              VARCHAR(16) NOT NULL CHECK (role IN ('user', 'assistant')),
+    content           TEXT NOT NULL DEFAULT '',
+    blocks_json       JSONB NOT NULL DEFAULT '[]'::jsonb,
+    tool_trace_json   JSONB NOT NULL DEFAULT '[]'::jsonb,
+    model_name        VARCHAR(128) NOT NULL DEFAULT '',
+    prompt_tokens     INT NOT NULL DEFAULT 0,
+    completion_tokens INT NOT NULL DEFAULT 0,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_thread_time
+    ON agent_messages (thread_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS saved_analyses (
+    id               VARCHAR(64) PRIMARY KEY,
+    project_id       VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name             VARCHAR(128) NOT NULL,
+    description      TEXT NOT NULL DEFAULT '',
+    kind             VARCHAR(24) NOT NULL CHECK (kind IN ('funnel', 'module_usage', 'cohort', 'sql')),
+    spec_json        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    source_thread_id VARCHAR(64) NOT NULL DEFAULT '',
+    pinned           BOOLEAN NOT NULL DEFAULT false,
+    created_by       VARCHAR(64) NOT NULL DEFAULT '',
+    created_by_name  VARCHAR(128) NOT NULL DEFAULT '',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_saved_analyses_project_pinned
+    ON saved_analyses (project_id, pinned DESC, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS feishu_user_contexts (
+    open_id           VARCHAR(128) NOT NULL,
+    tenant_key        VARCHAR(128) NOT NULL,
+    active_project_id VARCHAR(64) NOT NULL DEFAULT '',
+    active_thread_id  VARCHAR(64) NOT NULL DEFAULT '',
+    pending_question  TEXT NOT NULL DEFAULT '',
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (open_id, tenant_key)
+);
+
+CREATE TABLE IF NOT EXISTS feishu_processed_events (
+    event_id     VARCHAR(128) PRIMARY KEY,
+    processed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_feishu_processed_events_time
+    ON feishu_processed_events (processed_at);

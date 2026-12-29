@@ -1272,8 +1272,43 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
         parts.push(`url_path = {sp_${idx}:String}`);
         params[`sp_${idx}`] = s.url_path;
       }
+      if (s.url_path_prefix) {
+        parts.push(`startsWith(url_path, {spp_${idx}:String})`);
+        params[`spp_${idx}`] = s.url_path_prefix;
+      }
+      if (s.prop_filters && s.prop_filters.length > 0) {
+        s.prop_filters.forEach((pf, fi) => {
+          const pk = `pk_${idx}_${fi}`;
+          const pv = `pv_${idx}_${fi}`;
+          params[pk] = pf.key;
+          params[pv] = pf.value;
+          if (pf.op === 'neq') {
+            parts.push(`props_str[{${pk}:String}] != {${pv}:String}`);
+          } else if (pf.op === 'contains') {
+            parts.push(`positionCaseInsensitive(props_str[{${pk}:String}], {${pv}:String}) > 0`);
+          } else {
+            parts.push(`props_str[{${pk}:String}] = {${pv}:String}`);
+          }
+        });
+      }
       return `(${parts.join(' AND ')})`;
     });
+  }
+
+  private buildFunnelGlobalClauses(
+    req: FunnelRequest,
+    params: Record<string, unknown>
+  ): string {
+    const clauses: string[] = [];
+    if (req.brand?.trim()) {
+      params.funnelBrand = req.brand.trim();
+      clauses.push(`AND props_str['brand'] = {funnelBrand:String}`);
+    }
+    if (req.runtime_mode?.trim()) {
+      params.funnelRuntimeMode = req.runtime_mode.trim();
+      clauses.push(`AND props_str['runtime_mode'] = {funnelRuntimeMode:String}`);
+    }
+    return clauses.join('\n                ');
   }
 
   async runFunnel(req: FunnelRequest): Promise<FunnelResult> {
@@ -1284,6 +1319,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     const fromIso = toClickHouseDateTime(new Date(req.from_ts_ms).toISOString());
     const toIso = toClickHouseDateTime(new Date(req.to_ts_ms).toISOString());
     const stepEventTypes = Array.from(new Set(req.steps.map((s) => s.event_type)));
+    const needsProps = req.steps.some((s) => (s.prop_filters?.length ?? 0) > 0);
     const params: Record<string, unknown> = {
       projectId: req.project_id,
       fromIso,
@@ -1293,6 +1329,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     };
 
     const stepConds = this.buildFunnelStepConditions(req, params);
+    const globalWhere = this.buildFunnelGlobalClauses(req, params);
+    const propsSelect = needsProps ? ',\n                props_str' : '';
 
     const rows = await this.queryJsonRows<{ step: number | string; actors_reached: number | string }>(
       'run_funnel',
@@ -1311,7 +1349,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
                 event_time,
                 event_type,
                 event_name,
-                url_path,
+                url_path${propsSelect},
                 coalesce(
                   nullIf(user_id, ''),
                   nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''),
@@ -1324,6 +1362,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
                 AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
                 AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
                 AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+              WHERE 1 = 1
+                ${globalWhere}
             )
             GROUP BY actor_id
           )
@@ -1373,7 +1413,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
                   event_time,
                   event_type,
                   event_name,
-                  url_path,
+                  url_path${propsSelect},
                   coalesce(
                     nullIf(user_id, ''),
                     nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''),
@@ -1386,6 +1426,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
                   AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
                   AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
                   AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+                WHERE 1 = 1
+                  ${globalWhere}
               )
               GROUP BY actor_id
               HAVING max_step > 0 AND max_step < {totalSteps:UInt32}
@@ -1418,6 +1460,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
                   event_type = '$error'
                   OR (event_type = '$network' AND (http_status >= 400 OR (http_status = 0 AND event_name = '$api_error')))
                 )
+              WHERE 1 = 1
+                ${globalWhere}
             ) AS e
             INNER JOIN actor_steps AS a ON e.actor_id = a.actor_id
             GROUP BY a.max_step, e.event_type, if(e.error_fingerprint != '', e.error_fingerprint, e.event_name)
@@ -1453,7 +1497,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       const prev = stepNum === 1 ? reached : (countsByStep.get(stepNum - 1) ?? 0);
       return {
         step: stepNum,
-        label: s.label || s.event_name || s.url_path || s.event_type,
+        label: s.label || s.event_name || s.url_path || s.url_path_prefix || s.event_type,
         actors_reached: reached,
         conversion_from_start_pct:
           firstCount > 0 ? Number(((reached / firstCount) * 100).toFixed(2)) : 0,
@@ -1490,6 +1534,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
     const comparator = req.outcome === 'dropped' ? '=' : '>=';
 
     const stepEventTypes = Array.from(new Set(req.steps.map((s) => s.event_type)));
+    const needsProps = req.steps.some((s) => (s.prop_filters?.length ?? 0) > 0);
     const params: Record<string, unknown> = {
       projectId: req.project_id,
       fromIso,
@@ -1500,6 +1545,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
       limit,
     };
     const stepConds = this.buildFunnelStepConditions(req, params);
+    const globalWhere = this.buildFunnelGlobalClauses(req, params);
+    const propsSelect = needsProps ? ',\n            props_str' : '';
 
     const matchedRows = await this.queryJsonRows<{
       session_id: string;
@@ -1512,7 +1559,7 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             event_type,
             event_name,
             url_path,
-            session_id,
+            session_id${propsSelect},
             coalesce(
               nullIf(user_id, ''),
               nullIf(dictGetOrDefault('identity_dict', 'canonical_user_id', (project_id, anonymous_id), ''), ''),
@@ -1525,6 +1572,8 @@ export class ClickHouseAnalyticsStore implements AnalyticsStore {
             AND toStartOfHour(event_time) <= toStartOfHour(parseDateTime64BestEffort({toIso:String}, 3, 'UTC'))
             AND event_time >= parseDateTime64BestEffort({fromIso:String}, 3, 'UTC')
             AND event_time <= parseDateTime64BestEffort({toIso:String}, 3, 'UTC')
+          WHERE 1 = 1
+            ${globalWhere}
         ),
         matched_actors AS (
           SELECT

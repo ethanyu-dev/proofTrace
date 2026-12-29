@@ -10,8 +10,15 @@ import {
   type SecurityAutomationCluster,
 } from '@prooftrace/protocol';
 import { SqlGuardError, type StorageRuntime } from '@prooftrace/storage';
+import {
+  capToolJsonPayload,
+  resolveAgentLlmConfigFromEnv,
+  runAgentLoop,
+  type AgentToolSpec,
+  type LlmProvider,
+} from './llm-runtime.js';
 
-export type SecurityAgentProvider = 'gemini' | 'openai_compatible' | 'none';
+export type SecurityAgentProvider = LlmProvider;
 
 export interface SecurityAgentConfig {
   provider: SecurityAgentProvider;
@@ -37,10 +44,6 @@ export interface SecurityAgentSchedulerHandle {
   runCycleNow: () => Promise<number>;
 }
 
-const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
-const DEFAULT_GEMINI_MODEL = 'gemini-helium';
-const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
-
 const MAX_TOOL_OUTPUT_CHARS = 12_000;
 
 const AgentFinalOutputSchema = z.object({
@@ -56,57 +59,32 @@ const AgentFinalOutputSchema = z.object({
 type AgentFinalOutput = z.infer<typeof AgentFinalOutputSchema>;
 
 /**
- * Resolves security agent LLM configuration from environment variables.
- * Prefers native Google Gemini REST (`GEMINI_API_KEY` / `GOOGLE_API_KEY`),
- * with fallback to any OpenAI-compatible `/chat/completions` provider.
+ * Resolves security agent LLM configuration from environment variables (`SECURITY_AGENT_*`).
+ * Completely decoupled from `OPS_AGENT_*` so security detection and operational analysis
+ * can target independent models, API keys, and endpoints.
  */
 export function resolveSecurityAgentConfigFromEnv(
   env: Record<string, string | undefined> = process.env
 ): SecurityAgentConfig {
-  const explicitProvider = (env.SECURITY_AGENT_PROVIDER || '').trim().toLowerCase();
-  const geminiKey = (env.GEMINI_API_KEY || env.GOOGLE_API_KEY || '').trim();
-  const openaiKey = (env.SECURITY_AGENT_LLM_API_KEY || env.OPENAI_API_KEY || '').trim();
-  const openaiBase = (env.SECURITY_AGENT_LLM_BASE_URL || '').trim();
-
-  let provider: SecurityAgentProvider = 'none';
-  let apiKey = '';
-  let baseUrl = '';
-  let model = '';
-
-  if (explicitProvider === 'gemini' || (!explicitProvider && geminiKey)) {
-    if (geminiKey) {
-      provider = 'gemini';
-      apiKey = geminiKey;
-      baseUrl = (env.GEMINI_API_BASE_URL || DEFAULT_GEMINI_BASE_URL).trim().replace(/\/+$/, '');
-      model = (env.SECURITY_AGENT_LLM_MODEL || env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim();
-    }
-  } else if (
-    explicitProvider === 'openai_compatible' ||
-    explicitProvider === 'openai' ||
-    (!explicitProvider && openaiBase && openaiKey)
-  ) {
-    if (openaiKey && (openaiBase || explicitProvider === 'openai')) {
-      provider = 'openai_compatible';
-      apiKey = openaiKey;
-      baseUrl = (openaiBase || 'https://api.openai.com/v1').trim().replace(/\/+$/, '');
-      model = (env.SECURITY_AGENT_LLM_MODEL || DEFAULT_OPENAI_MODEL).trim();
-    }
-  }
+  const llm = resolveAgentLlmConfigFromEnv('SECURITY_AGENT', env, {
+    maxToolRounds: 4,
+    requestTimeoutMs: 45_000,
+    totalTimeoutMs: 95_000,
+    temperature: 0.15,
+    maxOutputTokens: 8192,
+  });
 
   const maxDailyRaw = Number(env.SECURITY_AGENT_MAX_DAILY_AUTO ?? 10);
   const cacheHoursRaw = Number(env.SECURITY_AGENT_CACHE_TTL_HOURS ?? 24);
   const scanIntervalRaw = Number(env.SECURITY_AGENT_SCAN_INTERVAL_MS ?? 10 * 60_000);
-  const maxRoundsRaw = Number(env.SECURITY_AGENT_MAX_TOOL_ROUNDS ?? 4);
-  const timeoutRaw = Number(env.SECURITY_AGENT_REQUEST_TIMEOUT_MS ?? 45_000);
-  const totalTimeoutRaw = Number(env.SECURITY_AGENT_TOTAL_TIMEOUT_MS ?? 95_000);
 
   return {
-    provider,
-    apiKey,
-    baseUrl,
-    model,
+    provider: llm.provider,
+    apiKey: llm.apiKey,
+    baseUrl: llm.baseUrl,
+    model: llm.model,
     autoInvestigateEnabled:
-      provider !== 'none' && env.SECURITY_AGENT_AUTO_INVESTIGATE !== '0',
+      llm.provider !== 'none' && env.SECURITY_AGENT_AUTO_INVESTIGATE !== '0',
     maxDailyAutoPerProject: Number.isFinite(maxDailyRaw)
       ? Math.max(1, Math.min(100, Math.trunc(maxDailyRaw)))
       : 10,
@@ -116,15 +94,9 @@ export function resolveSecurityAgentConfigFromEnv(
     scanIntervalMs: Number.isFinite(scanIntervalRaw)
       ? Math.max(60_000, Math.trunc(scanIntervalRaw))
       : 10 * 60_000,
-    maxToolRounds: Number.isFinite(maxRoundsRaw)
-      ? Math.max(1, Math.min(8, Math.trunc(maxRoundsRaw)))
-      : 4,
-    requestTimeoutMs: Number.isFinite(timeoutRaw)
-      ? Math.max(5_000, Math.min(120_000, Math.trunc(timeoutRaw)))
-      : 45_000,
-    totalTimeoutMs: Number.isFinite(totalTimeoutRaw)
-      ? Math.max(20_000, Math.min(240_000, Math.trunc(totalTimeoutRaw)))
-      : 95_000,
+    maxToolRounds: llm.maxToolRounds,
+    requestTimeoutMs: llm.requestTimeoutMs,
+    totalTimeoutMs: llm.totalTimeoutMs,
   };
 }
 
@@ -178,16 +150,6 @@ const SYSTEM_PROMPT = `你是 ProofTrace 的首席网络安全与自动化脚本
   "ruled_out_hypotheses": ["列出 1-4 条你通过取证排除掉的误判假设（例如：排除前端普遍故障，因为同页面其他浏览器实名率正常）"],
   "recommended_actions": ["列出 2-5 条针对该具体入口与业务接口的可落地前后端/边缘治理建议"]
 }`;
-
-interface AgentToolSpec {
-  name: string;
-  description: string;
-  parameters: {
-    type: 'object';
-    properties: Record<string, { type: string; description: string }>;
-    required?: string[];
-  };
-}
 
 const AGENT_TOOLS: AgentToolSpec[] = [
   {
@@ -263,44 +225,6 @@ const AGENT_TOOLS: AgentToolSpec[] = [
     },
   },
 ];
-
-function sanitizeDeepForAgent(value: unknown, depth = 0): unknown {
-  if (depth > 5) return '[truncated]';
-  if (typeof value === 'string') {
-    return sanitizeUntrustedTelemetryText(value, 320);
-  }
-  if (typeof value === 'number' || typeof value === 'boolean' || value === null || value === undefined) {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.slice(0, 60).map((item) => sanitizeDeepForAgent(item, depth + 1));
-  }
-  if (typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    const entries = Object.entries(value as Record<string, unknown>).slice(0, 40);
-    for (const [k, v] of entries) {
-      out[k] = sanitizeDeepForAgent(v, depth + 1);
-    }
-    return out;
-  }
-  return String(value);
-}
-
-function capJsonPayload(data: unknown): { payload: unknown; summary: string } {
-  const sanitized = sanitizeDeepForAgent(data);
-  const raw = JSON.stringify(sanitized);
-  if (raw.length <= MAX_TOOL_OUTPUT_CHARS) {
-    return { payload: sanitized, summary: `${raw.length} chars` };
-  }
-  return {
-    payload: {
-      truncated: true,
-      preview: raw.slice(0, MAX_TOOL_OUTPUT_CHARS),
-      note: `Truncated ${raw.length - MAX_TOOL_OUTPUT_CHARS} chars; narrow query scope if needed.`,
-    },
-    summary: `truncated ${raw.length} -> ${MAX_TOOL_OUTPUT_CHARS} chars`,
-  };
-}
 
 async function executeAgentTool(params: {
   storage: StorageRuntime;
@@ -394,7 +318,7 @@ async function executeAgentTool(params: {
       throw new Error(`Unknown tool: ${toolName}`);
     }
 
-    const capped = capJsonPayload(rawData);
+    const capped = capToolJsonPayload(rawData, MAX_TOOL_OUTPUT_CHARS);
     return {
       result: capped.payload,
       step: {
@@ -507,434 +431,6 @@ function parseAgentJsonOutput(rawText: string): AgentFinalOutput | null {
   return null;
 }
 
-function toGeminiSchemaType(t: string): string {
-  switch (t.toLowerCase()) {
-    case 'integer':
-      return 'INTEGER';
-    case 'number':
-      return 'NUMBER';
-    case 'boolean':
-      return 'BOOLEAN';
-    case 'array':
-      return 'ARRAY';
-    case 'object':
-      return 'OBJECT';
-    default:
-      return 'STRING';
-  }
-}
-
-interface GeminiPart {
-  text?: string;
-  thought?: boolean;
-  thoughtSignature?: string;
-  functionCall?: {
-    name: string;
-    args?: Record<string, unknown>;
-  };
-  functionResponse?: {
-    name: string;
-    response: Record<string, unknown>;
-  };
-}
-
-interface GeminiContent {
-  role: 'user' | 'model';
-  parts: GeminiPart[];
-}
-
-interface GeminiGenerateResponse {
-  candidates?: Array<{
-    content?: GeminiContent;
-    finishReason?: string;
-  }>;
-  usageMetadata?: {
-    promptTokenCount?: number;
-    candidatesTokenCount?: number;
-  };
-  error?: {
-    code?: number;
-    message?: string;
-  };
-}
-
-interface LlmLoopResult {
-  output: AgentFinalOutput;
-  toolTrace: SecurityAgentToolTraceStep[];
-  promptTokens: number;
-  completionTokens: number;
-}
-
-async function fetchJsonWithTimeout<T>(
-  fetchFn: typeof fetch,
-  url: string,
-  init: RequestInit,
-  timeoutMs: number
-): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetchFn(url, { ...init, signal: controller.signal });
-    const text = await res.text();
-    let parsed: unknown = null;
-    try {
-      parsed = text ? JSON.parse(text) : null;
-    } catch {
-      parsed = null;
-    }
-    if (!res.ok) {
-      const errDetail =
-        (parsed as { error?: { message?: string } } | null)?.error?.message ||
-        text.slice(0, 300) ||
-        res.statusText;
-      throw new Error(`LLM HTTP ${res.status}: ${errDetail}`);
-    }
-    return parsed as T;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function runGeminiInvestigationLoop(params: {
-  config: SecurityAgentConfig;
-  storage: StorageRuntime;
-  projectId: string;
-  projectName: string;
-  cluster: SecurityAutomationCluster;
-  fromTsMs: number;
-  toTsMs: number;
-  fetchFn: typeof fetch;
-}): Promise<LlmLoopResult> {
-  const { config, storage, projectId, projectName, cluster, fromTsMs, toTsMs, fetchFn } = params;
-  const endpoint = `${config.baseUrl}/models/${encodeURIComponent(config.model)}:generateContent`;
-
-  const functionDeclarations = AGENT_TOOLS.map((t) => ({
-    name: t.name,
-    description: t.description,
-    parameters: {
-      type: 'OBJECT',
-      properties: Object.fromEntries(
-        Object.entries(t.parameters.properties).map(([k, v]) => [
-          k,
-          { type: toGeminiSchemaType(v.type), description: v.description },
-        ])
-      ),
-      ...(t.parameters.required ? { required: t.parameters.required } : {}),
-    },
-  }));
-
-  const contents: GeminiContent[] = [
-    {
-      role: 'user',
-      parts: [
-        {
-          text: buildInitialUserPrompt(
-            projectId,
-            projectName,
-            cluster,
-            storage.storageDriver,
-            fromTsMs,
-            toTsMs
-          ),
-        },
-      ],
-    },
-  ];
-
-  const toolTrace: SecurityAgentToolTraceStep[] = [];
-  let promptTokens = 0;
-  let completionTokens = 0;
-  let lastRawText = '';
-  const loopStartMs = Date.now();
-
-  const callGemini = async (withTools: boolean) => {
-    const remainingMs = config.totalTimeoutMs - (Date.now() - loopStartMs);
-    // Never starve the final synthesis/repair round down to a few seconds (thinking models need headroom).
-    const minSynthesisMs = withTools ? 10_000 : Math.min(config.requestTimeoutMs, 35_000);
-    const callTimeoutMs = Math.min(config.requestTimeoutMs, Math.max(minSynthesisMs, remainingMs));
-    const body: Record<string, unknown> = {
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-      contents,
-      // Always pass tools when conversation may contain functionCall/functionResponse turns;
-      // switch functionCallingConfig.mode to NONE to force final JSON text synthesis safely.
-      tools: [{ functionDeclarations }],
-      toolConfig: {
-        functionCallingConfig: {
-          mode: withTools ? 'AUTO' : 'NONE',
-        },
-      },
-      generationConfig: {
-        temperature: 0.15,
-        // Thinking models (gemini-helium / gemini-4-neon / gemini-3.8-flash) share maxOutputTokens
-        // between internal thoughts and visible JSON output; 8192 prevents mid-JSON truncation.
-        maxOutputTokens: 8192,
-      },
-    };
-    return fetchJsonWithTimeout<GeminiGenerateResponse>(
-      fetchFn,
-      endpoint,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': config.apiKey,
-        },
-        body: JSON.stringify(body),
-      },
-      callTimeoutMs
-    );
-  };
-
-  for (let round = 0; round <= config.maxToolRounds; round++) {
-    const elapsedMs = Date.now() - loopStartMs;
-    const allowTools =
-      round < config.maxToolRounds && elapsedMs < Math.max(15_000, config.totalTimeoutMs - 30_000);
-    const resp = await callGemini(allowTools);
-    if (resp.error?.message) {
-      throw new Error(`Gemini API error: ${resp.error.message}`);
-    }
-    promptTokens += Number(resp.usageMetadata?.promptTokenCount ?? 0);
-    completionTokens += Number(resp.usageMetadata?.candidatesTokenCount ?? 0);
-
-    const modelContent = resp.candidates?.[0]?.content;
-    if (!modelContent || !Array.isArray(modelContent.parts) || modelContent.parts.length === 0) {
-      throw new Error('Gemini returned empty candidate content');
-    }
-
-    // Preserve exact model parts (including thoughtSignature for Gemini 2.5+/3.0 thinking models)
-    contents.push({
-      role: 'model',
-      parts: modelContent.parts,
-    });
-
-    const functionCalls = modelContent.parts
-      .map((p) => p.functionCall)
-      .filter((fc): fc is NonNullable<GeminiPart['functionCall']> => Boolean(fc?.name));
-
-    if (functionCalls.length > 0 && allowTools) {
-      const responseParts: GeminiPart[] = [];
-      for (const fc of functionCalls.slice(0, 4)) {
-        const exec = await executeAgentTool({
-          storage,
-          projectId,
-          fromTsMs,
-          toTsMs,
-          toolName: fc.name,
-          args: (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>,
-        });
-        toolTrace.push(exec.step);
-        responseParts.push({
-          functionResponse: {
-            name: fc.name,
-            response: { result: exec.result },
-          },
-        });
-      }
-      contents.push({
-        role: 'user',
-        parts: responseParts,
-      });
-      continue;
-    }
-
-    const visibleText = modelContent.parts
-      .filter((p) => !p.thought && typeof p.text === 'string')
-      .map((p) => p.text || '')
-      .join('\n')
-      .trim();
-    lastRawText = visibleText;
-
-    const parsed = parseAgentJsonOutput(visibleText);
-    if (parsed) {
-      return { output: parsed, toolTrace, promptTokens, completionTokens };
-    }
-
-    // Single JSON repair round if model replied in prose instead of strict JSON
-    contents.push({
-      role: 'user',
-      parts: [
-        {
-          text: '请仅输出严格合法的 JSON 对象（包含 verdict, threat_label, confidence, what_script_is_doing, evidence_chain, ruled_out_hypotheses, recommended_actions），不要输出多余解释文字。',
-        },
-      ],
-    });
-    const repairResp = await callGemini(false);
-    promptTokens += Number(repairResp.usageMetadata?.promptTokenCount ?? 0);
-    completionTokens += Number(repairResp.usageMetadata?.candidatesTokenCount ?? 0);
-    const repairText = (repairResp.candidates?.[0]?.content?.parts ?? [])
-      .filter((p) => !p.thought && typeof p.text === 'string')
-      .map((p) => p.text || '')
-      .join('\n')
-      .trim();
-    const repaired = parseAgentJsonOutput(repairText);
-    if (repaired) {
-      return { output: repaired, toolTrace, promptTokens, completionTokens };
-    }
-    break;
-  }
-
-  throw new Error(
-    `Agent did not return valid JSON verdict after tool rounds (preview: ${lastRawText.slice(0, 160)})`
-  );
-}
-
-interface OpenAiChatMessage {
-  role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string | null;
-  tool_call_id?: string;
-  tool_calls?: Array<{
-    id: string;
-    type: 'function';
-    function: { name: string; arguments: string };
-  }>;
-}
-
-interface OpenAiChatResponse {
-  choices?: Array<{
-    message?: OpenAiChatMessage;
-    finish_reason?: string;
-  }>;
-  usage?: {
-    prompt_tokens?: number;
-    completion_tokens?: number;
-  };
-}
-
-async function runOpenAiCompatibleInvestigationLoop(params: {
-  config: SecurityAgentConfig;
-  storage: StorageRuntime;
-  projectId: string;
-  projectName: string;
-  cluster: SecurityAutomationCluster;
-  fromTsMs: number;
-  toTsMs: number;
-  fetchFn: typeof fetch;
-}): Promise<LlmLoopResult> {
-  const { config, storage, projectId, projectName, cluster, fromTsMs, toTsMs, fetchFn } = params;
-  const endpoint = `${config.baseUrl}/chat/completions`;
-  const tools = AGENT_TOOLS.map((t) => ({
-    type: 'function' as const,
-    function: {
-      name: t.name,
-      description: t.description,
-      parameters: t.parameters,
-    },
-  }));
-
-  const messages: OpenAiChatMessage[] = [
-    { role: 'system', content: SYSTEM_PROMPT },
-    {
-      role: 'user',
-      content: buildInitialUserPrompt(
-        projectId,
-        projectName,
-        cluster,
-        storage.storageDriver,
-        fromTsMs,
-        toTsMs
-      ),
-    },
-  ];
-
-  const toolTrace: SecurityAgentToolTraceStep[] = [];
-  let promptTokens = 0;
-  let completionTokens = 0;
-  let lastRawText = '';
-  const loopStartMs = Date.now();
-
-  const callOpenAi = async (withTools: boolean) => {
-    const remainingMs = config.totalTimeoutMs - (Date.now() - loopStartMs);
-    const minSynthesisMs = withTools ? 10_000 : Math.min(config.requestTimeoutMs, 35_000);
-    const callTimeoutMs = Math.min(config.requestTimeoutMs, Math.max(minSynthesisMs, remainingMs));
-    const body: Record<string, unknown> = {
-      model: config.model,
-      messages,
-      tools,
-      tool_choice: withTools ? 'auto' : 'none',
-      temperature: 0.15,
-      max_tokens: 4096,
-    };
-    return fetchJsonWithTimeout<OpenAiChatResponse>(
-      fetchFn,
-      endpoint,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${config.apiKey}`,
-        },
-        body: JSON.stringify(body),
-      },
-      callTimeoutMs
-    );
-  };
-
-  for (let round = 0; round <= config.maxToolRounds; round++) {
-    const elapsedMs = Date.now() - loopStartMs;
-    const allowTools =
-      round < config.maxToolRounds && elapsedMs < Math.max(15_000, config.totalTimeoutMs - 30_000);
-    const resp = await callOpenAi(allowTools);
-    promptTokens += Number(resp.usage?.prompt_tokens ?? 0);
-    completionTokens += Number(resp.usage?.completion_tokens ?? 0);
-
-    const msg = resp.choices?.[0]?.message;
-    if (!msg) throw new Error('OpenAI-compatible API returned empty message');
-    messages.push(msg);
-
-    const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-    if (toolCalls.length > 0 && allowTools) {
-      for (const tc of toolCalls.slice(0, 4)) {
-        let parsedArgs: Record<string, unknown> = {};
-        try {
-          parsedArgs = JSON.parse(tc.function.arguments || '{}') as Record<string, unknown>;
-        } catch {
-          parsedArgs = {};
-        }
-        const exec = await executeAgentTool({
-          storage,
-          projectId,
-          fromTsMs,
-          toTsMs,
-          toolName: tc.function.name,
-          args: parsedArgs,
-        });
-        toolTrace.push(exec.step);
-        messages.push({
-          role: 'tool',
-          tool_call_id: tc.id,
-          content: JSON.stringify(exec.result),
-        });
-      }
-      continue;
-    }
-
-    const content = (msg.content || '').trim();
-    lastRawText = content;
-    const parsed = parseAgentJsonOutput(content);
-    if (parsed) {
-      return { output: parsed, toolTrace, promptTokens, completionTokens };
-    }
-
-    messages.push({
-      role: 'user',
-      content:
-        '请仅输出严格合法的 JSON 对象（包含 verdict, threat_label, confidence, what_script_is_doing, evidence_chain, ruled_out_hypotheses, recommended_actions），不要输出多余解释文字。',
-    });
-    const repairResp = await callOpenAi(false);
-    promptTokens += Number(repairResp.usage?.prompt_tokens ?? 0);
-    completionTokens += Number(repairResp.usage?.completion_tokens ?? 0);
-    const repaired = parseAgentJsonOutput(repairResp.choices?.[0]?.message?.content || '');
-    if (repaired) {
-      return { output: repaired, toolTrace, promptTokens, completionTokens };
-    }
-    break;
-  }
-
-  throw new Error(
-    `Agent did not return valid JSON verdict after tool rounds (preview: ${lastRawText.slice(0, 160)})`
-  );
-}
-
 /**
  * Coordinates built-in Security Forensic Agent runs with singleflight deduplication,
  * 24h result caching, daily auto-investigation caps, and persistent storage.
@@ -1004,28 +500,54 @@ export class SecurityInvestigationAgent {
         projectId;
 
       try {
-        const loopResult =
-          this.config.provider === 'gemini'
-            ? await runGeminiInvestigationLoop({
-                config: this.config,
-                storage: this.storage,
-                projectId,
-                projectName,
-                cluster,
-                fromTsMs: params.fromTsMs,
-                toTsMs: params.toTsMs,
-                fetchFn: this.fetchFn,
-              })
-            : await runOpenAiCompatibleInvestigationLoop({
-                config: this.config,
-                storage: this.storage,
-                projectId,
-                projectName,
-                cluster,
-                fromTsMs: params.fromTsMs,
-                toTsMs: params.toTsMs,
-                fetchFn: this.fetchFn,
-              });
+        const loop = await runAgentLoop<AgentFinalOutput>({
+          config: {
+            provider: this.config.provider,
+            apiKey: this.config.apiKey,
+            baseUrl: this.config.baseUrl,
+            model: this.config.model,
+            maxToolRounds: this.config.maxToolRounds,
+            requestTimeoutMs: this.config.requestTimeoutMs,
+            totalTimeoutMs: this.config.totalTimeoutMs,
+            temperature: 0.15,
+            maxOutputTokens: 8192,
+          },
+          systemPrompt: SYSTEM_PROMPT,
+          userMessage: buildInitialUserPrompt(
+            projectId,
+            projectName,
+            cluster,
+            this.storage.storageDriver,
+            params.fromTsMs,
+            params.toTsMs
+          ),
+          tools: AGENT_TOOLS,
+          executeTool: (toolName, args) =>
+            executeAgentTool({
+              storage: this.storage,
+              projectId,
+              fromTsMs: params.fromTsMs,
+              toTsMs: params.toTsMs,
+              toolName,
+              args,
+            }),
+          validateFinalText: (rawText) => {
+            const parsed = parseAgentJsonOutput(rawText);
+            if (parsed) return { ok: true, value: parsed };
+            return {
+              ok: false,
+              repairPrompt:
+                '请仅输出严格合法的 JSON 对象（包含 verdict, threat_label, confidence, what_script_is_doing, evidence_chain, ruled_out_hypotheses, recommended_actions），不要输出多余解释文字。',
+            };
+          },
+          fetchFn: this.fetchFn,
+        });
+        const loopResult = {
+          output: loop.parsed,
+          toolTrace: loop.toolTrace,
+          promptTokens: loop.promptTokens,
+          completionTokens: loop.completionTokens,
+        };
 
         const saved = await this.storage.controlPlane.upsertSecurityAgentInvestigation(
           projectId,

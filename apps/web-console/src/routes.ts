@@ -294,8 +294,11 @@ export function buildProjectSessionDetailPath(
   return qs ? `${base}?${qs}` : base;
 }
 
-export function buildProjectFunnelPath(projectId: string): string {
-  return `${buildProjectBasePath(projectId)}/behavior/funnel`;
+export function buildProjectFunnelPath(projectId: string, draftParam?: string): string {
+  const base = `${buildProjectBasePath(projectId)}/behavior/funnel`;
+  const trimmed = draftParam?.trim();
+  if (!trimmed) return base;
+  return `${base}?f=${encodeURIComponent(trimmed)}`;
 }
 
 export function buildProjectJourneyPath(projectId: string, actorId?: string): string {
@@ -305,11 +308,24 @@ export function buildProjectJourneyPath(projectId: string, actorId?: string): st
   return `${base}?actor=${encodeURIComponent(trimmed)}`;
 }
 
-export function buildProjectAgentPath(projectId: string, actorId?: string): string {
+export function buildProjectAgentPath(
+  projectId: string,
+  opts?: string | { actorId?: string; threadId?: string; subtab?: 'chat' | 'saved' | 'dev' }
+): string {
   const base = `${buildProjectBasePath(projectId)}/agent`;
-  const trimmed = actorId?.trim();
-  if (!trimmed) return base;
-  return `${base}?actor=${encodeURIComponent(trimmed)}`;
+  if (!opts) return base;
+  const sp = new URLSearchParams();
+  if (typeof opts === 'string') {
+    if (opts.trim()) {
+      sp.set('actor', opts.trim());
+    }
+  } else {
+    if (opts.actorId?.trim()) sp.set('actor', opts.actorId.trim());
+    if (opts.threadId?.trim()) sp.set('thread', opts.threadId.trim());
+    if (opts.subtab && opts.subtab !== 'chat') sp.set('subtab', opts.subtab);
+  }
+  const qs = sp.toString();
+  return qs ? `${base}?${qs}` : base;
 }
 
 export function buildProjectSettingsPath(projectId: string, section?: string): string {
@@ -358,7 +374,7 @@ export const PROJECT_ROUTE_TABS: readonly ProjectRouteTab[] = [
   },
   {
     key: 'agent',
-    label: 'Agent / MCP',
+    label: 'AI 分析',
     buildPath: (pid) => buildProjectAgentPath(pid),
     testId: 'tab-agent',
   },

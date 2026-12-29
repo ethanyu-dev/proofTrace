@@ -1,75 +1,109 @@
 // @vitest-environment jsdom
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { FunnelRequest, FunnelResult, SessionSummary } from '@prooftrace/protocol';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { FunnelRequest, FunnelResult, SavedAnalysisRecord, SessionSummary } from '@prooftrace/protocol';
 import { consoleApi } from '../src/api';
 import { FunnelView } from '../src/FunnelView';
 import {
   buildFunnelRequest,
   decodeFunnelDraftParam,
-  deleteSavedFunnel,
+  defaultFunnelDraft,
+  draftFromSavedAnalysis,
   dropCount,
   encodeFunnelDraftParam,
   largestDrop,
-  loadSavedFunnels,
-  saveNamedFunnel,
-  templateDraft,
-  templates,
+  specFromFunnelDraft,
   validateDraft,
-  windows,
+  type FunnelDraft,
 } from '../src/funnel';
 
-const draft = { days: 7, seconds: '1800', steps: templates.checkout.steps };
+const draft: FunnelDraft = defaultFunnelDraft('proj_demo');
 
 function compute(request: FunnelRequest, counts = [48, 39, 32, 25, 12]): FunnelResult {
   return {
     window_seconds: request.window_seconds,
     steps: request.steps.map((s, i) => ({
-      step: i + 1, label: s.label || s.event_name || s.url_path || s.event_type,
-      actors_reached: counts[i],
-      conversion_from_start_pct: counts[0] ? counts[i] / counts[0] * 100 : 0,
-      conversion_from_prev_pct: i && counts[i - 1] ? counts[i] / counts[i - 1] * 100 : 100,
-      dropoff_errors: i === 3 ? [{
-        event_type: '$network', event_name: 'checkout', message: 'API 502', affected_actors: 8,
-      }] : [],
+      step: i + 1,
+      label: s.label || s.event_name || s.url_path || s.url_path_prefix || s.event_type,
+      actors_reached: counts[i] ?? 0,
+      conversion_from_start_pct: counts[0] ? ((counts[i] ?? 0) / counts[0]) * 100 : 0,
+      conversion_from_prev_pct:
+        i && counts[i - 1] ? ((counts[i] ?? 0) / counts[i - 1]) * 100 : 100,
+      dropoff_errors:
+        i === 3
+          ? [
+              {
+                event_type: '$network',
+                event_name: 'checkout',
+                message: 'API 502',
+                affected_actors: 8,
+              },
+            ]
+          : [],
     })),
   };
 }
 
 describe('funnel configuration', () => {
-  it('provides valid ranges and ordered steps for every named business template', () => {
-    for (const [id, template] of Object.entries(templates)) {
-      const config = templateDraft(template);
-      expect([1, 7, 30]).toContain(config.days);
-      expect(windows.has(Number(config.seconds))).toBe(true);
-      expect(Number(config.seconds)).toBeLessThanOrEqual(config.days * 86400);
-      expect(config.steps.length).toBeGreaterThan(1);
-      if (id !== 'action') expect(validateDraft(config)).toBe('');
-    }
-    expect(templates.invite.steps.map(s => s.event_name)).toEqual(['invite_link_opened', 'invite_accepted']);
-    expect(templates.coupon.steps.map(s => s.event_name)).toEqual(['apply_coupon', 'submit_order', 'payment_succeeded']);
+  it('provides clean starter drafts without hardcoded business templates on non-demo projects', () => {
+    const demoDraft = defaultFunnelDraft('proj_demo');
+    expect(demoDraft.steps.length).toBe(5);
+    expect(validateDraft(demoDraft)).toBe('');
+
+    const prodDraft = defaultFunnelDraft('proj_real_app');
+    expect(prodDraft.steps.map((s) => s.event_type)).toEqual(['$pageview', '$identify']);
+    expect(validateDraft(prodDraft)).toBe('');
   });
 
-  it('separates the report period from the conversion window and strips stale conditions', () => {
-    const request = buildFunnelRequest('p', { ...draft, steps: [
-      { event_type: '$pageview', url_path: ' /cart ', event_name: 'old' },
-      { event_type: 'custom', event_name: ' order ', url_path: '/old' },
-      { event_type: '$identify', event_name: 'old', url_path: '/old' },
-    ] }, 1_000_000_000);
+  it('separates report period from conversion window, supports prefix/prop filters and global brand/runtime filters', () => {
+    const request = buildFunnelRequest(
+      'p',
+      {
+        days: 7,
+        seconds: '1800',
+        brand: ' novita ',
+        runtime_mode: 'wujie',
+        steps: [
+          { event_type: '$pageview', url_path_prefix: ' /pricing ' },
+          {
+            event_type: 'custom',
+            event_name: ' $api_action ',
+            prop_filters: [{ key: 'api_path', op: 'contains', value: '/orders' }],
+          },
+          { event_type: '$identify' },
+        ],
+      },
+      1_000_000_000
+    );
     expect(request.to_ts_ms - request.from_ts_ms).toBe(604_800_000);
     expect(request.window_seconds).toBe(1800);
+    expect(request.brand).toBe('novita');
+    expect(request.runtime_mode).toBe('wujie');
     expect(request.steps).toEqual([
-      { event_type: '$pageview', url_path: '/cart' },
-      { event_type: 'custom', event_name: 'order' },
+      { event_type: '$pageview', url_path_prefix: '/pricing' },
+      {
+        event_type: 'custom',
+        event_name: '$api_action',
+        prop_filters: [{ key: 'api_path', op: 'contains', value: '/orders' }],
+      },
       { event_type: '$identify', label: '$identify' },
     ]);
   });
 
-  it('validates event names, step limits and exact integer window bounds', () => {
-    for (const seconds of ['', '9', '10.3', '2592001']) expect(validateDraft({ ...draft, seconds })).toBeTruthy();
-    for (const seconds of ['10', '2592000']) expect(validateDraft({ ...draft, seconds })).toBe('');
-    expect(validateDraft({ ...draft, steps: templates.action.steps })).toContain('第 2 步');
+  it('validates event names, path prefixes, step limits and exact integer window bounds', () => {
+    for (const seconds of ['', '9', '10.3', '2592001']) {
+      expect(validateDraft({ ...draft, seconds })).toBeTruthy();
+    }
+    for (const seconds of ['10', '2592000']) {
+      expect(validateDraft({ ...draft, seconds })).toBe('');
+    }
+    expect(
+      validateDraft({ ...draft, steps: [{ event_type: '$pageview' }, { event_type: 'custom' }] })
+    ).toContain('第 2 步');
+    expect(
+      validateDraft({ ...draft, steps: [{ event_type: '$pageview', url_path_prefix: 'pricing' }] })
+    ).toContain('路径前缀');
     expect(validateDraft({ ...draft, steps: Array(11).fill(draft.steps[0]) })).toBeTruthy();
     expect(validateDraft({ ...draft, steps: [] })).toBeTruthy();
     expect(validateDraft({ ...draft, steps: [{ event_type: '$pageview' }] })).toBe('');
@@ -83,27 +117,70 @@ describe('funnel configuration', () => {
     expect(largestDrop(compute(req, [0, 0, 0, 0, 0]).steps)).toBe(0);
   });
 
-  it('round-trips funnel drafts through URL-safe base64url share tokens and rejects invalid tokens', () => {
-    const encoded = encodeFunnelDraftParam(draft);
+  it('round-trips funnel drafts with prefix/props/brand through URL share tokens and saved analysis specs', () => {
+    const richDraft: FunnelDraft = {
+      days: 30,
+      seconds: '3600',
+      brand: 'novita',
+      runtime_mode: 'standalone',
+      steps: [
+        { label: '定价区', event_type: '$pageview', url_path_prefix: '/pricing' },
+        {
+          label: '提交成功',
+          event_type: 'custom',
+          event_name: '$api_action',
+          prop_filters: [{ key: 'biz_success', op: 'eq', value: 'true' }],
+        },
+      ],
+    };
+    const encoded = encodeFunnelDraftParam(richDraft);
     expect(encoded).toMatch(/^[A-Za-z0-9_-]+$/);
     const decoded = decodeFunnelDraftParam(encoded);
-    expect(decoded).not.toBeNull();
-    expect(decoded?.days).toBe(7);
-    expect(decoded?.seconds).toBe('1800');
-    expect(decoded?.steps.length).toBe(5);
-    expect(decoded?.steps[0].label).toBe('访问首页');
+    expect(decoded).toEqual(richDraft);
+
+    const fakeSaved: SavedAnalysisRecord = {
+      id: 'ana_1',
+      project_id: 'proj_demo',
+      name: '定价核心转化',
+      description: '',
+      kind: 'funnel',
+      spec: specFromFunnelDraft(richDraft),
+      source_thread_id: '',
+      pinned: false,
+      created_by: 'u1',
+      created_by_name: 'Alice',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    expect(draftFromSavedAnalysis(fakeSaved)).toEqual(richDraft);
 
     expect(decodeFunnelDraftParam('')).toBeNull();
     expect(decodeFunnelDraftParam('not-valid-base64!!!')).toBeNull();
-  });
 
-  it('persists, reloads, and deletes saved project funnels in localStorage', () => {
-    window.localStorage.clear();
-    const saved = saveNamedFunnel('proj_save_test', '核心支付路径', draft);
-    expect(saved.length).toBe(1);
-    expect(loadSavedFunnels('proj_save_test')[0].name).toBe('核心支付路径');
-    const afterDel = deleteSavedFunnel('proj_save_test', saved[0].id);
-    expect(afterDel.length).toBe(0);
+    // Blank placeholder prop_filters rows are stripped from both saved specs and share URLs
+    const draftWithEmptyProp: FunnelDraft = {
+      ...richDraft,
+      steps: [
+        {
+          ...richDraft.steps[1],
+          prop_filters: [
+            { key: '', op: 'eq', value: '' },
+            { key: '  ', op: 'contains', value: 'ignored' },
+            { key: ' biz_success ', op: 'eq', value: 'true' },
+          ],
+        },
+      ],
+    };
+    const cleanedSpec = specFromFunnelDraft(draftWithEmptyProp) as {
+      steps: Array<{ prop_filters?: Array<{ key: string; op: string; value: string }> }>;
+    };
+    expect(cleanedSpec.steps[0].prop_filters).toEqual([
+      { key: 'biz_success', op: 'eq', value: 'true' },
+    ]);
+    const roundTripped = decodeFunnelDraftParam(encodeFunnelDraftParam(draftWithEmptyProp));
+    expect(roundTripped?.steps[0].prop_filters).toEqual([
+      { key: 'biz_success', op: 'eq', value: 'true' },
+    ]);
   });
 });
 
@@ -113,36 +190,50 @@ describe('FunnelView', () => {
   const props = {
     projectId: 'proj_demo',
     schema: { project_id: 'proj_demo', events: [{ event_name: 'purchase', properties: [] }] },
-    onAuthExpired: vi.fn(), onInspectActor: vi.fn(), onInspectSession: vi.fn(),
+    onOpenAgent: vi.fn(),
+    onAuthExpired: vi.fn(),
+    onInspectActor: vi.fn(),
+    onInspectSession: vi.fn(),
   };
-  const render = (refreshVersion = 0) => act(async () => {
-    root.render(createElement(FunnelView, { ...props, refreshVersion }));
-  });
-  const button = (name: string) => Array.from(host.querySelectorAll('button'))
-    .find(b => b.getAttribute('aria-label') === name || b.textContent?.trim() === name)!;
-  const click = (name: string) => act(async () => { button(name).click(); });
-
-  // jsdom has HTMLDialogElement but lacks the native top-layer methods.
-  const needsDialog = !HTMLDialogElement.prototype.showModal;
-  beforeAll(() => {
-    if (needsDialog) Object.assign(HTMLDialogElement.prototype, {
-      showModal(this: HTMLDialogElement) { this.open = true; },
-      close(this: HTMLDialogElement) { this.open = false; },
+  const render = (refreshVersion = 0) =>
+    act(async () => {
+      root.render(createElement(FunnelView, { ...props, refreshVersion }));
     });
-  });
-  afterAll(() => {
-    if (needsDialog) {
-      Reflect.deleteProperty(HTMLDialogElement.prototype, 'showModal');
-      Reflect.deleteProperty(HTMLDialogElement.prototype, 'close');
-    }
-  });
+  const button = (name: string) =>
+    Array.from(host.querySelectorAll('button')).find(
+      (b) => b.getAttribute('aria-label') === name || b.textContent?.trim() === name
+    )!;
+  const click = (name: string) =>
+    act(async () => {
+      button(name).click();
+    });
 
   beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);
-    vi.spyOn(consoleApi, 'runFunnel').mockImplementation(async req => compute(req, [48, 39, 32, 25, 12, 4]));
+    vi.spyOn(consoleApi, 'listSavedAnalyses').mockResolvedValue({ items: [] });
+    vi.spyOn(consoleApi, 'createSavedAnalysis').mockImplementation(async (projectId, payload) => ({
+      item: {
+        id: 'ana_saved_1',
+        project_id: projectId,
+        name: payload.name,
+        description: payload.description ?? '',
+        kind: payload.kind,
+        spec: payload.spec,
+        source_thread_id: '',
+        pinned: false,
+        created_by: 'u1',
+        created_by_name: 'Ops',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    }));
+    vi.spyOn(consoleApi, 'deleteSavedAnalysis').mockResolvedValue({ deleted: true });
+    vi.spyOn(consoleApi, 'runFunnel').mockImplementation(async (req) =>
+      compute(req, [48, 39, 32, 25, 12, 4])
+    );
     vi.spyOn(consoleApi, 'getFunnelStepSessions').mockImplementation(async (req) => ({
       step_index: req.step_index,
       outcome: req.outcome,
@@ -161,6 +252,7 @@ describe('FunnelView', () => {
       ],
     }));
   });
+
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
@@ -169,86 +261,30 @@ describe('FunnelView', () => {
     vi.clearAllMocks();
   });
 
-  it('preserves an unfinished draft on cancel and ignores other projects’ catalogs', async () => {
-    await act(async () => root.render(createElement(FunnelView, {
-      ...props, schema: { ...props.schema, project_id: 'other' },
-    })));
-    await click('添加步骤');
-    await click('业务模板');
-    await click('API 首次调用');
-    const dialog = host.querySelector('dialog[open]')!;
-    expect(dialog.textContent).toContain('暂时无法获取项目事件目录');
-    expect(dialog.textContent).not.toContain('purchase');
-    expect(dialog.querySelector('select')).toBeNull();
-    await click('取消');
-    expect(host.querySelector('dialog')).toBeNull();
-    expect(host.textContent).toContain('第 6 步需要选择或填写事件名');
-    expect(consoleApi.runFunnel).toHaveBeenCalledTimes(1);
-  });
-
-  it('maps project events in the preview and only runs the applied steps and window on submit', async () => {
+  it('offers AI funnel shortcut instead of hardcoded templates and saves funnels to server control plane', async () => {
     await render();
-    await click('业务模板');
-    await click('试用转付费');
-    const dialog = host.querySelector('dialog')!;
-    expect(dialog.textContent).toContain('已匹配 0 / 2');
-    const select = dialog.querySelector<HTMLSelectElement>('[aria-label="为第 2 步选择项目事件"]')!;
+    expect(host.textContent).not.toContain('业务模板');
+    await click('AI 生成漏斗');
+    expect(props.onOpenAgent).toHaveBeenCalledTimes(1);
+
+    await click('保存到项目共享漏斗');
+    const nameInput = host.querySelector<HTMLInputElement>(
+      'input[placeholder="漏斗名称，如：支付核心路径"]'
+    )!;
     await act(async () => {
-      select.value = 'purchase';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        'value'
+      )?.set;
+      setter?.call(nameInput, '支付核心路径');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await click('邀请入组');
-    await click('试用转付费');
-    expect(dialog.textContent).toContain('已匹配 1 / 2');
-    expect(templates.trial.steps[1].event_name).toBe('payment_succeeded');
-    await click('使用模板');
-    expect(host.textContent).toContain('项目未收录第 1 步');
-    expect(host.textContent).toContain('条件已修改');
-    expect(consoleApi.runFunnel).toHaveBeenCalledTimes(1);
-    await click('核对事件');
-    expect(host.querySelector<HTMLInputElement>('.fn-editor input')?.value).toBe('trial_started');
-    await click('运行分析');
-    expect(consoleApi.runFunnel).toHaveBeenCalledTimes(2);
-    const submitted = vi.mocked(consoleApi.runFunnel).mock.calls[1][0];
-    expect(submitted.window_seconds).toBe(2592000);
-    expect(submitted.to_ts_ms - submitted.from_ts_ms).toBe(30 * 86400_000);
-    expect(submitted.steps.map(s => s.event_name)).toEqual(['trial_started', 'purchase']);
-  });
-
-  it('takes an unfinished key-event template to the right editor and allows restoring the report', async () => {
-    await render();
-    await click('业务模板');
-    await click('访问与关键事件');
-    await click('使用模板');
-    expect(host.querySelector('.fn-editor')).toBeTruthy();
-    expect(button('运行分析').disabled).toBe(true);
-    await click('purchase');
-    expect(button('运行分析').disabled).toBe(false);
-    await click('还原条件');
-    expect(host.querySelectorAll('.fn-step')).toHaveLength(5);
-    expect(consoleApi.runFunnel).toHaveBeenCalledTimes(1);
-  });
-
-  it('guides a first-time user from a template through a valid run before suggesting the journey', async () => {
-    const onNavigate = vi.fn();
-    const show = (step: 1 | 2) => act(async () => root.render(createElement(FunnelView, {
-      ...props, intro: { step, onNavigate, onDismiss: vi.fn() },
-    })));
-    await show(1);
-    await click('选择模板');
-    await click('访问与关键事件');
-    await click('使用模板');
-    expect(onNavigate).toHaveBeenCalledWith(2);
-    await show(2);
-    expect(button('运行当前漏斗').disabled).toBe(true);
-    expect(button('查看用户旅程')).toBeUndefined();
-    await click('purchase');
-    expect(button('运行当前漏斗').disabled).toBe(false);
-    await click('运行当前漏斗');
-    expect(consoleApi.runFunnel).toHaveBeenCalledTimes(2);
-    expect(vi.mocked(consoleApi.runFunnel).mock.calls[1][0].steps[1].event_name).toBe('purchase');
-    await click('查看用户旅程');
-    expect(onNavigate).toHaveBeenLastCalledWith(3);
+    await click('保存');
+    expect(consoleApi.createSavedAnalysis).toHaveBeenCalledWith(
+      'proj_demo',
+      expect.objectContaining({ name: '支付核心路径', kind: 'funnel' })
+    );
+    expect(host.textContent).toContain('支付核心路径');
   });
 
   it('keeps the submitted snapshot while editing and runs only on submit', async () => {
@@ -267,7 +303,7 @@ describe('FunnelView', () => {
     expect(host.textContent).not.toContain('条件已修改');
   });
 
-  it('shows errors on the correct transition and drills into accurate dropped/converted sessions for any step type', async () => {
+  it('shows errors on the correct transition and drills into accurate dropped/converted sessions', async () => {
     await render();
     expect(host.textContent).toContain('提交订单 → 支付成功');
     expect(host.textContent).toContain('API 502');
@@ -284,7 +320,6 @@ describe('FunnelView', () => {
     await click('acct_drop');
     expect(props.onInspectActor).toHaveBeenCalledWith('acct_drop');
 
-    // Switch to converted cohort on the same step
     await click('转化人群');
     expect(consoleApi.getFunnelStepSessions).toHaveBeenLastCalledWith(
       expect.objectContaining({
@@ -296,15 +331,12 @@ describe('FunnelView', () => {
 
     await render(1);
     expect(host.textContent).not.toContain('acct_conv');
-
-    // Step 2 (index 1, $pageview -> $pageview) also supports accurate drill-down now
-    await act(async () => { host.querySelectorAll<HTMLButtonElement>('.fn-column')[1].click(); });
-    expect(host.textContent).not.toContain('API 502');
-    expect(button('查看精准流失会话')).toBeTruthy();
   });
 
   it('distinguishes no entries from a failed run and keeps the last successful result', async () => {
-    vi.mocked(consoleApi.runFunnel).mockImplementationOnce(async req => compute(req, [0, 0, 0, 0, 0]));
+    vi.mocked(consoleApi.runFunnel).mockImplementationOnce(async (req) =>
+      compute(req, [0, 0, 0, 0, 0])
+    );
     await render();
     expect(host.textContent).toContain('还没有用户进入漏斗');
     await click('运行分析');

@@ -4,6 +4,10 @@ import type {
   AdminAuditOverviewResponse,
   AdminUserApiTokenRecord,
   AdminUserSummary,
+  AgentMessageBlock,
+  AgentMessageRecord,
+  AgentThreadDetail,
+  AgentThreadRecord,
   ApiHealthDetailResult,
   ApiHealthSortBy,
   ApiHealthSummary,
@@ -28,6 +32,8 @@ import type {
   FunnelStepSessionsRequest,
   FunnelStepSessionsResult,
   ModuleUsageReport,
+  OpsAgentRuntimeStatus,
+  OpsAgentSuggestion,
   OverviewMetrics,
   ProjectAlertEvaluationOutcome,
   ProjectAlertEventRecord,
@@ -48,9 +54,13 @@ import type {
   ReplayCssDiagnostics,
   ReplayMode,
   RoutePerfSummaryResult,
+  SavedAnalysisInput,
+  SavedAnalysisKind,
+  SavedAnalysisRecord,
   SecurityActorRiskProfile,
   SecurityAgentInvestigationRecord,
   SecurityAgentRuntimeStatus,
+  SecurityAgentToolTraceStep,
   SecurityAutomationClustersReport,
   SecurityCategory,
   SecurityEnforcementLogRecord,
@@ -595,6 +605,7 @@ export const consoleApi = {
     brand?: string;
     runtimeMode?: string;
     moduleGroup?: string;
+    moduleKey?: string;
     groupBy?: 'module_key' | 'module_group' | 'sub_module' | 'actor';
   }) => {
     const sp = new URLSearchParams({
@@ -607,10 +618,17 @@ export const consoleApi = {
     if (params.brand) sp.set('brand', params.brand);
     if (params.runtimeMode) sp.set('runtimeMode', params.runtimeMode);
     if (params.moduleGroup) sp.set('moduleGroup', params.moduleGroup);
+    if (params.moduleKey) sp.set('moduleKey', params.moduleKey);
     return requestJson<ModuleUsageReport>(`/api/analytics/modules?${sp.toString()}`);
   },
 
-  compareCohorts: (payload: Omit<CohortCompareRequest, 'from_ts_ms' | 'to_ts_ms'> & { hours?: number }) =>
+  compareCohorts: (
+    payload: Omit<CohortCompareRequest, 'from_ts_ms' | 'to_ts_ms'> & {
+      hours?: number;
+      from_ts_ms?: number;
+      to_ts_ms?: number;
+    }
+  ) =>
     requestJson<CohortCompareResult>('/api/analytics/compare', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -1054,5 +1072,209 @@ export const consoleApi = {
   getActorRiskProfile: (projectId: string, actorId: string, hours = 24 * 7) =>
     requestJson<SecurityActorRiskProfile>(
       `/api/projects/${encodeURIComponent(projectId)}/security/actors/${encodeURIComponent(actorId)}?hours=${hours}`
+    ),
+
+  // Ops Analyst Agent & Project-Shared Saved Analyses
+  getOpsAgentStatus: (projectId: string) =>
+    requestJson<{
+      ops_agent: OpsAgentRuntimeStatus;
+      security_agent: SecurityAgentRuntimeStatus;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/agent/status`),
+
+  getOpsAgentSuggestions: (projectId: string) =>
+    requestJson<{ suggestions: OpsAgentSuggestion[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/agent/suggestions`
+    ),
+
+  listAgentThreads: (projectId: string, limit = 40) =>
+    requestJson<{
+      threads: AgentThreadRecord[];
+      ops_agent_status: OpsAgentRuntimeStatus;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/agent/threads?limit=${limit}`),
+
+  createAgentThread: (projectId: string, title?: string) =>
+    requestJson<{ thread: AgentThreadRecord }>(
+      `/api/projects/${encodeURIComponent(projectId)}/agent/threads`,
+      {
+        method: 'POST',
+        body: JSON.stringify(title ? { title } : {}),
+      }
+    ),
+
+  getAgentThread: (projectId: string, threadId: string) =>
+    requestJson<AgentThreadDetail>(
+      `/api/projects/${encodeURIComponent(projectId)}/agent/threads/${encodeURIComponent(threadId)}`
+    ),
+
+  deleteAgentThread: (projectId: string, threadId: string) =>
+    requestJson<{ deleted: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/agent/threads/${encodeURIComponent(threadId)}`,
+      { method: 'DELETE' }
+    ),
+
+  streamAgentMessage: async (
+    projectId: string,
+    threadId: string,
+    content: string,
+    handlers: {
+      onStatus?: (message: string) => void;
+      onToolStart?: (tool: string, label: string, args: Record<string, unknown>) => void;
+      onToolEnd?: (step: SecurityAgentToolTraceStep) => void;
+      onBlock?: (block: AgentMessageBlock) => void;
+      onDone?: (payload: {
+        thread: AgentThreadRecord;
+        user_message: AgentMessageRecord;
+        assistant_message: AgentMessageRecord;
+      }) => void;
+      onError?: (error: string) => void;
+    },
+    signal?: AbortSignal
+  ): Promise<void> => {
+    const url = `${API_BASE}/api/projects/${encodeURIComponent(projectId)}/agent/threads/${encodeURIComponent(threadId)}/messages`;
+    const sendFetch = async () => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      };
+      if (currentCsrfToken) headers['X-CSRF-Token'] = currentCsrfToken;
+      return fetch(url, {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({ content, stream: true }),
+        signal,
+      });
+    };
+
+    let res = await sendFetch();
+    if (res.status === 403) {
+      const nextCsrf = await refreshCsrfTokenFromServer();
+      if (nextCsrf) res = await sendFetch();
+    }
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      let msg = text.slice(0, 240);
+      let code: string | undefined;
+      try {
+        const parsed = JSON.parse(text) as { error?: string; code?: string };
+        if (parsed?.error) msg = parsed.error;
+        if (parsed?.code) code = parsed.code;
+      } catch {
+        // raw text fallback
+      }
+      throw new ApiError(res.status, msg || `HTTP ${res.status}`, code);
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('text/event-stream') || !res.body) {
+      const data = (await res.json()) as {
+        thread: AgentThreadRecord;
+        user_message: AgentMessageRecord;
+        assistant_message: AgentMessageRecord;
+      };
+      handlers.onDone?.(data);
+      return;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let eventName = 'message';
+    let dataLines: string[] = [];
+
+    const dispatch = () => {
+      if (dataLines.length === 0) return;
+      const rawData = dataLines.join('\n');
+      const currentEvent = eventName;
+      eventName = 'message';
+      dataLines = [];
+      try {
+        const parsed = JSON.parse(rawData) as Record<string, unknown>;
+        if (currentEvent === 'status' && typeof parsed.message === 'string') {
+          handlers.onStatus?.(parsed.message);
+        } else if (currentEvent === 'tool_start') {
+          handlers.onToolStart?.(
+            String(parsed.tool ?? ''),
+            String(parsed.label ?? ''),
+            (parsed.args as Record<string, unknown>) ?? {}
+          );
+        } else if (currentEvent === 'tool_end' && parsed.step) {
+          handlers.onToolEnd?.(parsed.step as SecurityAgentToolTraceStep);
+        } else if (currentEvent === 'block' && parsed.block) {
+          handlers.onBlock?.(parsed.block as AgentMessageBlock);
+        } else if (currentEvent === 'done') {
+          handlers.onDone?.(
+            parsed as unknown as {
+              thread: AgentThreadRecord;
+              user_message: AgentMessageRecord;
+              assistant_message: AgentMessageRecord;
+            }
+          );
+        } else if (currentEvent === 'error') {
+          handlers.onError?.(String(parsed.error ?? 'Agent 分析出错'));
+        }
+      } catch {
+        // ignore malformed SSE JSON frame
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line === '') {
+          dispatch();
+        } else if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+    }
+    dispatch();
+  },
+
+  listSavedAnalyses: (projectId: string, kind?: SavedAnalysisKind) => {
+    const qs = kind ? `?kind=${encodeURIComponent(kind)}` : '';
+    return requestJson<{ items: SavedAnalysisRecord[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/saved-analyses${qs}`
+    );
+  },
+
+  createSavedAnalysis: (projectId: string, payload: SavedAnalysisInput) =>
+    requestJson<{ item: SavedAnalysisRecord }>(
+      `/api/projects/${encodeURIComponent(projectId)}/saved-analyses`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  updateSavedAnalysis: (
+    projectId: string,
+    analysisId: string,
+    patch: {
+      name?: string;
+      description?: string;
+      spec?: Record<string, unknown>;
+      pinned?: boolean;
+    }
+  ) =>
+    requestJson<{ item: SavedAnalysisRecord }>(
+      `/api/projects/${encodeURIComponent(projectId)}/saved-analyses/${encodeURIComponent(analysisId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    ),
+
+  deleteSavedAnalysis: (projectId: string, analysisId: string) =>
+    requestJson<{ deleted: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/saved-analyses/${encodeURIComponent(analysisId)}`,
+      { method: 'DELETE' }
     ),
 };

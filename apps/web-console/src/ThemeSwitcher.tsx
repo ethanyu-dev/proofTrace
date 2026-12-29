@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 import { Monitor, Moon, Sun } from 'lucide-react';
 import './theme-switcher.css';
 
