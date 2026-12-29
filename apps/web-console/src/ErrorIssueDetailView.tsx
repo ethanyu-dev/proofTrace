@@ -27,8 +27,8 @@ import {
   type HourlyBarSeries,
 } from './HourlyBarChart';
 import {
-  buildProjectJourneyPath,
   buildProjectSessionDetailPath,
+  buildProjectSessionsPath,
   buildProjectStabilityIssuesPath,
 } from './routes';
 
@@ -775,7 +775,7 @@ export const ErrorIssueDetailView: React.FC<ErrorIssueDetailViewProps> = ({
                         <tr key={s.event_id}>
                           <td>
                             <Link
-                              to={buildProjectJourneyPath(project.id, s.resolved_actor_id)}
+                              to={buildProjectSessionsPath(project.id, { q: s.resolved_actor_id })}
                               className="geist-mono"
                               style={{ fontSize: 12, fontWeight: 500 }}
                             >

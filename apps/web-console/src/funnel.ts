@@ -1,5 +1,4 @@
 import type {
-  FunnelPropFilter,
   FunnelRequest,
   FunnelStepInput,
   FunnelStepResult,
@@ -14,33 +13,8 @@ export interface FunnelDraft {
   runtime_mode?: string;
 }
 
-const DEMO_CHECKOUT_STEPS: FunnelStepInput[] = [
-  { label: '访问首页', event_type: '$pageview', url_path: '/' },
-  { label: '浏览定价页', event_type: '$pageview', url_path: '/pricing' },
-  { label: '选择套餐', event_type: 'custom', event_name: 'select_plan' },
-  { label: '提交订单', event_type: 'custom', event_name: 'submit_order' },
-  { label: '支付成功', event_type: 'custom', event_name: 'payment_succeeded' },
-];
+const MAX_STEPS = 10;
 
-const DEFAULT_STARTER_STEPS: FunnelStepInput[] = [
-  { label: '访问任意页面', event_type: '$pageview' },
-  { label: '绑定身份', event_type: '$identify' },
-];
-
-/**
- * Returns a clean starter draft without hardcoded fake business templates.
- * Only `proj_demo` keeps the CloudShop checkout example for local demo walkthroughs.
- */
-export function defaultFunnelDraft(projectId: string): FunnelDraft {
-  const baseSteps = projectId === 'proj_demo' ? DEMO_CHECKOUT_STEPS : DEFAULT_STARTER_STEPS;
-  return {
-    days: 7,
-    seconds: '1800',
-    steps: baseSteps.map((s) => ({ ...s })),
-  };
-}
-
-export const MAX_STEPS = 10;
 export const windows = new Map([
   [300, '5 分钟'],
   [1800, '30 分钟'],
@@ -50,7 +24,7 @@ export const windows = new Map([
   [2592000, '30 天'],
 ]);
 
-export function stepDescription(step: FunnelStepInput): string {
+function stepDescription(step: FunnelStepInput): string {
   const parts: string[] = [];
   if (step.event_type === '$identify') {
     parts.push('$identify');
@@ -212,128 +186,4 @@ export function dropCount(steps: FunnelStepResult[], index: number): number {
 
 export function largestDrop(steps: FunnelStepResult[]): number {
   return steps.reduce((best, _, i) => (dropCount(steps, i) > dropCount(steps, best) ? i : best), 0);
-}
-
-const VALID_STEP_TYPES = new Set(['$pageview', 'custom', '$identify']);
-const VALID_PROP_OPS = new Set(['eq', 'neq', 'contains']);
-
-function bytesToBase64Url(bytes: Uint8Array): string {
-  let bin = '';
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function base64UrlToBytes(raw: string): Uint8Array {
-  const padded = raw.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (raw.length % 4)) % 4);
-  const bin = atob(padded);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes;
-}
-
-/**
- * Encodes a funnel draft into a compact URL-safe base64url query parameter (`?f=...`).
- */
-export function encodeFunnelDraftParam(draft: FunnelDraft): string {
-  try {
-    const payload = {
-      d: draft.days,
-      s: draft.seconds,
-      ...(draft.brand?.trim() ? { b: draft.brand.trim() } : {}),
-      ...(draft.runtime_mode?.trim() ? { r: draft.runtime_mode.trim() } : {}),
-      st: draft.steps.map((step) => {
-        const cleanedProps = cleanPropFilters(step.prop_filters);
-        return {
-          t: step.event_type,
-          ...(step.label?.trim() ? { l: step.label.trim() } : {}),
-          ...(step.event_name?.trim() ? { n: step.event_name.trim() } : {}),
-          ...(step.url_path?.trim() ? { p: step.url_path.trim() } : {}),
-          ...(step.url_path_prefix?.trim() ? { pp: step.url_path_prefix.trim() } : {}),
-          ...(cleanedProps.length > 0 ? { pf: cleanedProps } : {}),
-        };
-      }),
-    };
-    const encoded = new TextEncoder().encode(JSON.stringify(payload));
-    return bytesToBase64Url(encoded);
-  } catch {
-    return '';
-  }
-}
-
-/**
- * Decodes and validates a funnel draft from `?f=...`. Returns null if invalid or tampered.
- */
-export function decodeFunnelDraftParam(raw: string | null | undefined): FunnelDraft | null {
-  if (!raw || raw.length > 6144) return null;
-  try {
-    const text = new TextDecoder().decode(base64UrlToBytes(raw.trim()));
-    const parsed = JSON.parse(text) as {
-      d?: unknown;
-      s?: unknown;
-      b?: unknown;
-      r?: unknown;
-      st?: unknown;
-    };
-    const days = Number(parsed?.d);
-    if (![1, 7, 30].includes(days)) return null;
-    const seconds = String(parsed?.s ?? '');
-    if (!Array.isArray(parsed?.st) || parsed.st.length === 0 || parsed.st.length > MAX_STEPS) {
-      return null;
-    }
-    const steps: FunnelStepInput[] = [];
-    for (const item of parsed.st) {
-      if (!item || typeof item !== 'object') return null;
-      const obj = item as {
-        t?: unknown;
-        l?: unknown;
-        n?: unknown;
-        p?: unknown;
-        pp?: unknown;
-        pf?: unknown;
-      };
-      if (typeof obj.t !== 'string' || !VALID_STEP_TYPES.has(obj.t)) return null;
-      const step: FunnelStepInput = { event_type: obj.t as FunnelStepInput['event_type'] };
-      if (typeof obj.l === 'string' && obj.l.trim()) step.label = obj.l.trim().slice(0, 128);
-      if (obj.t === 'custom' && typeof obj.n === 'string') {
-        step.event_name = obj.n.trim().slice(0, 128);
-      }
-      if (obj.t === '$pageview') {
-        if (typeof obj.pp === 'string' && obj.pp.trim()) {
-          step.url_path_prefix = obj.pp.trim().slice(0, 512);
-        } else if (typeof obj.p === 'string' && obj.p.trim()) {
-          step.url_path = obj.p.trim().slice(0, 512);
-        }
-      }
-      if (Array.isArray(obj.pf)) {
-        const filters: FunnelPropFilter[] = [];
-        for (const f of obj.pf.slice(0, 8)) {
-          if (!f || typeof f !== 'object') continue;
-          const fo = f as { key?: unknown; op?: unknown; value?: unknown };
-          if (typeof fo.key !== 'string' || !fo.key.trim()) continue;
-          const op =
-            typeof fo.op === 'string' && VALID_PROP_OPS.has(fo.op)
-              ? (fo.op as FunnelPropFilter['op'])
-              : 'eq';
-          filters.push({
-            key: fo.key.trim().slice(0, 64),
-            op,
-            value: String(fo.value ?? '').slice(0, 256),
-          });
-        }
-        if (filters.length > 0) step.prop_filters = filters;
-      }
-      steps.push(step);
-    }
-    const draft: FunnelDraft = {
-      days,
-      seconds,
-      ...(typeof parsed.b === 'string' && parsed.b.trim() ? { brand: parsed.b.trim().slice(0, 128) } : {}),
-      ...(typeof parsed.r === 'string' && parsed.r.trim() ? { runtime_mode: parsed.r.trim().slice(0, 64) } : {}),
-      steps,
-    };
-    if (validateDraft(draft)) return null;
-    return draft;
-  } catch {
-    return null;
-  }
 }

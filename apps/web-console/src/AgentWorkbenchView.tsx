@@ -6,7 +6,6 @@ import {
   Check,
   Copy,
   Download,
-  GitBranch,
   Layers,
   MessageSquare,
   Pin,
@@ -51,9 +50,8 @@ import {
   draftFromFunnelRequest,
   draftFromSavedAnalysis,
   specFromFunnelDraft,
-  type FunnelDraft,
 } from './funnel';
-import { FunnelReport } from './FunnelView';
+import { FunnelReport } from './FunnelReport';
 import './agent-workbench.css';
 
 type SubtabKey = 'chat' | 'saved' | 'dev';
@@ -238,7 +236,6 @@ function RichBlockRenderer({
   block,
   threadId,
   onSaveBlock,
-  onOpenFunnelDraft,
   onInspectActor,
   onInspectSession,
   onAuthExpired,
@@ -246,7 +243,6 @@ function RichBlockRenderer({
   block: AgentMessageBlock;
   threadId?: string;
   onSaveBlock?: (payload: SavedAnalysisInput) => Promise<void>;
-  onOpenFunnelDraft?: (draft: FunnelDraft) => void;
   onInspectActor?: (actorId: string) => void;
   onInspectSession?: (session: SessionSummary) => void;
   onAuthExpired?: (err: unknown) => void;
@@ -277,35 +273,23 @@ function RichBlockRenderer({
         onInspectSession={(s) => onInspectSession?.(s)}
         onAuthExpired={(e) => onAuthExpired?.(e)}
         extraActions={
-          <>
-            {onOpenFunnelDraft && (
-              <button
-                type="button"
-                className="g-btn g-btn-sm"
-                onClick={() => onOpenFunnelDraft(draft)}
-              >
-                <GitBranch size={13} />
-                在漏斗页微调
-              </button>
-            )}
-            {onSaveBlock && (
-              <button
-                type="button"
-                className="g-btn g-btn-sm"
-                disabled={saving}
-                onClick={() =>
-                  void triggerSave({
-                    name: block.title,
-                    kind: 'funnel',
-                    spec: specFromFunnelDraft(draft),
-                  })
-                }
-              >
-                {savedOk ? <Check size={13} /> : <Bookmark size={13} />}
-                {savedOk ? '已保存' : '保存到项目'}
-              </button>
-            )}
-          </>
+          onSaveBlock ? (
+            <button
+              type="button"
+              className="g-btn g-btn-sm"
+              disabled={saving}
+              onClick={() =>
+                void triggerSave({
+                  name: block.title,
+                  kind: 'funnel',
+                  spec: specFromFunnelDraft(draft),
+                })
+              }
+            >
+              {savedOk ? <Check size={13} /> : <Bookmark size={13} />}
+              {savedOk ? '已保存' : '保存到项目'}
+            </button>
+          ) : undefined
         }
       />
     );
@@ -531,7 +515,7 @@ function RichBlockRenderer({
               className="g-btn g-btn-sm"
               onClick={() => onInspectActor(n.actor_id)}
             >
-              查看用户旅程
+              查看用户会话
               <ArrowRight size={12} />
             </button>
           )}
@@ -655,7 +639,6 @@ interface AgentWorkbenchViewProps {
   onNavigateTokens?: () => void;
   onInspectActor?: (actorId: string) => void;
   onInspectSession?: (session: SessionSummary) => void;
-  onOpenFunnelDraft?: (draft: FunnelDraft) => void;
   onAuthExpired?: (err: unknown) => void;
 }
 
@@ -669,7 +652,6 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
   onNavigateTokens,
   onInspectActor,
   onInspectSession,
-  onOpenFunnelDraft,
   onAuthExpired,
 }) => {
   const [subtab, setSubtab] = useState<SubtabKey>(initialSubtab);
@@ -1396,7 +1378,6 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
                                   block={block}
                                   threadId={activeThreadId}
                                   onSaveBlock={handleSaveBlock}
-                                  onOpenFunnelDraft={onOpenFunnelDraft}
                                   onInspectActor={onInspectActor}
                                   onInspectSession={onInspectSession}
                                   onAuthExpired={onAuthExpired}
@@ -1461,7 +1442,6 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
                                 block={b}
                                 threadId={activeThreadId}
                                 onSaveBlock={handleSaveBlock}
-                                onOpenFunnelDraft={onOpenFunnelDraft}
                                 onInspectActor={onInspectActor}
                                 onInspectSession={onInspectSession}
                                 onAuthExpired={onAuthExpired}
@@ -1568,7 +1548,6 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
             <div className="ag-saved-grid">
               {visibleSavedItems.map((item) => {
                 const runRes = savedRunResults[item.id];
-                const funnelDraft = item.kind === 'funnel' ? draftFromSavedAnalysis(item) : null;
                 return (
                   <section key={item.id} className="g-card ag-saved-card">
                     <div className="v-card-head">
@@ -1596,16 +1575,6 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
                           <Play size={12} />
                           {runningSavedId === item.id ? '运行中…' : '运行最新数据'}
                         </button>
-                        {funnelDraft && onOpenFunnelDraft && (
-                          <button
-                            type="button"
-                            className="g-btn g-btn-sm"
-                            onClick={() => onOpenFunnelDraft(funnelDraft)}
-                          >
-                            <GitBranch size={12} />
-                            在漏斗页打开
-                          </button>
-                        )}
                         <button
                           type="button"
                           className="g-btn g-btn-ghost g-btn-sm"
@@ -1631,7 +1600,6 @@ export const AgentWorkbenchView: React.FC<AgentWorkbenchViewProps> = ({
                         ) : (
                           <RichBlockRenderer
                             block={runRes}
-                            onOpenFunnelDraft={onOpenFunnelDraft}
                             onInspectActor={onInspectActor}
                             onInspectSession={onInspectSession}
                             onAuthExpired={onAuthExpired}

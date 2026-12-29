@@ -7,7 +7,6 @@ import {
   Clock,
   Copy,
   FolderPlus,
-  GitBranch,
   Globe,
   Lock,
   Plus,
@@ -34,7 +33,6 @@ import {
 import {
   buildProjectAgentPath,
   buildProjectAnalyticsPath,
-  buildProjectFunnelPath,
   buildProjectOverviewPath,
   buildProjectSessionsPath,
   buildProjectSettingsPath,
@@ -491,13 +489,9 @@ export const ProjectsPanelView: React.FC<ProjectsPanelViewProps> = ({
                     <Video size={12} />
                     <span>会话</span>
                   </Link>
-                  <Link to={buildProjectFunnelPath(project.id)} className="v-project-module-link">
-                    <GitBranch size={12} />
-                    <span>漏斗</span>
-                  </Link>
                   <Link to={buildProjectAgentPath(project.id)} className="v-project-module-link">
                     <Sparkles size={12} />
-                    <span>Agent</span>
+                    <span>AI 分析</span>
                   </Link>
                   <Link
                     to={buildProjectSettingsPath(project.id)}
