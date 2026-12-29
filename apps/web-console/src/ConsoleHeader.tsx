@@ -8,7 +8,6 @@ import {
   ClipboardList,
   Clock,
   FolderKanban,
-  GitBranch,
   KeyRound,
   LayoutGrid,
   LogOut,
@@ -39,7 +38,6 @@ const PROJECT_TAB_ICONS: Record<ProjectTabKey, React.ComponentType<{ size?: numb
   stability: ShieldAlert,
   security: ShieldCheck,
   sessions: Video,
-  behavior: GitBranch,
   agent: Sparkles,
   settings: Settings,
 };

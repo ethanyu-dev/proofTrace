@@ -186,13 +186,6 @@ export interface ReplayStreamResponse {
   css_diagnostics?: ReplayCssDiagnostics;
 }
 
-export interface ActorTimelineResponse {
-  actor_id: string;
-  session_ids: string[];
-  linked_anonymous_ids: string[];
-  events: TimelineEvent[];
-}
-
 export interface SchemaResponse {
   project_id: string;
   events: Array<{
@@ -523,10 +516,6 @@ export const consoleApi = {
     }>(
       `/api/sessions/${encodeURIComponent(sessionId)}/timeline?projectId=${encodeURIComponent(projectId)}`
     ),
-  getActorTimeline: (projectId: string, actorId: string) =>
-    requestJson<ActorTimelineResponse>(
-      `/api/users/${encodeURIComponent(actorId)}/timeline?projectId=${encodeURIComponent(projectId)}`
-    ),
   getReplayStream: (projectId: string, sessionId: string, tabId?: string, fromTs?: number) => {
     const sp = new URLSearchParams({ projectId });
     if (tabId) sp.set('tabId', tabId);
@@ -545,11 +534,6 @@ export const consoleApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  deleteActorData: (projectId: string, actorId: string) =>
-    requestJson<{ deleted: boolean; purged_replay_chunks: number }>(
-      `/api/privacy/actor/${encodeURIComponent(actorId)}?projectId=${encodeURIComponent(projectId)}`,
-      { method: 'DELETE' }
-    ),
 
   // Phase 1: User Dwell & Module Duration Analytics
   getUsersActivity: (params: {

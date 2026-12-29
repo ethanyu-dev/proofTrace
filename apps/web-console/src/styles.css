@@ -2434,27 +2434,12 @@
 .v-session-identity { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
 .v-session-identity .g-badge { white-space: normal; height: auto; min-height: 20px; }
 .v-log-row.selected { scroll-margin-top: 150px; }
-.v-behavior:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 .v-analysis-head { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
 .v-analysis-head .g-btn { margin-left: auto; }
 .v-analysis-head .g-segmented :is(button, a) { padding-inline: 12px; font-size: 13px; gap: 6px; }
-.v-behavior :is(button, a, input, select, summary):focus-visible {
-  outline: 2px solid var(--ds-focus-color);
-  outline-offset: 1px;
-}
-.v-guide:not([hidden]) {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 16px;
-  padding: 18px;
-  font-size: 13px;
-}
-.v-guide p { margin: 6px 0 0; font-size: 12px; line-height: 1.7; color: var(--ds-gray-900); }
-.v-guide code { font-family: var(--font-mono); color: var(--ds-gray-1000); }
 
 @media (max-width: 900px) {
   .v-header-top { padding-inline: 14px; }
-  .v-guide:not([hidden]) { grid-template-columns: minmax(0, 1fr); }
   .v-subnav-wrap { padding-inline: 10px; }
   .v-settings-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }
   .v-settings-nav {
@@ -2478,7 +2463,6 @@
   .v-analysis-head .g-segmented { order: 1; width: 100%; }
   .v-analysis-head .g-segmented :is(button, a) { flex: 1; justify-content: center; }
   .v-main { padding: 18px 12px 48px; }
-  .v-behavior:not([hidden]) { gap: 14px; }
 }
 
 .v-empty {

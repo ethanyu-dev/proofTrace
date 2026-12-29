@@ -6,13 +6,11 @@ export type ProjectTabKey =
   | 'stability'
   | 'security'
   | 'sessions'
-  | 'behavior'
   | 'agent'
   | 'settings';
 
 export type WorkspaceTabKey = 'projects' | 'members' | 'tokens' | 'audit' | 'guide';
 export type TabKey = ProjectTabKey | WorkspaceTabKey | 'login';
-export type BehaviorMode = 'funnel' | 'user';
 export type StabilityMode = 'vitals' | 'issues' | 'api';
 export type SecurityMode = 'posture' | 'incidents' | 'policies' | 'audit';
 
@@ -71,12 +69,6 @@ export interface WorkspaceRouteTab {
   testId?: string;
 }
 
-export interface BehaviorRouteTab {
-  mode: BehaviorMode;
-  label: string;
-  buildPath: (projectId: string) => string;
-}
-
 export interface StabilityRouteTab {
   mode: StabilityMode;
   label: string;
@@ -90,8 +82,6 @@ export interface SecurityRouteTab {
 }
 
 export interface SessionRouteState {
-  fromAnalysis?: BehaviorMode;
-  fromActorId?: string;
   resolvedActorId?: string;
   targetEvent?: TimelineEvent;
 }
@@ -100,7 +90,6 @@ export interface ParsedConsoleRoute {
   scope: 'auth' | 'workspace' | 'project';
   projectId: string | null;
   tab: TabKey;
-  behaviorMode: BehaviorMode | null;
   stabilityMode: StabilityMode | null;
   securityMode?: SecurityMode | null;
   issueFingerprint: string | null;
@@ -294,20 +283,6 @@ export function buildProjectSessionDetailPath(
   return qs ? `${base}?${qs}` : base;
 }
 
-export function buildProjectFunnelPath(projectId: string, draftParam?: string): string {
-  const base = `${buildProjectBasePath(projectId)}/behavior/funnel`;
-  const trimmed = draftParam?.trim();
-  if (!trimmed) return base;
-  return `${base}?f=${encodeURIComponent(trimmed)}`;
-}
-
-export function buildProjectJourneyPath(projectId: string, actorId?: string): string {
-  const base = `${buildProjectBasePath(projectId)}/behavior/journey`;
-  const trimmed = actorId?.trim();
-  if (!trimmed) return base;
-  return `${base}?actor=${encodeURIComponent(trimmed)}`;
-}
-
 export function buildProjectAgentPath(
   projectId: string,
   opts?: string | { actorId?: string; threadId?: string; subtab?: 'chat' | 'saved' | 'dev' }
@@ -367,12 +342,6 @@ export const PROJECT_ROUTE_TABS: readonly ProjectRouteTab[] = [
     testId: 'tab-sessions',
   },
   {
-    key: 'behavior',
-    label: '漏斗与旅程',
-    buildPath: buildProjectFunnelPath,
-    testId: 'tab-behavior',
-  },
-  {
     key: 'agent',
     label: 'AI 分析',
     buildPath: (pid) => buildProjectAgentPath(pid),
@@ -416,19 +385,6 @@ export const WORKSPACE_ROUTE_TABS: readonly WorkspaceRouteTab[] = [
     label: '接入说明',
     to: ROUTES.guide,
     testId: 'tab-guide',
-  },
-];
-
-export const BEHAVIOR_ROUTE_TABS: readonly BehaviorRouteTab[] = [
-  {
-    mode: 'funnel',
-    label: '转化漏斗',
-    buildPath: buildProjectFunnelPath,
-  },
-  {
-    mode: 'user',
-    label: '用户旅程',
-    buildPath: (pid) => buildProjectJourneyPath(pid),
   },
 ];
 
@@ -481,7 +437,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
       scope: 'auth',
       projectId: null,
       tab: 'login',
-      behaviorMode: null,
       stabilityMode: null,
       issueFingerprint: null,
       sessionId: null,
@@ -493,7 +448,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
       scope: 'workspace',
       projectId: null,
       tab: 'members',
-      behaviorMode: null,
       stabilityMode: null,
       issueFingerprint: null,
       sessionId: null,
@@ -505,7 +459,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
       scope: 'workspace',
       projectId: null,
       tab: 'tokens',
-      behaviorMode: null,
       stabilityMode: null,
       issueFingerprint: null,
       sessionId: null,
@@ -517,7 +470,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
       scope: 'workspace',
       projectId: null,
       tab: 'audit',
-      behaviorMode: null,
       stabilityMode: null,
       issueFingerprint: null,
       sessionId: null,
@@ -529,7 +481,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
       scope: 'workspace',
       projectId: null,
       tab: 'guide',
-      behaviorMode: null,
       stabilityMode: null,
       issueFingerprint: null,
       sessionId: null,
@@ -541,7 +492,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
       scope: 'workspace',
       projectId: null,
       tab: 'projects',
-      behaviorMode: null,
       stabilityMode: null,
       issueFingerprint: null,
       sessionId: null,
@@ -560,7 +510,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
         scope: 'project',
         projectId,
         tab: 'analytics',
-        behaviorMode: null,
         stabilityMode: null,
         issueFingerprint: null,
         sessionId: null,
@@ -573,7 +522,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
           scope: 'project',
           projectId,
           tab: 'stability',
-          behaviorMode: null,
           stabilityMode: 'api',
           issueFingerprint: null,
           sessionId: null,
@@ -585,7 +533,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
           scope: 'project',
           projectId,
           tab: 'stability',
-          behaviorMode: null,
           stabilityMode: 'issues',
           issueFingerprint: fp,
           sessionId: null,
@@ -595,7 +542,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
         scope: 'project',
         projectId,
         tab: 'stability',
-        behaviorMode: null,
         stabilityMode: 'vitals',
         issueFingerprint: null,
         sessionId: null,
@@ -609,7 +555,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
           scope: 'project',
           projectId,
           tab: 'security',
-          behaviorMode: null,
           stabilityMode: null,
           securityMode: 'incidents',
           issueFingerprint: null,
@@ -622,7 +567,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
           scope: 'project',
           projectId,
           tab: 'security',
-          behaviorMode: null,
           stabilityMode: null,
           securityMode: 'policies',
           issueFingerprint: null,
@@ -635,7 +579,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
           scope: 'project',
           projectId,
           tab: 'security',
-          behaviorMode: null,
           stabilityMode: null,
           securityMode: 'audit',
           issueFingerprint: null,
@@ -647,7 +590,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
         scope: 'project',
         projectId,
         tab: 'security',
-        behaviorMode: null,
         stabilityMode: null,
         securityMode: 'posture',
         issueFingerprint: null,
@@ -661,30 +603,16 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
         scope: 'project',
         projectId,
         tab: 'sessions',
-        behaviorMode: null,
         stabilityMode: null,
         issueFingerprint: null,
         sessionId,
       };
     }
-    if (head === 'behavior') {
-      const mode: BehaviorMode = segments[1] === 'journey' ? 'user' : 'funnel';
-      return {
-        scope: 'project',
-        projectId,
-        tab: 'behavior',
-        behaviorMode: mode,
-        stabilityMode: null,
-        issueFingerprint: null,
-        sessionId: null,
-      };
-    }
-    if (head === 'agent') {
+    if (head === 'agent' || head === 'behavior') {
       return {
         scope: 'project',
         projectId,
         tab: 'agent',
-        behaviorMode: null,
         stabilityMode: null,
         issueFingerprint: null,
         sessionId: null,
@@ -695,7 +623,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
         scope: 'project',
         projectId,
         tab: 'settings',
-        behaviorMode: null,
         stabilityMode: null,
         issueFingerprint: null,
         sessionId: null,
@@ -705,7 +632,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
       scope: 'project',
       projectId,
       tab: 'overview',
-      behaviorMode: null,
       stabilityMode: null,
       issueFingerprint: null,
       sessionId: null,
@@ -716,7 +642,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
     scope: 'workspace',
     projectId: null,
     tab: 'projects',
-    behaviorMode: null,
     stabilityMode: null,
     issueFingerprint: null,
     sessionId: null,
@@ -725,10 +650,6 @@ export function parseConsolePathname(pathname: string): ParsedConsoleRoute {
 
 export function resolveTabFromPathname(pathname: string): TabKey {
   return parseConsolePathname(pathname).tab;
-}
-
-export function resolveBehaviorModeFromPathname(pathname: string): BehaviorMode | null {
-  return parseConsolePathname(pathname).behaviorMode;
 }
 
 export function resolveProjectIdFromPathname(pathname: string): string | null {
@@ -758,10 +679,6 @@ export function buildSwitchProjectPath(currentPathname: string, targetProjectId:
       return buildProjectSecurityPosturePath(targetProjectId);
     case 'sessions':
       return buildProjectSessionsPath(targetProjectId);
-    case 'behavior':
-      return parsed.behaviorMode === 'user'
-        ? buildProjectJourneyPath(targetProjectId)
-        : buildProjectFunnelPath(targetProjectId);
     case 'agent':
       return buildProjectAgentPath(targetProjectId);
     case 'settings':
@@ -797,13 +714,12 @@ export function buildLegacyRedirectPath(
     const sessionId = safeDecodeURIComponent(rawSessionId);
     return `${buildProjectBasePath(targetProjectId)}/sessions/${encodeURIComponent(sessionId)}${suffix}`;
   }
-  if (normalized === LEGACY_ROUTES.behavior || normalized === LEGACY_ROUTES.behaviorFunnel) {
-    return `${buildProjectFunnelPath(targetProjectId)}${suffix}`;
-  }
-  if (normalized === LEGACY_ROUTES.behaviorJourney) {
-    return `${buildProjectJourneyPath(targetProjectId)}${suffix}`;
-  }
-  if (normalized === LEGACY_ROUTES.agent) {
+  if (
+    normalized === LEGACY_ROUTES.behavior ||
+    normalized === LEGACY_ROUTES.behaviorFunnel ||
+    normalized === LEGACY_ROUTES.behaviorJourney ||
+    normalized === LEGACY_ROUTES.agent
+  ) {
     return `${buildProjectAgentPath(targetProjectId)}${suffix}`;
   }
   return ROUTES.projects;
@@ -845,8 +761,6 @@ export function getPageTitleForPathname(pathname: string, projectName?: string):
           : parsed.securityMode === 'audit'
             ? '安全审计日志'
             : '安全态势';
-  } else if (parsed.tab === 'behavior') {
-    sectionTitle = parsed.behaviorMode === 'user' ? '用户旅程' : '转化漏斗';
   } else {
     const matched = PROJECT_ROUTE_TABS.find((t) => t.key === parsed.tab);
     if (matched) sectionTitle = matched.label;

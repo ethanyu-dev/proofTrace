@@ -23,14 +23,11 @@ import { AmbientBackdrop } from './AmbientBackdrop';
 import { ConsoleHeader } from './ConsoleHeader';
 import { readLastProjectId, writeLastProjectId } from './projectMeta';
 import { useTheme } from './ThemeSwitcher';
-import { encodeFunnelDraftParam, type FunnelDraft } from './funnel';
 import {
   buildAdminAuditPath,
   buildLegacyRedirectPath,
   buildLoginPath,
   buildProjectAgentPath,
-  buildProjectFunnelPath,
-  buildProjectJourneyPath,
   buildProjectOverviewPath,
   buildProjectSecurityPosturePath,
   buildProjectSessionDetailPath,
@@ -45,7 +42,6 @@ import {
   parseConsolePathname,
   ROUTES,
   sanitizeLoginNext,
-  type BehaviorMode,
   type ProjectTabKey,
   type SessionRouteState,
   type WorkspaceTabKey,
@@ -73,8 +69,6 @@ const loadSessionsListView = () =>
   import('./SessionsListView').then((m) => ({ default: m.SessionsListView }));
 const loadSessionDetailView = () =>
   import('./SessionDetailView').then((m) => ({ default: m.SessionDetailView }));
-const loadBehaviorAnalysisView = () =>
-  import('./BehaviorAnalysisView').then((m) => ({ default: m.BehaviorAnalysisView }));
 const loadAgentWorkbenchView = () =>
   import('./AgentWorkbenchView').then((m) => ({ default: m.AgentWorkbenchView }));
 const loadProjectSettingsView = () =>
@@ -92,7 +86,6 @@ const LazyStabilityView = lazy(loadStabilityView);
 const LazySecurityView = lazy(loadSecurityView);
 const LazySessionsListView = lazy(loadSessionsListView);
 const LazySessionDetailView = lazy(loadSessionDetailView);
-const LazyBehaviorAnalysisView = lazy(loadBehaviorAnalysisView);
 const LazyAgentWorkbenchView = lazy(loadAgentWorkbenchView);
 const LazyProjectSettingsView = lazy(loadProjectSettingsView);
 
@@ -113,10 +106,6 @@ function preloadProjectTab(tabKey: ProjectTabKey): void {
       break;
     case 'sessions':
       void loadSessionsListView();
-      break;
-    case 'behavior':
-      void loadBehaviorAnalysisView();
-      void import('./FunnelView');
       break;
     case 'agent':
       void loadAgentWorkbenchView();
@@ -207,20 +196,16 @@ class RouteErrorBoundary extends Component<
 function AgentRouteView({
   projectId,
   projectName,
-  refreshVersion,
   onNavigateTokens,
   onInspectActor,
   onInspectSession,
-  onOpenFunnelDraft,
   onAuthExpired,
 }: {
   projectId: string;
   projectName: string;
-  refreshVersion: number;
   onNavigateTokens: () => void;
   onInspectActor: (actorId: string) => void;
   onInspectSession: (session: Pick<SessionSummary, 'project_id' | 'session_id' | 'resolved_actor_id'>) => void;
-  onOpenFunnelDraft: (draft: FunnelDraft) => void;
   onAuthExpired: (err: unknown) => void;
 }) {
   const [searchParams] = useSearchParams();
@@ -238,14 +223,12 @@ function AgentRouteView({
       key={projectId}
       projectId={projectId}
       projectName={projectName}
-      refreshVersion={refreshVersion}
       initialThreadId={threadId}
       initialSubtab={initialSubtab}
       initialNarrativeActorId={actor}
       onNavigateTokens={onNavigateTokens}
       onInspectActor={onInspectActor}
       onInspectSession={onInspectSession}
-      onOpenFunnelDraft={onOpenFunnelDraft}
       onAuthExpired={onAuthExpired}
     />
   );
@@ -296,13 +279,6 @@ const ConsoleApp: React.FC = () => {
   const parsedRoute = parseConsolePathname(location.pathname);
   const routeProjectId = parsedRoute.projectId;
   const activeTab = parsedRoute.tab;
-  const behaviorMode = parsedRoute.behaviorMode;
-  const isBehaviorRoute = parsedRoute.scope === 'project' && activeTab === 'behavior';
-  const [lastBehaviorMode, setLastBehaviorMode] = useState<BehaviorMode>(behaviorMode ?? 'funnel');
-
-  useEffect(() => {
-    if (behaviorMode) setLastBehaviorMode(behaviorMode);
-  }, [behaviorMode]);
 
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
@@ -337,16 +313,6 @@ const ConsoleApp: React.FC = () => {
   const [schema, setSchema] = useState<SchemaResponse | null>(null);
   const [sessionsCount, setSessionsCount] = useState(0);
 
-  const [refreshVersions, setRefreshVersions] = useState({
-    overview: 0,
-    analytics: 0,
-    sessions: 0,
-    user: 0,
-    funnel: 0,
-    agent: 0,
-    schema: 0,
-  });
-
   const activeProject = routeProjectId
     ? projects.find((p) => p.id === routeProjectId) ?? null
     : null;
@@ -363,16 +329,6 @@ const ConsoleApp: React.FC = () => {
       writeLastProjectId(activeProjectId);
     }
   }, [activeProjectId]);
-
-  // Only load and mount the behavior chunk once the user opens /projects/:id/behavior/*
-  const [behaviorMounted, setBehaviorMounted] = useState(isBehaviorRoute);
-  useEffect(() => {
-    if (isBehaviorRoute && activeProjectId) {
-      setBehaviorMounted(true);
-    }
-  }, [isBehaviorRoute, activeProjectId]);
-
-  const [showGuide, setShowGuide] = useState(false);
 
   const isAuthenticated = !authChecking && (!authConfig?.auth_required || Boolean(currentUser));
 
@@ -522,14 +478,14 @@ const ConsoleApp: React.FC = () => {
     navigate,
   ]);
 
-  // Load schema lazily only for project routes that consume custom event catalog (/sessions & /behavior/*)
+  // Load schema lazily only for project routes that consume custom event catalog (/sessions)
   const schemaReqSeqRef = useRef(0);
-  const needsSchema = activeTab === 'sessions' || activeTab === 'behavior';
+  const needsSchema = activeTab === 'sessions';
   const hasCurrentSchema = schema?.project_id === activeProjectId;
 
   useEffect(() => {
     if (!isAuthenticated || !activeProjectId || !needsSchema) return;
-    if (hasCurrentSchema && refreshVersions.schema === 0) return;
+    if (hasCurrentSchema) return;
 
     const seq = ++schemaReqSeqRef.current;
     void consoleApi
@@ -547,7 +503,6 @@ const ConsoleApp: React.FC = () => {
     activeProjectId,
     needsSchema,
     hasCurrentSchema,
-    refreshVersions.schema,
     handleAuthExpired,
   ]);
 
@@ -559,9 +514,7 @@ const ConsoleApp: React.FC = () => {
     schemaReqSeqRef.current++;
     setSchema(null);
     setSessionsCount(0);
-    setShowGuide(false);
-    setBehaviorMounted(isBehaviorRoute && Boolean(activeProjectId));
-  }, [activeProjectId, isBehaviorRoute]);
+  }, [activeProjectId]);
 
   const handleSelectProject = useCallback(
     (nextProjectId: string) => {
@@ -587,15 +540,11 @@ const ConsoleApp: React.FC = () => {
     (
       session: Pick<SessionSummary, 'project_id' | 'session_id' | 'resolved_actor_id'>,
       opts?: {
-        fromAnalysis?: BehaviorMode;
-        fromActorId?: string;
         event?: TimelineEvent;
       }
     ) => {
       if (!activeProjectId || session.project_id !== activeProjectId) return;
       const state: SessionRouteState = {
-        fromAnalysis: opts?.fromAnalysis,
-        fromActorId: opts?.fromActorId,
         resolvedActorId: session.resolved_actor_id,
         targetEvent: opts?.event,
       };
@@ -613,7 +562,7 @@ const ConsoleApp: React.FC = () => {
   const openActorProfile = useCallback(
     (actorId: string) => {
       if (!activeProjectId || !actorId.trim()) return;
-      navigate(buildProjectJourneyPath(activeProjectId, actorId));
+      navigate(buildProjectSessionsPath(activeProjectId, { q: actorId.trim() }));
     },
     [activeProjectId, navigate]
   );
@@ -631,15 +580,6 @@ const ConsoleApp: React.FC = () => {
     navigate(buildProjectAgentPath(activeProjectId));
   }, [activeProjectId, navigate]);
 
-  const openFunnelDraft = useCallback(
-    (draft: FunnelDraft) => {
-      if (!activeProjectId) return;
-      const encoded = encodeFunnelDraftParam(draft);
-      navigate(buildProjectFunnelPath(activeProjectId, encoded));
-    },
-    [activeProjectId, navigate]
-  );
-
   const handleLogout = async () => {
     try {
       await consoleApi.logout();
@@ -653,7 +593,6 @@ const ConsoleApp: React.FC = () => {
     setProjectsLoaded(false);
     setSchema(null);
     setSessionsCount(0);
-    setBehaviorMounted(false);
     navigate(ROUTES.login, { replace: true });
   };
 
@@ -854,7 +793,6 @@ const ConsoleApp: React.FC = () => {
                 element={renderProjectView((proj) => (
                   <LazyOverviewView
                     projectId={proj.id}
-                    refreshVersion={refreshVersions.overview}
                     onOpenAgent={openAgentChat}
                     onSelectEvent={(eventName) =>
                       navigate(buildProjectSessionsPath(proj.id, { eventName }))
@@ -878,7 +816,6 @@ const ConsoleApp: React.FC = () => {
                   <LazyModuleAnalyticsView
                     key={proj.id}
                     projectId={proj.id}
-                    refreshVersion={refreshVersions.analytics}
                     onInspectActor={openActorProfile}
                     onInspectNarrative={openAgentNarrative}
                     onAuthExpired={handleAuthExpired}
@@ -1016,7 +953,6 @@ const ConsoleApp: React.FC = () => {
                   <LazySessionsListView
                     projectId={proj.id}
                     schema={schema}
-                    refreshVersion={refreshVersions.sessions}
                     onOpenSession={(s) => openSessionDetail(s)}
                     onSessionsCountChange={setSessionsCount}
                     onAuthExpired={handleAuthExpired}
@@ -1028,7 +964,6 @@ const ConsoleApp: React.FC = () => {
                 element={renderProjectView((proj) => (
                   <LazySessionDetailView
                     projectId={proj.id}
-                    refreshVersion={refreshVersions.sessions}
                     onOpenActor={openActorProfile}
                     onAuthExpired={handleAuthExpired}
                   />
@@ -1037,16 +972,20 @@ const ConsoleApp: React.FC = () => {
               <Route
                 path={ROUTES.projectBehavior}
                 element={renderProjectView((proj) => (
-                  <Navigate to={buildProjectFunnelPath(proj.id)} replace />
+                  <Navigate to={buildProjectAgentPath(proj.id)} replace />
                 ))}
               />
               <Route
                 path={ROUTES.projectBehaviorFunnel}
-                element={renderProjectView(() => null)}
+                element={renderProjectView((proj) => (
+                  <Navigate to={buildProjectAgentPath(proj.id)} replace />
+                ))}
               />
               <Route
                 path={ROUTES.projectBehaviorJourney}
-                element={renderProjectView(() => null)}
+                element={renderProjectView((proj) => (
+                  <Navigate to={buildProjectAgentPath(proj.id)} replace />
+                ))}
               />
               <Route
                 path={ROUTES.projectAgent}
@@ -1055,11 +994,9 @@ const ConsoleApp: React.FC = () => {
                     key={proj.id}
                     projectId={proj.id}
                     projectName={proj.name}
-                    refreshVersion={refreshVersions.agent}
                     onNavigateTokens={() => navigate(ROUTES.tokens)}
                     onInspectActor={openActorProfile}
                     onInspectSession={(s) => openSessionDetail(s)}
-                    onOpenFunnelDraft={openFunnelDraft}
                     onAuthExpired={handleAuthExpired}
                   />
                 ))}
@@ -1107,51 +1044,6 @@ const ConsoleApp: React.FC = () => {
               <Route path="*" element={<Navigate to={ROUTES.projects} replace />} />
             </Routes>
           </Suspense>
-
-          {activeProject && behaviorMounted && (
-            <Suspense
-              fallback={
-                isBehaviorRoute ? <RouteFallback label="正在加载行为分析模块..." /> : null
-              }
-            >
-              <LazyBehaviorAnalysisView
-                key={activeProject.id}
-                projectId={activeProject.id}
-                projectName={activeProject.name}
-                canDelete={
-                  activeProject.effective_role === 'owner' ||
-                  activeProject.effective_role === 'admin'
-                }
-                schema={schema}
-                active={isBehaviorRoute}
-                mode={behaviorMode ?? lastBehaviorMode}
-                refreshVersions={{
-                  funnel: refreshVersions.funnel,
-                  user: refreshVersions.user,
-                }}
-                showGuide={showGuide}
-                onToggleGuide={() => setShowGuide((v) => !v)}
-                onOpenAgent={openAgentChat}
-                onInspectActor={openActorProfile}
-                onInspectSession={(session, from, event, fromActorId) =>
-                  openSessionDetail(session, { fromAnalysis: from, fromActorId, event })
-                }
-                onNarrative={openAgentNarrative}
-                onAuthExpired={handleAuthExpired}
-                onDeleted={() => {
-                  setSessionsCount(0);
-                  setRefreshVersions((v) => ({
-                    ...v,
-                    overview: v.overview + 1,
-                    sessions: v.sessions + 1,
-                    funnel: v.funnel + 1,
-                    schema: v.schema + 1,
-                  }));
-                }}
-                onExploreSessions={() => navigate(buildProjectSessionsPath(activeProject.id))}
-              />
-            </Suspense>
-          )}
         </RouteErrorBoundary>
       </main>
     </div>

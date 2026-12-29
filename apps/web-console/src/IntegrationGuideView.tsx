@@ -1552,7 +1552,7 @@ curl -X POST '${ingestEndpoint.replace(/\/+$/, '')}/v1/risk/evaluate' \\
                       <p className="v-guide-text">
                         在浏览器 Network 面板确认 <code className="geist-mono">POST /v1/e</code>（或同源{' '}
                         <code className="geist-mono">/__pt/v1/e</code>）返回{' '}
-                        <code className="geist-mono">202</code>，上传构建 SourceMap 并在控制台「稳定性与性能」「会话回放」「漏斗与旅程」完成验收。
+                        <code className="geist-mono">202</code>，上传构建 SourceMap 并在控制台「稳定性与性能」「会话回放」「AI 分析」完成验收。
                       </p>
                     </div>
                   </div>
@@ -2087,7 +2087,7 @@ curl -X POST '${ingestEndpoint.replace(/\/+$/, '')}/v1/risk/evaluate' \\
                   <p className="v-guide-text">
                     ProofTrace 采用<strong>零预注册（Schema-less）</strong>机制：业务代码首次调用{' '}
                     <code className="geist-mono">tracker.track(eventName, props)</code> 后，采集网关会自动将事件名与属性类型登记到当前项目的事件目录（
-                    <code className="geist-mono">/api/schema</code>），数秒内即可在「总览」「会话回放筛选」「转化漏斗」和「用户旅程」中直接使用。
+                    <code className="geist-mono">/api/schema</code>），数秒内即可在「总览」「会话回放筛选」和「AI 分析」中直接使用。
                   </p>
                   <CodeBlock
                     id="custom-track"
@@ -2294,9 +2294,9 @@ curl -X POST '${ingestEndpoint.replace(/\/+$/, '')}/v1/risk/evaluate' \\
                 </div>
                 <div className="v-card-body v-guide-stack">
                   <div className="v-guide-subblock">
-                    <div className="v-guide-subblock-title">A. 在「转化漏斗」中配置业务步骤</div>
+                    <div className="v-guide-subblock-title">A. 在「AI 分析」中直接提问或固化转化漏斗</div>
                     <p className="v-guide-text">
-                      进入项目 → <strong>漏斗与旅程</strong> → <strong>转化漏斗</strong>，点击任意步骤展开编辑器后点「选项目事件」，即可直接勾选该项目中已自动收录的自定义事件名（无需手动拼写），并与页面路径（<code className="geist-mono">url_path</code>）或身份绑定（<code className="geist-mono">$identify</code>）组合为 1–10 步转化漏斗。
+                      进入项目 → <strong>AI 分析</strong>（或通过企业飞书私聊机器人），直接用自然语言提问即可自动结合项目已收录的自定义事件名、页面路径前缀（<code className="geist-mono">url_path_prefix</code>）、属性条件（<code className="geist-mono">props_str</code>）与身份绑定（<code className="geist-mono">$identify</code>）计算转化漏斗、排查流失异常并一键固化为团队共享分析。
                     </p>
                   </div>
 
@@ -2779,7 +2779,7 @@ curl -X POST '${ingestEndpoint.replace(/\/+$/, '')}/v1/risk/evaluate' \\
                     <li>
                       <CheckCircle2 size={15} className="v-guide-check-icon" />
                       <div>
-                        <strong>验证身份归并：</strong>先匿名操作几步再登录调用 <code className="geist-mono">identify(userId)</code>，在「漏斗与旅程 → 用户旅程」搜索该账号，确认登录前后轨迹已合并。
+                        <strong>验证身份归并：</strong>先匿名操作几步再登录调用 <code className="geist-mono">identify(userId)</code>，在「会话回放」或「AI 分析 → 开发者工具 → 行为叙事」搜索该账号，确认登录前后轨迹已合并。
                       </div>
                     </li>
                     <li>

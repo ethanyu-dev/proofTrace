@@ -16,8 +16,6 @@ import { consoleApi, type ReplayStreamResponse } from './api';
 import { formatDateTime, formatTime } from './format';
 import { ReplayViewer } from './ReplayViewer';
 import {
-  buildProjectFunnelPath,
-  buildProjectJourneyPath,
   buildProjectSessionDetailPath,
   buildProjectSessionsPath,
   buildProjectStabilityIssueDetailPath,
@@ -76,7 +74,6 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
   const navigate = useNavigate();
 
   const routeState = (location.state as SessionRouteState | null) ?? null;
-  const fromAnalysis = routeState?.fromAnalysis ?? null;
   const initialTabParam = searchParams.get('tab') ?? routeState?.targetEvent?.tab_id ?? undefined;
   const initialEventParam = searchParams.get('event') ?? routeState?.targetEvent?.event_id ?? null;
   const initialTimeParamRaw = searchParams.get('t');
@@ -449,14 +446,6 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
   }, [sessionEvents]);
 
   const handleBack = () => {
-    if (fromAnalysis === 'user') {
-      navigate(buildProjectJourneyPath(projectId, routeState?.fromActorId ?? resolvedActorId));
-      return;
-    }
-    if (fromAnalysis === 'funnel') {
-      navigate(buildProjectFunnelPath(projectId));
-      return;
-    }
     navigate(buildProjectSessionsPath(projectId));
   };
 
@@ -468,12 +457,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
       <div className="v-page-head">
         <div className="v-session-identity">
           <button type="button" className="g-btn" onClick={handleBack}>
-            <ArrowLeft size={14} />{' '}
-            {fromAnalysis === 'user'
-              ? '返回用户旅程'
-              : fromAnalysis === 'funnel'
-                ? '返回漏斗'
-                : '返回列表'}
+            <ArrowLeft size={14} /> 返回列表
           </button>
           <span className="v-slash">/</span>
           <span className="geist-mono" style={{ fontSize: 13, color: 'var(--ds-gray-900)' }}>
@@ -501,13 +485,13 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
                 ? `复制时刻 (${formatReplayOffset(playbackOffsetMs)})`
                 : '复制链接'}
           </button>
-          {fromAnalysis !== 'user' && resolvedActorId && (
+          {resolvedActorId && (
             <button
               type="button"
               className="g-btn g-btn-primary"
               onClick={() => onOpenActor(resolvedActorId)}
             >
-              <UserCheck size={14} /> 查看用户旅程
+              <UserCheck size={14} /> 查看该用户会话
             </button>
           )}
           <button

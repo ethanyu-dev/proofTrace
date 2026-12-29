@@ -933,7 +933,7 @@ export const ModuleAnalyticsView: React.FC<ModuleAnalyticsViewProps> = ({
                               style={{ height: 26, padding: '0 8px', fontSize: 12 }}
                               onClick={() => onInspectActor(u.actor_id)}
                             >
-                              <UserCheck size={12} /> 轨迹
+                              <UserCheck size={12} /> 会话
                             </button>
                             <button
                               type="button"

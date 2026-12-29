@@ -12,8 +12,6 @@ import {
   buildLoginPath,
   buildProjectAgentPath,
   buildProjectAnalyticsPath,
-  buildProjectFunnelPath,
-  buildProjectJourneyPath,
   buildProjectOverviewPath,
   buildProjectSessionDetailPath,
   buildProjectSessionsPath,
@@ -26,7 +24,7 @@ import {
   extractWorkspaceInviteTokenFromPath,
   getPageTitleForPathname,
   parseConsolePathname,
-  resolveBehaviorModeFromPathname,
+  PROJECT_ROUTE_TABS,
   resolveProjectIdFromPathname,
   resolveTabFromPathname,
   sanitizeLoginNext,
@@ -78,12 +76,11 @@ const PROJECTS: ProjectConfig[] = [
 ];
 
 describe('console route helpers', () => {
-  it('parses workspace and project-scoped pathnames, behavior modes, and page titles', () => {
+  it('parses workspace and project-scoped pathnames and page titles', () => {
     expect(parseConsolePathname('/')).toEqual({
       scope: 'workspace',
       projectId: null,
       tab: 'projects',
-      behaviorMode: null,
       stabilityMode: null,
       issueFingerprint: null,
       sessionId: null,
@@ -110,7 +107,6 @@ describe('console route helpers', () => {
       scope: 'project',
       projectId: 'proj_a',
       tab: 'stability',
-      behaviorMode: null,
       stabilityMode: 'issues',
       issueFingerprint: 'err_deadbeef',
       sessionId: null,
@@ -119,28 +115,23 @@ describe('console route helpers', () => {
       scope: 'project',
       projectId: 'proj_a',
       tab: 'stability',
-      behaviorMode: null,
       stabilityMode: 'api',
       issueFingerprint: null,
       sessionId: null,
     });
     expect(resolveTabFromPathname('/projects/proj_a/sessions')).toBe('sessions');
     expect(resolveTabFromPathname('/projects/proj_a/sessions/sess_123')).toBe('sessions');
-    expect(resolveTabFromPathname('/projects/proj_a/behavior/funnel')).toBe('behavior');
-    expect(resolveTabFromPathname('/projects/proj_a/behavior/journey')).toBe('behavior');
+    // Legacy behavior URLs resolve cleanly to the AI Analytics tab
+    expect(resolveTabFromPathname('/projects/proj_a/behavior/funnel')).toBe('agent');
+    expect(resolveTabFromPathname('/projects/proj_a/behavior/journey')).toBe('agent');
     expect(resolveTabFromPathname('/projects/proj_a/agent')).toBe('agent');
     expect(resolveTabFromPathname('/projects/proj_a/settings')).toBe('settings');
-
-    expect(resolveBehaviorModeFromPathname('/projects/proj_a/behavior')).toBe('funnel');
-    expect(resolveBehaviorModeFromPathname('/projects/proj_a/behavior/funnel')).toBe('funnel');
-    expect(resolveBehaviorModeFromPathname('/projects/proj_a/behavior/journey')).toBe('user');
-    expect(resolveBehaviorModeFromPathname('/projects/proj_a/overview')).toBeNull();
+    expect(PROJECT_ROUTE_TABS.map((t) => t.key)).not.toContain('behavior');
 
     expect(parseConsolePathname('/login')).toEqual({
       scope: 'auth',
       projectId: null,
       tab: 'login',
-      behaviorMode: null,
       stabilityMode: null,
       issueFingerprint: null,
       sessionId: null,
@@ -162,8 +153,8 @@ describe('console route helpers', () => {
     expect(getPageTitleForPathname('/projects/proj_a/sessions/sess_123', 'Alpha')).toBe(
       '会话回放详情 · Alpha · ProofTrace'
     );
-    expect(getPageTitleForPathname('/projects/proj_b/behavior/journey', 'Beta')).toBe(
-      '用户旅程 · Beta · ProofTrace'
+    expect(getPageTitleForPathname('/projects/proj_b/agent', 'Beta')).toBe(
+      'AI 分析 · Beta · ProofTrace'
     );
     expect(getPageTitleForPathname('/projects/proj_a/settings', 'Alpha')).toBe(
       '项目设置 · Alpha · ProofTrace'
@@ -187,7 +178,6 @@ describe('console route helpers', () => {
       scope: 'project',
       projectId: 'proj_a',
       tab: 'stability',
-      behaviorMode: null,
       stabilityMode: 'vitals',
       issueFingerprint: null,
       sessionId: null,
@@ -196,7 +186,6 @@ describe('console route helpers', () => {
       scope: 'project',
       projectId: 'proj_a',
       tab: 'stability',
-      behaviorMode: null,
       stabilityMode: 'vitals',
       issueFingerprint: null,
       sessionId: null,
@@ -234,7 +223,6 @@ describe('console route helpers', () => {
     expect(buildProjectSessionsPath('proj_a', { hasReplay: false })).toBe(
       '/projects/proj_a/sessions?replay=0'
     );
-    expect(buildProjectFunnelPath('proj_b')).toBe('/projects/proj_b/behavior/funnel');
     expect(buildProjectSettingsPath('proj_a', 'sdk')).toBe('/projects/proj_a/settings?section=sdk');
 
     expect(
@@ -248,9 +236,6 @@ describe('console route helpers', () => {
     expect(
       buildProjectSessionDetailPath('proj_a', 'sess/42', { tabId: 'tab 1', eventId: 'ev#9' })
     ).toBe('/projects/proj_a/sessions/sess%2F42?tab=tab+1&event=ev%239');
-    expect(buildProjectJourneyPath('proj_a', 'user/8848@corp')).toBe(
-      '/projects/proj_a/behavior/journey?actor=user%2F8848%40corp'
-    );
     expect(buildProjectAgentPath('proj_b', 'user_8848')).toBe(
       '/projects/proj_b/agent?actor=user_8848'
     );
@@ -265,8 +250,8 @@ describe('console route helpers', () => {
     expect(buildSwitchProjectPath('/projects/proj_a/sessions/sess_42', 'proj_b')).toBe(
       '/projects/proj_b/sessions'
     );
-    expect(buildSwitchProjectPath('/projects/proj_a/behavior/journey', 'proj_b')).toBe(
-      '/projects/proj_b/behavior/journey'
+    expect(buildSwitchProjectPath('/projects/proj_a/agent', 'proj_b')).toBe(
+      '/projects/proj_b/agent'
     );
     expect(buildSwitchProjectPath('/projects/proj_a/settings', 'proj_b')).toBe(
       '/projects/proj_b/settings'
@@ -279,15 +264,15 @@ describe('console route helpers', () => {
       '/projects/proj_a/sessions/sess_42?tab=tab_1'
     );
     expect(buildLegacyRedirectPath('/behavior/journey', '?actor=user_42', 'proj_b')).toBe(
-      '/projects/proj_b/behavior/journey?actor=user_42'
+      '/projects/proj_b/agent?actor=user_42'
     );
 
     // Login redirect sanitizer must preserve '+' and '@' produced by ProofTrace URL builders
     expect(sanitizeLoginNext('/projects/proj_a/sessions?event=submit+order&errors=1')).toBe(
       '/projects/proj_a/sessions?event=submit+order&errors=1'
     );
-    expect(sanitizeLoginNext('/projects/proj_a/behavior/journey?actor=alice@corp.com')).toBe(
-      '/projects/proj_a/behavior/journey?actor=alice@corp.com'
+    expect(sanitizeLoginNext('/projects/proj_a/agent?actor=alice@corp.com')).toBe(
+      '/projects/proj_a/agent?actor=alice@corp.com'
     );
   });
 });
@@ -422,12 +407,6 @@ describe('console frontend router integration', () => {
       rows: [],
     });
     vi.spyOn(consoleApi, 'runFunnel').mockResolvedValue({ steps: [], window_seconds: 1800 });
-    vi.spyOn(consoleApi, 'getActorTimeline').mockResolvedValue({
-      actor_id: 'user_42',
-      session_ids: ['sess_42'],
-      linked_anonymous_ids: ['anon_1'],
-      events: [],
-    });
     vi.spyOn(consoleApi, 'getUserActivitySummary').mockResolvedValue({
       project_id: 'proj_a',
       actor_id: 'user_42',
@@ -606,11 +585,10 @@ describe('console frontend router integration', () => {
     );
   });
 
-  it('supports project-scoped deep links for journey and agent, plus legacy URL redirects', async () => {
+  it('redirects legacy behavior URLs to AI Analytics and supports project-scoped agent deep links', async () => {
     await mountAt('/projects/proj_b/behavior/journey?actor=user_42');
-    expect(currentPath).toBe('/projects/proj_b/behavior/journey?actor=user_42');
-    expect(navLink('漏斗与旅程').getAttribute('aria-current')).toBe('page');
-    expect(consoleApi.getActorTimeline).toHaveBeenCalledWith('proj_b', 'user_42');
+    expect(currentPath).toBe('/projects/proj_b/agent');
+    expect(navLink('AI 分析').getAttribute('aria-current')).toBe('page');
     expect(consoleApi.runFunnel).not.toHaveBeenCalled();
 
     await mountAt('/projects/proj_a/agent?actor=user_42');
