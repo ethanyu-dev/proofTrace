@@ -249,7 +249,7 @@ interface RequestSlot {
   isHalfOpenProbe: boolean;
 }
 
-type RequestOutcome = 'success' | 'transient_failure' | 'non_retriable';
+type RequestOutcome = 'success' | 'transient_failure' | 'non_retriable' | 'replay_rate_limited';
 
 /**
  * Compresses string or bytes using native off-thread CompressionStream('gzip') when available,
@@ -433,6 +433,7 @@ export class EventTransport {
   private openTrips = 0;
   private circuitOpenUntilTs = 0;
   private halfOpenProbeInFlight = false;
+  private replayRateLimitedUntilTs = 0;
 
   constructor(private readonly config: TransportConfig) {
     const primary = config.endpoint.trim().replace(/\/+$/, '');
@@ -552,6 +553,14 @@ export class EventTransport {
     return true;
   }
 
+  /**
+   * Pre-check specifically for /v1/r replay chunks that also respects active 429 cooldown windows.
+   */
+  canSendReplay(now = Date.now()): boolean {
+    if (this.replayRateLimitedUntilTs > now) return false;
+    return this.canAttemptRequest(now);
+  }
+
   private acquireRequestSlot(): RequestSlot | null {
     const now = Date.now();
     if (!this.canAttemptRequest(now)) return null;
@@ -585,6 +594,11 @@ export class EventTransport {
       if (wasDegraded && !this.stopped) {
         void this.drainOffline();
       }
+      return;
+    }
+
+    if (outcome === 'replay_rate_limited') {
+      // Dedicated /v1/r rate-limit backoff: never trip the global /v1/e circuit breaker or trigger failover
       return;
     }
 
@@ -1133,6 +1147,7 @@ export class EventTransport {
     gzipPayload: Uint8Array
   ): Promise<boolean> {
     const maxAttempts = meta.useBeacon ? 1 : meta.hasFullSnapshot ? 3 : 2;
+    const maxRateLimitAttempts = meta.useBeacon ? 1 : meta.hasFullSnapshot ? 2 : 1;
     const headers: Record<string, string> = {
       'Content-Type': 'application/gzip',
       'X-Api-Key': this.config.apiKey,
@@ -1146,8 +1161,16 @@ export class EventTransport {
     };
     const canKeepalive = Boolean(meta.useBeacon) && gzipPayload.byteLength <= BEACON_MAX_BYTES;
 
+    let selfRateLimitUntilTs = 0;
+
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (this.stopped || isBrowserOffline() || this.isCircuitOpen()) {
+        return false;
+      }
+      if (
+        Date.now() < this.replayRateLimitedUntilTs &&
+        (attempt === 1 || this.replayRateLimitedUntilTs > selfRateLimitUntilTs)
+      ) {
         return false;
       }
 
@@ -1160,6 +1183,7 @@ export class EventTransport {
 
       let outcome: RequestOutcome = 'transient_failure';
       let retryAfterMs: number | null = null;
+      let rateLimitBackoffMs: number | null = null;
       let shouldRetry = false;
 
       try {
@@ -1176,18 +1200,32 @@ export class EventTransport {
 
         if (res.ok || res.status === 202) {
           outcome = 'success';
+          this.replayRateLimitedUntilTs = 0;
           if (this.config.onRemoteConfig) {
             const remoteCfg = parseRemoteSdkConfig(json);
             if (remoteCfg) this.config.onRemoteConfig(remoteCfg);
           }
           return true;
         }
-        if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+        if (res.status === 429) {
+          outcome = 'replay_rate_limited';
+          retryAfterMs = parseRetryAfterMs(readResponseHeader(res, 'retry-after'));
+          const baseCooldown = Math.min(30_000, Math.max(retryAfterMs ?? 5_000, 1_000));
+          const jitterMs = Math.floor(Math.random() * 1_000);
+          rateLimitBackoffMs = baseCooldown + jitterMs;
+          selfRateLimitUntilTs = Date.now() + rateLimitBackoffMs;
+          this.replayRateLimitedUntilTs = Math.max(
+            this.replayRateLimitedUntilTs,
+            selfRateLimitUntilTs
+          );
+          shouldRetry = attempt < maxRateLimitAttempts;
+        } else if (res.status >= 400 && res.status < 500) {
           outcome = 'non_retriable';
           return false;
+        } else {
+          retryAfterMs = parseRetryAfterMs(readResponseHeader(res, 'retry-after'));
+          shouldRetry = attempt < maxAttempts;
         }
-        retryAfterMs = parseRetryAfterMs(readResponseHeader(res, 'retry-after'));
-        shouldRetry = attempt < maxAttempts;
       } catch {
         outcome = 'transient_failure';
         shouldRetry = attempt < maxAttempts;
@@ -1199,7 +1237,12 @@ export class EventTransport {
         return false;
       }
 
-      const backoffMs = Math.min(2_500, Math.max(attempt * 400, retryAfterMs ?? 0));
+      const backoffMs =
+        rateLimitBackoffMs !== null
+          ? rateLimitBackoffMs
+          : retryAfterMs !== null
+            ? Math.min(30_000, Math.max(attempt * 400, retryAfterMs))
+            : Math.min(2_500, attempt * 400);
       await new Promise((r) => setTimeout(r, backoffMs));
     }
 

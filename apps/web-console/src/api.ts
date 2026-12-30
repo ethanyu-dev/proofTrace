@@ -178,6 +178,7 @@ export interface ReplayStreamResponse {
   available_tabs: string[];
   total_chunks: number;
   loaded_chunks: number;
+  next_chunk_offset?: number;
   truncated?: boolean;
   keyframe_chunk_index: number;
   start_client_ts: number;
@@ -517,10 +518,20 @@ export const consoleApi = {
     }>(
       `/api/sessions/${encodeURIComponent(sessionId)}/timeline?projectId=${encodeURIComponent(projectId)}`
     ),
-  getReplayStream: (projectId: string, sessionId: string, tabId?: string, fromTs?: number) => {
+  getReplayStream: (
+    projectId: string,
+    sessionId: string,
+    tabId?: string,
+    fromTs?: number,
+    chunkOffset?: number
+  ) => {
     const sp = new URLSearchParams({ projectId });
     if (tabId) sp.set('tabId', tabId);
-    if (fromTs) sp.set('fromTs', String(fromTs));
+    if (chunkOffset !== undefined) {
+      sp.set('chunkOffset', String(chunkOffset));
+    } else if (fromTs) {
+      sp.set('fromTs', String(fromTs));
+    }
     return requestJson<ReplayStreamResponse>(
       `/api/replays/${encodeURIComponent(sessionId)}/stream?${sp.toString()}`
     );

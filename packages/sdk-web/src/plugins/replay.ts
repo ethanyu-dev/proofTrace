@@ -2,6 +2,7 @@ import { record } from 'rrweb';
 import {
   isSecuritySeverity,
   meetsSecuritySeverity,
+  type RawTelemetryEvent,
   type ReplayMode,
   type SecuritySeverity,
 } from '@prooftrace/protocol';
@@ -90,6 +91,10 @@ const MAX_PENDING_ACTIVATION_CHUNKS = 8;
 const MAX_PENDING_ACTIVATION_EVENTS = 15_000;
 const MAX_RING_CHUNKS = 20;
 const MAX_RING_EVENTS = 25_000;
+const PASSIVE_DELTA_COALESCE_MAX_EVENTS = 30;
+const ERROR_TRIGGER_COOLDOWN_MS = 60_000;
+const MAX_ERROR_TRIGGER_SIGNATURES = 64;
+const KEYFRAME_RESYNC_COOLDOWN_MS = 10_000;
 
 /**
  * Returns true when running inside a known crawler/bot or automated webdriver browser.
@@ -267,6 +272,8 @@ export class ReplayPlugin implements TrackerPlugin {
   private activeRecordedMs = 0;
   private activeSegmentStartTs: number | null = null;
   private seenPageviewsCount = 0;
+  private errorTriggerLastTs = new Map<string, number>();
+  private lastKeyframeResyncTs = 0;
 
   private uploadChain: Promise<void> = Promise.resolve();
 
@@ -471,6 +478,8 @@ export class ReplayPlugin implements TrackerPlugin {
     this.mousemoveSignals = 0;
     this.lastMousemoveSignalTs = 0;
     this.activeSegmentStartTs = null;
+    this.errorTriggerLastTs.clear();
+    this.lastKeyframeResyncTs = 0;
     if (resetSessionCounters) {
       this.nextUploadChunkIndex = 0;
       this.uploadedChunks = 0;
@@ -653,30 +662,61 @@ export class ReplayPlugin implements TrackerPlugin {
         isSecuritySeverity(secSeverityRaw) &&
         meetsSecuritySeverity(secSeverityRaw, this.securityTriggerSeverity);
 
+      const isNetworkErrorTrigger =
+        ev.event_type === '$network' &&
+        (ev.http_status === 0 ||
+          (ev.http_status ?? 0) >= 400 ||
+          ev.event_name === '$api_biz_error');
+
       const isErrorTrigger =
         ev.event_type === '$error' ||
         isSecurityTrigger ||
         (this.triggerOnFrustration && ev.event_type === '$frustration') ||
-        (ev.event_type === '$network' &&
-          (ev.http_status === 0 ||
-            (ev.http_status ?? 0) >= 400 ||
-            ev.event_name === '$api_biz_error')) ||
+        isNetworkErrorTrigger ||
         (ev.event_type === 'custom' && this.triggerEvents.has(ev.event_name));
 
+      const now = Date.now();
+
       if (this.isRingBufferMode() && isErrorTrigger) {
-        this.recordUserActivity('telemetry', Date.now());
+        if (isNetworkErrorTrigger) {
+          // Background polling / network timeouts must NEVER wake up an idle/hidden tab
+          // or infinitely extend post-trigger recording for the same failing endpoint.
+          if (this.isPaused()) return;
+          if (this.shouldSuppressErrorTrigger(ev, now)) return;
+          void this.triggerRetroactiveFlush();
+          return;
+        }
+        if (ev.event_type === '$error' && this.isPaused()) {
+          if (this.ringBuffer.length > 0 && !this.shouldSuppressErrorTrigger(ev, now)) {
+            void this.triggerRetroactiveFlush();
+          }
+          return;
+        }
+        this.recordUserActivity('telemetry', now);
         void this.triggerRetroactiveFlush();
         return;
       }
 
+      // Passive network or JS errors in always/sample mode must NOT reset idle timer or wake up
+      // idlePaused (prevents failing background polling loops from keeping idle tabs recording forever).
+      // Only activate deferred sample recording when the tab is currently active (not paused).
+      if (isNetworkErrorTrigger || ev.event_type === '$error') {
+        if (!this.isPaused() && this.isUploadingActive && !this.activated) {
+          this.sessionHasActivatedSignal = true;
+          this.activateRecording();
+        }
+        return;
+      }
+
       const isMeaningfulEngagementEvent =
-        isErrorTrigger ||
+        isSecurityTrigger ||
+        (this.triggerOnFrustration && ev.event_type === '$frustration') ||
         ev.event_type === 'custom' ||
         ev.event_type === '$subview' ||
         (ev.event_type === '$pageview' && this.seenPageviewsCount >= 2);
 
       if (isMeaningfulEngagementEvent) {
-        this.recordUserActivity('telemetry', Date.now());
+        this.recordUserActivity('telemetry', now);
       }
     });
 
@@ -867,19 +907,72 @@ export class ReplayPlugin implements TrackerPlugin {
     }
   }
 
+  private getErrorTriggerSignature(ev: RawTelemetryEvent): string {
+    const method = typeof ev.props?.method === 'string' ? ev.props.method : '';
+    const route =
+      (typeof ev.props?.api_route === 'string' && ev.props.api_route) ||
+      (typeof ev.props?.api_path === 'string' && ev.props.api_path) ||
+      ev.error_fingerprint ||
+      ev.error_message ||
+      ev.event_name;
+    const status = ev.http_status ?? 0;
+    return `${ev.event_type}:${method}:${route}:${status}`;
+  }
+
+  private shouldSuppressErrorTrigger(ev: RawTelemetryEvent, now: number): boolean {
+    const sig = this.getErrorTriggerSignature(ev);
+    const prevTs = this.errorTriggerLastTs.get(sig);
+    if (prevTs !== undefined && now - prevTs < ERROR_TRIGGER_COOLDOWN_MS) {
+      return true;
+    }
+    if (this.errorTriggerLastTs.size >= MAX_ERROR_TRIGGER_SIGNATURES) {
+      for (const [k, ts] of this.errorTriggerLastTs.entries()) {
+        if (now - ts >= ERROR_TRIGGER_COOLDOWN_MS) {
+          this.errorTriggerLastTs.delete(k);
+        }
+      }
+      if (this.errorTriggerLastTs.size >= MAX_ERROR_TRIGGER_SIGNATURES) {
+        const oldestKey = this.errorTriggerLastTs.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.errorTriggerLastTs.delete(oldestKey);
+        }
+      }
+    }
+    this.errorTriggerLastTs.set(sig, now);
+    return false;
+  }
+
   private handleFlushIntervalTick(): void {
+    if (
+      this.isRingBufferMode() &&
+      this.isUploadingActive &&
+      Date.now() > this.triggerActiveUntilTs
+    ) {
+      // Post-trigger recording window expired; return promptly to rolling ring buffer standby
+      this.isUploadingActive = false;
+      this.triggered = false;
+      this.activated = false;
+      if (this.currentEvents.length > 0 && !this.isPaused()) {
+        void this.sealAndProcessCurrentChunk(false, false);
+      } else {
+        this.publishStatus();
+      }
+      return;
+    }
+
     if (this.currentEvents.length === 0 || this.isPaused()) return;
 
-    // Coalesce tiny passive-only delta bursts (e.g. spinner/carousel DOM ticks with 0 user input)
+    // Coalesce passive-only delta bursts (e.g. timers/spinners/carousels with 0 user input)
     if (
       this.isUploadingActive &&
       this.activated &&
       !this.currentHasFullSnapshot &&
       !this.currentChunkHasUserInput &&
-      this.currentEvents.length <= 3
+      this.currentEvents.length <= PASSIVE_DELTA_COALESCE_MAX_EVENTS
     ) {
       const ageMs = Date.now() - this.currentChunkStartedAt;
-      if (ageMs < this.chunkIntervalMs * 3) {
+      const coalesceWindowMs = Math.max(this.chunkIntervalMs, this.chunkIntervalMs * 3 - 500);
+      if (ageMs < coalesceWindowMs) {
         return;
       }
     }
@@ -1611,7 +1704,16 @@ export class ReplayPlugin implements TrackerPlugin {
 
     // Never upload orphaned incremental deltas before a FullSnapshot keyframe has been committed
     if (!this.hasCommittedFullSnapshot && !chunk.hasFullSnapshot) {
-      if (!this.isPaused() && this.takeSnapshotFn) {
+      const canRetryNow = !this.kernel.canSendReplay || this.kernel.canSendReplay();
+      const now = Date.now();
+      if (
+        !this.isPaused() &&
+        this.takeSnapshotFn &&
+        canRetryNow &&
+        now - this.lastKeyframeResyncTs >=
+          Math.max(this.chunkIntervalMs, KEYFRAME_RESYNC_COOLDOWN_MS)
+      ) {
+        this.lastKeyframeResyncTs = now;
         this.takeFullSnapshot(true);
       }
       return;
@@ -1645,8 +1747,20 @@ export class ReplayPlugin implements TrackerPlugin {
       return;
     }
 
-    // Skip expensive JSON serialization & gzip compression when transport circuit is open/saturated
-    if (this.kernel.canSendTelemetry && !this.kernel.canSendTelemetry()) {
+    // Skip expensive JSON serialization & gzip compression when transport circuit is open or /v1/r is rate-limited
+    if (
+      (this.kernel.canSendReplay && !this.kernel.canSendReplay()) ||
+      (this.kernel.canSendTelemetry && !this.kernel.canSendTelemetry())
+    ) {
+      if (
+        generation === this.sessionGeneration &&
+        !this.hasUploadedFullSnapshot &&
+        chunk.hasFullSnapshot
+      ) {
+        // Release committed flag so the next post-cooldown cycle captures a valid FullSnapshot anchor
+        // instead of uploading orphaned deltas after skipping chunk 0 during cooldown.
+        this.hasCommittedFullSnapshot = false;
+      }
       return;
     }
 
@@ -1701,9 +1815,19 @@ export class ReplayPlugin implements TrackerPlugin {
         chunk.hasFullSnapshot &&
         !this.isPaused()
       ) {
-        // Initial keyframe upload failed transiently: allow re-sync with a fresh keyframe
+        // Initial keyframe upload failed transiently: allow re-sync with a fresh keyframe,
+        // but throttle retries and skip while /v1/r is actively rate-limited to avoid 429 storms.
         this.hasCommittedFullSnapshot = false;
-        this.takeFullSnapshot(true);
+        const canRetryNow = !this.kernel.canSendReplay || this.kernel.canSendReplay();
+        const resyncNow = Date.now();
+        if (
+          canRetryNow &&
+          resyncNow - this.lastKeyframeResyncTs >=
+            Math.max(this.chunkIntervalMs, KEYFRAME_RESYNC_COOLDOWN_MS)
+        ) {
+          this.lastKeyframeResyncTs = resyncNow;
+          this.takeFullSnapshot(true);
+        }
       }
     } catch (err) {
       this.kernel?.emitDebug('Replay chunk upload failed', err);

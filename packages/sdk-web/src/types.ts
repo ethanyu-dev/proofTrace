@@ -496,6 +496,7 @@ export interface TrackerKernel {
     gzipPayload: Uint8Array
   ): Promise<boolean>;
   canSendTelemetry?(): boolean;
+  canSendReplay?(): boolean;
   flush(useBeacon?: boolean, options?: FlushOptions): Promise<void>;
   setReplayStatus(status: ReplayRuntimeStatus): void;
   emitDebug(msg: string, detail?: unknown): void;

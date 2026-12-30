@@ -2282,6 +2282,38 @@
   border-radius: var(--ds-radius-xs);
   background: var(--ds-background-200);
   box-shadow: inset 0 0 0 1px var(--ds-gray-alpha-200);
+  overflow: hidden;
+}
+
+.v-anchor-buffer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  background: var(--ds-blue-200, rgba(59, 130, 246, 0.14));
+  pointer-events: none;
+  z-index: 1;
+  transition: width 0.25s ease;
+}
+
+.v-anchor-buffer.loading {
+  background: linear-gradient(
+    90deg,
+    var(--ds-blue-200, rgba(59, 130, 246, 0.14)) 0%,
+    var(--ds-blue-300, rgba(59, 130, 246, 0.28)) 50%,
+    var(--ds-blue-200, rgba(59, 130, 246, 0.14)) 100%
+  );
+  background-size: 200% 100%;
+  animation: v-buffer-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes v-buffer-shimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
 }
 
 .v-anchor-tick {
@@ -2294,6 +2326,7 @@
   border: 2px solid var(--ds-background-100);
   cursor: pointer;
   padding: 0;
+  z-index: 2;
   transition: transform 0.12s ease;
 }
 

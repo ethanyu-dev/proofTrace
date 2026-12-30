@@ -1945,6 +1945,13 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
     const sessionId = c.req.param('sessionId');
     const requestedTab = c.req.query('tabId') || undefined;
     const fromTs = c.req.query('fromTs') ? Number(c.req.query('fromTs')) : undefined;
+    const rawChunkOffset = c.req.query('chunkOffset');
+    const chunkOffset =
+      rawChunkOffset !== undefined &&
+      rawChunkOffset !== '' &&
+      Number.isFinite(Number(rawChunkOffset))
+        ? Math.max(0, Math.floor(Number(rawChunkOffset)))
+        : undefined;
     const rawMaxChunks = c.req.query('maxChunks') ? Number(c.req.query('maxChunks')) : undefined;
     const maxChunks =
       rawMaxChunks && Number.isFinite(rawMaxChunks) && rawMaxChunks > 0
@@ -1969,10 +1976,13 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
 
     const tabChunks = allChunks
       .filter((ch) => ch.tab_id === activeTab)
-      .sort((a, b) => a.chunk_index - b.chunk_index);
+      .sort((a, b) => a.start_client_ts - b.start_client_ts || a.chunk_index - b.chunk_index);
 
     let startIdx = 0;
-    if (fromTs && Number.isFinite(fromTs)) {
+    if (chunkOffset !== undefined) {
+      // Streaming buffer append cursor: start strictly at chunkOffset without backtracking to an older keyframe
+      startIdx = chunkOffset;
+    } else if (fromTs && Number.isFinite(fromTs)) {
       let targetChunkIdx = tabChunks.findIndex((ch) => ch.end_client_ts >= fromTs);
       if (targetChunkIdx === -1) targetChunkIdx = tabChunks.length - 1;
       for (let i = targetChunkIdx; i >= 0; i--) {
@@ -1981,6 +1991,33 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
           break;
         }
       }
+    }
+
+    if (chunkOffset !== undefined && startIdx >= tabChunks.length) {
+      const lastChunk = tabChunks[tabChunks.length - 1];
+      const lastEndTs = lastChunk?.end_client_ts ?? 0;
+      const isSettledEmpty = lastEndTs > 0 && Date.now() - lastEndTs > 5 * 60_000;
+      c.header('Cache-Control', isSettledEmpty ? 'private, max-age=300' : 'private, no-cache');
+      return c.json({
+        session_id: sessionId,
+        tab_id: activeTab,
+        available_tabs: availableTabs,
+        total_chunks: tabChunks.length,
+        loaded_chunks: 0,
+        next_chunk_offset: tabChunks.length,
+        truncated: false,
+        keyframe_chunk_index: lastChunk?.chunk_index ?? 0,
+        start_client_ts: lastEndTs,
+        end_client_ts: lastEndTs,
+        events: [],
+        css_diagnostics: {
+          inlined_stylesheets: 0,
+          allowed_external_stylesheets: 0,
+          blocked_external_stylesheets: 0,
+          blocked_imports: 0,
+          blocked_origins: [],
+        },
+      });
     }
 
     const allRemainingChunks = tabChunks.slice(startIdx);
@@ -2026,15 +2063,20 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
 
     let totalDecodedBytes = 0;
     let loadedChunks = 0;
+    let consumedChunks = 0;
     for (let idx = 0; idx < chunkEventsByIdx.length; idx++) {
       const chunkEvents = chunkEventsByIdx[idx];
-      if (!chunkEvents) continue;
+      if (!chunkEvents) {
+        consumedChunks++;
+        continue;
+      }
       if (loadedChunks > 0 && totalDecodedBytes + chunkBytesByIdx[idx] > MAX_REPLAY_STREAM_TOTAL_BYTES) {
         streamTruncated = true;
         break;
       }
       totalDecodedBytes += chunkBytesByIdx[idx];
       loadedChunks++;
+      consumedChunks++;
       for (const ev of chunkEvents) {
         mergedEvents.push(ev);
       }
@@ -2064,6 +2106,7 @@ export function createConsoleApiApp(options: ConsoleApiOptions) {
       available_tabs: availableTabs,
       total_chunks: tabChunks.length,
       loaded_chunks: loadedChunks,
+      next_chunk_offset: startIdx + consumedChunks,
       truncated: streamTruncated,
       keyframe_chunk_index: selectedChunks[0]?.chunk_index ?? 0,
       start_client_ts: sanitizedEvents[0]?.timestamp ?? tabChunks[0]?.start_client_ts ?? 0,
