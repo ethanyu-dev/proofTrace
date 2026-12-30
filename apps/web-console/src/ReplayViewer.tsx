@@ -30,6 +30,7 @@ function loadRrwebPlayer(): Promise<RrwebPlayerCtor> {
 interface ReplayViewerProps {
   projectId?: string;
   stream: ReplayStreamResponse | null;
+  resetKey?: number;
   loading: boolean;
   loadingMore?: boolean;
   timelineEvents: TimelineEvent[];
@@ -39,8 +40,92 @@ interface ReplayViewerProps {
   onSelectTab: (tabId: string) => void;
   onSelectEvent: (ev: TimelineEvent) => void;
   onTimeUpdate?: (offsetMs: number, isPlaying: boolean) => void;
-  onLoadNextSegment?: (fromTs: number) => void;
+  onLoadNextSegment?: (fromTs: number, chunkOffset?: number) => void;
   onJumpError?: (direction: 'prev' | 'next') => void;
+}
+
+export const AUTO_BUFFER_MAX_LEAD_MS = 20_000;
+export const AUTO_BUFFER_MIN_LEAD_MS = 3_000;
+export const AUTO_BUFFER_LEAD_RATIO = 0.25;
+const AUTO_BUFFER_RETRY_COOLDOWN_MS = 5_000;
+
+export function getReplayBufferLeadMs(totalDurationMs: number): number {
+  if (!Number.isFinite(totalDurationMs) || totalDurationMs <= 0) return 0;
+  const proportional = totalDurationMs * AUTO_BUFFER_LEAD_RATIO;
+  const minLead = Math.min(AUTO_BUFFER_MIN_LEAD_MS, totalDurationMs * 0.5);
+  return Math.min(AUTO_BUFFER_MAX_LEAD_MS, Math.max(minLead, proportional));
+}
+
+export function shouldPrefetchNextReplayBuffer(params: {
+  currentOffsetMs: number;
+  totalDurationMs: number;
+  truncated: boolean;
+  loadingMore: boolean;
+  isPlaying: boolean;
+  forceCheck?: boolean;
+}): boolean {
+  const {
+    currentOffsetMs,
+    totalDurationMs,
+    truncated,
+    loadingMore,
+    isPlaying,
+    forceCheck = false,
+  } = params;
+  if (!truncated || loadingMore) return false;
+  if (!isPlaying && !forceCheck) return false;
+  if (!Number.isFinite(totalDurationMs) || totalDurationMs <= 0) return false;
+  const remainingMs = Math.max(0, totalDurationMs - Math.max(0, currentOffsetMs));
+  return remainingMs <= getReplayBufferLeadMs(totalDurationMs);
+}
+
+export function mergeReplayStreamSegment(
+  prev: ReplayStreamResponse | null,
+  next: ReplayStreamResponse
+): ReplayStreamResponse {
+  if (!prev || prev.session_id !== next.session_id || prev.tab_id !== next.tab_id) {
+    return next;
+  }
+  const mergedEvents = next.events.length > 0 ? [...prev.events, ...next.events] : prev.events;
+  const mergedCss =
+    prev.css_diagnostics || next.css_diagnostics
+      ? {
+          inlined_stylesheets:
+            (prev.css_diagnostics?.inlined_stylesheets ?? 0) +
+            (next.css_diagnostics?.inlined_stylesheets ?? 0),
+          allowed_external_stylesheets:
+            (prev.css_diagnostics?.allowed_external_stylesheets ?? 0) +
+            (next.css_diagnostics?.allowed_external_stylesheets ?? 0),
+          blocked_external_stylesheets:
+            (prev.css_diagnostics?.blocked_external_stylesheets ?? 0) +
+            (next.css_diagnostics?.blocked_external_stylesheets ?? 0),
+          blocked_imports:
+            (prev.css_diagnostics?.blocked_imports ?? 0) +
+            (next.css_diagnostics?.blocked_imports ?? 0),
+          blocked_origins: Array.from(
+            new Set([
+              ...(prev.css_diagnostics?.blocked_origins ?? []),
+              ...(next.css_diagnostics?.blocked_origins ?? []),
+            ])
+          ),
+        }
+      : undefined;
+  const totalChunks = Math.max(prev.total_chunks, next.total_chunks);
+  const loadedChunks = Math.min(totalChunks, prev.loaded_chunks + next.loaded_chunks);
+  const nextChunkOffset =
+    next.next_chunk_offset ??
+    (prev.next_chunk_offset ?? prev.loaded_chunks) + next.loaded_chunks;
+  return {
+    ...prev,
+    available_tabs: next.available_tabs.length > 0 ? next.available_tabs : prev.available_tabs,
+    total_chunks: totalChunks,
+    loaded_chunks: loadedChunks,
+    next_chunk_offset: nextChunkOffset,
+    truncated: Boolean(next.truncated),
+    end_client_ts: Math.max(prev.end_client_ts, next.end_client_ts),
+    events: mergedEvents,
+    ...(mergedCss ? { css_diagnostics: mergedCss } : {}),
+  };
 }
 
 export type ReplayColorScheme = 'light' | 'dark';
@@ -159,6 +244,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 export const ReplayViewer: React.FC<ReplayViewerProps> = ({
   projectId,
   stream,
+  resetKey = 0,
   loading,
   loadingMore = false,
   timelineEvents,
@@ -174,10 +260,16 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
   const mountRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<rrwebPlayer | null>(null);
+  const streamRef = useRef(stream);
+  streamRef.current = stream;
+  const loadingMoreRef = useRef(loadingMore);
+  loadingMoreRef.current = loadingMore;
   const seekTargetRef = useRef(seekTarget);
   seekTargetRef.current = seekTarget;
   const onTimeUpdateRef = useRef(onTimeUpdate);
   onTimeUpdateRef.current = onTimeUpdate;
+  const onLoadNextSegmentRef = useRef(onLoadNextSegment);
+  onLoadNextSegmentRef.current = onLoadNextSegment;
   const onJumpErrorRef = useRef(onJumpError);
   onJumpErrorRef.current = onJumpError;
 
@@ -185,10 +277,15 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
   const [playerLoading, setPlayerLoading] = useState(false);
   const [currentOffsetMs, setCurrentOffsetMs] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [bufferingAtEdge, setBufferingAtEdge] = useState(false);
 
   const currentOffsetRef = useRef(0);
   const isPlayingRef = useRef(false);
   const lastWidthRef = useRef(0);
+  const mountedStreamKeyRef = useRef<string | null>(null);
+  const fedEventCountRef = useRef(0);
+  const lastPrefetchRef = useRef<{ cursor: number; ts: number }>({ cursor: -1, ts: 0 });
+  const pendingBufferResumeOffsetRef = useRef<number | null>(null);
 
   const totalDurationMs = stream
     ? Math.max(1, stream.end_client_ts - stream.start_client_ts)
@@ -202,18 +299,62 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
   );
   const replayColorScheme: ReplayColorScheme = diagnostics?.colorScheme ?? 'light';
 
+  // Mount key stays invariant across in-place buffer appends so rrweb-player is NEVER reloaded
+  const streamMountKey =
+    stream && stream.events.length >= 2
+      ? `${stream.session_id}:${stream.tab_id}:${stream.keyframe_chunk_index}:${stream.start_client_ts}:${replayColorScheme}:${resetKey}`
+      : null;
+
+  const maybeTriggerBufferPrefetch = (
+    offsetMs: number,
+    playing: boolean,
+    forceCheck = false
+  ): void => {
+    const activeStream = streamRef.current;
+    const loadNext = onLoadNextSegmentRef.current;
+    if (!activeStream || !loadNext) return;
+    const durMs = Math.max(1, activeStream.end_client_ts - activeStream.start_client_ts);
+    if (
+      !shouldPrefetchNextReplayBuffer({
+        currentOffsetMs: offsetMs,
+        totalDurationMs: durMs,
+        truncated: Boolean(activeStream.truncated),
+        loadingMore: loadingMoreRef.current,
+        isPlaying: playing,
+        forceCheck,
+      })
+    ) {
+      return;
+    }
+    const nextOffset = activeStream.next_chunk_offset ?? activeStream.loaded_chunks;
+    const now = Date.now();
+    if (
+      lastPrefetchRef.current.cursor === nextOffset &&
+      now - lastPrefetchRef.current.ts < AUTO_BUFFER_RETRY_COOLDOWN_MS
+    ) {
+      return;
+    }
+    lastPrefetchRef.current = { cursor: nextOffset, ts: now };
+    loadNext(activeStream.end_client_ts + 1, nextOffset);
+  };
+
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
     container.innerHTML = '';
     playerRef.current = null;
+    mountedStreamKeyRef.current = null;
+    fedEventCountRef.current = 0;
+    lastPrefetchRef.current = { cursor: -1, ts: 0 };
+    pendingBufferResumeOffsetRef.current = null;
     setPlayerError(null);
     setCurrentOffsetMs(0);
     setIsPlaying(false);
+    setBufferingAtEdge(false);
     currentOffsetRef.current = 0;
     isPlayingRef.current = false;
 
-    if (!stream || stream.events.length < 2) {
+    if (!streamMountKey || !streamRef.current || streamRef.current.events.length < 2) {
       setPlayerLoading(false);
       return;
     }
@@ -226,13 +367,17 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
     void loadRrwebPlayer()
       .then((RrwebPlayer) => {
         if (cancelled || !mountRef.current) return;
+        const activeStream = streamRef.current;
+        if (!activeStream || activeStream.events.length < 2) return;
+        const initialEvents = activeStream.events.slice();
         const { width, height } = measurePlayerSize(container.clientWidth || 720);
         lastWidthRef.current = width;
         const instance = new RrwebPlayer({
           target: container,
           props: {
+            // Pass a shallow copy so rrweb's internal addEvent() push does not mutate React state
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            events: stream.events as any,
+            events: initialEvents as any,
             width,
             height,
             autoPlay: false,
@@ -243,6 +388,8 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
           },
         });
         playerRef.current = instance;
+        mountedStreamKeyRef.current = streamMountKey;
+        fedEventCountRef.current = initialEvents.length;
 
         try {
           instance.addEventListener('ui-update-current-time', (detail: unknown) => {
@@ -255,6 +402,8 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
             if (!Number.isFinite(nextMs) || nextMs < 0) return;
 
             currentOffsetRef.current = nextMs;
+            maybeTriggerBufferPrefetch(nextMs, isPlayingRef.current);
+
             const now = performance.now();
             const jumped = Math.abs(nextMs - lastEmitOffset) >= 400;
             if (jumped || now - lastEmitTs >= 140) {
@@ -274,7 +423,23 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
             const nextPlaying = rawState === 'playing';
             isPlayingRef.current = nextPlaying;
             setIsPlaying(nextPlaying);
+            if (nextPlaying) {
+              pendingBufferResumeOffsetRef.current = null;
+              setBufferingAtEdge(false);
+              maybeTriggerBufferPrefetch(currentOffsetRef.current, true);
+            }
             onTimeUpdateRef.current?.(currentOffsetRef.current, nextPlaying);
+          });
+
+          instance.addEventListener('finish', () => {
+            if (cancelled) return;
+            const curStream = streamRef.current;
+            if (curStream?.truncated && onLoadNextSegmentRef.current) {
+              const edgeOffset = Math.max(0, currentOffsetRef.current);
+              pendingBufferResumeOffsetRef.current = edgeOffset;
+              setBufferingAtEdge(true);
+              maybeTriggerBufferPrefetch(edgeOffset, true, true);
+            }
           });
         } catch {
           // Ignore listener attachment failures on mocked/legacy player builds
@@ -287,6 +452,7 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
             currentOffsetRef.current = targetMs;
             setCurrentOffsetMs(targetMs);
             onTimeUpdateRef.current?.(targetMs, seekTargetRef.current.play ?? true);
+            maybeTriggerBufferPrefetch(targetMs, seekTargetRef.current.play ?? true, true);
           } catch {
             // Ignore seek failure during init
           }
@@ -302,6 +468,8 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
 
     return () => {
       cancelled = true;
+      mountedStreamKeyRef.current = null;
+      fedEventCountRef.current = 0;
       if (playerRef.current) {
         try {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -313,7 +481,67 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
       }
       container.innerHTML = '';
     };
-  }, [stream, replayColorScheme]);
+  }, [streamMountKey, replayColorScheme]);
+
+  // Append newly buffered rrweb events into the live player instance without reloading
+  useEffect(() => {
+    if (!stream || !streamMountKey) return;
+    const player = playerRef.current;
+    if (!player || mountedStreamKeyRef.current !== streamMountKey) return;
+
+    const alreadyFed = fedEventCountRef.current;
+    if (stream.events.length <= alreadyFed) {
+      if (!stream.truncated && pendingBufferResumeOffsetRef.current !== null) {
+        pendingBufferResumeOffsetRef.current = null;
+        setBufferingAtEdge(false);
+      }
+      return;
+    }
+
+    const newEvents = stream.events.slice(alreadyFed);
+    fedEventCountRef.current = stream.events.length;
+
+    if (typeof player.addEvent === 'function') {
+      for (const ev of newEvents) {
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          player.addEvent(ev as any);
+        } catch {
+          // Ignore individual malformed frame so playback stays seamless
+        }
+      }
+    }
+
+    const resumeOffset = pendingBufferResumeOffsetRef.current;
+    if (resumeOffset !== null) {
+      pendingBufferResumeOffsetRef.current = null;
+      setBufferingAtEdge(false);
+      try {
+        player.goto(resumeOffset, true);
+        currentOffsetRef.current = resumeOffset;
+        setCurrentOffsetMs(resumeOffset);
+        onTimeUpdateRef.current?.(resumeOffset, true);
+      } catch {
+        // Ignore resume failure
+      }
+    }
+  }, [stream, streamMountKey]);
+
+  const prevLoadingMoreRef = useRef(loadingMore);
+
+  // Clear edge-buffering hint when a prefetch completes without appending (e.g. error or true EOF)
+  useEffect(() => {
+    const wasLoading = prevLoadingMoreRef.current;
+    prevLoadingMoreRef.current = loadingMore;
+    if (
+      bufferingAtEdge &&
+      !loadingMore &&
+      (!stream?.truncated || wasLoading)
+    ) {
+      pendingBufferResumeOffsetRef.current = null;
+      setBufferingAtEdge(false);
+    }
+  }, [loadingMore, bufferingAtEdge, stream?.truncated]);
 
   // Responsive player sizing via ResizeObserver
   useEffect(() => {
@@ -344,16 +572,19 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
       cancelAnimationFrame(frameId);
       ro.disconnect();
     };
-  }, [stream]);
+  }, [streamMountKey]);
 
   useEffect(() => {
     if (!seekTarget || !playerRef.current) return;
     try {
       const targetMs = Math.max(0, seekTarget.offsetMs);
+      pendingBufferResumeOffsetRef.current = null;
+      setBufferingAtEdge(false);
       playerRef.current.goto(targetMs, seekTarget.play ?? true);
       currentOffsetRef.current = targetMs;
       setCurrentOffsetMs(targetMs);
       onTimeUpdateRef.current?.(targetMs, seekTarget.play ?? true);
+      maybeTriggerBufferPrefetch(targetMs, seekTarget.play ?? true, true);
     } catch {
       // Ignore if not mounted
     }
@@ -361,7 +592,7 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
 
   // Keyboard shortcuts for rapid playback investigation
   useEffect(() => {
-    if (!stream || stream.events.length < 2) return;
+    if (!streamMountKey) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || isEditableTarget(e.target)) return;
       const player = playerRef.current;
@@ -370,6 +601,8 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
       if (e.code === 'Space') {
         e.preventDefault();
         try {
+          pendingBufferResumeOffsetRef.current = null;
+          setBufferingAtEdge(false);
           player.toggle();
         } catch {
           // ignore
@@ -378,6 +611,8 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
         e.preventDefault();
         const nextMs = Math.max(0, currentOffsetRef.current - 5_000);
         try {
+          pendingBufferResumeOffsetRef.current = null;
+          setBufferingAtEdge(false);
           player.goto(nextMs, isPlayingRef.current);
           currentOffsetRef.current = nextMs;
           setCurrentOffsetMs(nextMs);
@@ -389,10 +624,13 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
         e.preventDefault();
         const nextMs = Math.min(totalDurationRef.current, currentOffsetRef.current + 5_000);
         try {
+          pendingBufferResumeOffsetRef.current = null;
+          setBufferingAtEdge(false);
           player.goto(nextMs, isPlayingRef.current);
           currentOffsetRef.current = nextMs;
           setCurrentOffsetMs(nextMs);
           onTimeUpdateRef.current?.(nextMs, isPlayingRef.current);
+          maybeTriggerBufferPrefetch(nextMs, isPlayingRef.current, true);
         } catch {
           // ignore
         }
@@ -410,7 +648,7 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [stream]);
+  }, [streamMountKey]);
 
   const tabEvents = useMemo(
     () => (stream ? timelineEvents.filter((e) => e.tab_id === stream.tab_id) : []),
@@ -437,6 +675,10 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
   }
 
   const playheadPct = Math.max(0, Math.min(100, (currentOffsetMs / totalDurationMs) * 100));
+  const bufferedPct =
+    stream.total_chunks > 0
+      ? Math.max(0, Math.min(100, (stream.loaded_chunks / stream.total_chunks) * 100))
+      : 100;
 
   return (
     <div className="v-player-card">
@@ -456,6 +698,11 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
               }
             >
               {formatReplayEnvBadge(diagnostics.envMeta)}
+            </span>
+          )}
+          {(loadingMore || bufferingAtEdge) && (
+            <span className="g-badge g-badge-blue" data-testid="replay-buffering-badge" role="status">
+              {bufferingAtEdge ? '缓冲后续分片中…' : '自动缓冲中…'}
             </span>
           )}
           <span className="geist-mono" style={{ fontSize: 12, color: 'var(--ds-gray-900)' }}>
@@ -547,6 +794,7 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
           {stream.truncated && onLoadNextSegment && (
             <div
               className="v-callout"
+              data-testid="replay-buffer-callout"
               style={{
                 marginBottom: 8,
                 display: 'flex',
@@ -561,15 +809,21 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
               }}
             >
               <span>
-                长会话分段加载保护：当前已载入 {stream.loaded_chunks}/{stream.total_chunks} 个录像分片（起始分片 #{stream.keyframe_chunk_index}）。
+                {loadingMore || bufferingAtEdge
+                  ? `正在无缝缓冲后续分片（已载入 ${stream.loaded_chunks}/${stream.total_chunks}）…`
+                  : `长会话流式缓冲：已载入 ${stream.loaded_chunks}/${stream.total_chunks} 个分片（播放接近末尾将自动续载，不重载画面）。`}
               </span>
               <button
                 type="button"
                 className="g-btn g-btn-sm"
                 disabled={loadingMore}
-                onClick={() => onLoadNextSegment(stream.end_client_ts + 1)}
+                onClick={() => {
+                  const nextOffset = stream.next_chunk_offset ?? stream.loaded_chunks;
+                  lastPrefetchRef.current = { cursor: nextOffset, ts: Date.now() };
+                  onLoadNextSegment(stream.end_client_ts + 1, nextOffset);
+                }}
               >
-                {loadingMore ? '加载中…' : '加载后续分片'}
+                {loadingMore ? '缓冲中…' : '立即预载后续分片'}
               </button>
             </div>
           )}
@@ -623,6 +877,13 @@ export const ReplayViewer: React.FC<ReplayViewerProps> = ({
         </div>
 
         <div className="v-anchor-track" data-testid="replay-anchor-strip">
+          <div
+            className={`v-anchor-buffer${loadingMore || bufferingAtEdge ? ' loading' : ''}`}
+            data-testid="replay-buffer-bar"
+            style={{ width: `${bufferedPct}%` }}
+            aria-hidden="true"
+            title={`已缓冲 ${stream.loaded_chunks}/${stream.total_chunks} 分片 (${Math.round(bufferedPct)}%)`}
+          />
           <div
             className="v-anchor-playhead"
             style={{ left: `${playheadPct}%` }}

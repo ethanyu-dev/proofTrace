@@ -1336,9 +1336,51 @@ describe('@prooftrace/console-api end-to-end HTTP lifecycle', () => {
     );
     expect(streamRes.status).toBe(200);
     expect(streamRes.headers.get('cache-control')).toBe('private, max-age=300');
-    const streamBody = (await streamRes.json()) as { loaded_chunks: number; total_chunks: number; truncated: boolean };
+    const streamBody = (await streamRes.json()) as {
+      loaded_chunks: number;
+      total_chunks: number;
+      next_chunk_offset: number;
+      truncated: boolean;
+      events: unknown[];
+    };
     expect(streamBody.total_chunks).toBe(2);
     expect(streamBody.loaded_chunks).toBe(1);
+    expect(streamBody.next_chunk_offset).toBe(1);
     expect(streamBody.truncated).toBe(true);
+    expect(streamBody.events).toEqual(events0);
+
+    // Streaming append via chunkOffset=1 returns strictly chunk #1 (no keyframe backtrack / overlap!)
+    const nextRes = await app.request(
+      '/api/replays/sess_cdn_chunk/stream?projectId=proj_demo&chunkOffset=1&maxChunks=1'
+    );
+    expect(nextRes.status).toBe(200);
+    const nextBody = (await nextRes.json()) as {
+      loaded_chunks: number;
+      total_chunks: number;
+      next_chunk_offset: number;
+      truncated: boolean;
+      events: unknown[];
+    };
+    expect(nextBody.total_chunks).toBe(2);
+    expect(nextBody.loaded_chunks).toBe(1);
+    expect(nextBody.next_chunk_offset).toBe(2);
+    expect(nextBody.truncated).toBe(false);
+    expect(nextBody.events).toEqual(events1);
+
+    // Requesting past the end returns empty events with 200 (never 404 or duplicate tail)
+    const eofRes = await app.request(
+      '/api/replays/sess_cdn_chunk/stream?projectId=proj_demo&chunkOffset=2'
+    );
+    expect(eofRes.status).toBe(200);
+    const eofBody = (await eofRes.json()) as {
+      loaded_chunks: number;
+      next_chunk_offset: number;
+      truncated: boolean;
+      events: unknown[];
+    };
+    expect(eofBody.loaded_chunks).toBe(0);
+    expect(eofBody.next_chunk_offset).toBe(2);
+    expect(eofBody.truncated).toBe(false);
+    expect(eofBody.events).toEqual([]);
   });
 });

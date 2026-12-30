@@ -930,4 +930,103 @@ describe('@prooftrace/sdk-web API outage resilience', () => {
       expect(window.localStorage.getItem(leaseKey)).toBeNull();
     });
   });
+
+  it('respects Retry-After on /v1/r 429 without clamping to 2.5s, skips delta retries, and isolates /v1/e circuit breaker', async () => {
+    vi.useFakeTimers();
+    const randSpy = vi.spyOn(Math, 'random').mockReturnValue(0);
+    const replayCallTimes: number[] = [];
+    const eventCalls: string[] = [];
+    let replayStatus = 429;
+
+    window.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/r')) {
+        replayCallTimes.push(Date.now());
+        if (replayStatus === 429) {
+          return new Response(JSON.stringify({ error: 'Replay rate limit exceeded', dimension: 'replay' }), {
+            status: 429,
+            headers: { 'retry-after': '5' },
+          });
+        }
+        return new Response(JSON.stringify({ accepted: true }), { status: 202 });
+      }
+      eventCalls.push(url);
+      return new Response(JSON.stringify({ accepted: 1 }), { status: 202 });
+    }) as unknown as typeof window.fetch;
+
+    try {
+      tracker = createTracker({
+        apiKey: 'pk_replay_429',
+        endpoint: 'http://primary.429.test',
+        fallbackEndpoints: ['http://backup.429.test'],
+        batchSize: 50,
+        flushIntervalMs: 60_000,
+        remoteConfig: false,
+        replay: { enabled: false },
+        circuitBreaker: { failureThreshold: 2, baseCooldownMs: 30_000 },
+      });
+
+      // 1. Delta chunk gets 429 -> must NOT retry immediately, sets 5s cooldown, must NOT open /v1/e circuit or failover
+      const deltaOk = await tracker.sendReplayChunk(
+        {
+          chunkIndex: 1,
+          startClientTs: Date.now(),
+          endClientTs: Date.now() + 1000,
+          hasFullSnapshot: false,
+          eventsCount: 8,
+        },
+        new Uint8Array([0x1f, 0x8b, 0x08, 0x00])
+      );
+      expect(deltaOk).toBe(false);
+      expect(replayCallTimes).toHaveLength(1);
+      expect(tracker.canSendTelemetry()).toBe(true);
+      expect(tracker.getActiveEndpoint()).toBe('http://primary.429.test');
+
+      // 2. Normal /v1/e events continue to succeed immediately during /v1/r cooldown
+      tracker.track('still_flows_during_replay_429');
+      await tracker.flush();
+      expect(eventCalls).toEqual(['http://primary.429.test/v1/e']);
+
+      // 3. Another replay chunk during the 5s cooldown is skipped with 0 network calls
+      vi.advanceTimersByTime(2_500);
+      const skippedOk = await tracker.sendReplayChunk(
+        {
+          chunkIndex: 2,
+          startClientTs: Date.now(),
+          endClientTs: Date.now() + 1000,
+          hasFullSnapshot: false,
+          eventsCount: 8,
+        },
+        new Uint8Array([0x1f, 0x8b, 0x08, 0x00])
+      );
+      expect(skippedOk).toBe(false);
+      expect(replayCallTimes).toHaveLength(1);
+
+      // 4. After 5s cooldown elapses, FullSnapshot chunk gets 429 then waits FULL 5000ms (not 2500ms!) before 1 retry
+      vi.advanceTimersByTime(2_600);
+      const keyframePromise = tracker.sendReplayChunk(
+        {
+          chunkIndex: 3,
+          startClientTs: Date.now(),
+          endClientTs: Date.now() + 1000,
+          hasFullSnapshot: true,
+          eventsCount: 2,
+        },
+        new Uint8Array([0x1f, 0x8b, 0x08, 0x00])
+      );
+      await vi.advanceTimersByTimeAsync(2_600);
+      // At +2.6s (past the old broken 2.5s clamp), retry MUST NOT have fired yet!
+      expect(replayCallTimes).toHaveLength(2);
+
+      // Allow the retry to succeed at +5.0s
+      replayStatus = 202;
+      await vi.advanceTimersByTimeAsync(2_500);
+      const keyframeOk = await keyframePromise;
+      expect(keyframeOk).toBe(true);
+      expect(replayCallTimes).toHaveLength(3);
+      expect(replayCallTimes[2] - replayCallTimes[1]).toBeGreaterThanOrEqual(5_000);
+    } finally {
+      randSpy.mockRestore();
+    }
+  });
 });

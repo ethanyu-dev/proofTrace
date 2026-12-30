@@ -758,6 +758,10 @@ export class BehaviorTracker implements TrackerKernel {
     return this.transport.canAttemptRequest();
   }
 
+  canSendReplay(): boolean {
+    return this.transport.canSendReplay();
+  }
+
   async sendReplayChunk(
     headers: {
       sessionId?: string;

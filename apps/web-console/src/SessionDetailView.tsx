@@ -14,7 +14,7 @@ import {
 import type { TimelineEvent } from '@prooftrace/protocol';
 import { consoleApi, type ReplayStreamResponse } from './api';
 import { formatDateTime, formatTime } from './format';
-import { ReplayViewer } from './ReplayViewer';
+import { mergeReplayStreamSegment, ReplayViewer } from './ReplayViewer';
 import {
   buildProjectSessionDetailPath,
   buildProjectSessionsPath,
@@ -85,6 +85,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
   const [sessionEvents, setSessionEvents] = useState<TimelineEvent[]>([]);
   const [timelineFilter, setTimelineFilter] = useState<TimelineFilter>('all');
   const [replayStream, setReplayStream] = useState<ReplayStreamResponse | null>(null);
+  const [streamResetKey, setStreamResetKey] = useState(0);
   const [replayLoading, setReplayLoading] = useState(true);
   const [loadingNextSegment, setLoadingNextSegment] = useState(false);
   const [expandedEventProps, setExpandedEventProps] = useState<Record<string, boolean>>({});
@@ -100,6 +101,9 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_EVENTS);
 
   const sessionRequestRef = useRef(0);
+  const replayStreamRef = useRef<ReplayStreamResponse | null>(null);
+  replayStreamRef.current = replayStream;
+  const loadingSegmentRef = useRef(false);
   const initialTabRef = useRef(initialTabParam);
   const initialEventRef = useRef(initialEventParam);
   const initialTimeRef = useRef(initialTimeParam);
@@ -130,6 +134,9 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     setTimelineFilter('all');
     setSeekTarget(null);
     setReplayStream(null);
+    setStreamResetKey((k) => k + 1);
+    loadingSegmentRef.current = false;
+    setLoadingNextSegment(false);
     setTimelineError(null);
     setReplayError(null);
     setExpandedEventProps({});
@@ -251,6 +258,8 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     async (tabId: string, seekEventClientTs?: number) => {
       if (!sessionId) return;
       const id = ++sessionRequestRef.current;
+      loadingSegmentRef.current = false;
+      setLoadingNextSegment(false);
       setReplayLoading(true);
       setReplayError(null);
       setSeekTarget(null);
@@ -267,6 +276,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
         const stream = await consoleApi.getReplayStream(projectId, sessionId, tabId);
         if (id === sessionRequestRef.current) {
           setReplayStream(stream);
+          setStreamResetKey((k) => k + 1);
           if (
             seekEventClientTs !== undefined &&
             stream.events.length >= 2 &&
@@ -293,33 +303,39 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
   );
 
   const handleLoadNextSegment = useCallback(
-    async (fromTs: number) => {
-      if (!sessionId || !replayStream) return;
-      const id = ++sessionRequestRef.current;
+    async (fromTs: number, chunkOffset?: number) => {
+      const current = replayStreamRef.current;
+      if (!sessionId || !current || loadingSegmentRef.current) return;
+      const activeSessionReq = sessionRequestRef.current;
+      const effectiveChunkOffset =
+        chunkOffset ?? current.next_chunk_offset ?? current.loaded_chunks;
+      loadingSegmentRef.current = true;
       setLoadingNextSegment(true);
       setReplayError(null);
       try {
         const nextStream = await consoleApi.getReplayStream(
           projectId,
           sessionId,
-          replayStream.tab_id,
-          fromTs
+          current.tab_id,
+          effectiveChunkOffset === undefined ? fromTs : undefined,
+          effectiveChunkOffset
         );
-        if (id === sessionRequestRef.current) {
-          setReplayStream(nextStream);
-          setSeekTarget({ offsetMs: 0, nonce: Date.now(), play: false });
-          setPlaybackOffsetMs(0);
+        if (activeSessionReq === sessionRequestRef.current) {
+          setReplayStream((prev) => mergeReplayStreamSegment(prev, nextStream));
         }
       } catch (err) {
-        if (id === sessionRequestRef.current) {
+        if (activeSessionReq === sessionRequestRef.current) {
           onAuthExpired(err);
           setReplayError(err instanceof Error ? err.message : '加载后续录像分片失败');
         }
       } finally {
-        if (id === sessionRequestRef.current) setLoadingNextSegment(false);
+        if (activeSessionReq === sessionRequestRef.current) {
+          loadingSegmentRef.current = false;
+          setLoadingNextSegment(false);
+        }
       }
     },
-    [projectId, sessionId, replayStream, onAuthExpired]
+    [projectId, sessionId, onAuthExpired]
   );
 
   const handleSelectTimelineEvent = useCallback(
@@ -567,6 +583,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
         <ReplayViewer
           projectId={projectId}
           stream={replayStream}
+          resetKey={streamResetKey}
           loading={replayLoading}
           loadingMore={loadingNextSegment}
           timelineEvents={sessionEvents}
@@ -576,7 +593,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
           onSelectTab={(tid) => void handleSwitchReplayTab(tid)}
           onSelectEvent={handleSelectTimelineEvent}
           onTimeUpdate={handleReplayTimeUpdate}
-          onLoadNextSegment={(fromTs) => void handleLoadNextSegment(fromTs)}
+          onLoadNextSegment={(fromTs, chunkOffset) => void handleLoadNextSegment(fromTs, chunkOffset)}
           onJumpError={handleJumpError}
         />
 

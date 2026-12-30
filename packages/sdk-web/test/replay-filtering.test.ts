@@ -390,4 +390,204 @@ describe('@prooftrace/sdk-web replay quality & noise filtering', () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(uploads.length).toBe(2);
   });
+
+  it('does not let background $network $api_error polling defeat idlePauseMs or trigger idle FullSnapshots', async () => {
+    vi.useFakeTimers();
+    let emit!: (ev: RrwebEvent, isCheckout?: boolean) => void;
+    let snapshotCalls = 0;
+
+    const uninstall = installHostReplayBridge({
+      targetWindow: window,
+      recorderFn: (opts) => {
+        emit = opts.emit as (ev: RrwebEvent, isCheckout?: boolean) => void;
+        return () => {};
+      },
+      takeFullSnapshotFn: (isCheckout) => {
+        snapshotCalls++;
+        const now = Date.now();
+        emit({ type: 4, data: { width: 1280, height: 720 }, timestamp: now }, isCheckout);
+        emit({ type: 2, data: { node: {} }, timestamp: now + 5 }, isCheckout);
+      },
+    });
+    cleanups.push(uninstall);
+
+    tracker = createTracker({
+      apiKey: 'pk_test_idle_net_err',
+      endpoint: 'http://ingest.test',
+      remoteConfig: false,
+      replay: {
+        enabled: true,
+        mode: 'always',
+        chunkIntervalMs: 8_000,
+        checkoutEveryNms: 60_000,
+        idlePauseMs: 60_000,
+        microFrontend: { strategy: 'host_bridge' },
+      },
+    });
+
+    const t0 = Date.now();
+    emit({ type: 4, data: { width: 1280, height: 720 }, timestamp: t0 }, false);
+    emit({ type: 2, data: { node: {} }, timestamp: t0 + 10 }, false);
+    emit({ type: 3, data: { source: 2, type: 2, id: 1 }, timestamp: t0 + 100 }, false);
+    await vi.advanceTimersByTimeAsync(8_500);
+    expect(uploads.length).toBe(1);
+
+    // Emit failing background polling $api_error every 10s while user performs zero input
+    for (let i = 0; i < 7; i++) {
+      vi.advanceTimersByTime(10_000);
+      tracker.enqueueEvent({
+        event_type: '$network',
+        event_name: '$api_error',
+        http_status: 0,
+        error_message: 'GET /v1/metrics/* (0)',
+        url: window.location.href,
+        props: { method: 'GET', api_route: '/v1/metrics/*' },
+      });
+      emit({ type: 3, data: { source: 0, texts: [{ id: 2, value: `tick_${i}` }] }, timestamp: Date.now() }, false);
+      await Promise.resolve();
+    }
+
+    // Must transition to idlePaused cleanly despite continuous background $api_error polling
+    expect(tracker.getState().replay.paused).toBe(true);
+    expect(tracker.getState().replay.pauseReason).toBe('idle');
+    expect(snapshotCalls).toBe(0);
+    const uploadsAtIdle = uploads.length;
+
+    // Additional failing $api_error events while idle must NEVER wake up the recorder or take FullSnapshots
+    for (let i = 0; i < 12; i++) {
+      vi.advanceTimersByTime(5_000);
+      tracker.enqueueEvent({
+        event_type: '$network',
+        event_name: '$api_error',
+        http_status: 0,
+        error_message: 'GET /v1/metrics/* (0)',
+        url: window.location.href,
+        props: { method: 'GET', api_route: '/v1/metrics/*' },
+      });
+      emit({ type: 3, data: { source: 0, texts: [{ id: 2, value: `idle_${i}` }] }, timestamp: Date.now() }, false);
+      await Promise.resolve();
+    }
+
+    expect(tracker.getState().replay.paused).toBe(true);
+    expect(tracker.getState().replay.pauseReason).toBe('idle');
+    expect(snapshotCalls).toBe(0);
+    expect(uploads.length).toBe(uploadsAtIdle);
+  });
+
+  it('throttles repeated identical $network error triggers in on_error mode and skips them while idle', async () => {
+    vi.useFakeTimers();
+    let emit!: (ev: RrwebEvent, isCheckout?: boolean) => void;
+    const plugin = new ReplayPlugin(
+      {
+        mode: 'on_error',
+        chunkIntervalMs: 8_000,
+        postTriggerMs: 15_000,
+        idlePauseMs: 60_000,
+      },
+      ({ emit: e }) => {
+        emit = e;
+        return () => {};
+      }
+    );
+
+    tracker = createTracker({
+      apiKey: 'pk_test_on_error_cooldown',
+      endpoint: 'http://ingest.test',
+      remoteConfig: false,
+      replay: { enabled: false },
+      plugins: [plugin],
+    });
+
+    const t0 = Date.now();
+    emit({ type: 4, data: { width: 1280, height: 720 }, timestamp: t0 }, false);
+    emit({ type: 2, data: { node: {} }, timestamp: t0 + 10 }, false);
+    emit({ type: 3, data: { source: 2, type: 2, id: 1 }, timestamp: t0 + 50 }, false);
+
+    // First failing network call while active triggers retroactive flush
+    tracker.enqueueEvent({
+      event_type: '$network',
+      event_name: '$api_error',
+      http_status: 0,
+      error_message: 'GET /v1/metrics/* (0)',
+      url: window.location.href,
+      props: { method: 'GET', api_route: '/v1/metrics/*' },
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(uploads.length).toBe(1);
+    expect(tracker.getState().replay.triggered).toBe(true);
+
+    // Repeated identical errors every 5s within 60s cooldown must NOT extend postTriggerMs indefinitely
+    for (let i = 0; i < 4; i++) {
+      vi.advanceTimersByTime(5_000);
+      tracker.enqueueEvent({
+        event_type: '$network',
+        event_name: '$api_error',
+        http_status: 0,
+        error_message: 'GET /v1/metrics/* (0)',
+        url: window.location.href,
+        props: { method: 'GET', api_route: '/v1/metrics/*' },
+      });
+      emit({ type: 3, data: { source: 0, texts: [{ id: 1, value: `t_${i}` }] }, timestamp: Date.now() }, false);
+      await Promise.resolve();
+    }
+
+    // Past postTriggerMs (15s), flush interval returns to standby ring buffer mode
+    await vi.advanceTimersByTimeAsync(8_500);
+    expect(tracker.getState().replay.triggered).toBe(false);
+  });
+
+  it('coalesces passive-only DOM mutation ticks (e.g. 1/sec timer) across 3x chunkIntervalMs while flushing user input promptly', async () => {
+    vi.useFakeTimers();
+    let emit!: (ev: RrwebEvent, isCheckout?: boolean) => void;
+    const plugin = new ReplayPlugin(
+      {
+        mode: 'always',
+        chunkIntervalMs: 8_000,
+        idlePauseMs: 120_000,
+        requireActivation: false,
+      },
+      ({ emit: e }) => {
+        emit = e;
+        return () => {};
+      }
+    );
+
+    tracker = createTracker({
+      apiKey: 'pk_test_passive_coalesce',
+      endpoint: 'http://ingest.test',
+      remoteConfig: false,
+      replay: { enabled: false },
+      plugins: [plugin],
+    });
+
+    // Initial FullSnapshot uploads at first 8s tick
+    const t0 = Date.now();
+    emit({ type: 4, data: { width: 1280, height: 720 }, timestamp: t0 }, false);
+    emit({ type: 2, data: { node: {} }, timestamp: t0 + 10 }, false);
+    await vi.advanceTimersByTimeAsync(8_100);
+    expect(uploads.length).toBe(1);
+
+    // Emit 8 passive DOM mutations (1/sec timer) during the next 8s window -> MUST coalesce (not upload yet)
+    for (let s = 1; s <= 8; s++) {
+      emit({ type: 3, data: { source: 0, texts: [{ id: 9, value: String(s) }] }, timestamp: Date.now() }, false);
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    expect(uploads.length).toBe(1);
+
+    // Another 8 passive mutations (16s elapsed < 24s) -> still coalesced
+    for (let s = 9; s <= 16; s++) {
+      emit({ type: 3, data: { source: 0, texts: [{ id: 9, value: String(s) }] }, timestamp: Date.now() }, false);
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    expect(uploads.length).toBe(1);
+
+    // Reach 24s (3x chunkIntervalMs) -> coalesced passive chunk finally flushes in ONE upload
+    for (let s = 17; s <= 24; s++) {
+      emit({ type: 3, data: { source: 0, texts: [{ id: 9, value: String(s) }] }, timestamp: Date.now() }, false);
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    await vi.advanceTimersByTimeAsync(500);
+    expect(uploads.length).toBe(2);
+    expect(uploads[1].eventsCount).toBe(24);
+  });
 });
